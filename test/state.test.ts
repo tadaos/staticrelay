@@ -1,0 +1,187 @@
+import { spawn } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, expect, test } from 'vitest';
+import { ClaudeAdapter } from '../src/adapters/claude.ts';
+import { Engine } from '../src/engine.ts';
+import { USER, type AgentAdapter, type EngineEvent, type Snapshot } from '../src/types.ts';
+import { approvalAsked } from './helpers.ts';
+
+const fixture = (name: string) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
+const tempDir = () => mkdtempSync(join(tmpdir(), 'strelay-'));
+
+const engines: Engine[] = [];
+afterEach(async () => {
+  for (const engine of engines.splice(0)) await engine.stop();
+});
+function open(options: ConstructorParameters<typeof Engine>[0] = {}): Engine {
+  const engine = new Engine(options);
+  engines.push(engine);
+  return engine;
+}
+
+/** Asks for an approval in every turn and answers with what was decided. */
+const asker: AgentAdapter = {
+  kind: 'fake',
+  open: (input) => ({
+    alive: true,
+    async runTurn(prompt, onEvent) {
+      onEvent({ type: 'session', sessionId: 's-1' });
+      onEvent({ type: 'text', text: 'thinking' });
+      const decision = await input.requestApproval!('Bash', { command: prompt.split('\n').at(-1) });
+      return { text: decision.type, isError: false };
+    },
+    interrupt() {},
+    close() {},
+  }),
+};
+
+/** A client's copy of the state, built only from events. */
+function replica() {
+  const records = new Map<string, unknown>();
+  let seq = 0;
+  return {
+    apply(event: EngineEvent) {
+      const id = event.type === 'agent' ? event.record.name : event.record.id;
+      records.set(`${event.type}:${id}`, event.record);
+      seq = Math.max(seq, event.seq);
+    },
+    snapshot(): Snapshot {
+      const of = (type: string) => [...records].filter(([key]) => key.startsWith(`${type}:`)).map(([, record]) => record);
+      return {
+        seq,
+        agents: of('agent'),
+        messages: of('message'),
+        turns: of('turn'),
+        requests: of('request'),
+        items: of('item'),
+      } as Snapshot;
+    },
+  };
+}
+
+test('events are numbered without gaps, arrive in order and rebuild the state', async () => {
+  const engine = open({ approvals: true });
+  const first: EngineEvent[] = [];
+  const second: EngineEvent[] = [];
+  // Answering from inside a listener causes changes while others are being delivered.
+  engine.on((event) => {
+    first.push(event);
+    const asked = approvalAsked(event);
+    if (asked) engine.resolveApproval(asked.id, { type: 'accept' });
+  });
+  engine.on((event) => second.push(event));
+  engine.addAgent({ name: 'a', adapter: asker });
+  engine.addAgent({ name: 'b', adapter: asker });
+
+  await Promise.all([engine.ask(USER, 'a', 'one'), engine.ask(USER, 'b', 'two'), engine.ask(USER, 'a', 'three')]);
+
+  const seqs = first.map((event) => event.seq);
+  expect(seqs).toEqual(seqs.map((_, i) => i + 1));
+  expect(second).toEqual(first);
+
+  const snapshot = engine.snapshot();
+  expect(snapshot.seq).toBe(seqs.at(-1));
+  expect(snapshot.turns.map((turn) => [turn.agent, turn.status, turn.text])).toEqual([
+    ['a', 'completed', 'accept'],
+    ['b', 'completed', 'accept'],
+    ['a', 'completed', 'accept'],
+  ]);
+  expect(snapshot.requests.map((request) => request.status)).toEqual(['resolved', 'resolved', 'resolved']);
+  expect(snapshot.agents).toEqual([
+    { name: 'a', adapter: 'fake', sessionId: 's-1', busy: false },
+    { name: 'b', adapter: 'fake', sessionId: 's-1', busy: false },
+  ]);
+
+  // The events alone give the same state, even applied twice or from the middle on.
+  const copy = replica();
+  for (const event of [...first, ...first.slice(5)]) copy.apply(event);
+  expect(copy.snapshot()).toEqual(snapshot);
+});
+
+test('a client catches up from its cursor, and is told when the log no longer reaches it', async () => {
+  const engine = open();
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+  engine.addAgent({
+    name: 'a',
+    adapter: { ...asker, open: () => ({ alive: true, runTurn: async () => ({ text: 'ok', isError: false }), interrupt() {}, close() {} }) },
+  });
+  await engine.ask(USER, 'a', 'one');
+  const cursor = events.at(-1)!.seq;
+  await engine.ask(USER, 'a', 'two');
+
+  expect(engine.eventsAfter(cursor)).toEqual(events.filter((event) => event.seq > cursor));
+  expect(engine.eventsAfter(events.at(-1)!.seq)).toEqual([]);
+
+  const before = engine.snapshot();
+  engine.pruneEvents(2);
+  expect(engine.eventsAfter(cursor)).toBeUndefined();
+  expect(engine.eventsAfter(before.seq - 2)).toHaveLength(2);
+  // Pruning the log changes neither the state nor the numbering.
+  expect(engine.snapshot()).toEqual(before);
+  await engine.ask(USER, 'a', 'three');
+  expect(events.at(-1)!.seq).toBe(engine.snapshot().seq);
+  expect(engine.snapshot().seq).toBeGreaterThan(before.seq);
+});
+
+test('the state survives a clean stop', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const first = open({ dbPath, approvals: true });
+  first.on((event) => {
+    const asked = approvalAsked(event);
+    if (asked) first.resolveApproval(asked.id, { type: 'accept' });
+  });
+  first.addAgent({ name: 'a', adapter: asker });
+  await first.ask(USER, 'a', 'one');
+  const saved = first.snapshot();
+  await first.stop();
+
+  const second = open({ dbPath });
+  expect(second.recovered).toEqual({ turns: [], requests: [], messages: [] });
+  expect(second.snapshot()).toEqual(saved);
+  second.addAgent({ name: 'a', adapter: asker });
+  expect(second.sessions()).toEqual({ a: 's-1' });
+  // Ids and sequence numbers go on from where they were.
+  await second.ask(USER, 'a', 'two').catch(() => {});
+  const after = second.snapshot();
+  expect(after.turns.map((turn) => turn.id)).toEqual([1, 2]);
+  expect(after.seq).toBeGreaterThan(saved.seq);
+});
+
+test('after a crash mid-turn the turn shows as interrupted and the conversation continues', async () => {
+  const dir = tempDir();
+  const dbPath = join(dir, 'state.db');
+  const child = spawn(process.execPath, [fixture('crash-run.ts'), dbPath, dir], { stdio: ['ignore', 'pipe', 'inherit'] });
+  await new Promise<void>((ready, failed) => {
+    child.stdout.on('data', (chunk: Buffer) => String(chunk).includes('ready') && ready());
+    child.on('exit', (code) => failed(new Error(`the run ended by itself with code ${code}`)));
+  });
+  child.removeAllListeners('exit');
+  const exited = new Promise((res) => child.on('exit', res));
+  child.kill('SIGKILL');
+  await exited;
+
+  const engine = open({ dbPath, workDir: dir });
+  const { recovered } = engine;
+  expect(recovered.turns).toMatchObject([
+    { id: 2, agent: 'a', status: 'interrupted', text: 'interrupted by a restart', failure: { kind: 'interrupted' } },
+  ]);
+  expect(recovered.requests).toMatchObject([{ agent: 'a', turn: 2, status: 'expired', tool: 'Bash' }]);
+  expect(recovered.messages).toMatchObject([{ to: 'a', text: 'pid', status: 'dropped' }]);
+
+  const snapshot = engine.snapshot();
+  expect(snapshot.turns.map((turn) => turn.status)).toEqual(['completed', 'interrupted']);
+  expect(snapshot.agents).toMatchObject([{ name: 'a', sessionId: 'session-1', busy: false }]);
+  // The recovery is in the log too, for clients that were connected before the crash.
+  const log = engine.eventsAfter(0)!;
+  expect(log.map((event) => event.seq)).toEqual(log.map((_, i) => i + 1));
+  expect(log.slice(-4).map((event) => event.type)).toEqual(['turn', 'request', 'message', 'agent']);
+
+  await engine.start();
+  engine.addAgent({ name: 'a', adapter: new ClaudeAdapter(process.execPath, [fixture('fake-claude.mjs')]) });
+  expect(await engine.ask(USER, 'a', 'resume')).toBe('session-1');
+  expect(engine.snapshot().turns.at(-1)).toMatchObject({ id: 3, status: 'completed' });
+});

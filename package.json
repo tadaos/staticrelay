@@ -1,0 +1,56 @@
+{
+  "name": "staticrelay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Motor que liga agentes de CLI (Claude Code, Codex) entre si por protocolo estruturado: turnos, aprovações, estado persistente e um servidor WebSocket local.",
+  "keywords": [
+    "agents",
+    "claude-code",
+    "codex",
+    "multi-agent",
+    "mcp",
+    "orchestration"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol.d.ts",
+      "default": "./dist/protocol.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "strelay": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "examples"
+  ],
+  "scripts": {
+    "strelay": "node --disable-warning=ExperimentalWarning src/cli.ts",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "ws": "^8.23.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "@types/ws": "^8.18.2",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

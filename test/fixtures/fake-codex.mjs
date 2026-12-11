@@ -1,0 +1,145 @@
+// Minimal stand-in for `codex app-server`. The last line of the prompt picks
+// what the turn does:
+//   go    asks to run a command and reports what was decided ("cancel" leaves the turn hanging)
+//   question  asks the user a question and answers with what came back
+//   pid   answers with this process id
+//   hang  never ends by itself; `turn/interrupt` ends it as interrupted
+//   die   exits in the middle of the turn
+//   fail-<codexErrorInfo>  fails the turn with that error (after reporting a used-up quota)
+// Resuming the thread "missing" is refused.
+//   mute  never answers `turn/start`
+//   policy       answers with the policies sent in `turn/start`
+//   legacy-exec  asks to run a command in the old request form
+//   legacy-patch asks to apply a patch in the old request form
+// Started with `--mute-initialize` it never answers `initialize`.
+// A turn that follows an interrupted one first replays a late event of the old
+// turn, which the client must ignore.
+import { createInterface } from 'node:readline';
+
+const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+const threadId = 'thread-1';
+let turns = 0;
+let interrupted;
+
+const say = (turnId, text) =>
+  send({ method: 'item/completed', params: { turnId, item: { type: 'agentMessage', id: `msg-${turnId}`, text } } });
+const complete = (turnId, status = 'completed') =>
+  send({ method: 'turn/completed', params: { turn: { id: turnId, status, error: null } } });
+
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const message = JSON.parse(line);
+  switch (message.method) {
+    case 'initialize':
+      if (process.argv.includes('--mute-initialize')) break;
+      send({ id: message.id, result: {} });
+      break;
+    case 'thread/start':
+      send({ id: message.id, result: { thread: { id: threadId } } });
+      break;
+    case 'thread/resume':
+      if (message.params.threadId === 'missing') {
+        send({ id: message.id, error: { code: -32600, message: 'no rollout found for thread id missing' } });
+        break;
+      }
+      send({ id: message.id, result: { thread: { id: message.params.threadId } } });
+      break;
+    case 'turn/interrupt':
+      send({ id: message.id, result: {} });
+      interrupted = message.params.turnId;
+      complete(interrupted, 'interrupted');
+      break;
+    case 'turn/start': {
+      const turnId = `turn-${++turns}`;
+      if (message.params.input[0].text.split('\n').at(-1) === 'mute') break;
+      send({ id: message.id, result: { turn: { id: turnId } } });
+      if (interrupted) {
+        say(interrupted, 'late');
+        complete(interrupted, 'interrupted');
+        interrupted = undefined;
+      }
+      const action = message.params.input[0].text.split('\n').at(-1);
+      if (action === 'pid') {
+        say(turnId, String(process.pid));
+        complete(turnId);
+      } else if (action === 'die') {
+        process.exit(3);
+      } else if (action.startsWith('fail-')) {
+        send({
+          method: 'account/rateLimits/updated',
+          params: { rateLimits: { primary: { usedPercent: 100, resetsAt: 2000000000 }, secondary: { usedPercent: 40, resetsAt: 2100000000 } } },
+        });
+        const error = { message: 'it failed', codexErrorInfo: action.slice(5), additionalDetails: null };
+        send({ method: 'error', params: { error: { message: 'retrying' }, willRetry: true, threadId, turnId } });
+        send({ method: 'turn/completed', params: { turn: { id: turnId, status: 'failed', error } } });
+      } else if (action === 'policy') {
+        const { approvalPolicy, sandboxPolicy } = message.params;
+        say(turnId, JSON.stringify({ approvalPolicy, sandboxPolicy }));
+        complete(turnId);
+      } else if (action === 'legacy-exec') {
+        send({
+          method: 'execCommandApproval',
+          id: 101,
+          params: {
+            conversationId: threadId,
+            callId: 'call-1',
+            approvalId: null,
+            command: ['touch', 'x'],
+            cwd: '.',
+            reason: null,
+            parsedCmd: [],
+          },
+        });
+      } else if (action === 'legacy-patch') {
+        send({
+          method: 'applyPatchApproval',
+          id: 102,
+          params: {
+            conversationId: threadId,
+            callId: 'call-2',
+            fileChanges: { 'a.txt': { type: 'add', content: 'hello' } },
+            reason: null,
+            grantRoot: null,
+          },
+        });
+      } else if (action === 'question') {
+        send({
+          method: 'item/tool/requestUserInput',
+          id: 103,
+          params: {
+            threadId,
+            turnId,
+            itemId: 'q-1',
+            isBlocking: true,
+            autoResolutionMs: null,
+            questions: [
+              { id: 'color', header: 'Color', question: 'Which color?', isOther: true, isSecret: false, options: [{ label: 'Red', description: '' }, { label: 'Blue', description: '' }] },
+            ],
+          },
+        });
+      } else if (action === 'go') {
+        const item = { type: 'commandExecution', id: 'cmd-1', command: 'touch x', cwd: '.' };
+        send({ method: 'item/started', params: { turnId, item } });
+        send({
+          method: 'item/commandExecution/requestApproval',
+          id: 100,
+          params: { itemId: 'cmd-1', command: 'touch x', cwd: '.', reason: null },
+        });
+      }
+      break;
+    }
+    case undefined: {
+      // The answer to our approval request.
+      const turnId = `turn-${turns}`;
+      if (message.result?.answers) {
+        say(turnId, JSON.stringify(message.result.answers));
+        complete(turnId);
+        break;
+      }
+      const decision = message.error ? 'unsupported' : message.result?.decision;
+      if (decision === 'cancel') break; // The client interrupts the turn.
+      say(turnId, decision === 'accept' || decision === 'approved' ? 'ran' : decision?.denied ? 'denied' : String(decision));
+      complete(turnId);
+      break;
+    }
+  }
+});

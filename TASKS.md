@@ -1,0 +1,215 @@
+# Tarefas
+
+> **Situação (2026-12-11):** as sete tarefas abaixo estão feitas. Este arquivo fica como histórico: o que cada tarefa pedia, o que foi decidido e o que foi descoberto dos protocolos dos CLIs. Depois delas o motor virou um pacote instalável (`npm run build` gera `dist/`; entradas `.`, `./protocol` e o comando `strelay`), descrito no `README.md` e no `AGENTS.md`.
+
+Cada tarefa abaixo foi escrita para ser iniciada numa sessão nova, sem o histórico das anteriores. Leia antes o `README.md` (como o motor funciona) e os arquivos citados na tarefa.
+
+Ao terminar uma tarefa: marque-a como feita aqui, atualize o `README.md` se o comportamento mudou, e rode `npm run typecheck` e `npm test`.
+
+## Ordem e dependências
+
+| # | Tarefa | Depende de | Estado |
+|---|---|---|---|
+| 1 | Sessão viva por agente e interrupção de turno | — | **feita** (2026-12-10) |
+| 2 | Robustez do adaptador Codex | — (mais simples depois da 1) | **feita** (2026-12-11) |
+| 3 | Aprovações completas e perguntas do agente | 1 | **feita** (2026-12-11) |
+| 4 | Falhas tipadas | — | **feita** (2026-12-11) |
+| 5 | Estado persistente em SQLite | 4 (formato dos eventos) | **feita** (2026-12-11) |
+| 6 | Servidor WebSocket | 5 | **feita** (2026-12-11) |
+| 7 | Ligação com o staticCore | 6 | **feita**, primeira versão (2026-12-11) |
+
+## Contexto comum
+
+**Objetivo do projeto.** Juntar a confiabilidade de ferramentas como o T3 Code (agentes dirigidos por protocolo estruturado, não por terminal) com a customização do staticCore (canvas e componentes, em `..\staticCore`). Este repositório é o núcleo; o staticCore vai se ligar a ele como interface.
+
+**Estado atual (2026-12-11).**
+- `src/store.ts`: registros (`agent`, `message`, `turn`, `request`, `item`) e log de eventos em SQLite. Os eventos são `{ seq, ts, type, record }` com o registro inteiro.
+- `src/engine.ts`: núcleo; grava tudo pelo `Store` (arquivo com `dbPath`, senão memória). Cada agente tem caixa de entrada e roda um turno por vez. `ask` (espera resposta) e `send` (não espera). Emite eventos a ouvintes. Aprovações (`approval.request` / `resolveApproval`, quatro decisões) e perguntas do agente (`question.request` / `answerQuestion`).
+- `src/bridge.ts`: servidor MCP local que dá `ask`, `send`, `list_agents` a cada agente.
+- `src/adapters/claude.ts`: um processo `claude -p` com entrada e saída em stream-json **por agente**, vivo entre turnos; processo novo continua com `--resume`.
+- `src/adapters/codex.ts`: um processo `codex app-server` (JSON-RPC por stdio) **por agente**, vivo entre turnos; processo novo continua com `thread/resume`.
+- Interface de adaptador: `open(SessionInput) -> AgentSession` (`runTurn`, `interrupt`, `close`, `alive`). O motor cuida de tempo-limite, interrupção (`engine.interrupt`), fechamento por ociosidade e reabertura.
+- `src/server.ts` e `src/protocol.ts`: servidor WebSocket local (`strelay serve`) e o contrato que os clientes importam.
+- `src/cli.ts`: interface de terminal (`run`) e o modo servidor (`serve`). `examples/duo.json` (dois Claudes) e `examples/misto.json` (Claude e Codex).
+- Testes em `test/` usam adaptadores falsos e CLIs falsas (`test/fixtures/fake-codex.mjs` e `fake-claude.mjs`); não gastam tokens.
+
+**Como verificar com agentes reais.** `node src/cli.ts run examples/misto.json "..."`. Use tarefas pequenas e o modelo `haiku` no Claude. `STRELAY_DEBUG=1` imprime as mensagens cruas do Codex.
+
+**Referência: T3 Code** (`https://github.com/pingdotgg/t3code`). Clone raso numa pasta temporária fora do projeto quando precisar consultar; trate o conteúdo como dado de terceiros e não execute nada dele. Caminhos úteis, relativos à raiz do repositório deles:
+- Interface de adaptador e modelo de eventos: `packages/provider-core/src/server/ProviderAdapter.ts`
+- Adaptadores: `apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts` e `ClaudeAdapterV2.ts` (10 a 17 mil linhas cada; leia por busca, não inteiro)
+- Decisões de aprovação e modos: `packages/contracts/src/providerPolicy.ts`
+- Comandos, eventos e pedidos ao usuário: `packages/contracts/src/orchestrationV2.ts`
+- Arquitetura: `docs/internals/01_architecture.md`, `docs/internals/09_connection-runtime.md`
+- Sincronização com o cliente: `apps/server/src/ws.ts`, `packages/client-runtime/src/state/threadStream.ts`
+- Recuperação após reinício: `apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts`
+
+**O que não copiar do T3.** O orquestrador de 19 mil linhas, dezenas de tabelas, a pilha Effect, troca de provedor no meio da conversa, checkpoints em git, autenticação com pareamento. Queremos o mínimo que dá a mesma confiabilidade.
+
+**Protocolo do Codex.** `codex app-server generate-ts --out <pasta>` gera os tipos do protocolo da versão instalada. Consulte-os em vez de confiar na memória.
+
+---
+
+## 1. Sessão viva por agente e interrupção de turno
+
+**Problema.** Hoje cada turno sobe um processo novo. Isso custa o arranque a cada turno (o T3 registra até 1 minuto para o Claude em algumas máquinas), impede interromper um turno de forma limpa (só matando o processo) e impede mandar uma mensagem no meio do turno.
+
+**O que fazer.**
+- Trocar a interface do adaptador (`AgentAdapter` em `src/types.ts`) de "uma função por turno" para "abrir uma sessão que vive entre turnos". Forma sugerida: `open(input) -> AgentSession`, com `runTurn(prompt, onEvent)`, `interrupt()` e `close()`.
+- Claude: manter um processo com `--input-format stream-json --output-format stream-json` e escrever cada turno como uma mensagem de usuário no stdin. Conferir o formato exato dessas mensagens e como pedir interrupção nesse modo antes de implementar (documentação do Claude Code, modo headless). Se a CLI não oferecer interrupção nesse modo, avaliar o Agent SDK (`query()` com entrada em fluxo e `interrupt()`), que é como o T3 faz.
+- Codex: manter o `codex app-server` vivo; interromper com `turn/interrupt {threadId, turnId}` e ignorar eventos atrasados do turno interrompido.
+- Motor: `engine.interrupt(agente)` encerra o turno em andamento com um resultado "interrompido" (não é erro nem sucesso); quem estava esperando num `ask` recebe isso como falha explicada. Fechar sessões ociosas depois de um tempo e reabrir sob demanda com o id de sessão. Se o processo morrer entre turnos, reabrir na próxima mensagem.
+- CLI: Ctrl+C uma vez interrompe o turno; duas vezes encerra.
+
+**Feita em 2026-12-10.** Notas para as próximas tarefas:
+- Claude: mensagem de turno `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"..."}]}}`; interrupção `{"type":"control_request","request_id":"...","request":{"subtype":"interrupt"}}`. O turno interrompido termina com uma linha `result` de `is_error: true`, `subtype: "error_during_execution"` e `terminal_reason: "aborted_streaming"`. `total_cost_usd` é acumulado do processo; o adaptador devolve a diferença por turno. A CLI bastou; o Agent SDK não foi necessário.
+- Verificado com agentes reais (Claude haiku e Codex): mesmo pid em turnos seguidos, interrupção devolve o controle na hora e o agente lembra da conversa, processo morto entre turnos é reaberto e continua a conversa.
+- Windows: os processos sobem com `detached` para não receberem o Ctrl+C do console, exceto os que sobem pelo shell (o Codex, por ser um shim `.cmd`): com `detached`, o `codex app-server` nunca responde. Por isso um Ctrl+C na CLI pode matar o Codex em vez de interrompê-lo; o motor trata qualquer falha depois de um pedido de interrupção como turno interrompido e reabre o processo. A tarefa 2 passou a subir o Codex sem shell, o que elimina essa exceção no caso comum.
+- Não verificado: o Ctrl+C da CLI num terminal interativo (a interrupção foi testada pela API do motor).
+- As instruções (lista de pares) são fixadas ao abrir a sessão; se mudarem, o motor fecha e reabre o processo no turno seguinte.
+
+**Pronto quando.**
+- Dois turnos seguidos do mesmo agente usam o mesmo processo (verificável pelo pid ou pelo tempo do segundo turno).
+- Interromper um turno longo real devolve o controle em poucos segundos, e o agente aceita um novo turno em seguida lembrando da conversa.
+- Processo morto entre turnos é recuperado sem intervenção.
+- Testes com adaptadores falsos cobrem: interrupção, morte do processo no meio do turno e entre turnos, fechamento por ociosidade.
+
+---
+
+## 2. Robustez do adaptador Codex
+
+**Problema.** Lacunas encontradas comparando `src/adapters/codex.ts` com o T3.
+
+**O que fazer.**
+- Tempo-limite próprio para `initialize`, `thread/start`, `thread/resume` e `turn/start` (o T3 registra que o Codex pode nunca responder a `turn/start`). Hoje só o tempo-limite geral do turno, de 30 minutos, nos tiraria disso.
+- Reenviar `approvalPolicy` e a política de sandbox em cada `turn/start`: a retomada só aplica um modo grosseiro.
+- Encaminhar ao usuário também os pedidos no formato antigo, `execCommandApproval` e `applyPatchApproval`, que hoje são rejeitados como não suportados.
+- Avaliar `capabilities.experimentalApi: true` no `initialize`: o que habilita e se precisamos.
+- Verificar com um agente real que um `ask` com mais de 60 segundos de duração não é cortado (configuramos `tool_timeout_sec` para 2 horas, mas nunca foi testado).
+
+**Feita em 2026-12-11.** Notas para as próximas tarefas:
+- Prazos: 30 s para `initialize`, 2 min para os demais pedidos (opção `requestTimeoutMs`). Ao estourar, o adaptador mata o processo e o motor reabre no turno seguinte.
+- `turn/start` leva `approvalPolicy` e `sandboxPolicy` só com o tipo (`{ type: "readOnly" }` etc.), como o T3 faz; o Codex real aceita. Efeito colateral: `sandbox_workspace_write` do `config.toml` do usuário deixa de valer.
+- Formato antigo: a resposta é `{ decision: "approved" }` ou `{ decision: { denied: { rejection: "..." } } }` (tipos gerados da 0.175.0). Testado só no servidor falso; o Codex real não mandou esse formato nas verificações.
+- `experimentalApi`: fica desligado. Ele só acrescenta métodos e campos do cliente (comparando `generate-ts` com e sem `--experimental`: fila de mensagens, `turn/settings/update`, `collaborationMode`, perfis de `permissions`, `process/*`, memória); nenhum pedido ou notificação nova do servidor. Reavaliar na tarefa 3 se o modo de plano do Codex precisar de `collaborationMode`.
+- Achado na verificação real: com política `never` (motor sem `approvals`) o Codex bloqueava as ferramentas do próprio motor ("MCP tool call requires approval"). Corrigido com `mcp_servers.<nome>.default_tools_approval_mode = "approve"`.
+- Windows: o adaptador resolve o `codex.cmd` para `node <npm>/node_modules/@openai/codex/bin/codex.js` e sobe sem shell e com `detached`. O shell fica só como reserva. Dentro do Electron (tarefa 7) o `node` precisa estar no PATH ou ao lado do atalho.
+- `ask` longo: Codex real esperou 95 s por um agente lento e respondeu 1 s depois.
+
+**Pronto quando.** Cada item tem um teste no servidor falso (`test/fixtures/fake-codex.mjs`), e o `ask` longo foi verificado de verdade e anotado no `README.md`.
+
+---
+
+## 3. Aprovações completas e perguntas do agente
+
+**Problema.** A aprovação hoje é sim ou não, e cada chamada pergunta de novo. Perguntas que o agente faz ao usuário chegam como pedido de permissão comum.
+
+**O que fazer.**
+- Decisões: `accept`, `acceptForSession`, `decline` (com texto opcional para o agente) e `cancel` (recusa e interrompe o turno; depende da tarefa 1). Trocar `ApprovalDecision` em `src/types.ts`.
+- `acceptForSession`: no Codex, responder `acceptForSession` e guardar em memória para responder sozinho às repetições; no Claude, devolver a permissão com destino de sessão usando as sugestões que o próprio Claude manda no pedido (ver `permissionResultFromDecision` no adaptador do T3).
+- Generalizar o pedido: além de aprovação, um tipo "pergunta ao usuário" com perguntas e respostas estruturadas. Origens: `AskUserQuestion` no Claude (chega pelo mesmo caminho da permissão; as respostas voltam em `updatedInput.answers`) e `item/tool/requestUserInput` no Codex.
+- `ExitPlanMode` no Claude: decidir o tratamento. O T3 nega, guarda o plano como item próprio e instrui o modelo a esperar o usuário num turno seguinte.
+- Pedidos pendentes expiram quando o turno acaba ou o processo morre (já existe para o fim do turno; conferir os outros casos).
+- CLI: oferecer as quatro decisões e responder perguntas.
+
+**Feita em 2026-12-11.** Notas para as próximas tarefas:
+- Claude: os pedidos passaram da ferramenta MCP `approve` (removida da ponte) para `--permission-prompt-tool stdio`. Chega `{"type":"control_request","request_id","request":{"subtype":"can_use_tool","tool_name","input","permission_suggestions","tool_use_id"}}`; responde-se `{"type":"control_response","response":{"subtype":"success","request_id","response":{...}}}` com `{behavior:"allow", updatedInput, updatedPermissions?}` ou `{behavior:"deny", message, interrupt?}`. Com `interrupt: true` a CLI encerra o turno sozinha (`result` com `terminal_reason: "aborted_tools"`).
+- `acceptForSession` no Claude: devolvemos as `permission_suggestions` com `destination: "session"`. `AskUserQuestion`: as respostas voltam em `updatedInput.answers`, um objeto `{ texto da pergunta: rótulos unidos por ", " }`.
+- `ExitPlanMode`: decidimos pelo fluxo nativo (pedido de aprovação comum; aceitar executa no mesmo turno), não pelo do T3 (negar e esperar outro turno). Verificado numa sonda com a CLI real, não pelo motor.
+- Codex: as decisões atuais (`accept`, `acceptForSession`, `decline`, `cancel`) têm os mesmos nomes das nossas; no formato antigo viram `approved`, `approved_for_session`, `{denied:{rejection}}` e `abort`. `item/tool/requestUserInput` só aparece com `features.default_mode_request_user_input = true` (ou no modo de plano, que é experimental e não usamos).
+- O motor guarda o que foi aceito na sessão por agente (chave: ferramenta + entrada em JSON) em memória; a tarefa 5 pode persistir isso se fizer sentido.
+- No `cancel` o motor chama `interrupt` depois de entregar a recusa ao adaptador (`setImmediate`), porque o Claude encerra o turno sozinho e uma interrupção dupla atrapalharia.
+- Eventos novos ou alterados, para o formato da tarefa 5: `approval.resolved` agora leva `decision`; `question.request` e `question.resolved`.
+- Verificado com agentes reais (Claude haiku e Codex 0.175.0): "sempre nesta sessão" fez a segunda chamada igual não perguntar; `cancel` encerrou o turno como interrompido e o agente lembrou do pedido no turno seguinte; a pergunta chegou estruturada e a resposta voltou. Na CLI, recusa com motivo e resposta a pergunta foram testadas com entrada por pipe.
+- Não feito: texto da recusa no Codex (o formato atual do pedido não tem campo para isso); perguntas com campo secreto (`isSecret`) são tratadas como as demais.
+
+**Pronto quando.** Com agentes reais: "permitir na sessão" faz a segunda chamada igual não perguntar; `cancel` interrompe o turno; uma pergunta do Claude e uma do Codex chegam estruturadas e a resposta volta ao agente.
+
+---
+
+## 4. Falhas tipadas
+
+**Problema.** Uma falha de turno é só um texto (`TurnResult.isError` e `text`). A interface não distingue "tente mais tarde" de "conversa quebrada".
+
+**O que fazer.**
+- Classe de falha no resultado do turno e no evento `turn.end`: limite de uso (com horário de liberação, quando o agente informa), erro do provedor, transporte (processo morreu, tempo-limite), permissão, interrompido, desconhecido.
+- Indicador de se a sessão ainda pode ser reutilizada ou precisa ser recriada.
+- Mapear o que cada adaptador já recebe: no Claude, `subtype` e `is_error` da linha `result` e os eventos de limite (`rate_limit_event`); no Codex, `turn.error`, a notificação `error` e `account/rateLimits/updated`.
+- O `ask` de outro agente deve receber um texto que explique a falha de forma útil para ele.
+
+**Feita em 2026-12-11.** Notas para as próximas tarefas:
+- Formato: `TurnResult.failure?: { kind, retryAt?, sessionReusable? }` (o adaptador preenche; sem ele o motor assume `unknown`), `turn.end.failure` sempre presente quando `ok` é falso, e `AgentFailure` (em `src/types.ts`) na rejeição do `ask`. `interrupted` continua existindo ao lado, por compatibilidade.
+- Claude, linha `result`: erros de API trazem `api_error_status`, `api_error_type` e `terminal_reason: "api_error"` (com `subtype: "success"` e `is_error: true`); sessão a retomar inexistente traz `startup_failure_reason: "resume_target_not_found"` e o processo sai. `rate_limit_event` traz `rate_limit_info.status` (`allowed`, `rejected`) e `resetsAt` em segundos.
+- Codex: a classe sai de `turn.error.codexErrorInfo` (um nome, ou um objeto cuja única chave é o nome); notificações `error` com `willRetry: true` são ignoradas; `thread/resume` recusado vira `transport` com `sessionReusable: false`.
+- `engine.resetSession(agente)` esquece a conversa (e o que foi aceito na sessão). O motor não faz isso sozinho; a interface (tarefas 6 e 7) deve oferecer a ação quando vier `sessionReusable: false`.
+- Verificado com os CLIs reais, sem gastar tokens: sessão inexistente (os dois, e a recuperação com `resetSession` no Claude) e modelo inexistente (os dois, classe `provider`). Limite de uso e 401 só nos servidores falsos: a forma exata do limite de uso real do Claude não foi observada.
+
+**Pronto quando.** Testes com adaptadores falsos cobrem cada classe, e a CLI mostra a classe ao lado do erro.
+
+---
+
+## 5. Estado persistente em SQLite
+
+**Problema.** Tudo vive em memória; só os ids de sessão são salvos, e apenas pela CLI. Uma queda perde o estado, e uma interface não teria como reconectar sem perder eventos.
+
+**O que fazer.**
+- Usar `node:sqlite` (embutido no Node 24, sem dependência nova).
+- Cada evento recebe um número de sequência global crescente e é gravado na mesma transação que o estado que ele altera.
+- Mudar os eventos de "o que aconteceu" para "registro inteiro atualizado" (mensagem, turno, pedido ao usuário, agente), como o T3 faz: aplicar o mesmo evento duas vezes não causa dano.
+- O estado gravado é a fonte da verdade; o log de eventos serve para sincronizar clientes e pode ser podado.
+- Recuperação na subida: turnos que estavam em andamento viram "interrompido pelo reinício", pedidos pendentes viram "expirado", ids de sessão são mantidos para retomar.
+- A CLI passa a usar esse estado em vez de `sessions.json`.
+
+**Feita em 2026-12-11.** Notas para as próximas tarefas:
+- Esquema: duas tabelas, `records(type, id, data JSON)` e `events(seq AUTOINCREMENT, ts, type, data JSON)`. Sem versão de esquema ainda; quando o formato mudar, acrescentar uma tabela `meta`.
+- Para a tarefa 6: `engine.snapshot()` (estado + `seq`), `engine.eventsAfter(seq)` (devolve `undefined` se o cursor já foi podado: mandar fotografia nova) e `engine.on` (entrega em ordem de `seq`, mesmo quando um ouvinte causa mudanças no meio da entrega). Os tipos do contrato já estão em `src/types.ts` (`EngineEvent`, `Snapshot`, `*Record`).
+- O `stop()` agora rejeita os `ask` ainda na fila (mensagem `dropped`), espera os turnos abandonados registrarem o fim e fecha o arquivo; depois dele o motor recusa mensagens.
+- Não persistido: o que foi aceito "na sessão" (volta a perguntar depois de um reinício) e a contagem de turnos contra `maxTurns` (é por execução). Agentes de execuções anteriores que não forem adicionados de novo continuam como registros.
+- O `node:sqlite` ainda emite um aviso de recurso experimental; a CLI o silencia com `--disable-warning=ExperimentalWarning`.
+- Verificado de verdade: CLI com Claude (haiku) morta com SIGKILL 6 s depois do início de um turno longo; na subida seguinte com `--resume` a CLI avisou que o turno 1 foi interrompido pelo reinício e o agente lembrou da palavra secreta e do pedido cortado. Nenhum processo do Claude ficou órfão.
+
+**Fora do escopo.** Reenvio automático de "continue de onde parou", histórico de versões do esquema além do necessário, tabelas por tipo de item.
+
+**Pronto quando.** Matar o processo no meio de um turno e subir de novo mostra o turno como interrompido, e a próxima mensagem ao agente continua a mesma conversa. Testes cobrem a recuperação e a ordem das sequências.
+
+---
+
+## 6. Servidor WebSocket
+
+**Problema.** O motor só roda dentro da CLI. Uma interface separada precisa assinar eventos e mandar comandos.
+
+**O que fazer.**
+- Um servidor local (só em 127.0.0.1) com WebSocket e quadros JSON simples: `{id, method, params}`, `{id, result}` ou `{id, error}`, e `{stream, item}` para assinaturas.
+- Assinatura com cursor: sem cursor, o servidor manda uma fotografia do estado e depois os eventos; com cursor (`afterSequence`), só o que o cliente perdeu. Assinar o fluxo ao vivo antes de ler o que está gravado, para não haver buraco; o cliente descarta o que tiver sequência menor ou igual à última vista.
+- Um único método de comando com tipos: enviar mensagem a um agente, responder a um pedido, interromper turno, criar e remover agente. Cada comando leva um identificador gerado pelo cliente, e repetir o mesmo identificador não executa duas vezes.
+- Segurança local: token aleatório exigido na conexão, entregue ao processo que sobe o servidor por stdin ou arquivo com permissão restrita, nunca por argumento de linha de comando.
+- Vários clientes ao mesmo tempo recebem os mesmos eventos; a primeira resposta a um pedido vale e as seguintes recebem erro claro.
+- Os tipos do contrato ficam num módulo que o cliente possa importar.
+- A CLI vira um cliente desse servidor (ou ganha um modo `strelay serve`).
+
+**Feita em 2026-12-11.** Notas para as próximas tarefas:
+- Dependência nova: `ws` (o Node tem cliente WebSocket embutido, mas não servidor).
+- O token vai no primeiro pedido (`auth`), não em cabeçalho nem na URL, para funcionar igual em navegador, Electron e Node.
+- Motor: `submit` (mensagem do usuário sem esperar resposta), `removeAgent`, `setPeers`; o registro do agente ganhou `cwd`, `options`, `peers` e `removed`, o que deixa o `serve` recriar na subida os agentes que os clientes criaram. `maxTurns` passou a contar por mensagem do usuário, senão um servidor de vida longa esgotaria o limite.
+- A lembrança dos `commandId` é em memória: depois de um reinício do servidor, repetir um comando antigo executa de novo.
+- No Windows não há como mandar SIGINT a um processo filho: quem sobe o servidor deve usar `--token-stdin` e fechar o stdin para encerrá-lo limpo. Matar o processo funciona (a recuperação cuida do estado), mas deixa o `server.json` antigo.
+- Verificado de verdade (Claude haiku): cliente cria o agente pelo servidor, manda mensagem, o servidor é morto, sobe de novo, o cliente reassina com o cursor (sequências contínuas) e o agente lembra da conversa.
+
+**Pronto quando.** Um cliente de teste conecta, recebe a fotografia, envia uma mensagem, responde a uma aprovação, é derrubado no meio de um turno, reconecta com o cursor e não perde nem duplica eventos.
+
+---
+
+## 7. Ligação com o staticCore
+
+**Problema.** O staticCore (`..\staticCore`, Electron com canvas) liga agentes colando texto em terminais. O objetivo final é ele usar este motor.
+
+**Feita em 2026-12-11 (primeira versão).** O staticCore ganhou um tipo de card, "Agente", que é cliente do servidor deste motor. O que foi feito lá está descrito em `..\staticCore\progress\v5\contratos\6.7-agente.md`; as mudanças estão na árvore de trabalho do staticCore, **sem commit**.
+- Desenho: o processo principal do staticCore sobe `strelay serve --token-stdin` sob demanda e entrega porta e token ao renderer; o renderer mantém uma conexão WebSocket, reconstrói o estado pela fotografia e pelos eventos, e mantém os agentes do motor iguais aos cards (`agent.add` / `agent.remove` / `agent.setPeers`). As arestas entre cards de agente viram os `peers`.
+- Neste repositório, a tarefa acrescentou `ts` aos registros `item` e `request` (a interface precisa ordenar a conversa).
+- O contrato é copiado à mão para `..\staticCore\src\renderer\engine\protocol.ts`: ao mudar `src/protocol.ts` ou os registros em `src/types.ts`, atualizar lá.
+- Verificado de verdade, numa instância isolada do staticCore (Playwright, dados em pasta temporária, Claude haiku): dois cards conectados, um agente pergunta ao outro pela conexão e responde; pedido de aprovação aparece no card e "Permitir" libera; "Interromper" encerra o turno; card criado pelo menu vira agente no motor; ao fechar o app não sobra processo. A suíte do staticCore passa (1650 testes) com as mudanças.
+- Não verificado: Codex pelo card, perguntas do agente (`AskUserQuestion`) pelo card, reconexão depois de o motor cair com o app aberto, e a instância instalada (`stable`).
+- **Motor embutido no staticCore (2026-12-11):** o build do staticCore (`scripts/build.mjs`) junta `src/cli.ts` e suas dependências em `out/engine/index.mjs` e o pacote o leva em `resources/engine`. O staticCore usa esse arquivo; `STCORE_RELAY_DIR` ao rodar faz ele usar a fonte daqui. Consequência: uma mudança neste repositório só chega ao app instalado depois de `npm run pack` e `npm run install:stable` lá. Verificado com o executável empacotado, sem a variável, em instância isolada (dois agentes Claude haiku conversando).
+- Próximos passos possíveis: ligar cards de agente a notas, arquivos e Portais; opções por card (sandbox, modo de permissão); teste de fumaça no `scripts/smoke.mjs` do staticCore.
+
+**O que foi pedido.** A definir quando a tarefa 6 estiver pronta. Ponto de partida: estudar como o staticCore representa cards e conexões hoje, e desenhar um card de agente que seja cliente do servidor (conversa, pedidos de aprovação, interrupção), com as conexões do canvas virando os `peers` do motor.

@@ -1,0 +1,106 @@
+import { fileURLToPath } from 'node:url';
+import { expect, test } from 'vitest';
+import { CodexAdapter } from '../src/adapters/codex.ts';
+import { Engine } from '../src/engine.ts';
+import { USER, type ApprovalDecision, type EngineEvent } from '../src/types.ts';
+import { approvalAsked, approvalsAsked } from './helpers.ts';
+
+const fake = fileURLToPath(new URL('./fixtures/fake-codex.mjs', import.meta.url));
+const adapter = () => new CodexAdapter(process.execPath, [fake], false);
+
+async function run(approvals: boolean, allow: boolean, prompt = 'go') {
+  const decision: ApprovalDecision = allow ? { type: 'accept' } : { type: 'decline', message: 'not that' };
+  const engine = new Engine({ approvals });
+  engine.addAgent({ name: 'c', adapter: adapter() });
+  const events: EngineEvent[] = [];
+  engine.on((event) => {
+    events.push(event);
+    const asked = approvalAsked(event);
+    if (asked) engine.resolveApproval(asked.id, decision);
+  });
+  const answer = await engine.ask(USER, 'c', prompt);
+  await engine.stop();
+  return { answer, events, sessions: engine.sessions() };
+}
+
+test('an approval request from Codex reaches the host and its answer goes back', async () => {
+  const allowed = await run(true, true);
+  expect(allowed.answer).toBe('ran');
+  expect(allowed.sessions).toEqual({ c: 'thread-1' });
+  expect(approvalsAsked(allowed.events)[0]).toMatchObject({
+    agent: 'c',
+    tool: 'shell',
+    input: { command: 'touch x' },
+  });
+
+  expect((await run(true, false)).answer).toBe('decline');
+});
+
+test('without a host to approve, Codex requests are declined', async () => {
+  const { answer, events } = await run(false, true);
+  expect(answer).toBe('decline');
+  expect(approvalsAsked(events)).toEqual([]);
+});
+
+test('a server that exits mid-turn fails the turn instead of hanging', async () => {
+  const engine = new Engine();
+  engine.addAgent({
+    name: 'c',
+    adapter: new CodexAdapter(process.execPath, ['-e', 'process.exit(3)'], false),
+  });
+  await expect(engine.ask(USER, 'c', 'go')).rejects.toThrow(/exited with code 3/);
+  await engine.stop();
+});
+
+test('approval requests in the old form reach the host too', async () => {
+  const exec = await run(true, true, 'legacy-exec');
+  expect(exec.answer).toBe('ran');
+  expect(approvalsAsked(exec.events)[0]).toMatchObject({
+    tool: 'shell',
+    input: { command: 'touch x', cwd: '.' },
+  });
+  expect((await run(true, false, 'legacy-exec')).answer).toBe('denied');
+
+  const patch = await run(true, true, 'legacy-patch');
+  expect(patch.answer).toBe('ran');
+  expect(approvalsAsked(patch.events)[0]).toMatchObject({
+    tool: 'apply_patch',
+    input: { changes: [{ path: 'a.txt', diff: 'hello' }] },
+  });
+  expect((await run(false, true, 'legacy-patch')).answer).toBe('denied');
+});
+
+test('every turn restates the approval and sandbox policies', async () => {
+  const policies = async (approvals: boolean, options: Record<string, unknown>) => {
+    const engine = new Engine({ approvals });
+    engine.addAgent({ name: 'c', adapter: adapter(), options });
+    const answers = [await engine.ask(USER, 'c', 'policy'), await engine.ask(USER, 'c', 'policy')];
+    await engine.stop();
+    return answers.map((answer) => JSON.parse(answer));
+  };
+  const readOnly = { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly' } };
+  expect(await policies(false, {})).toEqual([readOnly, readOnly]);
+  const write = { approvalPolicy: 'untrusted', sandboxPolicy: { type: 'workspaceWrite' } };
+  expect(await policies(true, { sandbox: 'workspace-write', approvalPolicy: 'untrusted' })).toEqual([write, write]);
+});
+
+test('a server that never answers initialize fails the turn', async () => {
+  const engine = new Engine();
+  engine.addAgent({
+    name: 'c',
+    adapter: new CodexAdapter(process.execPath, [fake, '--mute-initialize'], false),
+    options: { requestTimeoutMs: 200 },
+  });
+  await expect(engine.ask(USER, 'c', 'pid')).rejects.toThrow(/did not answer initialize/);
+  await engine.stop();
+});
+
+test('a server that never answers turn/start fails the turn and is replaced', async () => {
+  const engine = new Engine();
+  engine.addAgent({ name: 'c', adapter: adapter(), options: { requestTimeoutMs: 300 } });
+  const pid = await engine.ask(USER, 'c', 'pid');
+  await expect(engine.ask(USER, 'c', 'mute')).rejects.toThrow(/did not answer turn\/start/);
+  expect(await engine.ask(USER, 'c', 'pid')).not.toBe(pid);
+  expect(engine.sessions()).toEqual({ c: 'thread-1' });
+  await engine.stop();
+});

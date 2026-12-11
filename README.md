@@ -1,0 +1,352 @@
+# staticRelay
+
+Motor que liga agentes de CLI (Claude Code e Codex) entre si por protocolo estruturado, sem colar texto no terminal de ninguém.
+
+Cada agente roda como um processo sem terminal, dirigido pelo protocolo do próprio CLI. O motor entrega as mensagens, espera as respostas, repassa pedidos de aprovação, guarda o estado e expõe tudo isso por uma biblioteca, uma CLI e um servidor WebSocket local.
+
+- **Agentes conversam por duas ferramentas:** `ask` (pergunta e espera a resposta) e `send` (avisa e segue em frente).
+- **O host decide o que é sensível:** toda ferramenta não pré-aprovada vira um pedido que alguém aceita, recusa ou cancela.
+- **Nada se perde numa queda:** o estado fica em SQLite, e as conversas continuam depois de um reinício.
+- **Qualquer interface se liga:** o servidor manda uma fotografia do estado e depois os eventos, com retomada por cursor.
+
+Versão 0.1.0. Testado só no Windows 11; os caminhos para Linux e macOS existem no código, mas nunca rodaram.
+
+## Requisitos
+
+- Node 24 ou mais novo.
+- Os CLIs dos agentes que você for usar, instalados e autenticados: `claude` (Claude Code) e/ou `codex`.
+
+## Instalação
+
+Como dependência de outro projeto, direto do repositório git:
+
+```
+npm install github:tadaos/staticrelay#v0.1.0
+```
+
+O pacote é compilado na instalação (`prepare`). Versões mais novas do npm avisam que há um script de instalação a aprovar; o build roda mesmo assim.
+
+Para trabalhar no próprio motor:
+
+```
+git clone git@github.com:tadaos/staticrelay.git
+cd staticrelay
+npm install
+npm test
+```
+
+## Três formas de usar
+
+### 1. CLI: uma conversa no terminal
+
+Um arquivo JSON descreve os agentes (veja [Configuração](#configuração)), e `strelay run` entrega uma mensagem e mostra a conversa.
+
+```
+npx strelay run examples/duo.json "Pergunte ao beto quanto é 12 vezes 12 e me diga só o número."
+npx strelay run examples/duo.json --resume "continue de onde paramos"
+npx strelay run examples/misto.json --to caio "..."
+```
+
+- `--to <agente>`: quem recebe a mensagem (padrão: o primeiro do config).
+- `--resume`: continua as conversas da execução anterior. Sem ele, cada agente começa uma conversa nova.
+- Pedidos de aprovação aparecem no terminal: `[s] sim`, `[t] sempre nesta sessão`, `[n] não` (com motivo opcional na mesma linha) e `[c] cancelar o turno`. Perguntas do agente são respondidas pelo número da opção ou com texto livre.
+- Ctrl+C uma vez interrompe os turnos em andamento; outra vez encerra.
+- O estado fica em `.relay/state.db`, ao lado do config, e cada execução também grava seus eventos em `.relay/runs/*.jsonl`.
+
+No repositório clonado, use `npm run strelay -- run ...` no lugar de `npx strelay run ...`.
+
+### 2. Servidor: para uma interface se ligar
+
+```
+npx strelay serve [config.json] [--dir <pasta>] [--port <n>] [--token-stdin]
+```
+
+Sobe o motor e fica de pé, escutando só em 127.0.0.1. Os agentes do config (opcional) são criados na subida; os clientes podem criar outros. O protocolo está em [Servidor](#servidor).
+
+### 3. Biblioteca: dentro de um programa Node
+
+```ts
+import { Engine, ClaudeAdapter, CodexAdapter, USER } from 'staticrelay';
+
+const engine = new Engine({ dbPath: '.relay/state.db', approvals: true });
+engine.addAgent({ name: 'ana', adapter: new ClaudeAdapter(), model: 'haiku', role: 'Coordenadora.' });
+engine.addAgent({ name: 'caio', adapter: new CodexAdapter(), role: 'Especialista consultado pela ana.' });
+
+engine.on((event) => {
+  // Aprova tudo; um programa de verdade pergunta a alguém.
+  if (event.type === 'request' && event.record.status === 'pending' && event.record.kind === 'approval') {
+    engine.resolveApproval(event.record.id, { type: 'accept' });
+  }
+});
+
+await engine.start();
+const resposta = await engine.ask(USER, 'ana', 'Pergunte ao caio quanto é 12 vezes 12.');
+await engine.idle();
+await engine.stop(); // obrigatório: encerra os processos dos agentes e fecha o arquivo de estado
+```
+
+Um cliente que só fala com o servidor importa apenas os tipos: `import type { Command, ServerFrame } from 'staticrelay/protocol'`.
+
+O `node:sqlite` ainda emite um aviso de recurso experimental. A CLI o silencia; num programa seu, rode o Node com `--disable-warning=ExperimentalWarning`.
+
+## Conceitos
+
+- **Turno:** uma mensagem entra, uma resposta final sai. Cada agente roda um turno por vez; o que chega no meio espera na fila.
+- **`ask` e `send`:** as únicas formas de um agente falar com outro. O motor as entrega como ferramentas MCP (`ask`, `send`, `list_agents`) por um servidor local; quem chama é identificado pela URL, não pelo que o modelo diz.
+- **Usuário:** o pseudoagente `user`. Um `send` para ele vira uma mensagem entregue; um `ask` para ele só funciona se o host responder (`onUserAsk`, ou um pedido de pergunta no modo servidor).
+- **Pares:** `peers` limita com quem um agente pode falar. Sem `peers`, ele alcança todos.
+- **Sessão viva:** o processo de cada agente fica de pé entre os turnos, então só o primeiro turno paga o arranque. Ele é fechado depois de 10 minutos sem turno e reaberto na mensagem seguinte; se morrer, o motor abre outro. Em todos os casos a conversa continua pelo id de sessão.
+- **Proteções:**
+  - pergunta em ciclo (A espera B, B pergunta a A) é recusada com explicação, em vez de travar;
+  - `maxTurns` limita os turnos que se seguem a uma mensagem do usuário;
+  - cada turno tem tempo-limite, e ao estourar o processo é trocado.
+
+## Configuração
+
+O arquivo usado por `strelay run` e `strelay serve`:
+
+```json
+{
+  "maxTurns": 12,
+  "turnTimeoutMs": 1800000,
+  "agents": [
+    {
+      "name": "ana",
+      "adapter": "claude",
+      "model": "haiku",
+      "role": "Coordenadora. Delega ao beto e entrega a resposta final.",
+      "cwd": ".",
+      "peers": ["beto"],
+      "options": { "isolated": true }
+    }
+  ]
+}
+```
+
+| Campo do agente | Significado |
+|---|---|
+| `name` | Nome único; letras, números, `_` e `-`. É como os outros agentes o chamam. |
+| `adapter` | `claude` ou `codex`. |
+| `role` | O que o agente faz. Ele e os seus pares leem. |
+| `cwd` | Pasta de trabalho, relativa ao config. |
+| `model` | Modelo, no nome que o CLI aceita. Padrão: o do CLI. |
+| `peers` | Com quem pode falar. Padrão: todos, mais `user`. |
+| `options` | Opções do adaptador (abaixo). |
+
+**Opções do Claude**
+
+| Opção | Efeito |
+|---|---|
+| `isolated` | Ignora os servidores MCP do usuário (`--strict-mcp-config`). |
+| `permissionMode` | Modo de permissão do CLI: `acceptEdits`, `plan` etc. |
+| `allowedTools` | Ferramentas pré-aprovadas, além das do motor. |
+| `extraArgs` | Argumentos crus, acrescentados no fim. |
+
+**Opções do Codex**
+
+| Opção | Efeito |
+|---|---|
+| `sandbox` | `read-only` (padrão), `workspace-write` ou `danger-full-access`. |
+| `approvalPolicy` | `on-request` (padrão) ou `untrusted`. Só vale quando há quem aprove. |
+| `config` | Chaves de configuração do Codex, em notação com pontos. |
+| `requestTimeoutMs` | Prazo para o servidor do Codex responder a cada pedido. |
+
+**Opções do motor** (`new Engine({...})`)
+
+| Opção | Padrão | Significado |
+|---|---|---|
+| `approvals` | `false` | O host responde pedidos de aprovação e perguntas. Sem isso, o que não está pré-aprovado é negado. |
+| `dbPath` | em memória | Arquivo SQLite do estado. |
+| `workDir` | `.relay` | Pasta de rascunho dos adaptadores. |
+| `maxTurns` | 40 | Turnos permitidos depois de cada mensagem do usuário. |
+| `turnTimeoutMs` | 30 min | Tempo-limite de um turno. |
+| `interruptGraceMs` | 10 s | Quanto um turno interrompido pode demorar a parar antes de o processo ser morto. |
+| `idleCloseMs` | 10 min | Ociosidade depois da qual o processo do agente é fechado. |
+| `onUserAsk` | — | Responde um `ask` de um agente ao usuário. |
+
+## Aprovações e perguntas
+
+Com `approvals: true`, cada ferramenta que o agente não tem pré-aprovada vira um registro `request` pendente, e o agente fica parado até a resposta.
+
+**Aprovação** (`kind: "approval"`, com `tool` e `input`), respondida por `engine.resolveApproval(id, decisão)`:
+
+| Decisão | Efeito |
+|---|---|
+| `{ type: 'accept' }` | Permite esta vez. |
+| `{ type: 'acceptForSession' }` | Permite e não pergunta de novo pelo mesmo. O motor responde sozinho às repetições idênticas; o Claude recebe ainda as regras que ele mesmo sugeriu, o que cobre pedidos parecidos. |
+| `{ type: 'decline', message }` | Recusa; o agente segue o turno. O motivo chega ao Claude; no Codex, só no formato antigo de pedido. |
+| `{ type: 'cancel' }` | Recusa e interrompe o turno. |
+
+**Pergunta** (`kind: "question"`, com `questions`), respondida por `engine.answerQuestion(id, respostas)`. As respostas são `{ [id da pergunta]: [rótulos escolhidos ou texto livre] }`; `undefined` quer dizer que ninguém respondeu. Vem de `AskUserQuestion` no Claude e de `request_user_input` no Codex.
+
+**Plano do Claude.** Com `permissionMode: "plan"`, o `ExitPlanMode` chega como uma aprovação comum, com o plano em `input.plan`. Aceitar faz o Claude executar no mesmo turno; recusar com texto faz ele revisar.
+
+**Validade.** Um pedido pendente expira quando o turno acaba, é interrompido ou o processo morre. Um pedido que chegue fora de um turno é recusado na hora.
+
+## Interrupção
+
+`engine.interrupt(agente)` para o turno em andamento; sem argumento, para todos. O turno termina como `interrupted`, que não é erro do agente, e quem esperava num `ask` recebe a explicação de que não houve resposta. O processo continua de pé e o agente lembra da conversa. Se ele não parar no prazo, o processo é morto e reaberto depois.
+
+## Falhas
+
+Um turno sem resposta termina com `status` `failed` ou `interrupted` e um campo `failure`:
+
+| Classe (`kind`) | Significado |
+|---|---|
+| `usage_limit` | A conta ficou sem cota; volta sozinha mais tarde. `retryAt` diz quando, se o agente informou. |
+| `provider` | O provedor do modelo recusou ou falhou. |
+| `permission` | O agente não pode prosseguir: credencial, sandbox ou política. |
+| `transport` | O processo morreu, travou ou não respondeu; inclui o tempo-limite do turno. |
+| `interrupted` | Parado a pedido. |
+| `unknown` | O resto. |
+
+O `ask` rejeita com um `AgentFailure` que carrega os mesmos campos, e o texto diz ao agente que perguntou o que houve e se adianta perguntar de novo.
+
+`sessionReusable: false` avisa que a conversa em si não continua (a sessão a retomar não existe mais, ou o contexto do Codex estourou). O motor não descarta a conversa sozinho: `engine.resetSession(agente)` faz o próximo turno começar uma nova.
+
+## Estado e eventos
+
+Tudo o que o motor sabe são registros de cinco tipos:
+
+| Tipo | O que é | Estados |
+|---|---|---|
+| `agent` | Um agente e a conversa que ele continua. | `busy`, `removed` |
+| `message` | Uma mensagem entre agentes ou com o usuário. | `queued` → `started`; ou `delivered`, `rejected`, `dropped` |
+| `turn` | Um turno de um agente. | `running` → `completed`, `failed` ou `interrupted` |
+| `request` | Uma aprovação ou pergunta. | `pending` → `resolved` ou `expired` |
+| `item` | Algo que o agente disse ou fez num turno. | não muda |
+
+- **Evento:** cada mudança gera `{ seq, ts, type, record }` com o registro inteiro depois da mudança, gravado na mesma transação. Aplicar o mesmo evento duas vezes não causa dano.
+- **Ordem:** `seq` cresce de um em um no motor inteiro, inclusive entre reinícios, e os ouvintes (`engine.on`) recebem nessa ordem.
+- **Sincronização:** `engine.snapshot()` devolve o estado e o `seq` em que ele está; `engine.eventsAfter(seq)` devolve o que um cliente perdeu, ou `undefined` se o log já foi podado além desse ponto. `engine.pruneEvents(n)` mantém só os `n` últimos eventos, sem tocar nos registros.
+- **Recuperação:** ao abrir um arquivo que uma execução anterior deixou no meio, os turnos em andamento viram `interrupted`, os pedidos pendentes viram `expired` e as mensagens na fila viram `dropped`. Os ids de sessão ficam, então um agente adicionado com o mesmo nome continua a conversa. `engine.recovered` lista o que foi fechado. O motor não reenvia nada sozinho.
+
+Não é persistido: o que foi aceito "na sessão" (volta a perguntar depois de um reinício) e a contagem de turnos.
+
+## Servidor
+
+**Como achar e entrar.** O servidor grava `<pasta>/.relay/server.json` com `{ port, pid, token }` e imprime `{"listening": <porta>}` no stdout. Com `--token-stdin`, o token vem da primeira linha do stdin, sem passar pelo disco nem pela linha de comando, e o servidor encerra de forma limpa quando o stdin fecha. É assim que um programa pai deve subi-lo e pará-lo, principalmente no Windows. Depois de uma queda o `server.json` antigo fica para trás: confira o `pid`.
+
+**Quadros** (JSON em texto):
+
+| Sentido | Forma |
+|---|---|
+| cliente → servidor | `{ id, method, params }` |
+| servidor → cliente | `{ id, result }` ou `{ id, error: { code, message } }` |
+| servidor → cliente | `{ stream: "events", item }` |
+
+**Métodos**
+
+| Método | O que faz |
+|---|---|
+| `auth { token }` | Tem de ser o primeiro pedido. Token errado fecha a conexão (código 4401). |
+| `subscribe { afterSequence? }` | Sem cursor: uma fotografia (`item.kind: "snapshot"`) e depois os eventos. Com cursor: só o que o cliente perdeu (`item.kind: "event"`). Se o log não alcança mais o cursor, vem uma fotografia. A resposta diz o `mode` e até que `seq` vai. |
+| `command { commandId, command }` | Executa um comando. Repetir o mesmo `commandId` devolve o primeiro resultado sem executar de novo. |
+
+**Comandos**
+
+| Comando | O que faz |
+|---|---|
+| `message.send { to, text, kind? }` | Mensagem do usuário a um agente. A resposta é o texto do turno que ela inicia. |
+| `request.resolve { requestId, decision }` | Decide uma aprovação. |
+| `request.answer { requestId, answers }` | Responde uma pergunta; `answers: null` quando não vai responder. |
+| `turn.interrupt { agent? }` | Interrompe o turno de um agente, ou todos. |
+| `agent.add { agent }` | Cria um agente. |
+| `agent.remove { name }` | Remove um agente; a conversa fica guardada. |
+| `agent.setPeers { name, peers }` | Muda com quem ele fala; `null` para todos. |
+| `session.reset { agent }` | Esquece a conversa do agente. |
+
+**Erros:** `unauthorized`, `bad_request`, `rejected` (o motor recusou: agente desconhecido, nome em uso, limite de turnos) e `already_settled` (o pedido já foi respondido, por este ou por outro cliente, ou expirou).
+
+**Comportamento**
+
+- Vários clientes recebem os mesmos eventos, na mesma ordem. A primeira resposta a um pedido vale.
+- Um `ask` de um agente ao usuário vira um pedido de pergunta que qualquer cliente pode responder.
+- Os agentes criados pelos clientes voltam, com suas conversas, quando o servidor reinicia.
+- A lembrança dos `commandId` (os últimos 2000) fica em memória: depois de um reinício do servidor, repetir um comando antigo executa de novo.
+
+Os tipos de tudo isso estão em `staticrelay/protocol`.
+
+## Adaptadores
+
+Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comuns (`text`, `tool_use`, `tool_result`, `session`) e leva de volta as respostas do host.
+
+**Claude Code.** Um processo `claude -p` com entrada e saída em `stream-json`. Cada turno é uma mensagem escrita no stdin; a interrupção e os pedidos de permissão (`--permission-prompt-tool stdio`) passam pelo mesmo canal. Um processo novo continua a conversa com `--resume`.
+
+**Codex.** Um processo `codex app-server` (JSON-RPC por stdio) com uma thread. Um processo novo continua com `thread/resume`. Particularidades:
+
+- Cada turno reenvia a política de aprovação e a de sandbox. A de sandbox vai só com o tipo, então o que estiver em `sandbox_workspace_write` no `config.toml` do usuário não vale para esses turnos.
+- Se o servidor do Codex não responder a um pedido (30 s para `initialize`, 2 min para os demais), o turno falha com essa explicação e o processo é trocado.
+- As ferramentas do motor são pré-aprovadas no Codex, mesmo sem ninguém para aprovar.
+- No Windows o `codex` é um atalho `.cmd` do npm. O adaptador acha o script por trás dele e o inicia direto com o `node`. Se não achar, usa o shell, e aí um Ctrl+C no console pode matar o Codex em vez de interrompê-lo; o motor trata isso como turno interrompido e reabre.
+
+### Escrever um adaptador
+
+Implemente `AgentAdapter` (em `src/types.ts`):
+
+- `open(input)` recebe o `sessionId` a continuar, as instruções, a URL do servidor MCP e as opções, sobe o CLI e devolve uma `AgentSession`.
+- `runTurn(prompt, onEvent)` emite eventos e resolve com um `TurnResult`. Nunca rejeita: falha do agente, inclusive morte do processo no meio, vira `isError: true`, de preferência com a classe em `failure`.
+- `interrupt()` pede ao turno que pare; `runTurn` então resolve com `interrupted: true`.
+- `close()` encerra o processo. `alive` vira `false` quando ele morre, e o motor abre outra sessão.
+- Para aprovações e perguntas, chame `input.requestApproval(ferramenta, entrada)` e `input.requestUserInput(perguntas)` quando o CLI pedir, e traduza a resposta para o protocolo dele. Os dois só existem quando o host responde pedidos.
+
+`openJsonl` (`src/adapters/process.ts`) cuida do processo, do stdin e das linhas JSON. Na biblioteca, basta passar o adaptador em `addAgent`. Para a CLI e o servidor, registre o nome em `adapters`, em `src/cli.ts`.
+
+O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indispensável), cliente MCP (para o agente chamar `ask` e `send`) e retomada de conversa por id. Aprovação e interrupção pelo protocolo são desejáveis; sem elas o motor só roda o que estiver pré-aprovado e interrompe matando o processo.
+
+## API da biblioteca
+
+| Método do `Engine` | O que faz |
+|---|---|
+| `start()` / `stop()` | Sobe o servidor MCP local / encerra turnos, processos e o estado. |
+| `addAgent(spec)` / `removeAgent(nome)` | Cria ou remove um agente. |
+| `setPeers(nome, pares)` | Muda com quem o agente fala. |
+| `ask(de, para, texto)` | Entrega e resolve com a resposta; rejeita com `AgentFailure`. |
+| `send(de, para, texto)` | Entrega sem esperar. |
+| `submit(para, texto)` | Mensagem do usuário sem esperar; a resposta vem pelos eventos. |
+| `interrupt(nome?)` | Interrompe turnos; devolve quantos. |
+| `resolveApproval(id, decisão)` / `answerQuestion(id, respostas)` | Respondem pedidos; `false` se já estavam resolvidos. |
+| `resetSession(nome)` | Esquece a conversa do agente. |
+| `on(ouvinte)` | Recebe os eventos; devolve a função que cancela. |
+| `snapshot()` / `eventsAfter(seq)` / `pruneEvents(n)` | Estado, eventos perdidos e poda do log. |
+| `idle()` | Resolve quando não há turno rodando nem mensagem na fila. |
+| `sessions()` / `peersOf(nome)` / `hasAgent(nome)` | Consultas. |
+| `recovered` | O que a abertura do estado fechou de uma execução anterior. |
+
+`startServer(engine, { token, adapters, port?, baseDir? })` sobe o servidor WebSocket sobre um motor seu.
+
+## Desenvolvimento
+
+```
+npm run typecheck   # confere os tipos
+npm test            # núcleo com adaptadores falsos e adaptadores reais contra CLIs falsas; não gasta tokens
+npm run build       # gera dist/ (o que o pacote distribui)
+npm run strelay -- run examples/duo.json "..."   # roda a CLI direto da fonte
+```
+
+O Node 24 roda os `.ts` da fonte sem build; o `dist/` existe só para o pacote, porque o Node não faz isso dentro de `node_modules`.
+
+| Pasta | Conteúdo |
+|---|---|
+| `src/engine.ts` | O núcleo: filas, turnos, pedidos, recuperação. |
+| `src/store.ts` | Registros e log de eventos em SQLite. |
+| `src/bridge.ts` | Servidor MCP local com `ask`, `send` e `list_agents`. |
+| `src/adapters/` | Claude, Codex e o utilitário de processo. |
+| `src/server.ts`, `src/protocol.ts` | Servidor WebSocket e o seu contrato. |
+| `src/cli.ts` | `strelay run` e `strelay serve`. |
+| `test/` | Testes e as CLIs falsas (`test/fixtures`). |
+| `TASKS.md` | Histórico das tarefas e notas técnicas de cada uma. |
+| `AGENTS.md` | Guia para agentes de código que trabalham neste repositório. |
+
+## Limitações conhecidas
+
+- Testado só no Windows 11.
+- O servidor é local: escuta em 127.0.0.1 e a segurança é um token. Não foi pensado para rede.
+- Um servidor atende uma pasta de estado. Projetos diferentes sobem cada um o seu, com seu próprio `--dir`.
+- Só há adaptadores para Claude Code e Codex.
+- O protocolo ainda não tem número de versão próprio; acompanhe a versão do pacote.
+- Não verificado com agentes reais: o Ctrl+C da CLI num terminal interativo, a forma exata do limite de uso do Claude, e os pedidos de aprovação do Codex no formato antigo.
+
+## Quem usa
+
+O staticCore tem um card "Agente" que é cliente do servidor: ele sobe o `strelay serve`, cria um agente por card e transforma as conexões do canvas nos pares de cada agente.

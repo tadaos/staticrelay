@@ -1,0 +1,239 @@
+import { afterEach, expect, test } from 'vitest';
+import { Engine } from '../src/engine.ts';
+import type { Command, CommandResult, Methods, ServerFrame, StreamItem } from '../src/protocol.ts';
+import { startServer, type EngineServer } from '../src/server.ts';
+import type { AgentAdapter, EngineEvent, RequestRecord, Snapshot } from '../src/types.ts';
+
+const TOKEN = 'test-token';
+
+/** Asks for an approval in every turn and answers with what was decided. */
+const asker: AgentAdapter = {
+  kind: 'asker',
+  open: (input) => ({
+    alive: true,
+    async runTurn(prompt, onEvent) {
+      onEvent({ type: 'session', sessionId: `s-${input.agent}` });
+      onEvent({ type: 'text', text: 'let me check' });
+      const decision = await input.requestApproval!('Bash', { command: prompt.split('\n').at(-1) });
+      onEvent({ type: 'text', text: `it was ${decision.type}` });
+      return { text: decision.type, isError: false };
+    },
+    interrupt() {},
+    close() {},
+  }),
+};
+
+const closers: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  for (const close of closers.splice(0).reverse()) await close();
+});
+
+async function serve(): Promise<{ engine: Engine; server: EngineServer }> {
+  const engine = new Engine({ approvals: true });
+  const server = await startServer(engine, { token: TOKEN, adapters: { asker: () => asker } });
+  closers.push(() => engine.stop(), () => server.close());
+  return { engine, server };
+}
+
+/** A minimal client: requests with answers, and everything the stream pushed. */
+async function connect(server: EngineServer, token: string | null = TOKEN) {
+  const socket = new WebSocket(`ws://127.0.0.1:${server.port}`);
+  await new Promise((res, rej) => {
+    socket.onopen = res;
+    socket.onerror = rej;
+  });
+  closers.push(() => socket.close());
+  const waiting = new Map<number, { res: (value: unknown) => void; rej: (error: unknown) => void }>();
+  const stream: StreamItem[] = [];
+  const watchers = new Set<() => void>();
+  let nextId = 1;
+  socket.onmessage = (message) => {
+    const frame = JSON.parse(String(message.data)) as ServerFrame;
+    if ('stream' in frame) {
+      stream.push(frame.item);
+      for (const check of watchers) check();
+    } else if ('error' in frame) waiting.get(frame.id as number)?.rej(frame.error);
+    else waiting.get(frame.id as number)?.res(frame.result);
+  };
+  const closed = new Promise<number>((res) => {
+    socket.onclose = (event) => res(event.code);
+  });
+
+  const call = <M extends keyof Methods>(method: M, params: Methods[M]['params']) =>
+    new Promise<Methods[M]['result']>((res, rej) => {
+      const id = nextId++;
+      waiting.set(id, { res: res as (value: unknown) => void, rej });
+      socket.send(JSON.stringify({ id, method, params }));
+    });
+  let commands = 0;
+  const client = {
+    stream,
+    closed,
+    call,
+    command: (command: Command, commandId = `c-${Math.random()}-${commands++}`) =>
+      call('command', { commandId, command }) as Promise<CommandResult>,
+    events: () => stream.flatMap((item) => (item.kind === 'event' ? [item.event] : [])),
+    /** Resolves with the first event that matches, already received or yet to come. */
+    waitFor<T>(pick: (event: EngineEvent) => T | undefined | false): Promise<T> {
+      return new Promise((res) => {
+        const check = () => {
+          for (const event of client.events()) {
+            const found = pick(event);
+            if (found) {
+              watchers.delete(check);
+              res(found);
+              return;
+            }
+          }
+        };
+        watchers.add(check);
+        check();
+      });
+    },
+    drop: () => socket.close(),
+  };
+  if (token !== null) await call('auth', { token });
+  return client;
+}
+
+const pendingRequest = (event: EngineEvent): RequestRecord | undefined =>
+  event.type === 'request' && event.record.status === 'pending' ? event.record : undefined;
+const turnDone = (event: EngineEvent) =>
+  event.type === 'turn' && event.record.status !== 'running' ? event.record : undefined;
+
+test('a connection must authenticate first, with the right token', async () => {
+  const { server } = await serve();
+
+  const stranger = await connect(server, null);
+  await expect(stranger.call('subscribe', {})).rejects.toMatchObject({ code: 'unauthorized' });
+  expect(await stranger.closed).toBe(4401);
+
+  const guesser = await connect(server, null);
+  await expect(guesser.call('auth', { token: 'wrong' })).rejects.toMatchObject({ code: 'unauthorized' });
+  expect(await guesser.closed).toBe(4401);
+});
+
+test('a client dropped mid-turn catches up from its cursor without losing or repeating events', async () => {
+  const { engine, server } = await serve();
+  engine.addAgent({ name: 'a', adapter: asker });
+
+  // Connects and gets the picture.
+  const first = await connect(server);
+  expect(await first.call('subscribe', {})).toEqual({ mode: 'snapshot', seq: engine.snapshot().seq });
+  const snapshot = (first.stream[0] as { kind: 'snapshot'; snapshot: Snapshot }).snapshot;
+  expect(snapshot.agents).toMatchObject([{ name: 'a', busy: false }]);
+
+  // Sends a message; the turn stops at an approval.
+  const sent = await first.command({ type: 'message.send', to: 'a', text: 'ls' });
+  expect(sent).toMatchObject({ type: 'message.send', messageId: 1 });
+  const request = await first.waitFor(pendingRequest);
+  expect(request).toMatchObject({ agent: 'a', kind: 'approval', tool: 'Bash', input: { command: 'ls' } });
+
+  // Goes away in the middle of the turn; the turn is finished through another client.
+  const seen = first.events();
+  const cursor = seen.at(-1)!.seq;
+  first.drop();
+  await first.closed;
+  const other = await connect(server);
+  await other.call('subscribe', { afterSequence: cursor });
+  await other.command({ type: 'request.resolve', requestId: request.id, decision: { type: 'accept' } });
+  await other.waitFor(turnDone);
+
+  // Comes back with its cursor.
+  const again = await connect(server);
+  const resumed = await again.call('subscribe', { afterSequence: cursor });
+  expect(resumed).toEqual({ mode: 'events', seq: engine.snapshot().seq });
+  expect(again.stream.every((item) => item.kind === 'event')).toBe(true);
+
+  // Before and after the drop together: exactly the log, once each, in order.
+  const all = [...seen, ...again.events()];
+  expect(all).toEqual(engine.eventsAfter(snapshot.seq));
+  expect(all.map((event) => event.seq)).toEqual(all.map((_, i) => snapshot.seq + 1 + i));
+  expect(again.events().some((event) => turnDone(event)?.text === 'accept')).toBe(true);
+
+  // And it keeps receiving what happens next.
+  await again.command({ type: 'message.send', to: 'a', text: 'pwd' });
+  expect(await again.waitFor((event) => event.seq > resumed.seq && pendingRequest(event))).toMatchObject({
+    input: { command: 'pwd' },
+  });
+});
+
+test('every client gets the same events; the first answer to a request wins', async () => {
+  const { engine, server } = await serve();
+  engine.addAgent({ name: 'a', adapter: asker });
+  const one = await connect(server);
+  const two = await connect(server);
+  await one.call('subscribe', {});
+  await two.call('subscribe', {});
+
+  // The same command id runs once, whoever repeats it.
+  const send: Command = { type: 'message.send', to: 'a', text: 'ls' };
+  const sent = await one.command(send, 'send-1');
+  expect(await one.command(send, 'send-1')).toEqual(sent);
+  expect(await two.command(send, 'send-1')).toEqual(sent);
+
+  const request = await one.waitFor(pendingRequest);
+  await two.waitFor(pendingRequest);
+  const resolve: Command = { type: 'request.resolve', requestId: request.id, decision: { type: 'decline' } };
+  await one.command(resolve);
+  await expect(two.command({ ...resolve, decision: { type: 'accept' } })).rejects.toMatchObject({
+    code: 'already_settled',
+    message: expect.stringContaining(`request ${request.id}`),
+  });
+
+  expect(await one.waitFor(turnDone)).toMatchObject({ text: 'decline' });
+  await two.waitFor(turnDone);
+  await engine.idle();
+  expect(engine.snapshot().messages).toHaveLength(1);
+  expect(two.events()).toEqual(one.events());
+});
+
+test('clients manage agents, and what the engine refuses comes back as an error', async () => {
+  const { engine, server } = await serve();
+  const client = await connect(server);
+  await client.call('subscribe', {});
+
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'asker', role: 'first' } });
+  await client.command({ type: 'agent.add', agent: { name: 'b', adapter: 'asker', peers: [] } });
+  await expect(
+    client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'asker' } }),
+  ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('already exists') });
+  await expect(
+    client.command({ type: 'agent.add', agent: { name: 'c', adapter: 'constructor' } }),
+  ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('unknown adapter') });
+  await expect(client.command({ type: 'message.send', to: 'nobody', text: 'hi' })).rejects.toMatchObject({
+    code: 'rejected',
+  });
+  await expect(client.command({ type: 'explode' } as unknown as Command)).rejects.toMatchObject({
+    code: 'bad_request',
+  });
+
+  await client.command({ type: 'agent.setPeers', name: 'b', peers: ['a'] });
+  expect(engine.peersOf('b').map((peer) => peer.name)).toEqual(['a']);
+  await client.command({ type: 'agent.setPeers', name: 'b', peers: null });
+  expect(engine.peersOf('b').map((peer) => peer.name)).toEqual(['a', 'user']);
+
+  // Removing an agent in the middle of a turn ends the turn.
+  await client.command({ type: 'message.send', to: 'a', text: 'ls' });
+  await client.waitFor(pendingRequest);
+  await client.command({ type: 'agent.remove', name: 'a' });
+  expect(await client.waitFor(turnDone)).toMatchObject({ agent: 'a', status: 'failed', text: 'agent removed' });
+  await engine.idle();
+  expect(engine.snapshot().agents).toMatchObject([
+    { name: 'a', role: 'first', removed: true, busy: false },
+    { name: 'b', busy: false },
+  ]);
+  expect(engine.snapshot().requests).toMatchObject([{ status: 'expired' }]);
+  await expect(client.command({ type: 'agent.remove', name: 'a' })).rejects.toMatchObject({ code: 'rejected' });
+});
+
+test('a cursor the log no longer reaches gets a snapshot instead', async () => {
+  const { engine, server } = await serve();
+  engine.addAgent({ name: 'a', adapter: asker });
+  engine.addAgent({ name: 'b', adapter: asker });
+  engine.pruneEvents(1);
+
+  const client = await connect(server);
+  expect(await client.call('subscribe', { afterSequence: 0 })).toEqual({ mode: 'snapshot', seq: 2 });
+  expect(client.stream).toMatchObject([{ kind: 'snapshot', snapshot: { seq: 2 } }]);
+});

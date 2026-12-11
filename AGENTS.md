@@ -1,0 +1,121 @@
+# Guia para agentes de código
+
+Este arquivo é para quem vai alterar o staticRelay: o que o projeto é, como conferir o seu trabalho e quais regras o código já segue. O `README.md` explica o funcionamento para quem usa; leia-o antes de mexer num comportamento.
+
+## O que é
+
+Um motor que liga agentes de CLI (Claude Code, Codex) entre si por protocolo estruturado. Ele é usado de três formas: como biblioteca (`Engine`), como CLI (`strelay run`) e como servidor WebSocket local (`strelay serve`), ao qual interfaces como o staticCore se ligam.
+
+## Comandos
+
+| Comando | Para quê |
+|---|---|
+| `npm run typecheck` | Confere os tipos. Rode depois de qualquer mudança. |
+| `npm test` | Todos os testes. Não gastam tokens: usam adaptadores falsos e CLIs falsas. |
+| `npx vitest run test/engine.test.ts` | Um arquivo de teste só. |
+| `npm run build` | Gera `dist/`, que é o que o pacote distribui. Rode se mexeu em `package.json`, `tsconfig.build.json` ou nas entradas do pacote. |
+| `npm run strelay -- run examples/duo.json "..."` | A CLI direto da fonte, com agentes reais. |
+
+Uma mudança só está pronta com `typecheck` e `test` passando.
+
+## Mapa do código
+
+| Arquivo | Responsabilidade |
+|---|---|
+| `src/types.ts` | Todos os tipos compartilhados: adaptador, registros, eventos, decisões, falhas. |
+| `src/engine.ts` | O núcleo: caixas de entrada, turnos, pedidos, interrupção, recuperação. |
+| `src/store.ts` | SQLite: a tabela de registros e o log de eventos. |
+| `src/bridge.ts` | Servidor MCP local que dá `ask`, `send` e `list_agents` a cada agente. |
+| `src/adapters/claude.ts` | Claude Code por `stream-json` no stdin e stdout. |
+| `src/adapters/codex.ts` | Codex por `codex app-server` (JSON-RPC). |
+| `src/adapters/process.ts` | Sobe um processo que fala uma linha de JSON por vez; mata a árvore inteira. |
+| `src/server.ts` | Servidor WebSocket sobre um `Engine`. |
+| `src/protocol.ts` | Contrato do servidor. Só tipos; clientes o importam. |
+| `src/cli.ts` | `strelay run` e `strelay serve`, e o registro de adaptadores por nome. |
+| `test/fixtures/fake-claude.mjs`, `fake-codex.mjs` | CLIs falsas. A última linha do prompt escolhe o que o turno faz. |
+| `test/helpers.ts` | Seletores de eventos para os testes. |
+
+## Convenções
+
+- **Sem build para rodar.** O Node 24 executa os `.ts` direto. Por isso:
+  - imports relativos levam a extensão `.ts`;
+  - nada de `enum`, `namespace` ou outra construção que gere código (o `tsconfig` tem `erasableSyntaxOnly`);
+  - tipos são importados com `import type` ou `type` na lista (`verbatimModuleSyntax`).
+- **Idioma.** Código, comentários e nomes de teste em inglês. `README.md`, `TASKS.md`, `AGENTS.md` e os textos que a CLI mostra em português.
+- **Comentários** dizem o porquê ou uma restrição que o código não mostra. Não narram o que a linha faz.
+- **Dependências.** Hoje são três: `@modelcontextprotocol/sdk`, `zod` e `ws`. Prefira o que o Node já traz (`node:sqlite`, `WebSocket` cliente, `parseArgs`) a uma dependência nova.
+- **Documentação junto com o código.** Mudou um comportamento que o `README.md` descreve? Atualize-o na mesma mudança. Descobriu algo de um protocolo ou tomou uma decisão de desenho? Anote em `TASKS.md`.
+- **Fim de linha:** LF (`.gitattributes`). O `src/cli.ts` tem shebang e quebraria com CRLF fora do Windows.
+
+## Regras que o código mantém
+
+Estas são as invariantes. Uma mudança que quebre uma delas precisa de um motivo forte e de testes novos.
+
+**Adaptadores**
+
+- `runTurn` nunca rejeita. Falha do agente, inclusive morte do processo no meio do turno, resolve com `isError: true` e, de preferência, com a classe em `failure`.
+- O motor nunca chama `runTurn` enquanto outro turno da mesma sessão roda.
+- Eventos de um turno já encerrado (interrompido ou abandonado) são descartados, não repassados.
+- O adaptador não conhece o motor: tudo o que ele precisa vem em `SessionInput`.
+
+**Núcleo**
+
+- Toda mudança de estado passa por `commit`, que grava os registros e os eventos numa transação e só depois avisa os ouvintes.
+- Um evento leva o registro inteiro. Não crie eventos do tipo "aconteceu X" sem registro.
+- Os ouvintes recebem os eventos em ordem de `seq`, mesmo quando um ouvinte causa outra mudança durante a entrega.
+- Todo pedido pendente termina: respondido, ou expirado quando o turno acaba. Um pedido fora de um turno é recusado na hora.
+- Depois de um pedido de interrupção, qualquer falha do turno conta como interrompido.
+- `stop()` precisa deixar tudo encerrado: turnos abandonados, processos fechados, arquivo de estado fechado.
+
+**Servidor**
+
+- Escuta só em 127.0.0.1 e exige `auth` como primeiro pedido.
+- O token nunca vai em argumento de linha de comando.
+- Mudou `src/protocol.ts` ou um registro em `src/types.ts`? É uma mudança de contrato: atualize o README, suba a versão e avise os clientes (veja "Clientes" abaixo).
+
+## Como testar
+
+- **Padrão:** um teste para cada comportamento novo, em `test/`, sem agentes reais.
+  - Lógica do núcleo: adaptador escrito no próprio teste (veja `scripted` e `live` em `test/engine.test.ts`).
+  - Tradução de protocolo de um CLI: acrescente uma ação à CLI falsa correspondente e teste em `test/sessions.test.ts` ou `test/codex.test.ts`.
+  - Servidor: `test/server.test.ts` tem um cliente WebSocket mínimo.
+  - Estado e recuperação: `test/state.test.ts`; a queda é simulada matando um processo filho (`test/fixtures/crash-run.ts`).
+- **Agentes reais:** só para conferir o que as CLIs falsas não provam, com tarefas pequenas e `haiku` no Claude. Diga no relato o que foi conferido de verdade e o que não foi.
+- **Processos:** um teste ou script que sobe agentes tem de chamar `engine.stop()`. Confira que não sobrou processo (`claude.exe`, `codex.exe`, `node.exe`) e encerre só os que você mesmo abriu.
+
+## Antes de mexer num protocolo de CLI
+
+Não confie na memória: os protocolos mudam de versão para versão.
+
+- **Codex:** `codex app-server generate-ts --out <pasta>` gera os tipos do protocolo da versão instalada (`--experimental` inclui o que é experimental). `STRELAY_DEBUG=1` imprime as mensagens cruas trocadas com o Codex.
+- **Claude Code:** escreva uma sonda pequena que sobe `claude -p --input-format stream-json --output-format stream-json --verbose` e imprime as linhas. Foi assim que os formatos de mensagem, interrupção e permissão foram levantados.
+- Anote em `TASKS.md` o que descobriu e em que versão do CLI.
+
+## Armadilhas conhecidas
+
+- **Windows e `detached`:** os processos dos agentes sobem com `detached` para não receber o Ctrl+C do console. Um processo iniciado pelo shell não pode: o `codex app-server` assim nunca responde. Por isso o adaptador do Codex resolve o atalho `.cmd` para `node <script>` e evita o shell.
+- **Matar processos no Windows:** `child.kill()` deixa os filhos para trás. Use `taskkill /T /F`, como `process.ts` faz.
+- **Custo no Claude:** `total_cost_usd` é acumulado por processo; o adaptador devolve a diferença por turno.
+- **Limite de quota guardado:** o último `rate_limit_event` rejeitado só explica uma falha que não tem status próprio. Não classifique um 401 como limite de uso por causa de um evento antigo.
+- **`cancel` no Claude:** a própria CLI encerra o turno ao receber a recusa com `interrupt`. O motor só chama `interrupt` depois de entregar a recusa (`setImmediate`), para não interromper duas vezes.
+- **`node:sqlite`** emite um aviso de recurso experimental. A CLI o silencia pelo shebang.
+- **Vite e `ws`:** quem empacota o motor com um bundler precisa resolver pacotes como o Node faz (`mainFields: ['module', 'main']`, `conditions: ['node']`), senão o `ws` vem na versão de navegador, que não tem servidor.
+
+## Pacote e versões
+
+- O pacote distribui `dist/` (gerado por `npm run build`, que também roda no `prepare`), com três entradas: a biblioteca (`.`), os tipos do protocolo (`./protocol`) e o comando `strelay`.
+- `"private": true` no `package.json` impede uma publicação acidental no registro npm. A instalação é pelo repositório git, por tag: `npm install github:tadaos/staticrelay#v0.1.0`.
+- Para lançar uma versão: suba `version` no `package.json`, confira `typecheck`, `test` e `build`, faça o commit e crie a tag `vX.Y.Z`.
+- Enquanto a versão for 0.x, uma mudança de contrato sobe o número do meio.
+
+## Clientes
+
+- **staticCore** (`..\staticCore`): o card "Agente" é cliente do servidor. Ele mantém uma cópia manual de parte do contrato em `src/renderer/engine/protocol.ts` e empacota o motor no build (`scripts/build.mjs`). O que foi combinado lá está em `progress/v5/contratos/6.7-agente.md`. Uma mudança de contrato aqui só chega ao app depois de atualizar a cópia e empacotar de novo.
+
+## O que não fazer
+
+- Não faça commit nem push sem que a pessoa peça.
+- Não publique no registro npm.
+- Não rode agentes reais com tarefas grandes ou modelos caros para testar.
+- Não encerre processos que você não abriu.
+- Não transforme `TASKS.md` em lista de pendências sem pedir: ele é o histórico das tarefas feitas e das notas técnicas de cada uma.

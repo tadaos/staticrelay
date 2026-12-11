@@ -1,0 +1,225 @@
+import { timingSafeEqual } from 'node:crypto';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { resolve } from 'node:path';
+import { WebSocketServer, type WebSocket } from 'ws';
+import type { Engine } from './engine.ts';
+import type {
+  Command,
+  CommandResult,
+  ErrorCode,
+  Request,
+  ServerFrame,
+  StreamItem,
+} from './protocol.ts';
+import type { AgentAdapter, EngineEvent } from './types.ts';
+
+export interface ServerOptions {
+  /** Secret every client must present in its first request. */
+  token: string;
+  /** Port to listen on; 0 (default) picks a free one. */
+  port?: number;
+  /** Adapters a client may create agents with, by name. */
+  adapters: Record<string, () => AgentAdapter>;
+  /** Directory that relative `cwd`s of new agents are taken from. Default: the process cwd. */
+  baseDir?: string;
+  /** How long a connection may stay open without authenticating. Default 10 s. */
+  authTimeoutMs?: number;
+}
+
+export interface EngineServer {
+  readonly port: number;
+  close(): Promise<void>;
+}
+
+class Refusal extends Error {
+  readonly code: ErrorCode;
+  constructor(code: ErrorCode, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/** Outcomes of commands already run, so that a repeated id does not run again. */
+const REMEMBERED_COMMANDS = 2000;
+
+/**
+ * Exposes an engine to local clients over WebSocket (127.0.0.1 only): they
+ * subscribe to its events and send commands. Every client sees the same events.
+ */
+export async function startServer(engine: Engine, options: ServerOptions): Promise<EngineServer> {
+  const expected = Buffer.from(options.token);
+  const outcomes = new Map<string, { result: CommandResult } | { error: Refusal }>();
+  const clients = new Set<WebSocket>();
+
+  const run = (command: Command): CommandResult => {
+    switch (command.type) {
+      case 'message.send': {
+        const record = engine.submit(command.to, command.text, command.kind ?? 'ask');
+        return { type: command.type, messageId: record.id };
+      }
+      case 'request.resolve':
+        if (!engine.resolveApproval(command.requestId, command.decision)) {
+          throw new Refusal('already_settled', `request ${command.requestId} was already answered or has expired`);
+        }
+        return { type: command.type };
+      case 'request.answer':
+        if (!engine.answerQuestion(command.requestId, command.answers ?? undefined)) {
+          throw new Refusal('already_settled', `request ${command.requestId} was already answered or has expired`);
+        }
+        return { type: command.type };
+      case 'turn.interrupt':
+        return { type: command.type, interrupted: engine.interrupt(command.agent) };
+      case 'agent.add': {
+        const { adapter, cwd, ...spec } = command.agent;
+        const make = Object.hasOwn(options.adapters, adapter) ? options.adapters[adapter] : undefined;
+        if (!make) throw new Refusal('rejected', `unknown adapter "${adapter}"`);
+        engine.addAgent({ ...spec, adapter: make(), cwd: resolve(options.baseDir ?? '.', cwd ?? '.') });
+        return { type: command.type };
+      }
+      case 'agent.remove':
+        if (!engine.removeAgent(command.name)) throw new Refusal('rejected', `unknown agent "${command.name}"`);
+        return { type: command.type };
+      case 'agent.setPeers':
+        if (!engine.setPeers(command.name, command.peers ?? undefined)) {
+          throw new Refusal('rejected', `unknown agent "${command.name}"`);
+        }
+        return { type: command.type };
+      case 'session.reset':
+        if (!engine.resetSession(command.agent)) {
+          throw new Refusal('rejected', `"${command.agent}" is unknown or in the middle of a turn`);
+        }
+        return { type: command.type };
+      default:
+        throw new Refusal('bad_request', `unknown command "${(command as { type?: unknown }).type}"`);
+    }
+  };
+
+  const runOnce = (commandId: string, command: Command): CommandResult => {
+    const known = outcomes.get(commandId);
+    if (known) {
+      if ('error' in known) throw known.error;
+      return known.result;
+    }
+    let outcome: { result: CommandResult } | { error: Refusal };
+    try {
+      outcome = { result: run(command) };
+    } catch (error) {
+      // What the engine refuses comes as a plain error with the reason.
+      outcome = {
+        error: error instanceof Refusal ? error : new Refusal('rejected', error instanceof Error ? error.message : String(error)),
+      };
+    }
+    outcomes.set(commandId, outcome);
+    if (outcomes.size > REMEMBERED_COMMANDS) outcomes.delete(outcomes.keys().next().value!);
+    if ('error' in outcome) throw outcome.error;
+    return outcome.result;
+  };
+
+  const http = createServer((_req, res) => res.writeHead(426).end());
+  const wss = new WebSocketServer({ server: http, maxPayload: 16 * 1024 * 1024 });
+
+  wss.on('connection', (socket) => {
+    clients.add(socket);
+    let authed = false;
+    let unsubscribe: (() => void) | undefined;
+    const send = (frame: ServerFrame) => socket.send(JSON.stringify(frame));
+    const push = (item: StreamItem) => send({ stream: 'events', item });
+
+    const authTimer = setTimeout(() => socket.close(4401, 'authentication timed out'), options.authTimeoutMs ?? 10_000);
+    socket.on('close', () => {
+      clearTimeout(authTimer);
+      unsubscribe?.();
+      clients.delete(socket);
+    });
+
+    const handle = (request: Request): unknown => {
+      if (request.method === 'auth') {
+        const given = Buffer.from(String(request.params?.token ?? ''));
+        if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+          throw new Refusal('unauthorized', 'wrong token');
+        }
+        authed = true;
+        clearTimeout(authTimer);
+        return { ok: true };
+      }
+      if (!authed) throw new Refusal('unauthorized', 'the first request must be auth');
+
+      if (request.method === 'subscribe') {
+        unsubscribe?.();
+        // Listen first, then read what is stored: nothing can fall in between.
+        // Whatever the live stream repeats is dropped by its sequence number.
+        let sent = Number.POSITIVE_INFINITY;
+        const early: EngineEvent[] = [];
+        unsubscribe = engine.on((event) => {
+          if (sent === Number.POSITIVE_INFINITY) early.push(event);
+          else if (event.seq > sent) push({ kind: 'event', event });
+        });
+        const after = request.params?.afterSequence;
+        const missed = typeof after === 'number' ? engine.eventsAfter(after) : undefined;
+        let mode: 'snapshot' | 'events';
+        let seq: number;
+        if (missed) {
+          mode = 'events';
+          seq = missed.at(-1)?.seq ?? (after as number);
+          // The answer goes first, so that the client knows what the frames after it are.
+          send({ id: request.id, result: { mode, seq } });
+          for (const event of missed) push({ kind: 'event', event });
+        } else {
+          const snapshot = engine.snapshot();
+          mode = 'snapshot';
+          seq = snapshot.seq;
+          send({ id: request.id, result: { mode, seq } });
+          push({ kind: 'snapshot', snapshot });
+        }
+        sent = seq;
+        for (const event of early) if (event.seq > sent) push({ kind: 'event', event });
+        return undefined; // Already answered.
+      }
+
+      if (request.method === 'command') {
+        const { commandId, command } = request.params ?? {};
+        if (typeof commandId !== 'string' || !commandId || typeof command?.type !== 'string') {
+          throw new Refusal('bad_request', 'a command needs a commandId and a command with a type');
+        }
+        return runOnce(commandId, command);
+      }
+      throw new Refusal('bad_request', `unknown method "${(request as { method?: unknown }).method}"`);
+    };
+
+    socket.on('message', (data) => {
+      let request: Request;
+      try {
+        request = JSON.parse(String(data)) as Request;
+        if (typeof request !== 'object' || request === null || request.id === undefined) throw new Error('no id');
+      } catch {
+        send({ id: null, error: { code: 'bad_request', message: 'frames must be JSON objects with an id' } });
+        return;
+      }
+      try {
+        const result = handle(request);
+        if (result !== undefined) send({ id: request.id, result } as ServerFrame);
+      } catch (error) {
+        const refusal =
+          error instanceof Refusal ? error : new Refusal('bad_request', error instanceof Error ? error.message : String(error));
+        send({ id: request.id, error: { code: refusal.code, message: refusal.message } });
+        if (refusal.code === 'unauthorized') socket.close(4401, 'unauthorized');
+      }
+    });
+  });
+
+  await new Promise<void>((res, rej) => {
+    http.once('error', rej);
+    http.listen(options.port ?? 0, '127.0.0.1', res);
+  });
+  const { port } = http.address() as AddressInfo;
+
+  return {
+    port,
+    close: () =>
+      new Promise((res) => {
+        for (const socket of clients) socket.terminate();
+        wss.close(() => http.close(() => res()));
+      }),
+  };
+}

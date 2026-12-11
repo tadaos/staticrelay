@@ -1,0 +1,565 @@
+import type {
+  AdapterEvent,
+  ApprovalDecision,
+  AgentAdapter,
+  AgentSession,
+  SessionInput,
+  TurnFailure,
+  TurnResult,
+} from '../types.ts';
+import { existsSync } from 'node:fs';
+import { delimiter, join } from 'node:path';
+import { openJsonl } from './process.ts';
+
+/**
+ * Options accepted in the agent spec (`options`):
+ * - sandbox: "read-only" (default), "workspace-write" or "danger-full-access".
+ * - approvalPolicy: when the host answers approvals, how often Codex asks:
+ *   "on-request" (default) or "untrusted". Without a host it is always "never".
+ * - config: extra Codex config overrides, as dotted keys.
+ * - requestTimeoutMs: how long to wait for the server to answer a request
+ *   (default: 30 s for `initialize`, 2 min for the others).
+ */
+export interface CodexOptions {
+  sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access';
+  approvalPolicy?: 'on-request' | 'untrusted';
+  config?: Record<string, unknown>;
+  requestTimeoutMs?: number;
+}
+
+/** A failed request to the server, with what it means for the turn. */
+class RequestFailure extends Error {
+  readonly failure: TurnFailure;
+  constructor(message: string, failure: TurnFailure) {
+    super(message);
+    this.failure = failure;
+  }
+}
+
+interface TurnError {
+  message?: string;
+  /** A name, or an object whose only key is the name. */
+  codexErrorInfo?: string | Record<string, unknown> | null;
+}
+
+interface RateLimits {
+  primary?: { usedPercent?: number; resetsAt?: number | null } | null;
+  secondary?: { usedPercent?: number; resetsAt?: number | null } | null;
+}
+
+const LIMIT_ERRORS = new Set([
+  'usageLimitExceeded',
+  'rateLimitExceeded',
+  'sessionBudgetExceeded',
+  'apiKeySpendLimitExceeded',
+  'projectSpendLimitExceeded',
+  'organizationSpendLimitExceeded',
+]);
+const PERMISSION_ERRORS = new Set([
+  'unauthorized',
+  'sandboxError',
+  'tooManyDenials',
+  'inferenceHookDenied',
+  'cyberPolicy',
+  'bioPolicy',
+  'misalignmentPolicyViolation',
+]);
+/** Errors after which the same thread will not work again. */
+const BROKEN_THREAD_ERRORS = new Set(['contextWindowExceeded', 'threadRollbackFailed']);
+
+function classify(error: TurnError | null | undefined, limits: RateLimits | undefined): TurnFailure {
+  const info = error?.codexErrorInfo;
+  const name = typeof info === 'string' ? info : info ? Object.keys(info)[0] : undefined;
+  if (!name || name === 'other') return { kind: 'unknown' };
+  if (LIMIT_ERRORS.has(name)) {
+    // The fullest window is the one that ran out.
+    const windows = [limits?.primary, limits?.secondary].filter((w) => w?.resetsAt);
+    windows.sort((a, b) => (b?.usedPercent ?? 0) - (a?.usedPercent ?? 0));
+    const resetsAt = windows[0]?.resetsAt;
+    return { kind: 'usage_limit', retryAt: resetsAt ? resetsAt * 1000 : undefined };
+  }
+  if (PERMISSION_ERRORS.has(name)) return { kind: 'permission' };
+  return { kind: 'provider', sessionReusable: !BROKEN_THREAD_ERRORS.has(name) };
+}
+
+const INITIALIZE_TIMEOUT_MS = 30_000;
+const REQUEST_TIMEOUT_MS = 2 * 60_000;
+
+/** The per-turn form of the sandbox mode; fields left out take Codex's defaults. */
+function sandboxPolicy(mode: NonNullable<CodexOptions['sandbox']>): { type: string } {
+  switch (mode) {
+    case 'workspace-write':
+      return { type: 'workspaceWrite' };
+    case 'danger-full-access':
+      return { type: 'dangerFullAccess' };
+    default:
+      return { type: 'readOnly' };
+  }
+}
+
+/**
+ * On Windows `codex` is an npm shim (.cmd), which only a shell can start, and
+ * a shell-started server cannot be detached from the console. The shim only
+ * runs a script with node, so do that directly when the script can be found.
+ */
+function resolveWindowsShim(): { command: string; args: string[] } | undefined {
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    if (!dir || !existsSync(join(dir, 'codex.cmd'))) continue;
+    const script = join(dir, 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
+    if (!existsSync(script)) return undefined;
+    const node = join(dir, 'node.exe');
+    return { command: existsSync(node) ? node : 'node', args: [script] };
+  }
+  return undefined;
+}
+
+interface Item {
+  type?: string;
+  id?: string;
+  text?: string;
+  command?: string;
+  cwd?: string;
+  aggregatedOutput?: string | null;
+  exitCode?: number | null;
+  changes?: Array<{ path: string; kind: unknown; diff: string }>;
+  status?: string;
+  server?: string;
+  tool?: string;
+  arguments?: unknown;
+  result?: { content?: Array<{ type?: string; text?: string }> } | null;
+  error?: { message?: string } | null;
+}
+
+interface Incoming {
+  id?: number | string;
+  method?: string;
+  params?: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  error?: { message?: string };
+}
+
+const debug = process.env.STRELAY_DEBUG ? (line: unknown) => console.error('[codex]', JSON.stringify(line)) : undefined;
+
+function toolUse(item: Item): AdapterEvent | undefined {
+  const id = item.id ?? '';
+  switch (item.type) {
+    case 'commandExecution':
+      return { type: 'tool_use', id, name: 'shell', input: { command: item.command, cwd: item.cwd } };
+    case 'fileChange':
+      return {
+        type: 'tool_use',
+        id,
+        name: 'apply_patch',
+        input: { files: (item.changes ?? []).map((change) => change.path) },
+      };
+    case 'mcpToolCall':
+      return { type: 'tool_use', id, name: `mcp__${item.server}__${item.tool}`, input: item.arguments };
+    default:
+      return undefined;
+  }
+}
+
+function toolResult(item: Item): AdapterEvent | undefined {
+  const id = item.id ?? '';
+  switch (item.type) {
+    case 'commandExecution':
+      return {
+        type: 'tool_result',
+        id,
+        isError: item.status !== 'completed' || (item.exitCode ?? 0) !== 0,
+        text: item.aggregatedOutput || (item.status === 'completed' ? '' : (item.status ?? '')),
+      };
+    case 'fileChange':
+      return { type: 'tool_result', id, isError: item.status !== 'completed', text: item.status ?? '' };
+    case 'mcpToolCall':
+      return {
+        type: 'tool_result',
+        id,
+        isError: item.status !== 'completed',
+        text:
+          item.error?.message ??
+          (item.result?.content ?? []).map((part) => part.text ?? `[${part.type}]`).join('\n'),
+      };
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Drives Codex through `codex app-server` (JSON-RPC over stdio): one server
+ * process per session, holding one thread. A new process continues the
+ * conversation with `thread/resume`.
+ */
+export class CodexAdapter implements AgentAdapter {
+  readonly kind = 'codex';
+  private readonly command: string;
+  private readonly args: string[];
+  private readonly shell: boolean;
+
+  constructor(command = 'codex', args = ['app-server'], shell?: boolean) {
+    const shim =
+      shell === undefined && process.platform === 'win32' && command === 'codex' ? resolveWindowsShim() : undefined;
+    this.command = shim?.command ?? command;
+    this.args = [...(shim?.args ?? []), ...args];
+    // Last resort for a shim we could not resolve: let the shell start it.
+    this.shell = shell ?? (!shim && process.platform === 'win32' && command === 'codex');
+  }
+
+  open(input: SessionInput): AgentSession {
+    const options = input.options as CodexOptions;
+    const items = new Map<string, Item>();
+    const pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
+    let nextId = 1;
+    let sessionId = input.sessionId;
+    let alive = true;
+
+    interface Turn {
+      onEvent: (event: AdapterEvent) => void;
+      finish: (result: TurnResult) => void;
+      /** Known once `turn/start` is answered. */
+      id?: string;
+      interrupting: boolean;
+      lastMessage: string;
+      lastError?: TurnError;
+    }
+    /** Latest quota report of the server. */
+    let rateLimits: RateLimits | undefined;
+    let turn: Turn | undefined;
+    /** Turns already settled here; Codex may still send events for them. */
+    const stale = new Set<string>();
+
+    const settle = (result: TurnResult) => {
+      const current = turn;
+      turn = undefined;
+      if (current?.id) stale.add(current.id);
+      current?.finish(result);
+    };
+
+    /** Answers a request Codex sent us (approvals and the like). */
+    const answerRequest = async (message: Incoming): Promise<unknown> => {
+      const params = message.params ?? {};
+      const ask = async (tool: string, detail: unknown): Promise<ApprovalDecision> =>
+        input.requestApproval ? input.requestApproval(tool, detail) : { type: 'decline' };
+      // The current request forms take our decision names as they are, but no message.
+      const legacy = (decision: ApprovalDecision) =>
+        decision.type === 'accept'
+          ? 'approved'
+          : decision.type === 'acceptForSession'
+            ? 'approved_for_session'
+            : decision.type === 'cancel'
+              ? 'abort'
+              : { denied: { rejection: decision.message ?? 'The user declined the request.' } };
+
+      switch (message.method) {
+        case 'item/commandExecution/requestApproval': {
+          const decision = await ask('shell', {
+            command: params.command,
+            cwd: params.cwd,
+            reason: params.reason ?? undefined,
+          });
+          return { decision: decision.type };
+        }
+        case 'item/fileChange/requestApproval': {
+          const item = items.get(String(params.itemId));
+          const decision = await ask('apply_patch', {
+            changes: (item?.changes ?? []).map(({ path, diff }) => ({ path, diff })),
+            reason: params.reason ?? undefined,
+          });
+          return { decision: decision.type };
+        }
+        // Older request forms, still sent by some Codex flows.
+        case 'execCommandApproval': {
+          const command = params.command as string[] | undefined;
+          return {
+            decision: legacy(
+              await ask('shell', {
+                command: (command ?? []).join(' '),
+                cwd: params.cwd,
+                reason: params.reason ?? undefined,
+              }),
+            ),
+          };
+        }
+        case 'applyPatchApproval': {
+          const files = (params.fileChanges ?? {}) as Record<
+            string,
+            { type?: string; content?: string; unified_diff?: string }
+          >;
+          return {
+            decision: legacy(
+              await ask('apply_patch', {
+                changes: Object.entries(files).map(([path, change]) => ({
+                  path,
+                  diff: change.unified_diff ?? change.content ?? '',
+                })),
+                reason: params.reason ?? undefined,
+              }),
+            ),
+          };
+        }
+        case 'item/permissions/requestApproval': {
+          const decision = await ask('permissions', {
+            permissions: params.permissions,
+            reason: params.reason ?? undefined,
+          });
+          const granted = decision.type === 'accept' || decision.type === 'acceptForSession';
+          return {
+            permissions: granted ? params.permissions : {},
+            scope: decision.type === 'acceptForSession' ? 'session' : 'turn',
+          };
+        }
+        case 'mcpServer/elicitation/request': {
+          // Calls to the relay itself are the engine's business; anything else is the host's.
+          const decision: ApprovalDecision =
+            params.serverName === input.mcp.name
+              ? { type: 'accept' }
+              : await ask(`mcp__${String(params.serverName)}`, { message: params.message });
+          const action =
+            decision.type === 'cancel' ? 'cancel' : decision.type === 'decline' ? 'decline' : 'accept';
+          return { action, content: null, _meta: null };
+        }
+        case 'item/tool/requestUserInput': {
+          const questions = (params.questions ?? []) as Array<{
+            id: string;
+            header?: string;
+            question: string;
+            options?: Array<{ label: string; description?: string }> | null;
+          }>;
+          const answers = await input.requestUserInput?.(
+            questions.map(({ id, header, question, options }) => ({
+              id,
+              header: header || undefined,
+              question,
+              options: options ?? [],
+            })),
+          );
+          return {
+            answers: Object.fromEntries(
+              Object.entries(answers ?? {}).map(([id, chosen]) => [id, { answers: chosen }]),
+            ),
+          };
+        }
+        default:
+          throw new Error(`unsupported request ${message.method}`);
+      }
+    };
+
+    const child = openJsonl({
+      command: this.command,
+      args: this.args,
+      cwd: input.cwd,
+      shell: this.shell,
+      onJson: (value) => {
+        const message = value as Incoming;
+        debug?.(message);
+
+        if (message.method === undefined) {
+          const waiter = typeof message.id === 'number' ? pending.get(message.id) : undefined;
+          if (!waiter) return;
+          pending.delete(message.id as number);
+          if (message.error) waiter.reject(new Error(message.error.message ?? 'codex error'));
+          else waiter.resolve(message.result ?? {});
+          return;
+        }
+
+        if (message.id !== undefined) {
+          const { id } = message;
+          answerRequest(message).then(
+            (result) => child.write({ id, result }),
+            (error: Error) => child.write({ id, error: { code: -32601, message: error.message } }),
+          );
+          return;
+        }
+
+        const params = message.params ?? {};
+        if (message.method === 'account/rateLimits/updated') {
+          rateLimits = { ...rateLimits, ...(params.rateLimits as RateLimits) };
+          return;
+        }
+        const completed = params.turn as
+          | { id?: string; status?: string; error?: TurnError | null }
+          | undefined;
+        const turnId = (params.turnId as string | undefined) ?? completed?.id;
+        // Leftovers of a turn that was interrupted or abandoned.
+        if (!turn || (turnId !== undefined && (stale.has(turnId) || (turn.id && turn.id !== turnId)))) {
+          return;
+        }
+
+        const item = params.item as Item | undefined;
+        if (message.method === 'item/started' && item) {
+          if (item.id) items.set(item.id, item);
+          const event = toolUse(item);
+          if (event) turn.onEvent(event);
+        } else if (message.method === 'item/completed' && item) {
+          if (item.id) items.set(item.id, item);
+          if (item.type === 'agentMessage' && item.text) {
+            turn.lastMessage = item.text;
+            turn.onEvent({ type: 'text', text: item.text });
+          }
+          const event = toolResult(item);
+          if (event) turn.onEvent(event);
+        } else if (message.method === 'error') {
+          // One the server will retry by itself is not the turn's failure yet.
+          if (params.willRetry !== true) turn.lastError = (params.error as TurnError | undefined) ?? turn.lastError;
+        } else if (message.method === 'turn/completed' && completed) {
+          const ok = completed.status === 'completed';
+          const interrupted = completed.status === 'interrupted';
+          const error = completed.error ?? turn.lastError;
+          settle({
+            sessionId,
+            text: ok ? turn.lastMessage : interrupted ? 'interrupted' : error?.message || `turn ${completed.status}`,
+            isError: !ok,
+            failure: ok || interrupted ? undefined : classify(error, rateLimits),
+            interrupted: interrupted || undefined,
+          });
+        }
+      },
+    });
+
+    const request = (
+      method: string,
+      params: unknown,
+      timeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS,
+    ): Promise<Record<string, unknown>> => {
+      if (!alive) return Promise.reject(new RequestFailure('codex app-server is not running', { kind: 'transport' }));
+      const id = nextId++;
+      return new Promise((resolve, reject) => {
+        // A server that stops answering is of no use: replace it.
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          alive = false;
+          child.kill();
+          reject(
+            new RequestFailure(
+              `codex app-server did not answer ${method} within ${Math.round(timeoutMs / 1000)} s`,
+              { kind: 'transport' },
+            ),
+          );
+        }, timeoutMs);
+        pending.set(id, {
+          resolve: (value) => {
+            clearTimeout(timer);
+            resolve(value);
+          },
+          reject: (error) => {
+            clearTimeout(timer);
+            reject(error);
+          },
+        });
+        child.write({ method, id, params });
+      });
+    };
+
+    // If the server dies, nothing else will settle what is waiting on it.
+    const died = (detail: string) => {
+      alive = false;
+      const error = new RequestFailure(detail, { kind: 'transport' });
+      for (const waiter of pending.values()) waiter.reject(error);
+      pending.clear();
+      settle({ sessionId, text: detail, isError: true, failure: error.failure });
+    };
+    child.closed.then(
+      ({ code, stderr }) => died(`codex app-server exited with code ${code}. ${stderr.trim()}`.trim()),
+      (error: Error) => died(`codex app-server could not run: ${error.message}`),
+    );
+
+    const sandbox = options.sandbox ?? 'read-only';
+    const approvalPolicy = input.requestApproval ? (options.approvalPolicy ?? 'on-request') : 'never';
+
+    const start = async (): Promise<string> => {
+      await request(
+        'initialize',
+        {
+          clientInfo: { name: 'staticrelay', title: 'staticRelay', version: '0.1.0' },
+          // `experimentalApi` only adds client methods and fields we do not use.
+          capabilities: null,
+        },
+        options.requestTimeoutMs ?? INITIALIZE_TIMEOUT_MS,
+      );
+      child.write({ method: 'initialized' });
+
+      const settings = {
+        cwd: input.cwd,
+        model: input.model ?? null,
+        sandbox,
+        approvalPolicy,
+        developerInstructions: input.instructions,
+        config: {
+          [`mcp_servers.${input.mcp.name}.url`]: input.mcp.url,
+          // An `ask` lasts as long as the other agent's whole turn.
+          [`mcp_servers.${input.mcp.name}.tool_timeout_sec`]: 2 * 60 * 60,
+          // Talking to other agents needs no approval, whatever the policy.
+          [`mcp_servers.${input.mcp.name}.default_tools_approval_mode`]: 'approve',
+          // Lets the agent put questions to the user outside plan mode too.
+          ...(input.requestUserInput ? { 'features.default_mode_request_user_input': true } : {}),
+          ...options.config,
+        },
+      };
+      const opened = sessionId
+        ? await request('thread/resume', { threadId: sessionId, ...settings }).catch((error: Error) => {
+            // The server answered, with a refusal: this thread cannot be continued.
+            if (error instanceof RequestFailure) throw error;
+            throw new RequestFailure(`could not resume the conversation: ${error.message}`, {
+              kind: 'transport',
+              sessionReusable: false,
+            });
+          })
+        : await request('thread/start', settings);
+      return (opened.thread as { id: string }).id;
+    };
+    const thread = start();
+    // Reported by the turn that awaits it; a server without a thread is of no use.
+    thread.catch(() => child.kill());
+
+    const interruptNow = (threadId: string, turnId: string) => {
+      request('turn/interrupt', { threadId, turnId }).catch(() => {});
+    };
+
+    return {
+      get alive() {
+        return alive;
+      },
+      async runTurn(prompt, onEvent) {
+        const finished = new Promise<TurnResult>((finish) => {
+          turn = { onEvent, finish, interrupting: false, lastMessage: '' };
+        });
+        const mine = turn!;
+        try {
+          const threadId = await thread;
+          if (threadId !== sessionId) {
+            sessionId = threadId;
+            onEvent({ type: 'session', sessionId });
+          }
+          const started = await request('turn/start', {
+            threadId,
+            input: [{ type: 'text', text: prompt, text_elements: [] }],
+            // A resumed thread only takes a coarse mode; state the policies every turn.
+            approvalPolicy,
+            sandboxPolicy: sandboxPolicy(sandbox),
+          });
+          mine.id = (started.turn as { id?: string } | undefined)?.id;
+          if (mine.interrupting && mine.id && turn === mine) interruptNow(threadId, mine.id);
+        } catch (error) {
+          if (turn === mine) {
+            settle({
+              sessionId,
+              text: error instanceof Error ? error.message : String(error),
+              isError: true,
+              failure: error instanceof RequestFailure ? error.failure : undefined,
+            });
+          }
+        }
+        return finished;
+      },
+      interrupt() {
+        if (!turn || turn.interrupting) return;
+        turn.interrupting = true;
+        // Before `turn/start` is answered there is no id yet; `runTurn` follows up.
+        if (turn.id && sessionId) interruptNow(sessionId, turn.id);
+      },
+      close() {
+        child.kill();
+      },
+    };
+  }
+}

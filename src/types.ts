@@ -1,0 +1,259 @@
+/** Name of the pseudo-agent that represents the human / host program. */
+export const USER = 'user';
+
+/** Normalized events an adapter emits while a turn is running. */
+export type AdapterEvent =
+  | { type: 'session'; sessionId: string }
+  | { type: 'text'; text: string }
+  | { type: 'tool_use'; id: string; name: string; input: unknown }
+  | { type: 'tool_result'; id: string; isError: boolean; text: string };
+
+/** What an adapter needs to open a session for one agent. */
+export interface SessionInput {
+  /** Agent name, for adapters that need per-agent files. */
+  agent: string;
+  /** Conversation to continue; undefined when the agent has none yet. */
+  sessionId?: string;
+  cwd: string;
+  model?: string;
+  /** Relay protocol + role text, appended to the agent's system prompt. */
+  instructions: string;
+  /** MCP endpoint the agent uses to reach the other agents. */
+  mcp: { name: string; url: string };
+  /**
+   * Asks the host whether the agent may use a tool. Set when the host decides
+   * approvals; otherwise anything not pre-approved is denied.
+   */
+  requestApproval?: (tool: string, input: unknown) => Promise<ApprovalDecision>;
+  /**
+   * Puts the agent's questions to the user. Resolves with undefined when nobody
+   * answered. Set exactly when `requestApproval` is.
+   */
+  requestUserInput?: (questions: UserQuestion[]) => Promise<UserAnswers | undefined>;
+  /** Directory where the adapter may write scratch files. */
+  workDir: string;
+  /** Adapter-specific options straight from the agent spec. */
+  options: Record<string, unknown>;
+}
+
+/**
+ * Why a turn gave no answer:
+ * - usage_limit: the account ran out of quota; works again later by itself.
+ * - provider: the model provider refused or failed the request.
+ * - transport: the agent process died, hung or could not be reached.
+ * - permission: the agent is not allowed to proceed (credentials, sandbox, policy).
+ * - interrupted: stopped on request.
+ * - unknown: anything else.
+ */
+export type FailureKind = 'usage_limit' | 'provider' | 'transport' | 'permission' | 'interrupted' | 'unknown';
+
+export interface TurnFailure {
+  kind: FailureKind;
+  /** When the agent can work again (epoch ms), if it said so. */
+  retryAt?: number;
+  /**
+   * False when the conversation itself is lost or unusable, so that trying
+   * again only works on a new one (`Engine.resetSession`). Default true.
+   */
+  sessionReusable?: boolean;
+}
+
+export interface TurnResult {
+  sessionId?: string;
+  /** Final answer of the turn, or what went wrong. */
+  text: string;
+  isError: boolean;
+  /** Class of the failure; the engine assumes `unknown` when an adapter gives none. */
+  failure?: TurnFailure;
+  /** The turn was stopped on request: neither an answer nor a failure of the agent. */
+  interrupted?: boolean;
+  costUsd?: number;
+}
+
+/**
+ * A running agent process that outlives its turns. The engine never calls
+ * `runTurn` while another turn of the same session is running.
+ */
+export interface AgentSession {
+  /** False once the process is gone; the engine then opens a new session. */
+  readonly alive: boolean;
+  /** One prompt in, one final answer out. Resolves, never rejects, on agent failure. */
+  runTurn(prompt: string, onEvent: (event: AdapterEvent) => void): Promise<TurnResult>;
+  /** Asks the running turn to stop; `runTurn` then settles with `interrupted`. */
+  interrupt(): void;
+  /** Ends the process. A turn still running settles as an error. */
+  close(): void;
+}
+
+/**
+ * One adapter per agent CLI. The conversation survives the process: a session
+ * opened with the `sessionId` of an earlier one continues it.
+ */
+export interface AgentAdapter {
+  readonly kind: string;
+  open(input: SessionInput): AgentSession;
+}
+
+export interface AgentSpec {
+  name: string;
+  adapter: AgentAdapter;
+  /** What this agent is for; shown to itself and to its peers. */
+  role?: string;
+  cwd?: string;
+  model?: string;
+  /** Agents this one may contact. Default: everyone. */
+  peers?: string[];
+  /** Session to resume from a previous run. */
+  sessionId?: string;
+  options?: Record<string, unknown>;
+}
+
+export type MessageKind = 'ask' | 'send';
+
+/** The host's answer to an agent that wants to use a tool. */
+export type ApprovalDecision =
+  | { type: 'accept' }
+  /** Accept, and do not ask again for the same thing while the session lasts. */
+  | { type: 'acceptForSession' }
+  /** Refuse; `message` tells the agent why, so it can change course. */
+  | { type: 'decline'; message?: string }
+  /** Refuse and stop the turn. */
+  | { type: 'cancel' };
+
+/** A question an agent puts to the user, with suggested answers. */
+export interface UserQuestion {
+  /** Key of this question in the answers. */
+  id: string;
+  /** Short label, a word or two. */
+  header?: string;
+  question: string;
+  options: Array<{ label: string; description?: string }>;
+  /** More than one option may be chosen. */
+  multiSelect?: boolean;
+}
+
+/** Question id -> chosen option labels, or free text the user wrote instead. */
+export type UserAnswers = Record<string, string[]>;
+
+/** An agent as the engine knows it. Keyed by `name`. */
+export interface AgentRecord {
+  name: string;
+  /** Kind of the adapter that drives it. */
+  adapter: string;
+  role?: string;
+  model?: string;
+  cwd?: string;
+  /** Adapter-specific options, as given when the agent was added. */
+  options?: Record<string, unknown>;
+  /** Agents it may contact; absent means everyone. */
+  peers?: string[];
+  /** Conversation the next turn continues. */
+  sessionId?: string;
+  /** A turn is running. */
+  busy: boolean;
+  /** Taken out of the engine; kept for the history that mentions it. */
+  removed?: boolean;
+}
+
+/**
+ * A message between agents or with the user.
+ * - queued: waiting for the receiver to be free.
+ * - started: the receiver's turn `turn` took it.
+ * - delivered: handed to the user.
+ * - rejected: refused before delivery; `reason` says why.
+ * - dropped: was still queued when the engine stopped.
+ */
+export interface MessageRecord {
+  id: number;
+  ts: number;
+  from: string;
+  to: string;
+  kind: MessageKind;
+  text: string;
+  status: 'queued' | 'started' | 'delivered' | 'rejected' | 'dropped';
+  reason?: string;
+  turn?: number;
+}
+
+export interface TurnRecord {
+  id: number;
+  agent: string;
+  messageId: number;
+  status: 'running' | 'completed' | 'failed' | 'interrupted';
+  startedAt: number;
+  endedAt?: number;
+  /** Final answer, or what went wrong. Absent while running. */
+  text?: string;
+  /** Present exactly when the turn ended without an answer. */
+  failure?: Required<Pick<TurnFailure, 'kind' | 'sessionReusable'>> & Pick<TurnFailure, 'retryAt'>;
+  costUsd?: number;
+}
+
+/**
+ * Something an agent waits for the host to answer.
+ * - pending: waiting.
+ * - resolved: answered (a question may be resolved with no `answers`).
+ * - expired: the turn ended, or the engine restarted, before an answer.
+ */
+export type RequestRecord = {
+  id: number;
+  /** When it was asked. */
+  ts: number;
+  agent: string;
+  turn: number;
+  status: 'pending' | 'resolved' | 'expired';
+} & (
+  | { kind: 'approval'; tool: string; input: unknown; decision?: ApprovalDecision }
+  | { kind: 'question'; questions: UserQuestion[]; answers?: UserAnswers }
+);
+
+/** One thing an agent said or did during a turn. Never changes once written. */
+export interface ItemRecord {
+  id: number;
+  ts: number;
+  agent: string;
+  turn: number;
+  event: Exclude<AdapterEvent, { type: 'session' }>;
+}
+
+/** A record as it is now, whole. */
+export type RecordChange =
+  | { type: 'agent'; record: AgentRecord }
+  | { type: 'message'; record: MessageRecord }
+  | { type: 'turn'; record: TurnRecord }
+  | { type: 'request'; record: RequestRecord }
+  | { type: 'item'; record: ItemRecord };
+
+/**
+ * Every event carries the full record after the change, so applying one twice,
+ * or skipping to a later one of the same record, does no harm. `seq` grows by
+ * one per event across the whole engine, restarts included.
+ */
+export type EngineEvent = { seq: number; ts: number } & RecordChange;
+
+/** Everything the engine knows, as of event `seq`. */
+export interface Snapshot {
+  seq: number;
+  agents: AgentRecord[];
+  messages: MessageRecord[];
+  turns: TurnRecord[];
+  requests: RequestRecord[];
+  items: ItemRecord[];
+}
+
+/** What an `ask` rejects with when the other agent's turn gave no answer. */
+export class AgentFailure extends Error {
+  readonly agent: string;
+  readonly kind: FailureKind;
+  readonly retryAt?: number;
+  readonly sessionReusable: boolean;
+
+  constructor(agent: string, message: string, failure: TurnFailure) {
+    super(message);
+    this.name = 'AgentFailure';
+    this.agent = agent;
+    this.kind = failure.kind;
+    this.retryAt = failure.retryAt;
+    this.sessionReusable = failure.sessionReusable ?? true;
+  }
+}

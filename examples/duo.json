@@ -1,0 +1,19 @@
+{
+  "maxTurns": 12,
+  "agents": [
+    {
+      "name": "ana",
+      "adapter": "claude",
+      "model": "haiku",
+      "role": "Coordenadora. Recebe o pedido do usuario, delega a pesquisa ou a revisao ao beto e entrega a resposta final.",
+      "options": { "isolated": true }
+    },
+    {
+      "name": "beto",
+      "adapter": "claude",
+      "model": "haiku",
+      "role": "Especialista consultado pela ana. Responde de forma direta e curta.",
+      "options": { "isolated": true }
+    }
+  ]
+}
