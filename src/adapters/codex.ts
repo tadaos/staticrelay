@@ -984,15 +984,23 @@ export class CodexAdapter implements AgentAdapter {
     };
 
     const start = async (): Promise<string> => {
-      await request(
-        'initialize',
-        {
-          clientInfo: { name: 'staticrelay', title: 'staticRelay', version: '0.2.0' },
-          // Only plan mode (`collaborationMode`) needs the experimental methods and fields.
-          capabilities: experimental ? { experimentalApi: true } : null,
-        },
-        timeoutFor('initialize'),
-      );
+      const initialize = (experimentalApi: boolean) =>
+        request(
+          'initialize',
+          {
+            clientInfo: { name: 'staticrelay', title: 'staticRelay', version: '0.2.0' },
+            // Only plan mode (`collaborationMode`) needs the experimental methods and fields.
+            capabilities: experimentalApi ? { experimentalApi: true } : null,
+          },
+          timeoutFor('initialize'),
+        );
+      await initialize(collaborating).catch((error: unknown) => {
+        // A Codex without the experimental API has no plan mode, wherever it says so.
+        if (!refusedPlan(error)) throw error;
+        dropPlan();
+        if (planning()) throw new RequestFailure(PLANLESS, { kind: 'permission', sessionReusable: true });
+        return initialize(false);
+      });
       child.write({ method: 'initialized' });
 
       const settings = () => ({
@@ -1155,7 +1163,9 @@ export class CodexAdapter implements AgentAdapter {
             // the next ones run out of plan mode, as the agent's status then says.
             if (refusedPlan(error)) {
               dropPlan();
-              throw new RequestFailure(PLANLESS, { kind: 'permission', sessionReusable: true });
+              // Asked to plan: nothing runs. Not asked to: it runs, without the field Codex refused.
+              if (planning()) throw new RequestFailure(PLANLESS, { kind: 'permission', sessionReusable: true });
+              return attempt(threadId, answered);
             }
             throw error;
           });

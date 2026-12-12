@@ -33,7 +33,8 @@
 // pieces, ends with the `plan` item and says nothing else; with "hang" it writes one piece and hangs.
 // With `--no-reviewer` a thread/start, thread/resume or turn/start with approvalsReviewer
 // "auto_review" is refused (with `--no-reviewer=turn`, only a turn/start), and with
-// `--no-plan` one with `collaborationMode`, as a Codex without them would.
+// `--no-plan` one with `collaborationMode`, as a Codex without them would. With `--no-experimental`
+// an `initialize` that asks for the experimental API is refused.
 //   usage        reports token usage and quotas, then answers "ok"
 // `thread/compact/start` runs a turn that says nothing.
 //   burst        answers and ends the turn in one write, before the client knows its id
@@ -141,6 +142,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   switch (message.method) {
     case 'initialize':
       if (process.argv.includes('--mute-initialize')) break;
+      if (message.params?.capabilities?.experimentalApi && process.argv.includes('--no-experimental')) {
+        send({ id: message.id, error: { code: -32600, message: 'Invalid request: experimentalApi capability is not supported' } });
+        break;
+      }
       experimental = message.params?.capabilities?.experimentalApi === true;
       send({ id: message.id, result: {} });
       break;

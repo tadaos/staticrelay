@@ -35,7 +35,10 @@
 //               status line and answers "executed in <mode>"; denied, it stays in plan mode
 // It starts in the mode given by --permission-mode ("default" without it) and reports it in the
 // init line and the answer to `initialize`; with --refuse-mode=<mode>, asked for that mode it
-// starts in "default", as a CLI that has it turned off. bypassPermissions by setMode needs
+// starts in "default", as a CLI that has it turned off. With --plan-then-default it answers
+// `initialize` in its mode and at once reports "default" in a status line, before any prompt;
+// with --no-initial-mode the answer to `initialize` names no mode; with --slow-initialize it
+// answers `initialize` 300 ms late. bypassPermissions by setMode needs
 // --allow-dangerously-skip-permissions, as in the real CLI.
 // With --result-uuids=singular a result names only `user_message_uuid`; with
 // --result-uuids=none it names none (the lifecycle lines still say).
@@ -153,10 +156,18 @@ createInterface({ input: process.stdin }).on('line', (line) => {
               { name: 'compact', description: 'Frees context (user)', descriptionEnding: ' (user)', argumentHint: '' },
               { name: 'doctor', description: 'Checks the installation' },
             ],
-            current_permission_mode: permissionMode,
+            ...(process.argv.includes('--no-initial-mode') ? {} : { current_permission_mode: permissionMode }),
           }
         : { totalTokens: 1000 * turns, maxTokens: 200000 };
-    send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } });
+    const answer = () => {
+      send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } });
+      if (message.request.subtype === 'initialize' && process.argv.includes('--plan-then-default')) {
+        permissionMode = 'default';
+        send({ type: 'system', subtype: 'status', status: null, permissionMode, session_id });
+      }
+    };
+    if (message.request.subtype === 'initialize' && process.argv.includes('--slow-initialize')) setTimeout(answer, 300);
+    else answer();
     return;
   }
   if (message.type === 'control_request') {

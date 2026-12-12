@@ -315,13 +315,15 @@ describe('codex: modes', () => {
   test('a plan the CLI refuses never turns into carrying out: every turn fails until interaction leaves plan', async () => {
     for (const adapter of [codex('--no-plan'), claude('--refuse-mode=plan')]) {
       const { engine, events } = await setup({ adapter, mode: 'full-access', interaction: 'plan' });
-      for (let i = 0; i < 2; i++) {
-        await expect(engine.ask(USER, 'a', 'mode')).rejects.toThrow(/no plan mode.*agent\.update/);
-        expect(turnsEnded(events).at(-1)!.failure).toEqual({ kind: 'permission', sessionReusable: true });
-      }
+      // The first turn fails as soon as the CLI says it is not planning (the Claude CLI may have
+      // read the prompt by then: the window is its own to guard, as it asks before writing).
+      await expect(engine.ask(USER, 'a', 'mode')).rejects.toThrow(/(no|not in) plan mode.*agent\.update/);
+      // The next ones never reach the CLI.
+      const said = items(events).length;
+      await expect(engine.ask(USER, 'a', 'mode')).rejects.toThrow(/no plan mode.*agent\.update/);
+      expect(items(events)).toHaveLength(said);
+      for (const turn of turnsEnded(events)) expect(turn.failure).toEqual({ kind: 'permission', sessionReusable: true });
       expect(record(engine)).toMatchObject({ interaction: 'plan', capabilities: { planMode: false }, status: { interaction: 'plan' } });
-      // Nothing ran: no answer of the agent in any turn.
-      expect(items(events).filter((item) => item.event.type === 'text')).toEqual([]);
       // Asked for by the user, it runs with the access the mode gives.
       expect(engine.updateAgent('a', { interaction: 'default' })).toBe(true);
       const answer = await engine.ask(USER, 'a', adapter instanceof ClaudeAdapter ? 'mode' : 'policy');
@@ -329,6 +331,31 @@ describe('codex: modes', () => {
         adapter instanceof ClaudeAdapter ? 'bypassPermissions' : { type: 'dangerFullAccess' },
       );
     }
+  });
+});
+
+describe('claude: plan mode followed as the CLI reports it', () => {
+  test('the CLI saying it left plan mode before the prompt ends the turn as not planning', async () => {
+    const { engine, events } = await setup({ adapter: claude('--plan-then-default'), mode: 'full-access', interaction: 'plan' });
+    await expect(engine.ask(USER, 'a', 'mode')).rejects.toThrow(/not in plan mode \(it reported "default"\)/);
+    expect(turnsEnded(events).at(-1)!.failure).toEqual({ kind: 'permission', sessionReusable: true });
+    expect(record(engine)).toMatchObject({ interaction: 'plan', capabilities: { planMode: false }, status: { interaction: 'plan' } });
+  });
+
+  test('an interrupt at the very start of a turn in plan mode is honoured', async () => {
+    const { engine, events } = await setup({ adapter: claude('--slow-initialize'), interaction: 'plan' });
+    const hanging = engine.ask(USER, 'a', 'hang');
+    const failure = expect(hanging).rejects.toThrow(/interrupted/);
+    await waitFor(() => turnsStarted(events).length === 1);
+    expect(engine.interrupt('a')).toBe(1);
+    await failure;
+    expect(turnsEnded(events).at(-1)).toMatchObject({ status: 'interrupted' });
+  });
+
+  test('a CLI that names its mode only in the init line of the first turn runs that turn', async () => {
+    const { engine } = await setup({ adapter: claude('--no-initial-mode'), interaction: 'plan' });
+    expect(await engine.ask(USER, 'a', 'mode')).toBe('plan');
+    expect(record(engine)).toMatchObject({ interaction: 'plan', capabilities: { planMode: true } });
   });
 });
 
@@ -563,4 +590,40 @@ test('claude: the MCP file goes also when the process cannot even start', async 
   await expect(engine.ask(USER, 'a', 'pid')).rejects.toThrow();
   await engine.stop();
   expect(readdirSync(workDir).filter((file) => file.startsWith('mcp-'))).toEqual([]);
+});
+
+test('claude: options of the wrong type are refused, and an open that fails on them leaves no MCP file', async () => {
+  const { engine } = await setup({ adapter: claude() });
+  expect(() => engine.addAgent({ name: 'b', adapter: claude(), options: { allowedTools: 1 } })).toThrow(/allowedTools must be a list/);
+  expect(() => engine.updateAgent('a', { options: { extraArgs: 'x' } })).toThrow(/extraArgs must be a list/);
+  // Opened directly, past the engine's checks.
+  const workDir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  expect(() =>
+    claude().open({
+      agent: 'x',
+      cwd: workDir,
+      instructions: '',
+      mcp: { name: 'relay', url: 'http://127.0.0.1:1/mcp/s' },
+      workDir,
+      options: { allowedTools: 1 },
+    }),
+  ).toThrow(/allowedTools/);
+  expect(readdirSync(workDir)).toEqual([]);
+});
+
+test('codex: a refused plan mode fails only an agent that asks to plan, wherever Codex refuses it', async () => {
+  // Refused in initialize (no experimental API): asked to plan, it runs nothing, as when turn/start refuses.
+  const planning = await setup({ adapter: codex('--no-experimental'), interaction: 'plan' });
+  await expect(planning.engine.ask(USER, 'a', 'pid')).rejects.toThrow(/no plan mode.*agent\.update/);
+  expect(turnsEnded(planning.events).at(-1)!.failure).toEqual({ kind: 'permission', sessionReusable: true });
+  expect(record(planning.engine).capabilities?.planMode).toBe(false);
+
+  // Not asked to plan: it runs, without what Codex refused, and the agent stops offering plan mode.
+  for (const refusal of ['--no-experimental', '--no-plan']) {
+    const { engine } = await setup({ adapter: codex(refusal), interaction: 'default' });
+    const policy = JSON.parse(await engine.ask(USER, 'a', 'policy'));
+    expect(policy.collaborationMode).toBeUndefined();
+    expect(record(engine)).toMatchObject({ interaction: 'default', capabilities: { planMode: false }, status: { interaction: 'default' } });
+    expect(await engine.ask(USER, 'a', 'pid')).toMatch(/^\d+$/);
+  }
 });
