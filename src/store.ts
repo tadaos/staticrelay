@@ -79,6 +79,9 @@ export class Store {
   private readonly clearedThrough: number | undefined;
 
   /** Without a path the state lives in memory and ends with the process. */
+  constructor(path?: string);
+  /** @internal With test hooks. */
+  constructor(path: string | undefined, options: StoreOptions);
   constructor(path = ':memory:', options: StoreOptions = {}) {
     const migrations = options.migrations ?? MIGRATIONS;
     const current = migrations.length + 1;
@@ -117,6 +120,15 @@ export class Store {
           setMeta(this.db, 'log_cleared_through', String(this.lastSeq()));
         }
         setMeta(this.db, 'schema', String(current));
+        // Everything the store needs is read here, under the lock: after the
+        // commit another connection may hold the file.
+        const cleared = this.db.prepare("SELECT value FROM meta WHERE key = 'log_cleared_through'").get();
+        this.clearedThrough = cleared ? Number(cleared.value) : undefined;
+        // Updating in place keeps the row where it was, so records read back in creation order.
+        this.upsert = this.db.prepare(
+          'INSERT INTO records (type, id, data) VALUES (?, ?, ?) ON CONFLICT (type, id) DO UPDATE SET data = excluded.data',
+        );
+        this.append = this.db.prepare('INSERT INTO events (ts, type, data) VALUES (?, ?, ?)');
         this.db.exec('COMMIT');
       } catch (error) {
         this.db.exec('ROLLBACK');
@@ -137,13 +149,6 @@ export class Store {
       throw error;
     }
     this.schemaVersion = current;
-    const cleared = this.db.prepare("SELECT value FROM meta WHERE key = 'log_cleared_through'").get();
-    this.clearedThrough = cleared ? Number(cleared.value) : undefined;
-    // Updating in place keeps the row where it was, so records read back in creation order.
-    this.upsert = this.db.prepare(
-      'INSERT INTO records (type, id, data) VALUES (?, ?, ?) ON CONFLICT (type, id) DO UPDATE SET data = excluded.data',
-    );
-    this.append = this.db.prepare('INSERT INTO events (ts, type, data) VALUES (?, ?, ?)');
   }
 
   /**

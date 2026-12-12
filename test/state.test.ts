@@ -435,3 +435,24 @@ test('a reshaping migration with no event before it still sends a client at curs
   expect(store.eventsAfter(0)).toBeUndefined();
   store.close();
 });
+
+test('a writer that holds the file right after the commit cannot leave the open half done', () => {
+  const dbPath = join(tempDir(), 'state.db');
+  writeOldFormat(dbPath);
+  const other = new DatabaseSync(dbPath);
+  let store: Store | undefined;
+  try {
+    store = new Store(dbPath, {
+      migrations: [() => ({ recordsReshaped: true })],
+      afterCommit: () => other.exec('BEGIN EXCLUSIVE'),
+    });
+    other.exec('COMMIT');
+    expect(store.schemaVersion).toBe(2);
+    expect(store.eventsAfter(3)).toBeUndefined();
+    expect(store.all('agent')).toHaveLength(1);
+  } finally {
+    store?.close();
+    other.close();
+  }
+  expect(schemaOf(dbPath)).toBe('2');
+});

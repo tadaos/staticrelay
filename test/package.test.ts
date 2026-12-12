@@ -18,6 +18,8 @@ test('the published types leave out the test hooks of the engine and the store',
     expect(engine).not.toMatch(/\bmigrations\?:/);
     expect(store).toContain('MIGRATIONS');
     expect(store).not.toMatch(/\b(migrations|beforeLock|afterCommit)\?:/);
+    // `Store` is public (the package's main entry exports it): only the path is.
+    expect(store.match(/constructor\(.*\);/g)).toEqual(['constructor(path?: string);']);
   } finally {
     rmSync(out, { recursive: true, force: true });
   }
