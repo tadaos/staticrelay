@@ -27,6 +27,13 @@
 //   spend-20     spends 20 in and 2 out, then answers "ok"
 //   early-count  sends turn/started and a count of 100 in, 10 out before answering
 //                turn/start, as the server may; then spends 20 in, 2 out and answers "ok"
+//   goal-before, goal-after  a turn Codex runs on its own (as for /goal) spends 40 in, 4 out
+//                and ends in the same burst of output as the answer to turn/start, before
+//                or after it; then this turn spends 20 in, 2 out and answers "ok"
+//   interleave   spends 30 in, 3 out; a count of the previous turn (10 in, 1 out, spent
+//                meanwhile) comes in between; then 20 in, 2 out more, and answers "ok"
+//   old-repeat   an old count of the previous turn comes again (20 in, 2 out under the
+//                total), then this turn spends 20 in, 2 out and answers "ok"
 //   other-threads  reports counts of 70 other threads, then spends 100 in, 10 out and answers "ok"
 // `thread/start` names the thread after `config.fake_thread` when given.
 // With `--state <file>` the counts are kept in that file. A resumed thread starts
@@ -133,6 +140,22 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         );
         break;
       }
+      if (action === 'goal-before' || action === 'goal-after') {
+        const goal = 'turn-goal';
+        tokens(goal, { totalTokens: 44, inputTokens: 40, outputTokens: 4 });
+        const answer = { id: message.id, result: { turn: { id: turnId } } };
+        const leftovers = [
+          { method: 'item/agentMessage/delta', params: { threadId, turnId: goal, itemId: 'msg-goal', delta: 'goal ' } },
+          { method: 'item/completed', params: { turnId: goal, item: { type: 'agentMessage', id: 'msg-goal', text: 'goal done' } } },
+          { method: 'turn/completed', params: { turn: { id: goal, status: 'completed', error: null } } },
+        ];
+        const burst = action === 'goal-before' ? [...leftovers, answer] : [answer, ...leftovers];
+        process.stdout.write(burst.map((line) => `${JSON.stringify(line)}\n`).join(''));
+        tokens(turnId, { totalTokens: 22, inputTokens: 20, outputTokens: 2 });
+        say(turnId, 'ok');
+        complete(turnId);
+        break;
+      }
       if (action === 'early-count') {
         send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
         tokens(turnId, { totalTokens: 110, inputTokens: 100, outputTokens: 10 });
@@ -197,6 +220,18 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         complete(turnId);
       } else if (action === 'spend') {
         tokens(turnId, { totalTokens: 110, inputTokens: 100, outputTokens: 10 });
+        say(turnId, 'ok');
+        complete(turnId);
+      } else if (action === 'interleave') {
+        tokens(turnId, { totalTokens: 33, inputTokens: 30, outputTokens: 3 });
+        tokens(`turn-${turns - 1}`, { totalTokens: 11, inputTokens: 10, outputTokens: 1 });
+        tokens(turnId, { totalTokens: 22, inputTokens: 20, outputTokens: 2 });
+        say(turnId, 'ok');
+        complete(turnId);
+      } else if (action === 'old-repeat') {
+        const old = { ...total, totalTokens: total.totalTokens - 22, inputTokens: total.inputTokens - 20, outputTokens: total.outputTokens - 2 };
+        send({ method: 'thread/tokenUsage/updated', params: { threadId, turnId: `turn-${turns - 1}`, tokenUsage: { last: { ...lastSpent }, total: old } } });
+        tokens(turnId, { totalTokens: 22, inputTokens: 20, outputTokens: 2 });
         say(turnId, 'ok');
         complete(turnId);
       } else if (action === 'other-threads') {

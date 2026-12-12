@@ -658,6 +658,72 @@ describe('codex: tokens of a turn', () => {
     }
   });
 
+  test.each(['goal-before', 'goal-after'])(
+    'a turn Codex ran on its own, ending in the same burst as the answer to turn/start, is not this turn (%s)',
+    async (action) => {
+      const { engine, usage } = await withAgent(counted(stateFile()));
+      const pieces: TextDelta[] = [];
+      engine.onDelta((delta) => pieces.push(delta));
+      expect(await engine.ask(USER, 'a', action)).toBe('ok');
+      expect(usage()).toMatchObject({ inputTokens: 20, outputTokens: 2 });
+      expect(engine.snapshot().items.map((item) => item.event)).toEqual([{ type: 'text', text: 'ok', id: 'msg-turn-1' }]);
+      expect(pieces.filter((piece) => piece.id === 'msg-goal')).toEqual([]);
+    },
+  );
+
+  test('a count of another turn in between two of this one is not charged twice', async () => {
+    const { engine, usage } = await withAgent(counted(stateFile()));
+    await engine.ask(USER, 'a', 'spend');
+    await engine.ask(USER, 'a', 'interleave');
+    expect(usage()).toMatchObject({ inputTokens: 50, outputTokens: 5 });
+  });
+
+  test('an old count sent again does not lower the mark', async () => {
+    const { engine, usage } = await withAgent(counted(stateFile()));
+    await engine.ask(USER, 'a', 'spend');
+    await engine.ask(USER, 'a', 'old-repeat');
+    expect(usage()).toMatchObject({ inputTokens: 20, outputTokens: 2 });
+  });
+
+  test('in any order, what the turns are charged adds up to how much the total grew', () => {
+    type Counts = Record<string, number>;
+    const adapter = new CodexAdapter(process.execPath, [fixture('fake-codex.mjs')], false) as unknown as {
+      countsOf(thread: string): { lastTotal?: Counts };
+      count(thread: string, turn: string, total: Counts): void;
+      spentBy(thread: string, turn: string): { inputTokens: number; outputTokens: number } | undefined;
+    };
+    // A small seeded generator, so that a failure can be replayed.
+    let seed = 42;
+    const random = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+    const turns = ['A', 'B', 'C'];
+    for (let trial = 0; trial < 200; trial++) {
+      const thread = `t${trial}`;
+      adapter.countsOf(thread).lastTotal = { inputTokens: 0, outputTokens: 0 }; // A new thread.
+      // What the server sends, in its order: counts as the total grows, and some repeated.
+      const total = { inputTokens: 0, outputTokens: 0 };
+      const sent: Array<[string, Counts]> = [];
+      for (let i = 0; i < 12; i++) {
+        const turn = turns[Math.floor(random() * 3)]!;
+        if (sent.length && random() < 0.3) {
+          sent.push([turn, { ...sent[Math.floor(random() * sent.length)]![1] }]);
+          continue;
+        }
+        total.inputTokens += 1 + Math.floor(random() * 50);
+        total.outputTokens += Math.floor(random() * 5);
+        sent.push([turn, { ...total }]);
+      }
+      // What arrives: the same, shuffled.
+      for (let i = sent.length - 1; i > 0; i--) {
+        const j = Math.floor(random() * (i + 1));
+        [sent[i], sent[j]] = [sent[j]!, sent[i]!];
+      }
+      for (const [turn, counts] of sent) adapter.count(thread, turn, counts);
+      const charged = turns.map((turn) => adapter.spentBy(thread, turn));
+      const sum = (key: 'inputTokens' | 'outputTokens') => charged.reduce((all, usage) => all + (usage?.[key] ?? 0), 0);
+      expect([sum('inputTokens'), sum('outputTokens')]).toEqual([total.inputTokens, total.outputTokens]);
+    }
+  });
+
   test('counts are kept for the 64 most recent threads only', async () => {
     const adapter = counted(stateFile());
     const counts = (adapter as unknown as { counts: Map<string, unknown> }).counts;
