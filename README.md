@@ -158,7 +158,7 @@ O arquivo usado por `strelay run` e `strelay serve`:
 `sandbox` e `approvalPolicy` são ignorados quando o agente tem `mode`.
 | `effort` | Esforço de raciocínio. Padrão: o do próprio Codex. |
 | `config` | Chaves de configuração do Codex, em notação com pontos. |
-| `requestTimeoutMs` | Prazo para o servidor do Codex responder a cada pedido. |
+| `requestTimeoutMs` | Prazo para o servidor do Codex responder a cada pedido: um número para todos, ou um por método (`{ "turn/start": 300 }`). |
 
 **Opções do motor** (`new Engine({...})`)
 
@@ -171,7 +171,7 @@ O arquivo usado por `strelay run` e `strelay serve`:
 | `turnTimeoutMs` | 30 min | Tempo-limite de um turno. |
 | `interruptGraceMs` | 10 s | Quanto um turno interrompido pode demorar a parar antes de o processo ser morto. |
 | `idleCloseMs` | 10 min | Ociosidade depois da qual o processo do agente é fechado. |
-| `onUserAsk` | — | Responde um `ask` de um agente ao usuário. |
+| `onUserAsk` | — | Responde um `ask` de um agente ao usuário: `(de, texto, sessão)`, em que `sessão.askUser(perguntas)` abre um pedido de pergunta preso à sessão que perguntou. |
 
 ## Aprovações e perguntas
 
@@ -196,7 +196,9 @@ Com `approvals: true`, cada ferramenta que o agente não tem pré-aprovada vira 
 - Antes de a conversa ter id (no primeiro turno), o aceito fica na sessão e é gravado quando o id chega; se o processo for trocado antes, é descartado.
 - Quando a conversa da sessão muda (`/clear`, outro id), a lista se esvazia e o registro é apagado; também com `resetSession`, a remoção do agente e um agente adicionado de novo com outra conversa.
 - Um "sempre nesta sessão" só é lembrado se, na hora da resposta, a sessão que perguntou ainda é a viva e a conversa é a mesma do pedido; senão vale como `accept`, só daquela vez (o registro do pedido diz `accept`).
-- O que uma sessão encerrada ainda chama (aprovação, pergunta, status) é recusado na hora: aprovação negada, pergunta sem resposta, status ignorado. Um pedido de um agente removido expira com ele, e `resolveApproval` devolve `false`.
+- O que uma sessão encerrada ainda chama (aprovação, pergunta, status, ferramentas do motor) é recusado na hora: aprovação negada, pergunta sem resposta, status ignorado. Cada sessão fala com o servidor MCP do motor por uma URL com um segredo só dela, revogado quando a sessão fecha. Um pedido de um agente removido expira com ele, e `resolveApproval` devolve `false`.
+- Um pedido feito numa conversa só é lembrado se a sessão não trocou de conversa desde então, nem mesmo para voltar à mesma.
+- No Codex, um pedido de outra thread ou de outro turno é recusado pelo adaptador sem chegar ao host. Um que chega antes de o Codex confirmar o turno vai ao host na hora, nunca é respondido pelo que foi aceito, vale só daquela vez, e é retirado (expira) se o turno era outro.
 
 Ficam as 256 entradas mais recentes por agente.
 
@@ -234,6 +236,7 @@ Dois eixos, os mesmos para todo CLI, escolhidos por agente (`mode` e `interactio
 - **Quem pergunta.** Os modos que perguntam dependem de o host responder pedidos (`approvals: true`). Sem isso, o que seria perguntado é negado, e o modo não muda por baixo. As ferramentas do motor (`ask`, `send`, `list_agents`) não perguntam em modo nenhum.
 - **Troca.** `agent.update { mode, interaction }` (ou `engine.updateAgent`) vale a partir do próximo turno: o processo do agente é reaberto e continua a conversa. No meio de um turno a troca é recusada.
 - **`auto`.** No Claude, quem decide é o classificador do CLI; no Codex, um revisor dele (`approvalsReviewer: "auto_review"`) responde às escaladas no lugar do usuário. O que cada um barra não foi levantado.
+- **Configurações do usuário.** Os arquivos de settings do próprio Claude Code (do usuário, do projeto, gerenciados) podem pré-aprovar ferramentas (`permissions.allow`) ou responder pedidos por ganchos. O motor não os vê nem os limita: um modo nunca é mais restrito do que essas configurações deixam. O mesmo vale para o `config.toml` do Codex naquilo que os parâmetros de cada turno não substituem.
 - **`full-access`.** No Claude, as configurações do próprio usuário ainda podem exigir aprovação (ou desligar o `bypassPermissions`; o CLI começa então em `default`, e o agente roda `approval-required`).
 
 **Plano no Claude.** O CLI sobe em `--permission-mode plan`. O plano sai como item `plan` e o `ExitPlanMode` chega como aprovação comum, com o plano em `input.plan`. Aceitar faz o Claude executar no mesmo turno, no `mode` do agente (o adaptador pede ao CLI esse modo junto com a aceitação); o registro do agente passa a `interaction: "default"`, porque o CLI saiu do plano. Recusar com texto faz ele revisar, e o agente continua em plano.
