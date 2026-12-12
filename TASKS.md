@@ -268,7 +268,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 | # | Tarefa | Depende de | Estado |
 |---|---|---|---|
 | 9 | Versão do protocolo, versão do esquema e capacidades declaradas | — | **feita** (2026-12-12) |
-| 10 | Itens ricos: raciocínio, texto parcial, tipos de item e uso de tokens | 9 | em andamento |
+| 10 | Itens ricos: raciocínio, texto parcial, tipos de item e uso de tokens | 9 | **feita** (2026-12-12) |
 | 11 | Anexos e imagens nas mensagens | 10 | pendente |
 | 12 | Fila editável e mensagem no meio do turno | 9 | pendente |
 | 13 | Modos de execução e de interação unificados | 9 | pendente |
@@ -423,6 +423,43 @@ Fora do roteiro, por serem da interface ou do host e não do motor: PRs, issues 
 - Verificação com agentes reais (tarefa pequena, `haiku` no Claude): texto parcial e `usage` nos dois CLIs, e `detail` de um comando. Diga no relato o que foi e o que não foi conferido; raciocínio pode não aparecer com `haiku`.
 - `npm run typecheck`, `npm test` e `npm run build` passam.
 
+**Feita em 2026-12-12.** Pacote em 0.4.0, `PROTOCOL_VERSION` continua 1 (só acréscimos), esquema sem migração (os campos novos são opcionais). Notas para as próximas tarefas:
+
+*Levantado no Claude Code 2.1.346* (sonda com `-p --input-format stream-json --output-format stream-json --verbose --include-partial-messages`, `haiku`, que hoje é `claude-haiku-5-5`):
+- Com `--include-partial-messages` chegam linhas `{"type":"stream_event","event":{...},"api_message_id":"msg_…","parent_tool_use_id":null}`. `event` segue a API: `message_start` (com `message.id`), `content_block_start` (`index`, `content_block`), `content_block_delta` com `text_delta`, `thinking_delta`, `signature_delta` ou `input_json_delta`, `content_block_stop`, `message_delta` e `message_stop`.
+- A linha `assistant` continua vindo, agora **um bloco por linha**, antes do `content_block_stop` daquele bloco e com o `message.id`. Ela não traz o `index`; o adaptador conta os blocos de cada mensagem para chegar ao mesmo id dos pedaços (`<message id>:<index>`). Na verificação real os ids bateram.
+- Raciocínio: sem configuração, o bloco `thinking` chega com `thinking: ""` e a linha traz `thinking_display: "updates"`. Com `--settings '{"showThinkingSummaries":true}'` chega o resumo do raciocínio, em `thinking_delta` e no bloco inteiro (`thinking_display: "summarized"`). O adaptador passa essa configuração. Há também uma opção escondida `--thinking-display=summarize` (vista na linha de comando de outro cliente), que não usamos por não estar no `--help`. Também aparecem linhas `system`/`thinking_tokens` com estimativas; são ignoradas.
+- `usage` da linha `result` é **do turno** (soma das chamadas ao modelo daquele turno), não do processo: o segundo turno de uma sonda trouxe só os seus tokens. `input_tokens` não inclui o cache: o adaptador soma `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` para chegar ao mesmo sentido de `inputTokens` do Codex. `output_tokens_details.thinking_tokens` é o raciocínio. `modelUsage` é acumulado do processo e não é usado.
+- `/compact`: `system`/`status` `compacting`, depois `status: null, compact_result: "success"`, depois `{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens","post_tokens","cumulative_dropped_tokens","duration_ms"}}`. O `result` do comando vem com `usage` todo zerado.
+- Uma ferramenta negada pela configuração gera `system`/`permission_denied` além do `tool_result` de erro; não é repassada (o resultado já diz).
+- No modo `-p` o `init` dessa versão não lista `TodoWrite` nem `Agent` entre as ferramentas (só `Task`); o `detail` deles foi feito pelo formato conhecido e testado só na CLI falsa.
+
+*Levantado no Codex 0.175.0* (`generate-ts` e execuções reais com `STRELAY_DEBUG=1`):
+- `item/agentMessage/delta { itemId, delta }`; `item/reasoning/summaryTextDelta { itemId, delta, summaryIndex }` e `item/reasoning/textDelta { itemId, delta, contentIndex }`. O item `reasoning` tem `summary: string[]` e `content: string[]`.
+- `thread/tokenUsage/updated` traz `total` (da thread, cresce sempre) e `last` (a última resposta do modelo), cada um com `inputTokens` (inclui o cache), `cachedInputTokens`, `cacheWriteInputTokens`, `outputTokens`, `reasoningOutputTokens` e `totalTokens`. Vem **uma por resposta do modelo**, antes do `turn/completed`. Na verificação, os dois turnos somaram exatamente o `total` da thread.
+- A compactação de 0.175.0 manda o item `contextCompaction` e **não** manda `thread/compacted` (que os tipos marcam como obsoleto). Ela também manda uma contagem com `last` zerado e `totalTokens` igual ao novo tamanho do contexto.
+- `webSearch` é `{ id, query, action }`; `turn/plan/updated` traz a lista inteira a cada vez, com status `pending`, `inProgress` e `completed`; `model/rerouted { fromModel, toModel, reason }`; `fileChange.changes[].kind` é `{ type: "add" | "delete" | "update", move_path? }`.
+
+*Decisões e o que divergiu da especificação*
+- **Ids dos pedaços.** O `id` é o do adaptador (Claude: `<message id>:<index>`; Codex: o `itemId`), não o número do registro `item`. O registro guarda o mesmo `id` dentro do `event`.
+- **Quando os pedaços saem.** O motor junta por `id` e entrega quando o temporizador de 50 ms vence, ou antes de gravar **qualquer** item do turno (não só o do mesmo `id`): assim a ordem entre pedaços e itens nunca se inverte. Um pedaço que chega depois do item do seu bloco é descartado (o motor guarda os ids já fechados no turno). No fim do turno o que estiver juntado é descartado, não entregue: o bloco não virou item e o cliente vai descartar o rascunho de qualquer jeito. Sem ouvintes de pedaços, o motor nem junta.
+- **Texto parcial do raciocínio no Codex.** Se vierem os dois (resumo e texto cru), só a fonte que chegou primeiro vira pedaço, e o item final usa o resumo (ou o texto cru, se não houver resumo). As partes do resumo são unidas por uma linha em branco, nos pedaços e no item.
+- **Busca na web no Codex.** O `item/started` pode vir sem a consulta; nesse caso o `tool_use` sai no `item/completed`, seguido de um `tool_result` vazio.
+- **Plano do Codex.** Cada `turn/plan/updated` vira um `tool_use` `update_plan` (id `plan-<turno>-<n>`) com `detail.kind: "todo"` e sem `tool_result`: o Codex não manda resultado para o plano.
+- **Tokens no Codex.** Como o T3: o gasto de cada contagem é o quanto o `total` cresceu desde a contagem anterior (de qualquer turno); sem contagem anterior no processo, ou se o total diminuiu, vale `last`. Uma contagem atrasada de um turno já encerrado só move a marca. A especificação dizia "`usage` vem de `last`"; `last` sozinho perderia as respostas anteriores de um turno com ferramentas.
+- **Turno com zero tokens.** Nos dois CLIs a compactação informa zero; o turno fica sem `usage`, em vez de dizer que nada foi gasto.
+- **`diff` do Claude.** Montado de `old_string`/`new_string` com `-` e `+` por linha, sem cabeçalhos de unified diff. `Write` vira `add` (com o conteúdo em `+`) se o arquivo não existe quando o `tool_use` chega (ele chega antes de a ferramenta rodar), senão `update` sem `diff`. `PowerShell` também vira `command`: é a ferramenta de shell do Claude no Windows.
+- **Avisos.** Além de `compaction` e `model_rerouted`, a notificação `warning` do Codex vira `notice` de nível `warning` sem código. Só dentro de um turno: fora dele não há a que ligar o item.
+- **Servidor.** O código de fechamento é 4413. O teto é conferido **antes** de cada envio, para que um quadro grande sozinho (uma fotografia) não feche a conexão. A fotografia ou a recuperação mandada pelo próprio `subscribe` não conta para o teto: depois dela o teto vale sobre o que ela deixou na fila, até a conexão esvaziar abaixo dele uma vez. Achado no teste: sem isso, um cliente que perdeu mais que o teto era fechado de novo a cada tentativa e nunca alcançava. Depois de decidir fechar, a conexão não manda mais nada e deixa de ouvir o motor na hora, sem esperar o `close`. Os pedaços vão num quadro próprio, `DeltaFrame { stream: "deltas", item }`; `StreamFrame` não mudou.
+- **Tipos.** `AdapterEvent` ganhou `reasoning`, `delta` e `notice`, `text.id`, `tool_use.detail` e `tool_result.exitCode`; `ItemRecord.event` exclui `session` e `delta`. Novos: `ToolDetail`, `FileChange`, `TodoStep`, `TokenUsage`, `TextDelta`; `TurnResult.usage`, `TurnRecord.usage`; capacidades `reasoning`, `streaming` e `usage`, verdadeiras nos dois adaptadores. `staticrelay/protocol` exporta os tipos novos e `DeltaFrame`.
+
+*Verificado de verdade* (Claude haiku e Codex 0.175.0, com o motor da fonte, `engine.stop()` no fim e nenhum processo nosso sobrando):
+- Claude: texto parcial com o mesmo id do bloco final, raciocínio (resumo) em pedaços e inteiro, `detail` `command` de um `Bash`, `usage` do turno, aviso de compactação no `/compact` e o turno do `/compact` sem `usage`.
+- Codex: texto parcial (até 5 pedaços por bloco) com o mesmo id do item, `detail` `command` com `exitCode: 0`, `usage` por turno conferido contra o total da thread, um aviso só na compactação.
+- Em nenhum dos dois um pedaço chegou depois do item do seu bloco.
+
+*Não verificado de verdade:* raciocínio no Codex (o modelo não raciocinou nas tentativas, nem com `model_reasoning_summary: "detailed"`); `detail` de mudança de arquivo, busca na web, lista de tarefas, subagente e MCP com agentes reais (só nas CLIs falsas); `model/rerouted`; o fechamento por teto e o descarte de pedaços com um cliente real (testados com um cliente `ws` que para de ler o socket); o staticCore com os campos novos.
+
 ---
 
 ## Pendências do staticCore
@@ -434,4 +471,11 @@ O staticCore mantém uma cópia manual do contrato (veja "Clientes" no `AGENTS.m
   - `ErrorCode` ganha `incompatible`; a conexão recusada fecha com o código 4426.
   - `ConnectionFile` (`server.json`) ganha `protocol`.
   - `AgentRecord` ganha `capabilities?: AdapterCapabilities` (`interrupt`, `approvals`, `questions`, `declineMessage`, `planMode`, `commands`, `cost`, `resume`, todos booleanos opcionais). O card pode usá-las em vez do nome do adaptador (por exemplo, para mostrar custo ou o campo de motivo da recusa).
+  - Empacotar o motor de novo.
+- **Tarefa 10 (0.4.0).** Na cópia do contrato (`src/renderer/engine/protocol.ts`):
+  - O `event` de `ItemRecord` ganhou os tipos `reasoning { text, id? }` e `notice { level, code?, text }`; `text` ganhou `id?`, `tool_use` ganhou `detail?: ToolDetail` e `tool_result` ganhou `exitCode?`. Copiar `ToolDetail`, `FileChange`, `TodoStep` e `TokenUsage`. O card deve ao menos ignorar sem quebrar os tipos que não conhece; o ideal é mostrar o raciocínio e os avisos, e usar `detail` para comandos e arquivos.
+  - `TurnRecord.usage?: TokenUsage` (tokens do turno).
+  - `AdapterCapabilities` ganhou `reasoning`, `streaming` e `usage`.
+  - `subscribe` aceita `deltas?: boolean`; quem pede recebe `DeltaFrame { stream: "deltas", item: TextDelta }` (`{ agent, turn, kind, id, text }`). O card que quiser texto em fluxo junta os pedaços por `(agent, turn, id)` e troca o rascunho pelo item de mesmo `id`; no fim do turno descarta os rascunhos que sobraram. Um cliente que trata todo quadro com `stream` como evento precisa olhar `stream === "events"`.
+  - Conexão fechada com o código 4413: assinar de novo com o cursor (`afterSequence`), como numa queda.
   - Empacotar o motor de novo.

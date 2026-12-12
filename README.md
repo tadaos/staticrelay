@@ -51,6 +51,7 @@ npx strelay run examples/misto.json --to caio "..."
 - `--resume`: continua as conversas da execução anterior. Sem ele, cada agente começa uma conversa nova.
 - Pedidos de aprovação aparecem no terminal: `[s] sim`, `[t] sempre nesta sessão`, `[n] não` (com motivo opcional na mesma linha) e `[c] cancelar o turno`. Perguntas do agente são respondidas pelo número da opção ou com texto livre.
 - Ctrl+C uma vez interrompe os turnos em andamento; outra vez encerra.
+- O raciocínio do agente e os avisos do CLI (compactação, troca de modelo) aparecem em uma linha cada; os tokens do turno aparecem junto do custo. O texto parcial não aparece no terminal.
 - O estado fica em `.relay/state.db`, ao lado do config, e cada execução também grava seus eventos em `.relay/runs/*.jsonl`.
 
 No repositório clonado, use `npm run strelay -- run ...` no lugar de `npx strelay run ...`.
@@ -247,7 +248,7 @@ Tudo o que o motor sabe são registros de seis tipos:
 | `message` | Uma mensagem entre agentes ou com o usuário. | `queued` → `started`; ou `delivered`, `rejected`, `dropped` |
 | `turn` | Um turno de um agente. | `running` → `completed`, `failed` ou `interrupted` |
 | `request` | Uma aprovação ou pergunta. | `pending` → `resolved` ou `expired` |
-| `item` | Algo que o agente disse ou fez num turno. | não muda |
+| `item` | Algo que o agente disse ou fez num turno: texto, raciocínio, ferramenta, resultado ou aviso (veja [Itens](#itens-e-texto-parcial)). | não muda |
 | `commands` | Os comandos que um agente aceita. | trocado quando a lista muda |
 
 - **Evento:** cada mudança gera `{ seq, ts, type, record }` com o registro inteiro depois da mudança, gravado na mesma transação. Aplicar o mesmo evento duas vezes não causa dano.
@@ -268,6 +269,35 @@ Uma migração que muda a forma dos registros apaga o log de eventos, que guarda
 
 Não é persistido: o que foi aceito "na sessão" (volta a perguntar depois de um reinício) e a contagem de turnos.
 
+## Itens e texto parcial
+
+O `event` de um registro `item` é um destes, na ordem em que o agente os produziu:
+
+| `type` | Campos | O que é |
+|---|---|---|
+| `text` | `text`, `id?` | Um bloco da resposta, inteiro. |
+| `reasoning` | `text`, `id?` | Um bloco do raciocínio do agente, inteiro. |
+| `tool_use` | `id`, `name`, `input`, `detail?` | Uma chamada de ferramenta, com a entrada crua do CLI. |
+| `tool_result` | `id`, `isError`, `text`, `exitCode?` | O resultado da chamada de mesmo `id`. `exitCode` vem de um comando executado. |
+| `notice` | `level` (`info`, `warning`, `error`), `code?`, `text` | Algo que o CLI avisa fora da resposta. Códigos: `compaction` (a conversa foi compactada) e `model_rerouted` (o provedor trocou o modelo). |
+
+**`detail`.** O adaptador acrescenta a uma ferramenta que reconhece uma descrição comum aos CLIs, para um cliente mostrar um `Bash` do Claude e um comando do Codex do mesmo jeito. Ferramenta não reconhecida fica sem `detail`.
+
+| `detail.kind` | Campos | Claude | Codex |
+|---|---|---|---|
+| `command` | `command`, `cwd?` | `Bash`, `PowerShell` | `commandExecution` |
+| `file_change` | `changes: [{ path, operation: add/update/delete, diff? }]` | `Edit`, `MultiEdit`, `Write`, `NotebookEdit` | `fileChange` |
+| `web_search` | `query` | `WebSearch` | `webSearch` |
+| `todo` | `steps: [{ text, status: pending/running/completed }]` | `TodoWrite` | o plano do turno (`turn/plan/updated`), como uma ferramenta `update_plan` |
+| `subagent` | `prompt`, `description?` | `Agent`, `Task` | — |
+| `mcp` | `server`, `tool` | `mcp__servidor__ferramenta` | `mcpToolCall` |
+
+O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que entram); o do Codex é o que ele manda. Um `Write` do Claude é `add` se o arquivo ainda não existe quando a chamada chega, senão `update` (sem `diff`).
+
+**Texto parcial.** Enquanto escreve um bloco de texto ou de raciocínio, o adaptador emite pedaços (`delta`) com o mesmo `id` que o bloco inteiro terá. Pedaço não é estado: não é gravado, não tem `seq` e não aparece em `engine.on`. Quem quer os pedaços usa `engine.onDelta(ouvinte)` (ou `subscribe { deltas: true }` no servidor) e recebe `{ agent, turn, kind, id, text }`, em que `text` é o que veio desde o pedaço anterior do mesmo bloco. O motor junta os pedaços e os entrega no máximo a cada 50 ms, e sempre antes do item que fecha o bloco; o cliente então troca o rascunho pelo item. Pedaços que chegam depois do item, depois do fim do turno ou depois de `stop()` são descartados. Um bloco que o turno não terminou (interrompido, por exemplo) nunca vira item: ao ver o fim do turno, o cliente descarta os rascunhos que sobraram.
+
+**Tokens.** O registro do turno leva `usage { inputTokens, outputTokens, cachedInputTokens?, cacheCreationTokens?, reasoningTokens? }`: o gasto do turno, não o acumulado. `inputTokens` conta toda a entrada, inclusive o que foi lido do cache e gravado nele (`cachedInputTokens` e `cacheCreationTokens` dizem quanto); `reasoningTokens` é parte de `outputTokens`. Um turno que o CLI informa com zero tokens (a compactação, nos dois) fica sem `usage`: o modelo trabalhou, mas o CLI não diz quanto.
+
 ## Servidor
 
 **Como achar e entrar.** O servidor grava `<pasta>/.relay/server.json` com `{ port, pid, protocol, token }` e imprime `{"listening": <porta>}` no stdout. Com `--token-stdin`, o token vem da primeira linha do stdin, sem passar pelo disco nem pela linha de comando, e o servidor encerra de forma limpa quando o stdin fecha. É assim que um programa pai deve subi-lo e pará-lo, principalmente no Windows. Depois de uma queda o `server.json` antigo fica para trás: confira o `pid`.
@@ -279,13 +309,14 @@ Não é persistido: o que foi aceito "na sessão" (volta a perguntar depois de u
 | cliente → servidor | `{ id, method, params }` |
 | servidor → cliente | `{ id, result }` ou `{ id, error: { code, message } }` |
 | servidor → cliente | `{ stream: "events", item }` |
+| servidor → cliente | `{ stream: "deltas", item }`, só para quem pediu os pedaços de texto |
 
 **Métodos**
 
 | Método | O que faz |
 |---|---|
 | `auth { token, protocol? }` | Tem de ser o primeiro pedido. Token errado fecha a conexão (código 4401). `protocol` é a versão do protocolo que o cliente fala; diferente da do servidor, a resposta é `incompatible` e a conexão fecha (código 4426). Sem `protocol` o cliente entra. A resposta é `{ ok, protocol, version, adapters }`: a versão do protocolo do servidor, a do pacote e as capacidades de cada adaptador que os clientes podem usar, por nome. Um adaptador cuja fábrica falha ao subir o servidor (o CLI dele não está instalado, por exemplo) fica fora da lista, e criar um agente com ele falha como antes. |
-| `subscribe { afterSequence? }` | Sem cursor: uma fotografia (`item.kind: "snapshot"`) e depois os eventos. Com cursor: só o que o cliente perdeu (`item.kind: "event"`). Se o log não alcança mais o cursor, vem uma fotografia. A resposta diz o `mode` e até que `seq` vai. |
+| `subscribe { afterSequence?, deltas? }` | Sem cursor: uma fotografia (`item.kind: "snapshot"`) e depois os eventos. Com cursor: só o que o cliente perdeu (`item.kind: "event"`). Se o log não alcança mais o cursor, vem uma fotografia. A resposta diz o `mode` e até que `seq` vai. Com `deltas: true` chegam também os pedaços de texto (`{ agent, turn, kind, id, text }`, veja [Itens](#itens-e-texto-parcial)). |
 | `command { commandId, command }` | Executa um comando. Repetir o mesmo `commandId` devolve o primeiro resultado sem executar de novo. |
 
 **Comandos**
@@ -310,12 +341,13 @@ Não é persistido: o que foi aceito "na sessão" (volta a perguntar depois de u
 - Um `ask` de um agente ao usuário vira um pedido de pergunta que qualquer cliente pode responder.
 - Os agentes criados pelos clientes voltam, com suas conversas, quando o servidor reinicia.
 - A lembrança dos `commandId` (os últimos 2000) fica em memória: depois de um reinício do servidor, repetir um comando antigo executa de novo.
+- **Conexão lenta.** O servidor olha quanto está esperando para sair em cada conexão. Acima de 8 MiB os pedaços de texto daquela conexão são descartados; os eventos continuam. Acima de 32 MiB a conexão é fechada com o código 4413, e o cliente assina de novo com o seu cursor. A fotografia ou a recuperação que o próprio `subscribe` manda não contam: o teto vale sobre o que ela deixou na fila, até a conexão esvaziar abaixo dele uma vez. Sem isso, um cliente que perdeu mais que o teto nunca alcançaria. Os dois limites são opções de `startServer` (`deltaBufferLimit` e `bufferLimit`).
 
 Os tipos de tudo isso estão em `staticrelay/protocol`, com `PROTOCOL_VERSION`, a versão do protocolo. Ela sobe só quando uma mudança quebra um cliente que já existe (campo removido, renomeado ou com outro sentido); acréscimos não a sobem. O servidor fala uma versão só.
 
 ## Adaptadores
 
-Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comuns (`text`, `tool_use`, `tool_result`, `session`) e leva de volta as respostas do host.
+Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comuns (`text`, `reasoning`, `delta`, `tool_use`, `tool_result`, `notice`, `session`) e leva de volta as respostas do host.
 
 **Capacidades.** Cada adaptador declara o que o seu CLI faz em `capabilities`, e o registro do agente leva uma cópia. Clientes e o motor leem isso, não o nome do adaptador. Campo ausente quer dizer que não há.
 
@@ -329,14 +361,19 @@ Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comu
 | `commands` | Roda e lista comandos do próprio CLI. | sim | sim (só `/compact`) |
 | `cost` | Informa o custo de cada turno. | sim | não |
 | `resume` | Um processo novo continua a conversa pelo id. | sim | sim |
+| `reasoning` | Repassa o raciocínio, quando o modelo o dá. | sim | sim |
+| `streaming` | Manda o texto e o raciocínio em pedaços. | sim | sim |
+| `usage` | Informa os tokens de cada turno. | sim | sim |
 
-**Claude Code.** Um processo `claude -p` com entrada e saída em `stream-json`. Cada turno é uma mensagem escrita no stdin; a interrupção e os pedidos de permissão (`--permission-prompt-tool stdio`) passam pelo mesmo canal. Um processo novo continua a conversa com `--resume`.
+**Claude Code.** Um processo `claude -p` com entrada e saída em `stream-json`. Cada turno é uma mensagem escrita no stdin; a interrupção e os pedidos de permissão (`--permission-prompt-tool stdio`) passam pelo mesmo canal. Um processo novo continua a conversa com `--resume`. O adaptador sobe o CLI com `--include-partial-messages` (os pedaços de texto) e `--settings {"showThinkingSummaries":true}`, sem o qual o raciocínio chega vazio; um `--settings` seu em `extraArgs` vem depois e pode desfazer isso.
 
 **Codex.** Um processo `codex app-server` (JSON-RPC por stdio) com uma thread. Um processo novo continua com `thread/resume`. Particularidades:
 
 - Cada turno reenvia a política de aprovação e a de sandbox. A de sandbox vai só com o tipo, então o que estiver em `sandbox_workspace_write` no `config.toml` do usuário não vale para esses turnos.
 - Se o servidor do Codex não responder a um pedido (30 s para `initialize`, 2 min para os demais), o turno falha com essa explicação e o processo é trocado.
 - As ferramentas do motor são pré-aprovadas no Codex, mesmo sem ninguém para aprovar.
+- Os tokens de um turno são o quanto o total da thread cresceu durante ele. A primeira contagem de um processo novo não tem com o que comparar e vale pela última resposta do modelo.
+- O raciocínio só aparece se o modelo o resumir; isso depende do modelo e da configuração do Codex (`model_reasoning_summary`).
 - No Windows o `codex` é um atalho `.cmd` do npm. O adaptador acha o script por trás dele e o inicia direto com o `node`. Se não achar, usa o shell, e aí um Ctrl+C no console pode matar o Codex em vez de interrompê-lo; o motor trata isso como turno interrompido e reabre.
 
 ### Escrever um adaptador
@@ -345,7 +382,8 @@ Implemente `AgentAdapter` (em `src/types.ts`):
 
 - `capabilities` diz o que o CLI faz (veja a tabela acima). Declare só o que o CLI garante; o que ficar de fora conta como não suportado.
 - `open(input)` recebe o `sessionId` a continuar, as instruções, a URL do servidor MCP e as opções, sobe o CLI e devolve uma `AgentSession`.
-- `runTurn(prompt, onEvent)` emite eventos e resolve com um `TurnResult`. Nunca rejeita: falha do agente, inclusive morte do processo no meio, vira `isError: true`, de preferência com a classe em `failure`.
+- `runTurn(prompt, onEvent)` emite eventos e resolve com um `TurnResult`. Nunca rejeita: falha do agente, inclusive morte do processo no meio, vira `isError: true`, de preferência com a classe em `failure`. Os tokens do turno vão em `usage`.
+- Os eventos estão em [Itens e texto parcial](#itens-e-texto-parcial). Um bloco que chega em pedaços leva um `id` nos `delta` e no `text` ou `reasoning` final; ponha `detail` nas ferramentas que reconhecer.
 - `interrupt()` pede ao turno que pare; `runTurn` então resolve com `interrupted: true`.
 - `close()` encerra o processo. `alive` vira `false` quando ele morre, e o motor abre outra sessão.
 - `runCommand(texto, onEvent)` é opcional: roda um comando do próprio CLI no lugar de um turno, ou devolve `undefined` se o CLI não tem esse comando.
@@ -370,12 +408,13 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 | `resolveApproval(id, decisão)` / `answerQuestion(id, respostas)` | Respondem pedidos; `false` se já estavam resolvidos. |
 | `resetSession(nome)` | Esquece a conversa do agente. |
 | `on(ouvinte)` | Recebe os eventos; devolve a função que cancela. |
+| `onDelta(ouvinte)` | Recebe os pedaços de texto; devolve a função que cancela. |
 | `snapshot()` / `eventsAfter(seq)` / `pruneEvents(n)` | Estado, eventos perdidos e poda do log. |
 | `idle()` | Resolve quando não há turno rodando nem mensagem na fila. |
 | `sessions()` / `peersOf(nome)` / `hasAgent(nome)` | Consultas. |
 | `recovered` | O que a abertura do estado fechou de uma execução anterior. |
 
-`startServer(engine, { token, adapters, port?, baseDir? })` sobe o servidor WebSocket sobre um motor seu. A biblioteca exporta também `PROTOCOL_VERSION`, `VERSION` (a versão do pacote) e `SCHEMA_VERSION` (a do arquivo de estado).
+`startServer(engine, { token, adapters, port?, baseDir?, deltaBufferLimit?, bufferLimit? })` sobe o servidor WebSocket sobre um motor seu. A biblioteca exporta também `PROTOCOL_VERSION`, `VERSION` (a versão do pacote) e `SCHEMA_VERSION` (a do arquivo de estado).
 
 ## Desenvolvimento
 
