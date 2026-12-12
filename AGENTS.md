@@ -110,6 +110,7 @@ Não confie na memória: os protocolos mudam de versão para versão.
 - **Custo no Claude:** `total_cost_usd` é acumulado por processo; o adaptador devolve a diferença por turno.
 - **Limite de quota guardado:** o último `rate_limit_event` rejeitado só explica uma falha que não tem status próprio. Não classifique um 401 como limite de uso por causa de um evento antigo.
 - **`cancel` no Claude:** a própria CLI encerra o turno ao receber a recusa com `interrupt`. O motor só chama `interrupt` depois de entregar a recusa (`setImmediate`), para não interromper duas vezes.
+- **Mensagem no meio do turno, no Claude:** o `interrupt` sem `cancel_queued: true` deixa na fila do CLI o que foi escrito durante o turno e não foi lido, e o CLI roda isso depois de parar. E uma mensagem que perde a corrida com o fim do turno vira um segundo `result`; o adaptador trata os dois como um turno só (veja a tarefa 12 no `TASKS.md`).
 - **Lista de comandos do Claude:** a resposta ao `initialize` descreve os comandos, mas só a linha `init` do primeiro turno diz quais exigem terminal. O adaptador guarda isso entre processos para a lista não mudar a cada reabertura. Antes da resposta ao `initialize`, qualquer `/nome` do usuário vai cru ao CLI.
 - **Custo depois de `/clear`:** o Claude zera o `total_cost_usd` ao começar a conversa nova; o adaptador trata um total menor que o anterior como recomeço.
 - **Descrições de comandos:** são cortadas em 200 caracteres. A lista inteira vai em cada evento `commands`, e o Claude lista perto de cem.

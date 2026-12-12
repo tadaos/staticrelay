@@ -300,8 +300,6 @@ export class ClaudeAdapter implements AgentAdapter {
       partial?: TurnResult;
       /** Cost and tokens of the parts that ended. */
       spent: { costUsd?: number; usage?: TokenUsage };
-      /** An interrupt that also drops the steered messages still waiting went out after the last result. */
-      dropSent?: boolean;
     }
     interface Steer {
       /** Taken in by the agent, or dropped. */
@@ -669,12 +667,9 @@ export class ClaudeAdapter implements AgentAdapter {
             answerSteer(steer, true);
           }
           current.partial = outcome;
-          current.dropSent = false;
-          // A steered message still waiting runs next, as part of this turn; after an interrupt, drop it.
-          if (waiting(current) && current.interrupting && !current.dropSent) {
-            current.dropSent = true;
-            child.write(interruptRequest());
-          }
+          // A steered message still waiting runs next, as part of this turn. After an
+          // interrupt that did not drop it (a cancelled approval ends the turn by itself), drop it now.
+          if (waiting(current) && current.interrupting) child.write(interruptRequest());
           settleIfDone(current);
           readContext();
         }
