@@ -15,6 +15,8 @@ import {
   type ApprovalDecision,
   type EngineEvent,
   type FailureKind,
+  type InteractionMode,
+  type RunMode,
   type TurnRecord,
   type UserAnswers,
   type UserQuestion,
@@ -30,6 +32,8 @@ interface Config {
     cwd?: string;
     model?: string;
     peers?: string[];
+    mode?: RunMode;
+    interaction?: InteractionMode;
     options?: Record<string, unknown>;
   }>;
 }
@@ -138,6 +142,7 @@ function render(event: EngineEvent): string | undefined {
       const { agent, event: inner } = event.record;
       if (inner.type === 'text') return `  [${agent}] ${short(inner.text)}`;
       if (inner.type === 'reasoning') return `  [${agent}] (raciocinio) ${short(inner.text)}`;
+      if (inner.type === 'plan') return `  [${agent}] (plano) ${short(inner.text, 2000)}`;
       if (inner.type === 'notice') return `  [${agent}] ${NOTICE_MARK[inner.level]} ${short(inner.text)}`;
       if (inner.type === 'tool_use') return `  [${agent}] ⚙ ${inner.name} ${short(inner.input)}`;
       if (inner.type === 'tool_result' && inner.isError) return `  [${agent}] ⚙ erro: ${short(inner.text)}`;
@@ -305,8 +310,18 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
       console.error(`  agente ${agent.name} ignorado: adaptador desconhecido "${agent.adapter}"`);
       continue;
     }
-    const { name, role, model, peers, options } = agent;
-    engine.addAgent({ name, role, model, peers, options, adapter: make(), cwd: resolve(baseDir, agent.cwd ?? '.') });
+    const { name, role, model, peers, mode, interaction, options } = agent;
+    engine.addAgent({
+      name,
+      role,
+      model,
+      peers,
+      mode,
+      interaction,
+      options,
+      adapter: make(),
+      cwd: resolve(baseDir, agent.cwd ?? '.'),
+    });
   }
   engine.on((event) => {
     const line = render(event);

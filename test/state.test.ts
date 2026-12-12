@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { afterEach, expect, test } from 'vitest';
+import { afterEach, describe, expect, test } from 'vitest';
 import { ClaudeAdapter } from '../src/adapters/claude.ts';
 import { Engine, StateFailure } from '../src/engine.ts';
 import { SCHEMA_VERSION, Store, type Migration } from '../src/store.ts';
@@ -47,7 +47,11 @@ function replica() {
   return {
     apply(event: EngineEvent) {
       const id =
-        event.type === 'agent' ? event.record.name : event.type === 'commands' ? event.record.agent : event.record.id;
+        event.type === 'agent'
+          ? event.record.name
+          : event.type === 'commands' || event.type === 'allowed'
+            ? event.record.agent
+            : event.record.id;
       records.set(`${event.type}:${id}`, event.record);
       seq = Math.max(seq, event.seq);
     },
@@ -61,6 +65,7 @@ function replica() {
         requests: of('request'),
         items: of('item'),
         commands: of('commands'),
+        allowed: of('allowed'),
       } as Snapshot;
     },
   };
@@ -588,4 +593,120 @@ test('a write that fails in the middle of a turn shuts the engine down; the aske
   healed();
   const reopened = open({ dbPath });
   expect(reopened.recovered.turns).toMatchObject([{ status: 'interrupted' }]);
+});
+
+/**
+ * Asks to use "Bash" with the input written as JSON on the prompt's last line,
+ * and answers with the decision. "new" instead starts another conversation, as `/clear` does.
+ */
+function keyed(): AgentAdapter {
+  return {
+    kind: 'fake',
+    open: (input) => {
+      let session = input.sessionId ?? 's-1';
+      return {
+        alive: true,
+        async runTurn(prompt, onEvent) {
+          const line = prompt.split('\n').at(-1)!;
+          if (line === 'new') session = `${session}+`;
+          onEvent({ type: 'session', sessionId: session });
+          if (line === 'new') return { text: 'new conversation', isError: false };
+          const decision = await input.requestApproval!('Bash', JSON.parse(line));
+          return { text: decision.type, isError: false };
+        },
+        interrupt() {},
+        close() {},
+      };
+    },
+  };
+}
+
+describe('what was accepted for the session', () => {
+  async function start(dbPath: string, sessionId?: string) {
+    const engine = open({ dbPath, approvals: true });
+    engine.addAgent({ name: 'a', adapter: keyed(), sessionId });
+    const asked: string[] = [];
+    engine.on((event) => {
+      const request = approvalAsked(event);
+      if (!request) return;
+      asked.push(JSON.stringify(request.input));
+      engine.resolveApproval(request.id, { type: 'acceptForSession' });
+    });
+    return { engine, asked };
+  }
+  const allowed = (engine: Engine) => engine.snapshot().allowed.find((list) => list.agent === 'a')?.allowed;
+
+  test('survives a restart, for the same input whatever the order of its keys', async () => {
+    const dbPath = join(tempDir(), 'state.db');
+    const first = await start(dbPath);
+    expect(await first.engine.ask(USER, 'a', '{"command":"ls","cwd":"/w"}')).toBe('acceptForSession');
+    expect(allowed(first.engine)).toEqual([{ tool: 'Bash', input: { command: 'ls', cwd: '/w' } }]);
+    await first.engine.stop();
+
+    const second = await start(dbPath);
+    expect(await second.engine.ask(USER, 'a', '{"cwd":"/w","command":"ls"}')).toBe('accept');
+    expect(second.asked).toEqual([]);
+    // Another input is asked.
+    expect(await second.engine.ask(USER, 'a', '{"command":"rm"}')).toBe('acceptForSession');
+    expect(second.asked).toEqual(['{"command":"rm"}']);
+  });
+
+  test('is forgotten with the conversation: resetSession, a new conversation, another session id', async () => {
+    const dbPath = join(tempDir(), 'state.db');
+    const { engine, asked } = await start(dbPath);
+    await engine.ask(USER, 'a', '{"command":"ls"}');
+    expect(engine.resetSession('a')).toBe(true);
+    expect(allowed(engine)).toEqual([]);
+    await engine.ask(USER, 'a', '{"command":"ls"}');
+    expect(asked).toHaveLength(2);
+
+    // The CLI started another conversation (`/clear`).
+    expect(await engine.ask(USER, 'a', 'new')).toBe('new conversation');
+    expect(allowed(engine)).toEqual([]);
+    await engine.ask(USER, 'a', '{"command":"ls"}');
+    expect(asked).toHaveLength(3);
+    await engine.stop();
+
+    // Added again to continue another conversation: nothing of this one holds.
+    const other = await start(dbPath, 'elsewhere');
+    await other.engine.ask(USER, 'a', '{"command":"ls"}');
+    expect(other.asked).toHaveLength(1);
+  });
+
+  test('keeps only the latest entries', async () => {
+    const { engine } = await start(join(tempDir(), 'state.db'));
+    for (let i = 0; i < 260; i++) await engine.ask(USER, 'a', JSON.stringify({ command: `c${i}` }));
+    const kept = allowed(engine)!;
+    expect(kept).toHaveLength(256);
+    expect(kept[0]).toEqual({ tool: 'Bash', input: { command: 'c4' } });
+    expect(kept.at(-1)).toEqual({ tool: 'Bash', input: { command: 'c259' } });
+  });
+});
+
+test('an agent added again with other modes forgets what its last session said of them', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const reporting: AgentAdapter = {
+    kind: 'fake',
+    capabilities: { modes: ['approval-required', 'full-access'] },
+    open: (input) => {
+      input.onStatus?.({ mode: input.mode, permissionMode: `cli-${input.mode}`, model: 'm' });
+      return { alive: true, runTurn: async () => ({ text: 'ok', isError: false }), interrupt() {}, close() {} };
+    },
+  };
+  const first = open({ dbPath });
+  first.addAgent({ name: 'a', adapter: reporting, mode: 'full-access' });
+  await first.ask(USER, 'a', 'hi');
+  expect(first.snapshot().agents[0]!.status).toEqual({ mode: 'full-access', permissionMode: 'cli-full-access', model: 'm' });
+  await first.stop();
+
+  const same = open({ dbPath });
+  same.addAgent({ name: 'a', adapter: reporting, mode: 'full-access' });
+  expect(same.snapshot().agents[0]).toMatchObject({ mode: 'full-access', status: { mode: 'full-access' } });
+  await same.stop();
+
+  const other = open({ dbPath });
+  other.addAgent({ name: 'a', adapter: reporting, mode: 'approval-required' });
+  expect(other.snapshot().agents[0]!.status).toEqual({ model: 'm' });
+  await other.ask(USER, 'a', 'hi');
+  expect(other.snapshot().agents[0]!.status).toMatchObject({ mode: 'approval-required' });
 });

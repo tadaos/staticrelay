@@ -28,6 +28,14 @@
 //   steer-401   a message written during the turn is queued; the turn fails with API error 401,
 //             and the process exits before running the message
 //   two-blocks  answers with one assistant line of two text blocks, "one" and "two"
+//   mode        answers with its permission mode
+//   plan        proposes a plan with ExitPlanMode and asks to carry it out; allowed, it leaves
+//               plan mode for the mode the answer sets (setMode) or "default", reports it in a
+//               status line and answers "executed in <mode>"; denied, it stays in plan mode
+// It starts in the mode given by --permission-mode ("default" without it) and reports it in the
+// init line and the answer to `initialize`; with --refuse-mode=<mode>, asked for that mode it
+// starts in "default", as a CLI that has it turned off. bypassPermissions by setMode needs
+// --allow-dangerously-skip-permissions, as in the real CLI.
 // With --result-uuids=singular a result names only `user_message_uuid`; with
 // --result-uuids=none it names none (the lifecycle lines still say).
 // A message written while a turn hangs stays queued: an interrupt with
@@ -52,6 +60,11 @@ const resume = process.argv.indexOf('--resume');
 let session_id = resume > 0 ? process.argv[resume + 1] : 'session-1';
 let turns = 0;
 let cost = 0;
+const modeArg = process.argv.indexOf('--permission-mode');
+let permissionMode = modeArg > 0 ? process.argv[modeArg + 1] : 'default';
+if (process.argv.includes(`--refuse-mode=${permissionMode}`)) permissionMode = 'default';
+/** A permission prompt for ExitPlanMode is waiting. */
+let planAsked = false;
 /** A block the stream is in the middle of, sent cut short if the turn is interrupted. */
 let cutting;
 const lifecycle = !process.argv.includes('--no-lifecycle');
@@ -115,6 +128,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   if (message.type === 'control_response') {
     // The answer to our permission prompt.
     const decided = message.response.response;
+    if (planAsked) {
+      planAsked = false;
+      if (decided.behavior !== 'allow') return answer(`denied: ${decided.message}`);
+      const set = (decided.updatedPermissions ?? []).find((change) => change.type === 'setMode');
+      const bypassRefused = set?.mode === 'bypassPermissions' && !process.argv.includes('--allow-dangerously-skip-permissions');
+      permissionMode = set && !bypassRefused ? set.mode : 'default';
+      send({ type: 'system', subtype: 'status', status: null, permissionMode, session_id });
+      return answer(`executed in ${permissionMode}`);
+    }
     if (decided.interrupt) return result({ subtype: 'error_during_execution', is_error: true });
     if (decided.behavior === 'deny') return answer(`denied: ${decided.message}`);
     if (decided.updatedInput.answers) return answer(JSON.stringify(decided.updatedInput.answers));
@@ -129,7 +151,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
               { name: 'compact', description: 'Frees context (user)', descriptionEnding: ' (user)', argumentHint: '' },
               { name: 'doctor', description: 'Checks the installation' },
             ],
-            current_permission_mode: 'default',
+            current_permission_mode: permissionMode,
           }
         : { totalTokens: 1000 * turns, maxTokens: 200000 };
     send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } });
@@ -198,7 +220,7 @@ function turn(message) {
     subtype: 'init',
     session_id,
     model: 'fake-model',
-    permissionMode: 'default',
+    permissionMode,
     slash_commands: ['compact', 'clear', 'doctor'],
     terminal_slash_commands: ['doctor'],
     ...(lifecycle ? { capabilities: ['msg_lifecycle_v1', 'interrupt_cancel_queued_v1'] } : {}),
@@ -222,6 +244,15 @@ function turn(message) {
     return result({ subtype: 'success', is_error: false, result: 'two' });
   }
   if (action === 'args') return answer(JSON.stringify(process.argv.slice(2)));
+  if (action === 'mode') return answer(permissionMode);
+  if (action === 'plan') {
+    if (!process.argv.includes('--permission-prompt-tool')) return answer('denied: nobody to ask');
+    const input = { plan: '# Plan\n1. Write the file' };
+    assistant('msg-plan', [{ type: 'tool_use', id: 'tool-plan', name: 'ExitPlanMode', input }]);
+    planAsked = true;
+    send({ type: 'control_request', request_id: 'perm-plan', request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input, tool_use_id: 'tool-plan' } });
+    return;
+  }
   if (action === 'rich') {
     stream({ type: 'message_start', message: { id: 'msg-1' } });
     stream({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }, 'msg-1');

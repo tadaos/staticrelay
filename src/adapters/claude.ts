@@ -1,27 +1,30 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import type {
-  AdapterCapabilities,
-  AdapterEvent,
-  AgentAdapter,
-  AgentCommand,
-  AgentSession,
-  FileChange,
-  SessionInput,
-  TodoStep,
-  TokenUsage,
-  ToolDetail,
-  TurnFailure,
-  TurnResult,
-  UsageWindow,
-  UserQuestion,
+import {
+  RUN_MODES,
+  type AdapterCapabilities,
+  type AdapterEvent,
+  type AgentAdapter,
+  type AgentCommand,
+  type AgentSession,
+  type FileChange,
+  type RunMode,
+  type SessionInput,
+  type TodoStep,
+  type TokenUsage,
+  type ToolDetail,
+  type TurnFailure,
+  type TurnResult,
+  type UsageWindow,
+  type UserQuestion,
 } from '../types.ts';
 import { openJsonl } from './process.ts';
 
 /**
  * Options accepted in the agent spec (`options`):
- * - permissionMode: value for --permission-mode (e.g. "acceptEdits", "plan").
+ * - permissionMode: value for --permission-mode (e.g. "acceptEdits", "plan");
+ *   ignored when the agent has a `mode`. Its `interaction` decides about "plan".
  * - effort: value for --effort (e.g. "low", "high").
  * - allowedTools: extra tools pre-approved besides the relay's tools.
  * - isolated: true to ignore the user's own MCP servers (--strict-mcp-config).
@@ -79,6 +82,18 @@ interface RateLimitInfo {
 }
 
 const WINDOW_NAMES: Record<string, string> = { five_hour: '5h', seven_day: '7d' };
+
+/** `--permission-mode` of each run mode. */
+const PERMISSION_MODES: Record<RunMode, string> = {
+  'approval-required': 'default',
+  'auto-accept-edits': 'acceptEdits',
+  auto: 'auto',
+  'full-access': 'bypassPermissions',
+};
+/** The run mode of a permission mode the CLI reports; `plan` and `dontAsk` have none. */
+const RUN_MODE_OF: Record<string, RunMode> = Object.fromEntries(
+  Object.entries(PERMISSION_MODES).map(([mode, permission]) => [permission, mode as RunMode]),
+);
 const DESCRIPTION_LIMIT = 200;
 
 function blockText(content: unknown): string {
@@ -218,6 +233,7 @@ export class ClaudeAdapter implements AgentAdapter {
     questions: true, // AskUserQuestion comes through the permission prompt
     declineMessage: true, // the deny message reaches the model
     planMode: true, // --permission-mode plan; ExitPlanMode comes as an approval
+    modes: [...RUN_MODES], // --permission-mode default, acceptEdits, auto, bypassPermissions
     commands: true,
     cost: true, // total_cost_usd of the result line
     resume: true, // --resume <session id>
@@ -269,7 +285,21 @@ export class ClaudeAdapter implements AgentAdapter {
     if (input.requestApproval) args.push('--permission-prompt-tool', 'stdio');
     if (options.isolated) args.push('--strict-mcp-config');
     if (input.model) args.push('--model', input.model);
-    if (options.permissionMode) args.push('--permission-mode', options.permissionMode);
+    const planning = input.interaction === 'plan';
+    /** The permission mode outside plan mode: what the CLI goes to once a plan is approved. */
+    const outsidePlan = input.mode
+      ? PERMISSION_MODES[input.mode]
+      : options.permissionMode === 'plan'
+        ? undefined
+        : options.permissionMode;
+    const permissionMode = planning
+      ? 'plan'
+      : input.mode || input.interaction === 'default'
+        ? outsidePlan
+        : options.permissionMode;
+    if (permissionMode) args.push('--permission-mode', permissionMode);
+    // Lets an approved plan go on in bypassPermissions: without it the CLI refuses to switch to it.
+    if (input.mode === 'full-access') args.push('--allow-dangerously-skip-permissions');
     if (options.effort) args.push('--effort', options.effort);
     if (input.sessionId) args.push('--resume', input.sessionId);
     args.push(...(options.extraArgs ?? []));
@@ -359,6 +389,32 @@ export class ClaudeAdapter implements AgentAdapter {
         });
       });
 
+    /** Modes are reported in the shared terms only when the engine gave them. */
+    const managed = input.mode !== undefined || input.interaction !== undefined;
+    /** The permission mode the CLI reported last. */
+    let reportedMode: string | undefined;
+    /**
+     * What the CLI says of its permission mode: at the start, and when it changes
+     * by itself (an approved plan). A mode it did not start in, though asked, is
+     * one it does not offer here.
+     */
+    const reportMode = (reported: string) => {
+      input.onStatus?.({ permissionMode: reported });
+      if (!managed) return;
+      const previous = reportedMode;
+      reportedMode = reported;
+      if (previous === undefined && input.mode && !planning && reported !== permissionMode) {
+        input.onCapabilities?.({ modes: this.capabilities.modes.filter((mode) => mode !== input.mode) });
+      }
+      if (reported === 'plan') {
+        input.onStatus?.({ interaction: 'plan' });
+        return;
+      }
+      input.onStatus?.({ interaction: 'default', mode: RUN_MODE_OF[reported] });
+      if (previous === 'plan') turn?.onEvent({ type: 'interaction', interaction: 'default' });
+    };
+    if (managed) input.onStatus?.({ mode: input.mode, interaction: planning ? 'plan' : 'default' });
+
     const settle = (result: TurnResult) => {
       const current = turn;
       turn = undefined;
@@ -432,18 +488,23 @@ export class ClaudeAdapter implements AgentAdapter {
       }
 
       const decision = await input.requestApproval!(request.tool_name ?? '', toolInput);
+      // An approved plan goes on in the agent's mode; left alone the CLI goes to `default`.
+      const afterPlan =
+        request.tool_name === 'ExitPlanMode' && outsidePlan && outsidePlan !== 'default'
+          ? [{ type: 'setMode', mode: outsidePlan, destination: 'session' }]
+          : [];
       switch (decision.type) {
         case 'accept':
-          return { behavior: 'allow', updatedInput: toolInput };
+          return { behavior: 'allow', updatedInput: toolInput, ...(afterPlan.length ? { updatedPermissions: afterPlan } : {}) };
         case 'acceptForSession':
           return {
             behavior: 'allow',
             updatedInput: toolInput,
             // The CLI's own idea of "do not ask again", kept to this session.
-            updatedPermissions: (request.permission_suggestions ?? []).map((suggestion) => ({
-              ...suggestion,
-              destination: 'session',
-            })),
+            updatedPermissions: [
+              ...(request.permission_suggestions ?? []).map((suggestion) => ({ ...suggestion, destination: 'session' })),
+              ...afterPlan,
+            ],
           };
         case 'cancel':
           // The CLI ends the turn by itself; report it as interrupted.
@@ -548,12 +609,8 @@ export class ClaudeAdapter implements AgentAdapter {
             this.terminalOnly = new Set(line.terminal_slash_commands ?? []);
             publishCommands();
           }
-          if (line.model || line.permissionMode) {
-            input.onStatus?.({
-              ...(line.model ? { model: line.model } : {}),
-              ...(line.permissionMode ? { permissionMode: line.permissionMode } : {}),
-            });
-          }
+          if (line.model) input.onStatus?.({ model: line.model });
+          if (line.permissionMode) reportMode(line.permissionMode);
         }
 
         if (line.type === 'control_request') {
@@ -621,6 +678,9 @@ export class ClaudeAdapter implements AgentAdapter {
               now.onEvent({ type: 'reasoning', text: block.thinking, id });
             } else if (block.type === 'tool_use') {
               const name = block.name ?? '';
+              const plan = name === 'ExitPlanMode' ? str((block.input as Record<string, unknown> | undefined)?.plan) : undefined;
+              // The plan it proposes, before it asks to carry it out.
+              if (plan) now.onEvent({ type: 'plan', text: plan, id: `${block.id ?? ''}:plan` });
               const detail = toolDetail(name, block.input, input.cwd);
               now.onEvent({
                 type: 'tool_use',
@@ -730,9 +790,7 @@ export class ClaudeAdapter implements AgentAdapter {
         ];
       });
       publishCommands();
-      if (typeof info.current_permission_mode === 'string') {
-        input.onStatus?.({ permissionMode: info.current_permission_mode });
-      }
+      if (typeof info.current_permission_mode === 'string') reportMode(info.current_permission_mode);
     });
     if (options.effort) input.onStatus?.({ effort: options.effort });
 

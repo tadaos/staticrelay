@@ -1,17 +1,19 @@
-import type {
-  AdapterCapabilities,
-  AdapterEvent,
-  ApprovalDecision,
-  AgentAdapter,
-  AgentSession,
-  FileChange,
-  SessionInput,
-  TodoStep,
-  TokenUsage,
-  ToolDetail,
-  TurnFailure,
-  TurnResult,
-  UsageWindow,
+import {
+  RUN_MODES,
+  type AdapterCapabilities,
+  type AdapterEvent,
+  type ApprovalDecision,
+  type AgentAdapter,
+  type AgentSession,
+  type FileChange,
+  type RunMode,
+  type SessionInput,
+  type TodoStep,
+  type TokenUsage,
+  type ToolDetail,
+  type TurnFailure,
+  type TurnResult,
+  type UsageWindow,
 } from '../types.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -23,6 +25,7 @@ import { openJsonl } from './process.ts';
  * - sandbox: "read-only" (default), "workspace-write" or "danger-full-access".
  * - approvalPolicy: when the host answers approvals, how often Codex asks:
  *   "on-request" (default) or "untrusted". Without a host it is always "never".
+ *   Both are ignored when the agent has a `mode`.
  * - effort: reasoning effort (e.g. "low", "high"); default: Codex's own.
  * - config: extra Codex config overrides, as dotted keys.
  * - requestTimeoutMs: how long to wait for the server to answer a request
@@ -126,6 +129,16 @@ function classify(error: TurnError | null | undefined, limits: RateLimits | unde
 
 const INITIALIZE_TIMEOUT_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 2 * 60_000;
+
+type Sandbox = NonNullable<CodexOptions['sandbox']>;
+
+/** What each run mode is in Codex's terms. `auto` has Codex's own reviewer answer what would be asked. */
+const POLICIES: Record<RunMode, { sandbox: Sandbox; approvalPolicy: string; reviewer: 'user' | 'auto_review' }> = {
+  'approval-required': { sandbox: 'read-only', approvalPolicy: 'untrusted', reviewer: 'user' },
+  'auto-accept-edits': { sandbox: 'workspace-write', approvalPolicy: 'on-request', reviewer: 'user' },
+  auto: { sandbox: 'workspace-write', approvalPolicy: 'on-request', reviewer: 'auto_review' },
+  'full-access': { sandbox: 'danger-full-access', approvalPolicy: 'never', reviewer: 'user' },
+};
 
 /** The per-turn form of the sandbox mode; fields left out take Codex's defaults. */
 function sandboxPolicy(mode: NonNullable<CodexOptions['sandbox']>): { type: string } {
@@ -342,7 +355,9 @@ export class CodexAdapter implements AgentAdapter {
     questions: true, // item/tool/requestUserInput
     // Only the legacy request forms carry a reason; the current ones do not.
     declineMessage: false,
-    planMode: false,
+    planMode: true, // collaborationMode "plan", with experimentalApi
+    // approvalPolicy + sandboxPolicy per turn; auto with approvalsReviewer "auto_review"
+    modes: [...RUN_MODES],
     commands: true, // only /compact
     cost: false,
     resume: true, // thread/resume
@@ -439,6 +454,8 @@ export class CodexAdapter implements AgentAdapter {
       reasoning: Map<string, { source: 'summary' | 'content'; part: number }>;
       /** Plan updates so far, for their ids. */
       plans: number;
+      /** What `turn/start` asked of Codex, to tell which part it refused. */
+      asked?: { reviewer?: boolean; collaboration?: boolean };
       /** `turn/start` was answered: from then on `id` says which events are this turn's. */
       answered?: boolean;
       /**
@@ -676,6 +693,10 @@ export class CodexAdapter implements AgentAdapter {
           } else if (item.type === 'reasoning') {
             const text = (item.summary?.length ? item.summary : (item.content ?? [])).join('\n\n');
             if (text) turn.onEvent({ type: 'reasoning', text, id: item.id });
+          } else if (item.type === 'plan' && item.text) {
+            // A turn in plan mode says nothing else: the plan is its answer.
+            turn.lastMessage = item.text;
+            turn.onEvent({ type: 'plan', text: item.text, id: item.id });
           } else if (item.type === 'contextCompaction') {
             compactionNotice(turn);
           } else if (item.type === 'webSearch' && !turn.searches.has(item.id ?? '')) {
@@ -686,6 +707,8 @@ export class CodexAdapter implements AgentAdapter {
           if (event) turn.onEvent(event);
         } else if (message.method === 'item/agentMessage/delta' && itemId && typeof params.delta === 'string') {
           turn.onEvent({ type: 'delta', kind: 'text', id: itemId, text: params.delta });
+        } else if (message.method === 'item/plan/delta' && itemId && typeof params.delta === 'string') {
+          turn.onEvent({ type: 'delta', kind: 'plan', id: itemId, text: params.delta });
         } else if (
           (message.method === 'item/reasoning/summaryTextDelta' || message.method === 'item/reasoning/textDelta') &&
           itemId &&
@@ -812,16 +835,27 @@ export class CodexAdapter implements AgentAdapter {
       (error: Error) => died(`codex app-server could not run: ${error.message}`),
     );
 
-    const sandbox = options.sandbox ?? 'read-only';
-    const approvalPolicy = input.requestApproval ? (options.approvalPolicy ?? 'on-request') : 'never';
+    const policy = input.mode && POLICIES[input.mode];
+    const sandbox = policy?.sandbox ?? options.sandbox ?? 'read-only';
+    // A mode keeps its policy without a host too: what it would ask is then declined.
+    const approvalPolicy =
+      policy?.approvalPolicy ?? (input.requestApproval ? (options.approvalPolicy ?? 'on-request') : 'never');
+    // Stated with a mode only: some accounts default to Codex's own reviewer.
+    const reviewer = policy ? { approvalsReviewer: policy.reviewer } : {};
+    /** Plan mode needs the experimental API; `default` is sent too, to take a thread out of plan. */
+    const collaborating = input.interaction !== undefined;
+    /** Model and effort in use, which `collaborationMode` has to repeat. */
+    let model = input.model;
+    let effort = options.effort;
+    if (input.mode || collaborating) input.onStatus?.({ mode: input.mode, interaction: input.interaction ?? 'default' });
 
     const start = async (): Promise<string> => {
       await request(
         'initialize',
         {
           clientInfo: { name: 'staticrelay', title: 'staticRelay', version: '0.2.0' },
-          // `experimentalApi` only adds client methods and fields we do not use.
-          capabilities: null,
+          // Only plan mode (`collaborationMode`) needs the experimental methods and fields.
+          capabilities: collaborating ? { experimentalApi: true } : null,
         },
         options.requestTimeoutMs ?? INITIALIZE_TIMEOUT_MS,
       );
@@ -832,6 +866,7 @@ export class CodexAdapter implements AgentAdapter {
         model: input.model ?? null,
         sandbox,
         approvalPolicy,
+        ...reviewer,
         developerInstructions: input.instructions,
         config: {
           [`mcp_servers.${input.mcp.name}.url`]: input.mcp.url,
@@ -854,10 +889,12 @@ export class CodexAdapter implements AgentAdapter {
             });
           })
         : await request('thread/start', settings);
+      model = typeof opened.model === 'string' ? opened.model : model;
+      effort = options.effort ?? (typeof opened.reasoningEffort === 'string' ? opened.reasoningEffort : undefined);
       input.onStatus?.({
         model: typeof opened.model === 'string' ? opened.model : undefined,
-        effort: options.effort ?? (typeof opened.reasoningEffort === 'string' ? opened.reasoningEffort : undefined),
-        permissionMode: `${sandbox}, ${approvalPolicy}`,
+        effort,
+        permissionMode: [sandbox, approvalPolicy, ...(policy?.reviewer === 'auto_review' ? ['auto_review'] : [])].join(', '),
       });
       const id = (opened.thread as { id: string }).id;
       // A new thread has spent nothing yet: its first count is all spending.
@@ -883,6 +920,7 @@ export class CodexAdapter implements AgentAdapter {
       silentText: string,
       begin: (threadId: string, answered: (value: Record<string, unknown>) => void) => Promise<Record<string, unknown>>,
       idFromStarted = false,
+      asked?: Turn['asked'],
     ): Promise<TurnResult> => {
       const finished = new Promise<TurnResult>((finish) => {
         turn = {
@@ -895,6 +933,7 @@ export class CodexAdapter implements AgentAdapter {
           reasoning: new Map(),
           plans: 0,
           early: [],
+          asked,
         };
       });
       const mine = turn!;
@@ -915,10 +954,20 @@ export class CodexAdapter implements AgentAdapter {
         if (turn !== mine && mine.id) stale.add(mine.id);
         followUp(mine);
       } catch (error) {
+        const text = error instanceof Error ? error.message : String(error);
+        // Refused by a Codex that lacks what the mode needs: the agent's record stops offering it.
+        if (!(error instanceof RequestFailure) && mine.asked) {
+          if (mine.asked.collaboration && /collaborationMode|experimentalApi/i.test(text)) {
+            input.onCapabilities?.({ planMode: false });
+          }
+          if (mine.asked.reviewer && /approvalsReviewer|auto_review/i.test(text)) {
+            input.onCapabilities?.({ modes: this.capabilities.modes.filter((mode) => mode !== 'auto') });
+          }
+        }
         if (turn === mine) {
           settle({
             sessionId,
-            text: error instanceof Error ? error.message : String(error),
+            text,
             isError: true,
             failure: error instanceof RequestFailure ? error.failure : undefined,
           });
@@ -932,8 +981,16 @@ export class CodexAdapter implements AgentAdapter {
         return alive;
       },
       runTurn(prompt, onEvent) {
-        return run(onEvent, '', (threadId, answered) =>
-          request(
+        return run(onEvent, '', (threadId, answered) => {
+          // The mode stays with the thread until a turn says another: state both, every turn.
+          const collaborationMode =
+            collaborating && model
+              ? {
+                  mode: input.interaction,
+                  settings: { model, reasoning_effort: effort ?? null, developer_instructions: null },
+                }
+              : undefined;
+          return request(
             'turn/start',
             {
               threadId,
@@ -941,12 +998,14 @@ export class CodexAdapter implements AgentAdapter {
               // A resumed thread only takes a coarse mode; state the policies every turn.
               approvalPolicy,
               sandboxPolicy: sandboxPolicy(sandbox),
+              ...reviewer,
               ...(options.effort ? { effort: options.effort } : {}),
+              ...(collaborationMode ? { collaborationMode } : {}),
             },
             undefined,
             answered,
-          ),
-        );
+          );
+        }, false, { reviewer: policy?.reviewer === 'auto_review', collaboration: collaborating });
       },
       runCommand(text, onEvent) {
         if (text !== `/${COMPACT.name}`) return undefined;

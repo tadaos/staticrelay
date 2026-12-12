@@ -4,7 +4,7 @@ import type { EngineEvent, RecordChange } from './types.ts';
 const key = (change: RecordChange): string =>
   change.type === 'agent'
     ? change.record.name
-    : change.type === 'commands'
+    : change.type === 'commands' || change.type === 'allowed'
       ? change.record.agent
       : String(change.record.id);
 

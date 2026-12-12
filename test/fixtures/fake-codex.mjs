@@ -8,7 +8,15 @@
 //   fail-<codexErrorInfo>  fails the turn with that error (after reporting a used-up quota)
 // Resuming the thread "missing" is refused.
 //   mute  never answers `turn/start`
-//   policy       answers with the policies and effort sent in `turn/start`
+//   policy       answers with the policies, reviewer, effort and collaboration mode sent in `turn/start`
+//   thread       answers with what `thread/start` (or `thread/resume`) set and whether `initialize`
+//                asked for the experimental API
+// A turn/start with `collaborationMode` sets the thread's mode until another says otherwise, as
+// Codex does; it is refused without the experimental API. In plan mode a turn (but "policy" and
+// "thread", which still answer) writes a plan in two
+// pieces, ends with the `plan` item and says nothing else; with "hang" it writes one piece and hangs.
+// With `--no-reviewer` a turn/start with approvalsReviewer "auto_review" is refused, and with
+// `--no-plan` one with `collaborationMode`, as a Codex without them would.
 //   usage        reports token usage and quotas, then answers "ok"
 // `thread/compact/start` runs a turn that says nothing.
 //   burst        answers and ends the turn in one write, before the client knows its id
@@ -70,6 +78,10 @@ let running;
 /** The turn that has not completed yet, and what it does. */
 let active;
 let activeAction;
+/** What initialize, thread/start and the turns set. */
+let experimental = false;
+let threadSettings;
+let threadMode = 'default';
 
 const say = (turnId, text) =>
   send({ method: 'item/completed', params: { turnId, item: { type: 'agentMessage', id: `msg-${turnId}`, text } } });
@@ -101,10 +113,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   switch (message.method) {
     case 'initialize':
       if (process.argv.includes('--mute-initialize')) break;
+      experimental = message.params?.capabilities?.experimentalApi === true;
       send({ id: message.id, result: {} });
       break;
     case 'thread/start':
       threadId = message.params.config?.fake_thread ?? threadId;
+      threadSettings = { sandbox: message.params.sandbox, approvalPolicy: message.params.approvalPolicy, approvalsReviewer: message.params.approvalsReviewer };
       send({ id: message.id, result: { thread: { id: threadId }, model: message.params.model ?? 'fake-model', reasoningEffort: 'medium' } });
       break;
     case 'thread/compact/start': {
@@ -127,9 +141,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         break;
       }
       threadId = message.params.threadId;
+      threadSettings = { sandbox: message.params.sandbox, approvalPolicy: message.params.approvalPolicy, approvalsReviewer: message.params.approvalsReviewer };
       const restored = stateFile && existsSync(stateFile);
       if (restored) ({ total, lastSpent } = JSON.parse(readFileSync(stateFile, 'utf8')));
-      send({ id: message.id, result: { thread: { id: message.params.threadId } } });
+      send({ id: message.id, result: { thread: { id: message.params.threadId }, model: message.params.model ?? 'fake-model', reasoningEffort: 'medium' } });
       if (restored && !process.argv.includes('--no-replay')) usageUpdate('restored-turn');
       break;
     case 'turn/interrupt':
@@ -241,12 +256,34 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       break;
     }
     case 'turn/start': {
+      const refuse = (text) => send({ id: message.id, error: { code: -32600, message: text } });
+      const { collaborationMode, approvalsReviewer } = message.params;
+      if (approvalsReviewer === 'auto_review' && process.argv.includes('--no-reviewer')) {
+        refuse('Invalid request: unknown variant `auto_review`, expected `user` in approvalsReviewer');
+        break;
+      }
+      if (collaborationMode && (!experimental || process.argv.includes('--no-plan'))) {
+        refuse('turn/start.collaborationMode requires experimentalApi capability');
+        break;
+      }
+      if (collaborationMode) threadMode = collaborationMode.mode;
       const turnId = `turn-${++turns}`;
       running = turnId;
       const action = message.params.input[0].text.split('\n').at(-1);
       active = turnId;
       activeAction = action;
       if (action === 'mute') break;
+      if (threadMode === 'plan' && action !== 'policy' && action !== 'thread') {
+        send({ id: message.id, result: { turn: { id: turnId } } });
+        const itemId = `plan-${turnId}`;
+        started(turnId, { type: 'plan', id: itemId, text: '' });
+        send({ method: 'item/plan/delta', params: { threadId, turnId, itemId, delta: '# Plan\n' } });
+        if (action === 'hang') break;
+        send({ method: 'item/plan/delta', params: { threadId, turnId, itemId, delta: `1. ${action}` } });
+        finished(turnId, { type: 'plan', id: itemId, text: `# Plan\n1. ${action}` });
+        complete(turnId);
+        break;
+      }
       if (action === 'burst') {
         process.stdout.write(
           [
@@ -405,7 +442,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         send({ method: 'turn/completed', params: { turn: { id: turnId, status: 'failed', error } } });
       } else if (action === 'policy') {
         const { approvalPolicy, sandboxPolicy, effort } = message.params;
-        say(turnId, JSON.stringify({ approvalPolicy, sandboxPolicy, effort }));
+        say(turnId, JSON.stringify({ approvalPolicy, sandboxPolicy, effort, approvalsReviewer, collaborationMode }));
+        complete(turnId);
+      } else if (action === 'thread') {
+        say(turnId, JSON.stringify({ ...threadSettings, experimental, threadMode }));
         complete(turnId);
       } else if (action === 'legacy-exec') {
         send({

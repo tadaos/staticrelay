@@ -1517,3 +1517,37 @@ test('a piece and the item of its block, emitted together, both reach the listen
   await stopping;
   expect(seen).toEqual(['piece t', 'item t']);
 });
+
+test('what the user accepted for the session is not asked again, until the session is reset', async () => {
+  const engine = new Engine({ approvals: true });
+  const adapter: AgentAdapter = {
+    kind: 'fake',
+    open: (input) => ({
+      alive: true,
+      async runTurn(prompt, onEvent) {
+        onEvent({ type: 'session', sessionId: 's-1' });
+        const decision = await input.requestApproval!('Bash', { command: prompt.split('\n').at(-1) });
+        return { text: decision.type, isError: false };
+      },
+      interrupt() {},
+      close() {},
+    }),
+  };
+  engine.addAgent({ name: 'a', adapter });
+  let asked = 0;
+  engine.on((event) => {
+    const request = approvalAsked(event);
+    if (!request) return;
+    asked++;
+    engine.resolveApproval(request.id, { type: 'acceptForSession' });
+  });
+  expect(await engine.ask(USER, 'a', 'ls')).toBe('acceptForSession');
+  expect(await engine.ask(USER, 'a', 'ls')).toBe('accept');
+  expect(asked).toBe(1);
+  expect(engine.snapshot().allowed).toEqual([{ agent: 'a', allowed: [{ tool: 'Bash', input: { command: 'ls' } }] }]);
+  expect(engine.resetSession('a')).toBe(true);
+  expect(engine.snapshot().allowed).toEqual([{ agent: 'a', allowed: [] }]);
+  expect(await engine.ask(USER, 'a', 'ls')).toBe('acceptForSession');
+  expect(asked).toBe(2);
+  await engine.stop();
+});
