@@ -359,6 +359,11 @@ export class Engine {
   private readonly processes = new Map<string, ProcessEntry>();
   /** Agents whose queue waits for one of those. */
   private readonly waitingExit = new Set<AgentState>();
+  /** Every timer the engine has pending: `stop()` leaves none behind. */
+  private readonly timers = new Set<NodeJS.Timeout>();
+  /** Resolves as `stop()` begins: every wait for an earlier process gives up then. */
+  private halt!: () => void;
+  private readonly halted = new Promise<void>((resolve) => (this.halt = resolve));
   private nextRequestId: number;
 
   constructor(options: EngineOptions = {}) {
@@ -569,6 +574,9 @@ export class Engine {
 
   private async shutDown(): Promise<void> {
     this.stopped = true;
+    // One cap for the whole stop, from now: no grace, no wait already under way, adds to it.
+    const deadline = Date.now() + this.exitCapMs;
+    this.halt();
     const reason = this.failed ?? new Error('engine stopped');
     for (const agent of this.agents.values()) {
       for (const message of this.drain(agent)) {
@@ -579,18 +587,18 @@ export class Engine {
       agent.current?.abandon(reason.message);
       this.closeSession(agent);
     }
+    // Every process still running, of an open session or of one being waited for, is killed at once.
+    const running = [...this.processes.values()].filter((entry) => !entry.gone);
+    for (const entry of running) {
+      try {
+        entry.session.close();
+      } catch {
+        // Already gone.
+      }
+    }
     await this.idle(); // Let the abandoned turns record their end.
-    // The processes closed are gone before the stop is over, as far as a kill and a short wait can see to.
-    await Promise.all(
-      [...this.processes.values()].map((entry) => {
-        try {
-          entry.session.close();
-        } catch {
-          // Already gone.
-        }
-        return this.exitWithin(entry, this.exitCapMs);
-      }),
-    );
+    // And they are gone before the stop is over, as far as the kill and the cap see to: all at once.
+    await Promise.all(running.map((entry) => this.exitWithin(entry, Math.max(0, deadline - Date.now()), false)));
     try {
       await this.bridge?.close();
     } catch {
@@ -606,6 +614,24 @@ export class Engine {
     } catch {
       // A file that failed may fail to close too; the next open recovers it.
     }
+    for (const timer of this.timers) clearTimeout(timer);
+    this.timers.clear();
+  }
+
+  /** `setTimeout`, kept where `stop()` can clear it. */
+  private setTimer(run: () => void, ms: number): NodeJS.Timeout {
+    const timer = setTimeout(() => {
+      this.timers.delete(timer);
+      run();
+    }, ms);
+    this.timers.add(timer);
+    return timer;
+  }
+
+  private clearTimer(timer: NodeJS.Timeout | undefined): void {
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.timers.delete(timer);
   }
 
   /**
@@ -1582,7 +1608,7 @@ export class Engine {
     };
     message.record = { ...message.record, status: 'started', turn };
     agent.record = { ...agent.record, busy: true };
-    clearTimeout(agent.idleTimer);
+    this.clearTimer(agent.idleTimer);
 
     let grace: NodeJS.Timeout | undefined;
     let over = false;
@@ -1614,7 +1640,7 @@ export class Engine {
     const end = () => {
       over = true;
       // A block the turn did not finish never gets its item; its last pieces are dropped too.
-      clearTimeout(deltaTimer);
+      this.clearTimer(deltaTimer);
       deltaTimer = undefined;
       gathered.clear();
     };
@@ -1633,7 +1659,7 @@ export class Engine {
         res(result);
       };
     });
-    const timer = setTimeout(
+    const timer = this.setTimer(
       () =>
         abandon({
           text: `turn timed out after ${this.options.turnTimeoutMs} ms`,
@@ -1706,7 +1732,7 @@ export class Engine {
         current.interrupting = true;
         // Asked before the process is open, the turn just does not run.
         if (!current.session || grace) return;
-        grace = setTimeout(
+        grace = this.setTimer(
           () => abandon({ text: 'interrupted', isError: true, interrupted: true }),
           this.options.interruptGraceMs,
         );
@@ -1802,7 +1828,7 @@ export class Engine {
           const open = gathered.get(event.id);
           if (open) open.text += event.text;
           else gathered.set(event.id, { kind: event.kind, text: event.text });
-          deltaTimer ??= setTimeout(flushDeltas, DELTA_INTERVAL_MS);
+          deltaTimer ??= this.setTimer(flushDeltas, DELTA_INTERVAL_MS);
         } else {
           if ((event.type === 'text' || event.type === 'reasoning' || event.type === 'plan') && event.id !== undefined) {
             ended.add(event.id);
@@ -1811,7 +1837,7 @@ export class Engine {
             if (open) {
               gathered.delete(event.id);
               if (gathered.size === 0) {
-                clearTimeout(deltaTimer);
+                this.clearTimer(deltaTimer);
                 deltaTimer = undefined;
               }
               handOn(event.id, open.kind, open.text);
@@ -1841,8 +1867,8 @@ export class Engine {
       // Stopped before the process was even asked.
       else if (!current.session && current.interrupting) result = { text: 'interrupted', isError: true, interrupted: true };
       end();
-      clearTimeout(timer);
-      clearTimeout(grace);
+      this.clearTimer(timer);
+      this.clearTimer(grace);
       agent.current = undefined;
       // The adapter had them and did not say (the turn was abandoned): they may have
       // reached the agent, so they end with the turn instead of running again.
@@ -1865,7 +1891,7 @@ export class Engine {
           };
     if (agent.session && !agent.session.alive) this.closeSession(agent);
     if (agent.session && agent.inbox.length === 0) {
-      agent.idleTimer = setTimeout(() => this.closeSession(agent), this.options.idleCloseMs);
+      agent.idleTimer = this.setTimer(() => this.closeSession(agent), this.options.idleCloseMs);
       agent.idleTimer.unref();
     }
 
@@ -2106,7 +2132,7 @@ export class Engine {
   }
 
   private closeSession(agent: AgentState): void {
-    clearTimeout(agent.idleTimer);
+    this.clearTimer(agent.idleTimer);
     const session = agent.session;
     agent.session = undefined;
     // What the closed session calls back on from now on is refused, the bridge included.
@@ -2153,8 +2179,11 @@ export class Engine {
     return entry;
   }
 
-  /** True if the process is gone within `ms`. The timer holds the event loop: someone waits on it. */
-  private exitWithin(entry: ProcessEntry, ms: number): Promise<boolean> {
+  /**
+   * True if the process is gone within `ms`; false past it, or as a stop begins
+   * (`untilStop`). The timer holds the event loop: someone waits on it.
+   */
+  private exitWithin(entry: ProcessEntry, ms: number, untilStop = true): Promise<boolean> {
     if (entry.gone) return Promise.resolve(true);
     let timer: NodeJS.Timeout | undefined;
     return Promise.race([
@@ -2162,8 +2191,10 @@ export class Engine {
         () => true,
         () => true,
       ),
-      new Promise<boolean>((done) => (timer = setTimeout(() => done(false), ms))),
-    ]).finally(() => clearTimeout(timer));
+      new Promise<boolean>((done) => (timer = this.setTimer(() => done(false), ms))),
+      // A stop gives up the waits of turns and queues: it waits for the processes itself.
+      ...(untilStop ? [this.halted.then(() => false)] : []),
+    ]).finally(() => this.clearTimer(timer));
   }
 
   /**
