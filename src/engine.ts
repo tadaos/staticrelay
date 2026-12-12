@@ -672,9 +672,16 @@ export class Engine {
     };
     const flushDeltas = () => {
       deltaTimer = undefined;
-      const pending = [...gathered];
-      gathered.clear();
-      for (const [id, { kind, text }] of pending) handOn(id, kind, text);
+      // One block at a time, each checked again just before it goes: a listener of
+      // an earlier one may end the turn, stop the engine, or make the adapter
+      // finish a later block, whose item then takes its own pieces out first.
+      for (const id of [...gathered.keys()]) {
+        const open = gathered.get(id);
+        if (!open) continue;
+        gathered.delete(id);
+        if (over || this.stopped || ended.has(id)) continue;
+        handOn(id, open.kind, open.text);
+      }
     };
     /** From here on nothing the adapter emits for this turn counts. */
     const end = () => {
@@ -687,9 +694,13 @@ export class Engine {
 
     // Settles the turn from our side when the agent process cannot be trusted to.
     let abandon!: (result: TurnResult) => void;
+    /** Once set, the turn ends with it, whatever `runTurn` resolves with afterwards. */
+    let abandonedWith: TurnResult | undefined;
     const abandoned = new Promise<TurnResult>((res) => {
       abandon = (result) => {
-        // Before closing: an adapter may still emit while it shuts down.
+        if (abandonedWith) return;
+        abandonedWith = result;
+        // Before closing: an adapter may still emit while it shuts down, or settle the turn.
         end();
         this.closeSession(agent);
         res(result);
@@ -763,6 +774,7 @@ export class Engine {
     } catch (error) {
       result = { text: error instanceof Error ? error.message : String(error), isError: true };
     } finally {
+      if (abandonedWith) result = abandonedWith;
       end();
       clearTimeout(timer);
       clearTimeout(grace);

@@ -6,6 +6,7 @@ import {
   type EngineEvent,
   type SessionInput,
   type TurnResult,
+  type TurnRecord,
   type AdapterEvent,
   type TextDelta,
 } from '../src/types.ts';
@@ -487,9 +488,14 @@ function emitting(script: (emit: (event: AdapterEvent) => void) => Promise<Parti
 
 const piece = (id: string, text: string, kind: 'text' | 'reasoning' = 'text'): AdapterEvent => ({ type: 'delta', kind, id, text });
 
-/** An adapter whose one turn the test drives by hand; `close` runs `onClose` with the turn's emitter. */
-function driven(onClose?: (emit: (event: AdapterEvent) => void) => void) {
-  const turn: { emit?: (event: AdapterEvent) => void; finish?: () => void } = {};
+type Hook = (emit: (event: AdapterEvent) => void, finish: (result?: Partial<TurnResult>) => void) => void;
+
+/**
+ * An adapter whose one turn the test drives by hand; `close` and `interrupt`
+ * run the hooks with the turn's emitter and a way to settle it.
+ */
+function driven(onClose?: Hook, onInterrupt?: Hook) {
+  const turn: { emit?: (event: AdapterEvent) => void; finish?: (result?: Partial<TurnResult>) => void } = {};
   const adapter: AgentAdapter = {
     kind: 'fake',
     open: () => ({
@@ -497,11 +503,13 @@ function driven(onClose?: (emit: (event: AdapterEvent) => void) => void) {
       runTurn: (_prompt, onEvent) =>
         new Promise<TurnResult>((res) => {
           turn.emit = onEvent;
-          turn.finish = () => res({ text: 'done', isError: false });
+          turn.finish = (result) => res({ text: 'done', isError: false, ...result });
         }),
-      interrupt() {},
+      interrupt() {
+        if (turn.emit) onInterrupt?.(turn.emit, turn.finish!);
+      },
       close() {
-        if (turn.emit) onClose?.(turn.emit);
+        if (turn.emit) onClose?.(turn.emit, turn.finish!);
       },
     }),
   };
@@ -681,3 +689,62 @@ test('reasoning and notices are items, and the turn record carries the usage', a
   expect(snapshot.turns[0]).toMatchObject({ status: 'completed', usage });
   await engine.stop();
 });
+
+test('a piece is checked again just before it goes: a listener of an earlier one may end its block or the turn', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    for (const how of ['interrupt', 'stop'] as const) {
+      const engine = new Engine();
+      const seen: string[] = [];
+      engine.on((event) => {
+        if (event.type === 'item' && 'id' in event.record.event) seen.push(`item ${event.record.event.id}`);
+      });
+      // Interrupted, the adapter finishes the open block "b" at once and ends the turn.
+      const { adapter, turn } = driven(undefined, (emit, finish) => {
+        emit({ type: 'text', text: 'B', id: 'b' });
+        finish({ text: 'interrupted', isError: true, interrupted: true });
+      });
+      engine.addAgent({ name: 'a', adapter });
+      engine.onDelta((delta) => {
+        seen.push(`piece ${delta.id}`);
+        if (delta.id !== 'a') return;
+        if (how === 'interrupt') engine.interrupt('a');
+        else void engine.stop();
+      });
+      const asked = engine.ask(USER, 'a', 'go').catch(() => 'failed');
+      while (!turn.emit) await Promise.resolve();
+      turn.emit(piece('a', 'A'));
+      turn.emit(piece('b', 'B'));
+      vi.advanceTimersByTime(50);
+      expect(await asked).toBe('failed');
+      // The pieces of "b" go before its item, or not at all once the engine stops.
+      expect(seen).toEqual(how === 'interrupt' ? ['piece a', 'piece b', 'item b'] : ['piece a']);
+      await engine.stop();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each(['stop', 'removal', 'timeout', 'interrupt grace'])(
+  'a turn the engine abandoned ends as abandoned, even if closing makes runTurn succeed (%s)',
+  async (how) => {
+    const engine = new Engine({ turnTimeoutMs: how === 'timeout' ? 50 : 60_000, interruptGraceMs: 50 });
+    const ends: TurnRecord[] = [];
+    engine.on((event) => {
+      if (event.type === 'turn' && event.record.status !== 'running') ends.push(event.record);
+    });
+    const { adapter, turn } = driven((_emit, finish) => finish());
+    engine.addAgent({ name: 'a', adapter });
+    const asked = engine.ask(USER, 'a', 'go').catch(() => 'failed');
+    while (!turn.emit) await tick();
+    if (how === 'stop') await engine.stop();
+    if (how === 'removal') engine.removeAgent('a');
+    if (how === 'interrupt grace') engine.interrupt('a');
+    expect(await asked).toBe('failed');
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ status: how === 'interrupt grace' ? 'interrupted' : 'failed' });
+    expect(ends[0]!.text).not.toBe('done');
+    if (how !== 'stop') await engine.stop();
+  },
+);
