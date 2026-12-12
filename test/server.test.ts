@@ -1,6 +1,8 @@
 import { afterEach, expect, test } from 'vitest';
 import { Engine } from '../src/engine.ts';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   PROTOCOL_VERSION,
   type Command,
@@ -10,6 +12,7 @@ import {
   type StreamItem,
 } from '../src/protocol.ts';
 import { startServer, type EngineServer } from '../src/server.ts';
+import { Store } from '../src/store.ts';
 import type { AgentAdapter, EngineEvent, RequestRecord, Snapshot } from '../src/types.ts';
 
 const TOKEN = 'test-token';
@@ -40,9 +43,11 @@ afterEach(async () => {
 /** An adapter that declares nothing. */
 const silent: AgentAdapter = { kind: 'silent', open: asker.open };
 
-async function serve(): Promise<{ engine: Engine; server: EngineServer }> {
-  const engine = new Engine({ approvals: true });
-  const server = await startServer(engine, { token: TOKEN, adapters: { asker: () => asker, silent: () => silent } });
+async function serve(
+  adapters: Record<string, () => AgentAdapter> = { asker: () => asker, silent: () => silent },
+  engine = new Engine({ approvals: true }),
+): Promise<{ engine: Engine; server: EngineServer }> {
+  const server = await startServer(engine, { token: TOKEN, adapters });
   closers.push(() => engine.stop(), () => server.close());
   return { engine, server };
 }
@@ -137,6 +142,25 @@ test('auth answers with the protocol, the package version and what each adapter 
     adapters: { asker: { approvals: true, interrupt: false }, silent: {} },
   });
   await client.call('subscribe', {});
+});
+
+test('a factory that throws keeps only its adapter out; a name like __proto__ is listed as any other', async () => {
+  const { server } = await serve({
+    asker: () => asker,
+    missing: () => {
+      throw new Error('cli not installed');
+    },
+    ['__proto__']: () => silent,
+  });
+  const client = await connect(server, null);
+  const { adapters } = await client.call('auth', { token: TOKEN });
+  expect(Object.keys(adapters)).toEqual(['asker', '__proto__']);
+  expect(Object.hasOwn(adapters, '__proto__')).toBe(true);
+  expect(adapters['__proto__']).toEqual({});
+  await expect(
+    client.command({ type: 'agent.add', agent: { name: 'm', adapter: 'missing' } }),
+  ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('cli not installed') });
+  await client.command({ type: 'agent.add', agent: { name: 'p', adapter: '__proto__' } });
 });
 
 test('a client that speaks another protocol is refused and disconnected; one that does not say is let in', async () => {
@@ -296,4 +320,24 @@ test('a cursor the log no longer reaches gets a snapshot instead', async () => {
   const client = await connect(server);
   expect(await client.call('subscribe', { afterSequence: 0 })).toEqual({ mode: 'snapshot', seq: 2 });
   expect(client.stream).toMatchObject([{ kind: 'snapshot', snapshot: { seq: 2 } }]);
+});
+
+test('after a migration that reshapes records, a client with any older cursor gets a snapshot', async () => {
+  const dbPath = join(mkdtempSync(join(tmpdir(), 'strelay-')), 'state.db');
+  const old = new Store(dbPath);
+  old.put([
+    { type: 'agent', record: { name: 'a', adapter: 'asker', busy: false } },
+    { type: 'agent', record: { name: 'b', adapter: 'asker', busy: false } },
+    { type: 'agent', record: { name: 'c', adapter: 'asker', busy: false } },
+  ]);
+  old.close();
+
+  const engine = new Engine({ dbPath, approvals: true, migrations: [() => ({ recordsReshaped: true })] });
+  const { server } = await serve(undefined, engine);
+  const client = await connect(server);
+  expect(await client.call('subscribe', { afterSequence: 3 })).toEqual({ mode: 'snapshot', seq: 3 });
+
+  engine.addAgent({ name: 'd', adapter: asker });
+  const later = await connect(server);
+  expect(await later.call('subscribe', { afterSequence: 4 })).toEqual({ mode: 'events', seq: 4 });
 });

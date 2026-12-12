@@ -54,8 +54,17 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   const expected = Buffer.from(options.token);
   const outcomes = new Map<string, { result: CommandResult } | { error: Refusal }>();
   const clients = new Set<WebSocket>();
-  const capabilities: Record<string, AdapterCapabilities> = {};
-  for (const [name, make] of Object.entries(options.adapters)) capabilities[name] = { ...make().capabilities };
+  // A factory that throws (its CLI is not installed, say) only keeps its adapter
+  // out of the list: `agent.add` with it fails as it always did.
+  const capabilities = Object.fromEntries(
+    Object.entries(options.adapters).flatMap(([name, make]): Array<[string, AdapterCapabilities]> => {
+      try {
+        return [[name, { ...make().capabilities }]];
+      } catch {
+        return [];
+      }
+    }),
+  );
   const welcome: Methods['auth']['result'] = { ok: true, protocol: PROTOCOL_VERSION, version: VERSION, adapters: capabilities };
 
   const run = (command: Command): CommandResult => {
