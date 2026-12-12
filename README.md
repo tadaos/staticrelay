@@ -92,7 +92,7 @@ O `node:sqlite` ainda emite um aviso de recurso experimental. A CLI o silencia; 
 
 ## Conceitos
 
-- **Turno:** uma mensagem entra, uma resposta final sai. Cada agente roda um turno por vez; o que chega no meio espera na fila.
+- **Turno:** uma mensagem entra, uma resposta final sai. Cada agente roda um turno por vez; o que chega no meio espera na fila, a menos que o usuário a mande para dentro do turno em andamento (veja [Fila e mensagem no meio do turno](#fila-e-mensagem-no-meio-do-turno)).
 - **`ask` e `send`:** as únicas formas de um agente falar com outro. O motor as entrega como ferramentas MCP (`ask`, `send`, `list_agents`) por um servidor local; quem chama é identificado pela URL, não pelo que o modelo diz.
 - **Usuário:** o pseudoagente `user`. Um `send` para ele vira uma mensagem entregue; um `ask` para ele só funciona se o host responder (`onUserAsk`, ou um pedido de pergunta no modo servidor).
 - **Pares:** `peers` limita com quem um agente pode falar. Sem `peers`, ele alcança todos.
@@ -191,6 +191,35 @@ Com `approvals: true`, cada ferramenta que o agente não tem pré-aprovada vira 
 
 `engine.interrupt(agente)` para o turno em andamento; sem argumento, para todos. O turno termina como `interrupted`, que não é erro do agente, e quem esperava num `ask` recebe a explicação de que não houve resposta. O processo continua de pé e o agente lembra da conversa. Se ele não parar no prazo, o processo é morto e reaberto depois.
 
+Depois da interrupção a fila segue sozinha. Com `engine.interrupt(agente, { hold: true })` (`turn.interrupt { hold: true }` no servidor) ela fica retida: o agente ganha `held: true` e não começa a próxima mensagem até `engine.resume(agente)` (`agent.resume`) ou até chegar uma mensagem nova do usuário para ele. Mensagem de outro agente entra na fila, mas não solta. Um turno que falha não retém a fila.
+
+## Fila e mensagem no meio do turno
+
+Uma mensagem do usuário (`submit`, `dispatch`, `ask` com `de = "user"`, ou `message.send` no servidor) leva um modo, que diz o que fazer se o agente estiver ocupado:
+
+| Modo | O que faz |
+|---|---|
+| `queue` (padrão) | Espera na fila, depois das que já estão lá. |
+| `steer` | Entra no turno em andamento: o agente a lê antes de terminar, e a resposta final do turno vale para ela também. |
+| `auto` | O mesmo que `steer`: entra no turno se der, senão vai para a fila. |
+| `interrupt` | Interrompe o turno em andamento e fica em primeiro na fila. Sem turno, é `queue`. |
+
+`steer` vira fila, sem erro, quando: não há turno rodando; o adaptador não tem a capacidade `steer`; o texto é um comando de barra; o agente espera uma aprovação ou uma resposta do usuário; o turno em andamento roda um comando do CLI (`/compact`) ou já foi mandado parar; ou o CLI recusou. Enquanto o adaptador não responde, a mensagem fica `queued` no seu lugar da fila (sem poder ser editada, cancelada nem movida); aceita, ela fica `started`, com `turn` igual ao turno em que entrou e `steered: true`, e o turno ganha um item `message` no ponto em que ela entrou. Se o turno acaba antes de o adaptador responder (abandonado: parada, remoção, tempo-limite), ela continua na fila e roda no turno seguinte. Uma mensagem aceita cujo turno é interrompido termina com ele: quem esperava recebe a interrupção.
+
+Só mensagens do usuário entram no meio do turno; `ask` e `send` entre agentes vão sempre para a fila.
+
+`engine.dispatch(para, texto, { kind?, mode? })` resolve com `{ message, delivery }`, em que `delivery` diz como ela foi entregue: `started` (começou um turno), `queued` (está na fila) ou `steered` (entrou no turno em andamento). `submit` devolve o registro na hora, quando uma mensagem em `steer` ainda pode estar a caminho do turno. A resposta de `message.send` traz o `delivery`.
+
+**Fila editável.** Cada mensagem na fila tem `order`: a chave de ordenação na fila do destinatário, a menor primeiro. É uma chave, não a posição: não muda quando as da frente saem. Só mensagens `queued` podem ser mexidas; fora disso, o método devolve `false` (no servidor, o erro `already_settled`):
+
+- `editMessage(id, texto)` (`message.edit { messageId, text }`): troca o texto. Só mensagens do usuário.
+- `cancelMessage(id)` (`message.cancel { messageId }`): tira da fila; a mensagem fica `cancelled`. Se era um `ask` de outro agente, ele recebe a explicação de que o usuário cancelou.
+- `moveMessage(id, antes)` (`message.move { messageId, before }`): põe a mensagem logo antes de `antes`, outra mensagem da mesma fila, ou no fim com `null`.
+
+**Claude.** A mensagem vai ao stdin com um `uuid`, e o CLI conta o que acontece com ela em linhas `command_lifecycle`; o adaptador a dá como aceita quando sai o estado `queued`. O CLI a lê depois da ferramenta que está rodando. Se o turno chega ao fim antes de ela ser lida, o CLI a roda logo em seguida, como um turno dele: o adaptador trata esse turno como continuação do mesmo (um turno só no motor, com o custo e os tokens das duas partes e a resposta da última). A interrupção leva `cancel_queued`, que descarta o que ainda não foi lido; sem isso o CLI rodaria a mensagem depois de parar. Exige um CLI que anuncie `msg_lifecycle_v1` e `interrupt_cancel_queued_v1` na linha `init`; com um mais antigo, a mensagem vai para a fila.
+
+**Codex.** `turn/steer` com o id do turno em andamento; o Codex põe a mensagem no turno como uma mensagem do usuário. Se o turno já acabou, ele recusa, e a mensagem vai para a fila.
+
 ## Falhas
 
 Um turno sem resposta termina com `status` `failed` ou `interrupted` e um campo `failure`:
@@ -244,8 +273,8 @@ Tudo o que o motor sabe são registros de seis tipos:
 
 | Tipo | O que é | Estados |
 |---|---|---|
-| `agent` | Um agente, a conversa que ele continua e as capacidades do seu adaptador (`capabilities`). | `busy`, `removed` |
-| `message` | Uma mensagem entre agentes ou com o usuário. | `queued` → `started`; ou `delivered`, `rejected`, `dropped` |
+| `agent` | Um agente, a conversa que ele continua e as capacidades do seu adaptador (`capabilities`). | `busy`, `held`, `removed` |
+| `message` | Uma mensagem entre agentes ou com o usuário. Na fila, leva `order`; a que entrou num turno em andamento, `steered`. | `queued` → `started` ou `cancelled`; ou `delivered`, `rejected`, `dropped` |
 | `turn` | Um turno de um agente. | `running` → `completed`, `failed` ou `interrupted` |
 | `request` | Uma aprovação ou pergunta. | `pending` → `resolved` ou `expired` |
 | `item` | Algo que o agente disse ou fez num turno: texto, raciocínio, ferramenta, resultado ou aviso (veja [Itens](#itens-e-texto-parcial)). | não muda |
@@ -254,7 +283,7 @@ Tudo o que o motor sabe são registros de seis tipos:
 - **Evento:** cada mudança gera `{ seq, ts, type, record }` com o registro inteiro depois da mudança, gravado na mesma transação. Aplicar o mesmo evento duas vezes não causa dano.
 - **Ordem:** `seq` cresce de um em um no motor inteiro, inclusive entre reinícios, e os ouvintes (`engine.on`) recebem nessa ordem.
 - **Sincronização:** `engine.snapshot()` devolve o estado e o `seq` em que ele está; `engine.eventsAfter(seq)` devolve o que um cliente perdeu, ou `undefined` se o log já foi podado além desse ponto. `engine.pruneEvents(n)` mantém só os `n` últimos eventos, sem tocar nos registros.
-- **Recuperação:** ao abrir um arquivo que uma execução anterior deixou no meio, os turnos em andamento viram `interrupted`, os pedidos pendentes viram `expired` e as mensagens na fila viram `dropped`. Os ids de sessão ficam, então um agente adicionado com o mesmo nome continua a conversa. `engine.recovered` lista o que foi fechado. O motor não reenvia nada sozinho.
+- **Recuperação:** ao abrir um arquivo que uma execução anterior deixou no meio, os turnos em andamento viram `interrupted`, os pedidos pendentes viram `expired` e as mensagens na fila viram `dropped` (e nenhum agente fica `held`). Os ids de sessão ficam, então um agente adicionado com o mesmo nome continua a conversa. `engine.recovered` lista o que foi fechado. O motor não reenvia nada sozinho.
 
 **Versão do esquema.** O arquivo de estado guarda a versão do seu formato numa tabela `meta`. Ao abrir:
 
@@ -280,6 +309,7 @@ O `event` de um registro `item` é um destes, na ordem em que o agente os produz
 | `tool_use` | `id`, `name`, `input`, `detail?` | Uma chamada de ferramenta, com a entrada crua do CLI. |
 | `tool_result` | `id`, `isError`, `text`, `exitCode?` | O resultado da chamada de mesmo `id`. `exitCode` vem de um comando executado. |
 | `notice` | `level` (`info`, `warning`, `error`), `code?`, `text` | Algo que o CLI avisa fora da resposta. Códigos: `compaction` (a conversa foi compactada) e `model_rerouted` (o provedor trocou o modelo). |
+| `message` | `messageId`, `text` | Uma mensagem do usuário que entrou no turno em andamento, no ponto em que o CLI a aceitou. Não vem do adaptador: o motor a grava. |
 
 **`detail`.** O adaptador acrescenta a uma ferramenta que reconhece uma descrição comum aos CLIs, para um cliente mostrar um `Bash` do Claude e um comando do Codex do mesmo jeito. Ferramenta não reconhecida fica sem `detail`.
 
@@ -323,17 +353,21 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 
 | Comando | O que faz |
 |---|---|
-| `message.send { to, text, kind? }` | Mensagem do usuário a um agente. A resposta é o texto do turno que ela inicia. Um texto que começa com `/nome` roda o comando do agente. |
+| `message.send { to, text, kind?, mode? }` | Mensagem do usuário a um agente. A resposta do comando é `{ messageId, delivery }`; a do agente é o texto do turno que ela inicia ou em que entra. Um texto que começa com `/nome` roda o comando do agente. `mode`: veja [Fila e mensagem no meio do turno](#fila-e-mensagem-no-meio-do-turno). |
+| `message.edit { messageId, text }` | Troca o texto de uma mensagem do usuário na fila. |
+| `message.cancel { messageId }` | Tira uma mensagem da fila. |
+| `message.move { messageId, before }` | Põe uma mensagem da fila antes de outra da mesma fila, ou no fim com `null`. |
 | `request.resolve { requestId, decision }` | Decide uma aprovação. |
 | `request.answer { requestId, answers }` | Responde uma pergunta; `answers: null` quando não vai responder. |
-| `turn.interrupt { agent? }` | Interrompe o turno de um agente, ou todos. |
+| `turn.interrupt { agent?, hold? }` | Interrompe o turno de um agente, ou todos. Com `hold`, a fila do agente fica retida. |
+| `agent.resume { name }` | Solta a fila retida de um agente. |
 | `agent.add { agent }` | Cria um agente. |
 | `agent.remove { name }` | Remove um agente; a conversa fica guardada. |
 | `agent.setPeers { name, peers }` | Muda com quem ele fala; `null` para todos. |
 | `agent.update { name, model?, role?, options? }` | Muda como o agente roda a partir do próximo turno; a conversa fica. |
 | `session.reset { agent }` | Esquece a conversa do agente. |
 
-**Erros:** `unauthorized`, `incompatible` (o cliente fala outra versão do protocolo; o texto traz as duas), `bad_request`, `rejected` (o motor recusou: agente desconhecido, nome em uso, limite de turnos) e `already_settled` (o pedido já foi respondido, por este ou por outro cliente, ou expirou).
+**Erros:** `unauthorized`, `incompatible` (o cliente fala outra versão do protocolo; o texto traz as duas), `bad_request`, `rejected` (o motor recusou: agente desconhecido, nome em uso, limite de turnos) e `already_settled` (o pedido já foi respondido, por este ou por outro cliente, ou expirou; ou a mensagem não está mais na fila, ou está entrando num turno).
 
 **Comportamento**
 
@@ -364,6 +398,7 @@ Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comu
 | `reasoning` | Repassa o raciocínio, quando o modelo o dá. | sim | sim |
 | `streaming` | Manda o texto e o raciocínio em pedaços. | sim | sim |
 | `usage` | Informa os tokens de cada turno. | sim | sim |
+| `steer` | Recebe uma mensagem no turno em andamento. | sim (CLI com `msg_lifecycle_v1`) | sim |
 
 **Claude Code.** Um processo `claude -p` com entrada e saída em `stream-json`. Cada turno é uma mensagem escrita no stdin; a interrupção e os pedidos de permissão (`--permission-prompt-tool stdio`) passam pelo mesmo canal. Um processo novo continua a conversa com `--resume`. O adaptador sobe o CLI com `--include-partial-messages` (os pedaços de texto) e `--settings {"showThinkingSummaries":true}`, sem o qual o raciocínio chega vazio; um `--settings` seu em `extraArgs` vem depois e pode desfazer isso. Um bloco que uma interrupção cortou no meio (a CLI o manda marcado como `aborted`) não vira item; os pedaços dele ficam sem item, como os de qualquer bloco que o turno não terminou.
 
@@ -385,7 +420,8 @@ Implemente `AgentAdapter` (em `src/types.ts`):
 - `open(input)` recebe o `sessionId` a continuar, as instruções, a URL do servidor MCP e as opções, sobe o CLI e devolve uma `AgentSession`.
 - `runTurn(prompt, onEvent)` emite eventos e resolve com um `TurnResult`. Nunca rejeita: falha do agente, inclusive morte do processo no meio, vira `isError: true`, de preferência com a classe em `failure`. Os tokens do turno vão em `usage`.
 - Os eventos estão em [Itens e texto parcial](#itens-e-texto-parcial). Um bloco que chega em pedaços leva um `id` nos `delta` e no `text` ou `reasoning` final; ponha `detail` nas ferramentas que reconhecer.
-- `interrupt()` pede ao turno que pare; `runTurn` então resolve com `interrupted: true`.
+- `interrupt()` pede ao turno que pare; `runTurn` então resolve com `interrupted: true`. O que foi entregue por `steer` e o agente ainda não leu é descartado.
+- `steer(texto)` é opcional (capacidade `steer`): entrega o texto ao turno em andamento e resolve com `true` quando o CLI o aceitou, `false` quando recusou ou não há turno. Nunca rejeita, e resolve no máximo quando o turno termina ou a sessão fecha. Um texto aceito é respondido pelo resultado daquele turno: se o CLI o rodar depois do fim, o turno continua até ele.
 - `close()` encerra o processo. `alive` vira `false` quando ele morre, e o motor abre outra sessão.
 - `runCommand(texto, onEvent)` é opcional: roda um comando do próprio CLI no lugar de um turno, ou devolve `undefined` se o CLI não tem esse comando.
 - `input.onStatus(parcial)` e `input.onCommands(lista)` informam ao motor o status e os comandos do agente, a qualquer momento enquanto a sessão está aberta.
@@ -402,10 +438,13 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 | `start()` / `stop()` | Sobe o servidor MCP local / encerra turnos, processos e o estado. |
 | `addAgent(spec)` / `removeAgent(nome)` | Cria ou remove um agente. |
 | `setPeers(nome, pares)` | Muda com quem o agente fala. |
-| `ask(de, para, texto)` | Entrega e resolve com a resposta; rejeita com `AgentFailure`. |
+| `ask(de, para, texto, modo?)` | Entrega e resolve com a resposta; rejeita com `AgentFailure`. `modo` vale para mensagens do usuário. |
 | `send(de, para, texto)` | Entrega sem esperar. |
-| `submit(para, texto)` | Mensagem do usuário sem esperar; a resposta vem pelos eventos. |
-| `interrupt(nome?)` | Interrompe turnos; devolve quantos. |
+| `submit(para, texto, tipo?, modo?)` | Mensagem do usuário sem esperar; a resposta vem pelos eventos. |
+| `dispatch(para, texto, { kind?, mode? })` | Como `submit`, resolvendo com `{ message, delivery }` quando se sabe como ela foi entregue. |
+| `editMessage(id, texto)` / `cancelMessage(id)` / `moveMessage(id, antes)` | Mexem na fila; `false` se a mensagem não está mais nela. |
+| `interrupt(nome?, { hold? })` | Interrompe turnos; devolve quantos. Com `hold`, retém a fila. |
+| `resume(nome)` | Solta a fila retida. |
 | `resolveApproval(id, decisão)` / `answerQuestion(id, respostas)` | Respondem pedidos; `false` se já estavam resolvidos. |
 | `resetSession(nome)` | Esquece a conversa do agente. |
 | `on(ouvinte)` | Recebe os eventos; devolve a função que cancela. |

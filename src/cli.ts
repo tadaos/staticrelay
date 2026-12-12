@@ -108,7 +108,7 @@ function renderTurn(turn: TurnRecord): string {
 function render(event: EngineEvent): string | undefined {
   switch (event.type) {
     case 'agent':
-      return undefined;
+      return event.record.held ? `  [${event.record.name}] fila retida ate uma nova mensagem` : undefined;
     case 'message': {
       const message = event.record;
       if (message.status === 'rejected') {
@@ -117,6 +117,8 @@ function render(event: EngineEvent): string | undefined {
       if (message.status === 'dropped') {
         return `  ✗ ${message.from} → ${message.to} descartada: ${message.reason}`;
       }
+      if (message.status === 'cancelled') return `  ✗ ${message.from} → ${message.to} cancelada`;
+      if (message.steered) return `  [${message.to}] recebeu no meio do turno ${message.turn}`;
       // "started" is the same message again, now taken by a turn.
       if (message.status === 'started') return undefined;
       return `\n${message.from} → ${message.to} (${message.kind}): ${short(message.text, 600)}`;
