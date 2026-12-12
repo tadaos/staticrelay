@@ -1,6 +1,6 @@
 /**
- * Wire contract between the engine server and its clients. Types only: a
- * client can import this file without pulling in the engine.
+ * Wire contract between the engine server and its clients. Types and one
+ * constant only: a client can import this file without pulling in the engine.
  *
  * Frames are JSON text messages:
  * - client -> server: `Request`
@@ -10,6 +10,7 @@
  * replaces the first.
  */
 import type {
+  AdapterCapabilities,
   ApprovalDecision,
   EngineEvent,
   MessageKind,
@@ -17,7 +18,15 @@ import type {
   UserAnswers,
 } from './types.ts';
 
+/**
+ * Version of this contract. It goes up only when a change breaks a client that
+ * already exists (a field removed, renamed or given another meaning); additions
+ * leave it as it is. A client that states another version is refused.
+ */
+export const PROTOCOL_VERSION = 1;
+
 export type {
+  AdapterCapabilities,
   AgentCommand,
   AgentRecord,
   AgentStatus,
@@ -77,7 +86,22 @@ export type Command =
   | { type: 'session.reset'; agent: string };
 
 export interface Methods {
-  auth: { params: { token: string }; result: { ok: true } };
+  /**
+   * `protocol` is the version the client speaks; when given and different from
+   * `PROTOCOL_VERSION`, the answer is `incompatible` and the connection closes.
+   */
+  auth: {
+    params: { token: string; protocol?: number };
+    result: {
+      ok: true;
+      /** `PROTOCOL_VERSION` of the server. */
+      protocol: number;
+      /** Version of the server's package. */
+      version: string;
+      /** What each adapter a client may create agents with does, by name. */
+      adapters: Record<string, AdapterCapabilities>;
+    };
+  };
   /**
    * Starts the event stream. Without `afterSequence` (or when the log no longer
    * reaches it) the first frame is a snapshot; otherwise only the events the
@@ -103,6 +127,8 @@ export type Request = {
 export type ErrorCode =
   /** `auth` was not the first request, or the token is wrong. */
   | 'unauthorized'
+  /** The client speaks another version of the protocol. */
+  | 'incompatible'
   /** Malformed frame, unknown method or command, missing field. */
   | 'bad_request'
   /** The engine refused: unknown agent, turn budget, name in use... */
@@ -127,6 +153,8 @@ export type ServerFrame = Response | StreamFrame;
 export interface ConnectionFile {
   port: number;
   pid: number;
+  /** `PROTOCOL_VERSION` of the server. */
+  protocol: number;
   /** Absent when the token was handed to the server on stdin. */
   token?: string;
 }

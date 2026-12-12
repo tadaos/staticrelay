@@ -1,6 +1,14 @@
 import { afterEach, expect, test } from 'vitest';
 import { Engine } from '../src/engine.ts';
-import type { Command, CommandResult, Methods, ServerFrame, StreamItem } from '../src/protocol.ts';
+import { readFileSync } from 'node:fs';
+import {
+  PROTOCOL_VERSION,
+  type Command,
+  type CommandResult,
+  type Methods,
+  type ServerFrame,
+  type StreamItem,
+} from '../src/protocol.ts';
 import { startServer, type EngineServer } from '../src/server.ts';
 import type { AgentAdapter, EngineEvent, RequestRecord, Snapshot } from '../src/types.ts';
 
@@ -9,6 +17,7 @@ const TOKEN = 'test-token';
 /** Asks for an approval in every turn and answers with what was decided. */
 const asker: AgentAdapter = {
   kind: 'asker',
+  capabilities: { approvals: true, interrupt: false },
   open: (input) => ({
     alive: true,
     async runTurn(prompt, onEvent) {
@@ -28,15 +37,18 @@ afterEach(async () => {
   for (const close of closers.splice(0).reverse()) await close();
 });
 
+/** An adapter that declares nothing. */
+const silent: AgentAdapter = { kind: 'silent', open: asker.open };
+
 async function serve(): Promise<{ engine: Engine; server: EngineServer }> {
   const engine = new Engine({ approvals: true });
-  const server = await startServer(engine, { token: TOKEN, adapters: { asker: () => asker } });
+  const server = await startServer(engine, { token: TOKEN, adapters: { asker: () => asker, silent: () => silent } });
   closers.push(() => engine.stop(), () => server.close());
   return { engine, server };
 }
 
 /** A minimal client: requests with answers, and everything the stream pushed. */
-async function connect(server: EngineServer, token: string | null = TOKEN) {
+async function connect(server: EngineServer, token: string | null = TOKEN, protocol?: number) {
   const socket = new WebSocket(`ws://127.0.0.1:${server.port}`);
   await new Promise((res, rej) => {
     socket.onopen = res;
@@ -92,7 +104,7 @@ async function connect(server: EngineServer, token: string | null = TOKEN) {
     },
     drop: () => socket.close(),
   };
-  if (token !== null) await call('auth', { token });
+  if (token !== null) await call('auth', protocol === undefined ? { token } : { token, protocol });
   return client;
 }
 
@@ -111,6 +123,48 @@ test('a connection must authenticate first, with the right token', async () => {
   const guesser = await connect(server, null);
   await expect(guesser.call('auth', { token: 'wrong' })).rejects.toMatchObject({ code: 'unauthorized' });
   expect(await guesser.closed).toBe(4401);
+});
+
+test('auth answers with the protocol, the package version and what each adapter does', async () => {
+  const { server } = await serve();
+  const client = await connect(server, null);
+  const version = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string })
+    .version;
+  expect(await client.call('auth', { token: TOKEN, protocol: PROTOCOL_VERSION })).toEqual({
+    ok: true,
+    protocol: PROTOCOL_VERSION,
+    version,
+    adapters: { asker: { approvals: true, interrupt: false }, silent: {} },
+  });
+  await client.call('subscribe', {});
+});
+
+test('a client that speaks another protocol is refused and disconnected; one that does not say is let in', async () => {
+  const { server } = await serve();
+
+  const old = await connect(server, null);
+  await expect(old.call('auth', { token: TOKEN, protocol: PROTOCOL_VERSION + 1 })).rejects.toMatchObject({
+    code: 'incompatible',
+    message: expect.stringMatching(new RegExp(`${PROTOCOL_VERSION + 1}.*${PROTOCOL_VERSION}`)),
+  });
+  expect(await old.closed).toBe(4426);
+
+  const unstated = await connect(server);
+  expect(await unstated.call('subscribe', {})).toMatchObject({ mode: 'snapshot' });
+});
+
+test('an agent record carries the capabilities of its adapter', async () => {
+  const { engine, server } = await serve();
+  const client = await connect(server);
+  await client.call('subscribe', {});
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'asker' } });
+  await client.command({ type: 'agent.add', agent: { name: 'b', adapter: 'silent' } });
+  expect(await client.waitFor((event) => event.type === 'agent' && event.record.name === 'a' && event.record)).toMatchObject({
+    capabilities: { approvals: true, interrupt: false },
+  });
+  const [a, b] = engine.snapshot().agents;
+  expect(a.capabilities).toEqual({ approvals: true, interrupt: false });
+  expect(b).not.toHaveProperty('capabilities');
 });
 
 test('a client dropped mid-turn catches up from its cursor without losing or repeating events', async () => {

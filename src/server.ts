@@ -4,15 +4,18 @@ import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { Engine } from './engine.ts';
-import type {
-  Command,
-  CommandResult,
-  ErrorCode,
-  Request,
-  ServerFrame,
-  StreamItem,
+import {
+  PROTOCOL_VERSION,
+  type Command,
+  type CommandResult,
+  type ErrorCode,
+  type Methods,
+  type Request,
+  type ServerFrame,
+  type StreamItem,
 } from './protocol.ts';
-import type { AgentAdapter, EngineEvent } from './types.ts';
+import type { AdapterCapabilities, AgentAdapter, EngineEvent } from './types.ts';
+import { VERSION } from './version.ts';
 
 export interface ServerOptions {
   /** Secret every client must present in its first request. */
@@ -51,6 +54,9 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   const expected = Buffer.from(options.token);
   const outcomes = new Map<string, { result: CommandResult } | { error: Refusal }>();
   const clients = new Set<WebSocket>();
+  const capabilities: Record<string, AdapterCapabilities> = {};
+  for (const [name, make] of Object.entries(options.adapters)) capabilities[name] = { ...make().capabilities };
+  const welcome: Methods['auth']['result'] = { ok: true, protocol: PROTOCOL_VERSION, version: VERSION, adapters: capabilities };
 
   const run = (command: Command): CommandResult => {
     switch (command.type) {
@@ -146,9 +152,16 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
           throw new Refusal('unauthorized', 'wrong token');
         }
+        const spoken = request.params?.protocol;
+        if (spoken !== undefined && spoken !== PROTOCOL_VERSION) {
+          throw new Refusal(
+            'incompatible',
+            `the client speaks protocol ${JSON.stringify(spoken)}; this server speaks ${PROTOCOL_VERSION}`,
+          );
+        }
         authed = true;
         clearTimeout(authTimer);
-        return { ok: true };
+        return welcome;
       }
       if (!authed) throw new Refusal('unauthorized', 'the first request must be auth');
 
@@ -211,6 +224,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
           error instanceof Refusal ? error : new Refusal('bad_request', error instanceof Error ? error.message : String(error));
         send({ id: request.id, error: { code: refusal.code, message: refusal.message } });
         if (refusal.code === 'unauthorized') socket.close(4401, 'unauthorized');
+        if (refusal.code === 'incompatible') socket.close(4426, 'incompatible protocol');
       }
     });
   });

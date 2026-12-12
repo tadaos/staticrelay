@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util';
 import { ClaudeAdapter } from './adapters/claude.ts';
 import { CodexAdapter } from './adapters/codex.ts';
 import { Engine } from './engine.ts';
-import type { ConnectionFile } from './protocol.ts';
+import { PROTOCOL_VERSION, type ConnectionFile } from './protocol.ts';
 import { startServer } from './server.ts';
 import {
   USER,
@@ -301,7 +301,7 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
     adapters,
     baseDir,
   });
-  const connection: ConnectionFile = { port: server.port, pid: process.pid };
+  const connection: ConnectionFile = { port: server.port, pid: process.pid, protocol: PROTOCOL_VERSION };
   if (!flags['token-stdin']) connection.token = token;
   writeFileSync(connectionPath, JSON.stringify(connection), { mode: 0o600 });
   // Whoever started us reads the port here.
