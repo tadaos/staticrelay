@@ -6,6 +6,8 @@ import {
   type EngineEvent,
   type SessionInput,
   type TurnResult,
+  type AdapterEvent,
+  type TextDelta,
 } from '../src/types.ts';
 
 import { approvalAsked, questionAsked, questionsAsked, turnsEnded, turnsStarted } from './helpers.ts';
@@ -465,4 +467,161 @@ test('each class of failure tells the asker what happened and whether to retry',
   // The engine's own timeout is a transport failure.
   await expect(engine.ask(USER, 'a', 'hang')).rejects.toThrow(/process stopped working \(turn timed out/);
   expect(lastOfA()).toMatchObject({ status: 'failed', failure: { kind: 'transport', sessionReusable: true } });
+});
+
+/** An adapter whose turns run `script` with the turn's own `onEvent`. */
+function emitting(script: (emit: (event: AdapterEvent) => void) => Promise<Partial<TurnResult> | void>): AgentAdapter {
+  return {
+    kind: 'fake',
+    open: () => ({
+      alive: true,
+      async runTurn(_prompt, onEvent) {
+        const result = await script(onEvent);
+        return { text: 'done', isError: false, ...result };
+      },
+      interrupt() {},
+      close() {},
+    }),
+  };
+}
+
+const piece = (id: string, text: string, kind: 'text' | 'reasoning' = 'text'): AdapterEvent => ({ type: 'delta', kind, id, text });
+
+test('pieces are gathered per block, handed on at most every 50 ms and before the item that ends them', async () => {
+  const engine = new Engine();
+  const order: string[] = [];
+  const times: number[] = [];
+  engine.onDelta((delta) => {
+    order.push(`${delta.kind} ${delta.id}: ${delta.text}`);
+    times.push(Date.now());
+  });
+  engine.on((event) => {
+    if (event.type === 'item') order.push(`item ${'id' in event.record.event ? event.record.event.id : ''}`);
+  });
+  let start = 0;
+  engine.addAgent({
+    name: 'a',
+    adapter: emitting(async (emit) => {
+      start = Date.now();
+      emit(piece('r', 'Thinking', 'reasoning'));
+      emit(piece('t', 'He'));
+      emit(piece('t', 'llo'));
+      await tick(120); // The timer hands these on by itself.
+      emit(piece('r', ' more', 'reasoning'));
+      emit(piece('t', ' there'));
+      emit({ type: 'text', text: 'Hello there', id: 't' });
+      emit(piece('t', 'late')); // After its item: dropped.
+      emit({ type: 'reasoning', text: 'Thinking more', id: 'r' });
+      emit(piece('t', 'later'));
+    }),
+  });
+  await engine.ask(USER, 'a', 'go');
+  expect(order).toEqual([
+    'reasoning r: Thinking',
+    'text t: Hello',
+    // The item of "t" takes every piece gathered so far out first, those of "r" too.
+    'reasoning r:  more',
+    'text t:  there',
+    'item t',
+    'item r',
+  ]);
+  // The first pieces waited for the timer, and went out together.
+  expect(times[0]! - start).toBeGreaterThanOrEqual(45);
+  expect(times[1]).toBe(times[0]);
+  await engine.stop();
+});
+
+test('pieces are not records: no event, no seq, nothing stored', async () => {
+  const engine = new Engine();
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+  const deltas: TextDelta[] = [];
+  engine.onDelta((delta) => deltas.push(delta));
+  engine.addAgent({
+    name: 'a',
+    adapter: emitting(async (emit) => {
+      emit(piece('t', 'Hi'));
+      emit({ type: 'text', text: 'Hi', id: 't' });
+    }),
+  });
+  await engine.ask(USER, 'a', 'go');
+  expect(deltas).toEqual([{ agent: 'a', turn: 1, kind: 'text', id: 't', text: 'Hi' }]);
+  expect(events.map((event) => event.type)).not.toContain('delta');
+  expect(events.map((event) => event.seq)).toEqual(events.map((_, i) => events[0]!.seq + i));
+  expect(engine.snapshot().items.map((item) => item.event)).toEqual([{ type: 'text', text: 'Hi', id: 't' }]);
+  await engine.stop();
+});
+
+test('pieces of a turn that ended are dropped, those still gathered included, and none comes after stop()', async () => {
+  const engine = new Engine({ turnTimeoutMs: 60_000 });
+  const deltas: TextDelta[] = [];
+  engine.onDelta((delta) => deltas.push(delta));
+  let leftover: ((event: AdapterEvent) => void) | undefined;
+  let hung: ((event: AdapterEvent) => void) | undefined;
+  engine.addAgent({
+    name: 'a',
+    adapter: emitting(async (emit) => {
+      leftover = emit;
+      emit(piece('t', 'cut short')); // Gathered, and the turn ends before the timer.
+    }),
+  });
+  engine.addAgent({
+    name: 'b',
+    adapter: emitting(async (emit) => {
+      hung = emit;
+      emit(piece('u', 'still writing'));
+      await new Promise(() => {}); // Only stop() ends this turn.
+    }),
+  });
+  await engine.ask(USER, 'a', 'go');
+  leftover!(piece('t', 'after the end'));
+  await tick(100);
+  expect(deltas).toEqual([]);
+
+  void engine.ask(USER, 'b', 'go').catch(() => {});
+  while (!hung) await tick();
+  await engine.stop();
+  hung(piece('u', 'after stop'));
+  await tick(100);
+  expect(deltas).toEqual([]);
+});
+
+test('a broken delta listener does not stop the turn or the other listeners', async () => {
+  const engine = new Engine();
+  const deltas: TextDelta[] = [];
+  engine.onDelta(() => {
+    throw new Error('broken');
+  });
+  const off = engine.onDelta((delta) => deltas.push(delta));
+  engine.addAgent({
+    name: 'a',
+    adapter: emitting(async (emit) => {
+      emit(piece('t', 'Hi'));
+      emit({ type: 'text', text: 'Hi', id: 't' });
+    }),
+  });
+  expect(await engine.ask(USER, 'a', 'go')).toBe('done');
+  expect(deltas).toHaveLength(1);
+  off();
+  await engine.ask(USER, 'a', 'go');
+  expect(deltas).toHaveLength(1);
+  await engine.stop();
+});
+
+test('reasoning and notices are items, and the turn record carries the usage', async () => {
+  const engine = new Engine();
+  const usage = { inputTokens: 10, outputTokens: 5, cachedInputTokens: 2 };
+  engine.addAgent({
+    name: 'a',
+    adapter: emitting(async (emit) => {
+      emit({ type: 'reasoning', text: 'hmm' });
+      emit({ type: 'notice', level: 'info', code: 'compaction', text: 'Context compacted.' });
+      return { usage };
+    }),
+  });
+  await engine.ask(USER, 'a', 'go');
+  const snapshot = engine.snapshot();
+  expect(snapshot.items.map((item) => item.event.type)).toEqual(['reasoning', 'notice']);
+  expect(snapshot.turns[0]).toMatchObject({ status: 'completed', usage });
+  await engine.stop();
 });

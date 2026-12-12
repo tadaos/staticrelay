@@ -1,12 +1,62 @@
 /** Name of the pseudo-agent that represents the human / host program. */
 export const USER = 'user';
 
+/**
+ * What a tool call does, in terms every adapter shares, so that a client shows
+ * a Bash of Claude and a command of Codex the same way. The adapter adds it
+ * only for tools it recognizes; the raw input stays in `input`.
+ */
+export type ToolDetail =
+  | { kind: 'command'; command: string; cwd?: string }
+  | { kind: 'file_change'; changes: FileChange[] }
+  | { kind: 'web_search'; query: string }
+  | { kind: 'todo'; steps: TodoStep[] }
+  | { kind: 'subagent'; prompt: string; description?: string }
+  | { kind: 'mcp'; server: string; tool: string };
+
+export interface FileChange {
+  path: string;
+  operation: 'add' | 'update' | 'delete';
+  /** Lines removed start with "-", lines added with "+"; absent when the adapter cannot tell. */
+  diff?: string;
+}
+
+export interface TodoStep {
+  text: string;
+  status: 'pending' | 'running' | 'completed';
+}
+
+/**
+ * Tokens one turn spent, not those of the whole process or conversation.
+ * `inputTokens` counts every input token, those read from and written to the
+ * cache included; `cachedInputTokens` and `cacheCreationTokens` say how many of
+ * them were. `reasoningTokens` are part of `outputTokens`.
+ */
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens?: number;
+  cacheCreationTokens?: number;
+  reasoningTokens?: number;
+}
+
 /** Normalized events an adapter emits while a turn is running. */
 export type AdapterEvent =
   | { type: 'session'; sessionId: string }
-  | { type: 'text'; text: string }
-  | { type: 'tool_use'; id: string; name: string; input: unknown }
-  | { type: 'tool_result'; id: string; isError: boolean; text: string };
+  /** A block of the answer, whole. `id` ties it to the `delta`s that came before it. */
+  | { type: 'text'; text: string; id?: string }
+  /** A block of the agent's reasoning, whole. */
+  | { type: 'reasoning'; text: string; id?: string }
+  /**
+   * A piece of a block that is still open. Not state: the engine passes it on
+   * (`Engine.onDelta`) and never stores it. The whole block follows as a `text`
+   * or `reasoning` with the same `id`.
+   */
+  | { type: 'delta'; kind: 'text' | 'reasoning'; id: string; text: string }
+  | { type: 'tool_use'; id: string; name: string; input: unknown; detail?: ToolDetail }
+  | { type: 'tool_result'; id: string; isError: boolean; text: string; exitCode?: number }
+  /** Something the CLI reports outside the answer. Codes so far: `compaction`, `model_rerouted`. */
+  | { type: 'notice'; level: 'info' | 'warning' | 'error'; code?: string; text: string };
 
 /** What an adapter needs to open a session for one agent. */
 export interface SessionInput {
@@ -75,6 +125,8 @@ export interface TurnResult {
   /** The turn was stopped on request: neither an answer nor a failure of the agent. */
   interrupted?: boolean;
   costUsd?: number;
+  /** Tokens this turn spent. */
+  usage?: TokenUsage;
 }
 
 /**
@@ -120,6 +172,12 @@ export interface AdapterCapabilities {
   cost?: boolean;
   /** A new process continues an earlier conversation by its `sessionId`. */
   resume?: boolean;
+  /** Passes on the agent's reasoning (`reasoning` events) when the model gives it. */
+  reasoning?: boolean;
+  /** Sends the answer and the reasoning in pieces as they are written (`delta` events). */
+  streaming?: boolean;
+  /** Reports the tokens of each turn (`usage`). */
+  usage?: boolean;
 }
 
 /**
@@ -265,6 +323,8 @@ export interface TurnRecord {
   /** Present exactly when the turn ended without an answer. */
   failure?: Required<Pick<TurnFailure, 'kind' | 'sessionReusable'>> & Pick<TurnFailure, 'retryAt'>;
   costUsd?: number;
+  /** Tokens the turn spent, when the agent said. */
+  usage?: TokenUsage;
 }
 
 /**
@@ -291,7 +351,22 @@ export interface ItemRecord {
   ts: number;
   agent: string;
   turn: number;
-  event: Exclude<AdapterEvent, { type: 'session' }>;
+  event: Exclude<AdapterEvent, { type: 'session' } | { type: 'delta' }>;
+}
+
+/**
+ * A piece of a block an agent is still writing: what came since the last piece
+ * of the same `id`. Not stored and without `seq`. The block comes later, whole,
+ * as an `item` whose event has the same `id`, and replaces the pieces. Pieces of
+ * a block that never ends (the turn stopped first) are all a client gets of it.
+ */
+export interface TextDelta {
+  agent: string;
+  turn: number;
+  kind: 'text' | 'reasoning';
+  /** The adapter's id of the block, as in the `text` or `reasoning` event of its item. */
+  id: string;
+  text: string;
 }
 
 /** The commands an agent takes, as it last listed them. Keyed by `agent`. */

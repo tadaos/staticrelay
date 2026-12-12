@@ -21,6 +21,7 @@ import {
   type AdapterEvent,
   type TurnRecord,
   type TurnFailure,
+  type TextDelta,
   type TurnResult,
   type UserAnswers,
   type UserQuestion,
@@ -88,6 +89,10 @@ interface AgentState {
 }
 
 type Listener = (event: EngineEvent) => void;
+type DeltaListener = (delta: TextDelta) => void;
+
+/** Pieces of text are gathered and handed on at most this often. */
+const DELTA_INTERVAL_MS = 50;
 
 /**
  * Actor-style core: every agent has an inbox and runs one turn at a time.
@@ -97,6 +102,7 @@ type Listener = (event: EngineEvent) => void;
 export class Engine {
   private readonly agents = new Map<string, AgentState>();
   private readonly listeners = new Set<Listener>();
+  private readonly deltaListeners = new Set<DeltaListener>();
   /** asker -> agents it is currently blocked on. */
   private readonly waiting = new Map<string, Map<string, number>>();
   private readonly options: Required<Omit<EngineOptions, 'onUserAsk' | 'dbPath' | 'migrations'>> &
@@ -228,6 +234,16 @@ export class Engine {
   on(listener: Listener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /**
+   * Receives the pieces of text the agents are still writing: gathered per
+   * block, handed on at most every 50 ms, and always before the item that ends
+   * the block. Pieces are not state: they have no `seq` and are not stored.
+   */
+  onDelta(listener: DeltaListener): () => void {
+    this.deltaListeners.add(listener);
+    return () => this.deltaListeners.delete(listener);
   }
 
   addAgent(spec: AgentSpec): void {
@@ -656,6 +672,27 @@ export class Engine {
     let grace: NodeJS.Timeout | undefined;
     let over = false;
 
+    // Pieces of open blocks, gathered by id in arrival order until the next hand-on.
+    const gathered = new Map<string, Omit<TextDelta, 'agent' | 'turn' | 'id'>>();
+    // Blocks already stored whole: a piece that comes after them is late and dropped.
+    const ended = new Set<string>();
+    let deltaTimer: NodeJS.Timeout | undefined;
+    const flushDeltas = () => {
+      clearTimeout(deltaTimer);
+      deltaTimer = undefined;
+      for (const [id, { kind, text }] of gathered) {
+        const delta: TextDelta = { agent: spec.name, turn, kind, id, text };
+        for (const listener of this.deltaListeners) {
+          try {
+            listener(delta);
+          } catch {
+            // A broken listener must not take a turn down with it.
+          }
+        }
+      }
+      gathered.clear();
+    };
+
     let result: TurnResult;
     try {
       const session = this.sessionFor(agent);
@@ -682,7 +719,16 @@ export class Engine {
           if (event.sessionId === agent.record.sessionId) return;
           agent.record = { ...agent.record, sessionId: event.sessionId };
           this.commit({ type: 'agent', record: agent.record });
+        } else if (event.type === 'delta') {
+          if (!event.text || ended.has(event.id) || this.deltaListeners.size === 0) return;
+          const open = gathered.get(event.id);
+          if (open) open.text += event.text;
+          else gathered.set(event.id, { kind: event.kind, text: event.text });
+          deltaTimer ??= setTimeout(flushDeltas, DELTA_INTERVAL_MS);
         } else {
+          if ((event.type === 'text' || event.type === 'reasoning') && event.id !== undefined) ended.add(event.id);
+          // Pieces go out before the item that ends their block, and before anything after them.
+          if (gathered.size) flushDeltas();
           this.commit({ type: 'item', record: { id: this.nextItemId++, ts: Date.now(), agent: spec.name, turn, event } });
         }
       };
@@ -696,6 +742,9 @@ export class Engine {
       over = true;
       clearTimeout(timer);
       clearTimeout(grace);
+      // A block the turn did not finish never gets its item; its last pieces are dropped too.
+      clearTimeout(deltaTimer);
+      gathered.clear();
       agent.current = undefined;
       // The turn is over (ended, interrupted, or its process died): nothing is left to answer.
       this.expireRequests(spec.name);
@@ -731,6 +780,7 @@ export class Engine {
           text: result.text,
           failure,
           costUsd: result.costUsd,
+          usage: result.usage,
         },
       },
       { type: 'agent', record: agent.record },
