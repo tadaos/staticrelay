@@ -113,6 +113,26 @@ describe('codex: a request after the end of its turn, with turn/start not answer
   });
 });
 
+describe('codex: only an end that may be this turn\'s refuses a request with no turn', () => {
+  test.each([
+    ['stale-then-legacy', 'ran'],
+    ['foreign-then-legacy', 'ran'],
+    ['goal-then-legacy', 'denied'],
+  ])('%s', async (action, answer) => {
+    const { engine, events } = await setup({ adapter: codex() }, true);
+    engine.on((event) => {
+      const asked = approvalAsked(event);
+      if (asked) engine.resolveApproval(asked.id, { type: 'accept' });
+    });
+    // A turn before, so that the late end names a turn known to be over.
+    await engine.ask(USER, 'a', 'pid');
+    expect(await engine.ask(USER, 'a', action)).toBe(answer);
+    // The end of a turn known to be over, or of another thread, says nothing of this one: the
+    // request reaches the host. The end of a turn not known yet may be this one's: refused.
+    expect(approvalsAsked(events)).toHaveLength(answer === 'ran' ? 1 : 0);
+  });
+});
+
 describe('claude: a late result does not end the next turn', () => {
   test.each(['timed', 'before-init', 'after-init'])(
     'a result of the old conversation that comes in the turn after /clear is not its result (%s)',
@@ -286,6 +306,51 @@ describe('engine: nothing of a cancelled approval runs after stop()', () => {
     await sleep(20);
     expect(await answer).toBe('stopped');
     expect(calls).not.toContain(true);
+  });
+
+  test('the interrupt that follows a cancel never reaches a turn that began meanwhile', async () => {
+    const engine = new Engine({ approvals: true });
+    engines.push(engine);
+    const interrupted: string[] = [];
+    let stop: ((result: TurnResult) => void) | undefined;
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      open: (input) => ({
+        alive: true,
+        runTurn: (prompt) =>
+          new Promise<TurnResult>((res) => {
+            stop = res;
+            if (prompt.split('\n').at(-1) !== 'go') return;
+            // As the Claude CLI does: the refusal with interrupt ends the turn by itself, at once.
+            void input.requestApproval?.('shell', { command: 'x' }).then((decision) => {
+              if (decision.type === 'cancel') res({ text: 'cancelled', isError: true, interrupted: true });
+            });
+          }),
+        interrupt: () => {
+          interrupted.push('interrupt');
+          stop?.({ text: 'interrupted', isError: true, interrupted: true });
+        },
+        close: () => stop?.({ text: 'closed', isError: true }),
+      }),
+    };
+    engine.addAgent({ name: 'a', adapter });
+    const events: EngineEvent[] = [];
+    engine.on((event) => {
+      events.push(event);
+      const asked = approvalAsked(event);
+      if (asked) engine.resolveApproval(asked.id, { type: 'cancel' });
+    });
+    const first = engine.ask(USER, 'a', 'go').catch(() => 'cancelled');
+    // Queued behind it: starts as soon as the first ends, before the next turn of the event loop.
+    const second = engine.ask(USER, 'a', 'next').catch(() => 'interrupted');
+    await first;
+    await vi.waitFor(() => expect(turnsStarted(events)).toHaveLength(2));
+    await new Promise((res) => setImmediate(res));
+    await sleep(20);
+    expect(interrupted).toEqual([]);
+    expect(turnsEnded(events)).toHaveLength(1);
+    stop?.({ text: 'done', isError: false });
+    expect(await second).toBe('done');
   });
 
   test('without a stop, the interrupt still comes after the refusal was passed on', async () => {
