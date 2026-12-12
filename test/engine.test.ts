@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, test, vi } from 'vitest';
 import { Engine, MAX_CONVERSATIONS } from '../src/engine.ts';
 import {
@@ -2506,8 +2508,12 @@ describe('conversations: what the second review of task 14 found', () => {
     await engine.stop();
   });
 
-  test('5. no session of an agent opens before the process of its last one is gone, or the grace passed', async () => {
-    const engine = new Engine({ interruptGraceMs: 200 });
+  /**
+   * Adapter whose processes go only when the test says (`exits`), or when killed
+   * if `killable`. "hang" waits; "suicide" ends its own process mid-turn, as an
+   * adapter may; anything else answers "ok".
+   */
+  function slowExit(killable: boolean) {
     const exits: Array<() => void> = [];
     let opened = 0;
     const adapter: AgentAdapter = {
@@ -2518,20 +2524,36 @@ describe('conversations: what the second review of task 14 found', () => {
         const exited = new Promise<void>((res) => (exit = res));
         exits.push(exit);
         let stop: ((result: TurnResult) => void) | undefined;
-        return {
+        let closes = 0;
+        const session = {
           alive: true,
           exited,
-          runTurn(prompt) {
+          runTurn(prompt: string) {
             if (prompt.endsWith('hang')) return new Promise<TurnResult>((res) => (stop = res));
+            if (prompt.endsWith('suicide')) {
+              session.alive = false;
+              return Promise.resolve({ text: 'killed itself', isError: true });
+            }
             return Promise.resolve({ text: 'ok', isError: false });
           },
           interrupt() {},
           close() {
+            closes++;
             stop?.({ text: 'closed', isError: true });
+            // The engine closes it once; a second close is the kill after the grace.
+            if (killable && closes > 1) exit();
           },
         };
+        return session;
       },
     };
+    return { adapter, exits, opened: () => opened };
+  }
+
+  test('5. no session of an agent opens before the process of its last one is gone', async () => {
+    // A short cap: the stop at the end does not wait long for the process left running.
+    const engine = new Engine({ interruptGraceMs: 60_000, exitCapMs: 50 });
+    const { adapter, exits, opened } = slowExit(false);
     engine.addAgent({ name: 'a', adapter });
     const old = engine.ask(USER, 'a', 'hang').catch(() => 'removed');
     await tick();
@@ -2544,19 +2566,152 @@ describe('conversations: what the second review of task 14 found', () => {
     await old;
     await tick(30);
     // The message waits in the queue, and the engine is not idle meanwhile.
-    expect(opened).toBe(1);
+    expect(opened()).toBe(1);
     expect(answered).toBe(false);
     expect(idle).toBe(false);
     expect(engine.snapshot().messages.at(-1)).toMatchObject({ text: 'go', status: 'queued' });
     exits[0]!();
     expect(await next).toBe('ok');
-    expect(opened).toBe(2);
-    // A process that never says it is gone holds the next session back only for the grace.
-    engine.updateAgent('a', { role: 'reopened' });
-    const started = Date.now();
+    expect(opened()).toBe(2);
+    await engine.stop();
+  });
+
+  test('1. past the grace the old process is killed and waited for; one that outlives that fails the turn, opens nothing', async () => {
+    // Killed after the grace, it goes: only then does the next session open.
+    const engine = new Engine({ interruptGraceMs: 30, exitCapMs: 100 });
+    const killable = slowExit(true);
+    engine.addAgent({ name: 'a', adapter: killable.adapter });
     expect(await engine.ask(USER, 'a', 'go')).toBe('ok');
-    expect(Date.now() - started).toBeGreaterThanOrEqual(150);
-    expect(opened).toBe(3);
+    engine.updateAgent('a', { role: 'reopened' });
+    expect(await engine.ask(USER, 'a', 'go')).toBe('ok');
+    expect(killable.opened()).toBe(2);
+    await engine.stop();
+
+    // One that does not go even killed: the turn fails, and no second process is started.
+    const stubborn = new Engine({ interruptGraceMs: 30, exitCapMs: 100 });
+    const hard = slowExit(false);
+    stubborn.addAgent({ name: 'a', adapter: hard.adapter });
+    expect(await stubborn.ask(USER, 'a', 'go')).toBe('ok');
+    stubborn.updateAgent('a', { role: 'reopened' });
+    const failure = (await stubborn.ask(USER, 'a', 'go').catch((error: AgentFailure) => error)) as AgentFailure;
+    expect(failure).toBeInstanceOf(AgentFailure);
+    expect(failure).toMatchObject({ kind: 'transport' });
+    expect(failure.message).toMatch(/previous process of a did not end/);
+    expect(hard.opened()).toBe(1);
+    // Once it is gone, the agent works again.
+    hard.exits[0]!();
+    expect(await stubborn.ask(USER, 'a', 'go')).toBe('ok');
+    expect(hard.opened()).toBe(2);
+    // A stop waits (up to the cap) for the processes it closed.
+    let stopped = false;
+    const stopping = stubborn.stop().then(() => (stopped = true));
+    await tick(30);
+    expect(stopped).toBe(false);
+    hard.exits[1]!();
+    await stopping;
+  });
+
+  test('5b. a session whose adapter ended its own process is waited for too', async () => {
+    // Past the grace, still killed and waited for: the next session does not open on time alone.
+    const engine = new Engine({ interruptGraceMs: 30, exitCapMs: 2_000 });
+    const { adapter, exits, opened } = slowExit(false);
+    engine.addAgent({ name: 'a', adapter });
+    await expect(engine.ask(USER, 'a', 'suicide')).rejects.toThrow(/killed itself/);
+    let answered = false;
+    const next = engine.ask(USER, 'a', 'go').then((text) => ((answered = true), text));
+    await tick(150);
+    expect(opened()).toBe(1);
+    expect(answered).toBe(false);
+    exits[0]!();
+    expect(await next).toBe('ok');
+    expect(opened()).toBe(2);
+    exits[1]!();
+    await engine.stop();
+  });
+});
+
+test('2. with the engine as a library, a message waiting for an old process holds Node up until it runs', async () => {
+  const script = fileURLToPath(new URL('./fixtures/exit-wait.ts', import.meta.url));
+  const child = spawn(process.execPath, [script], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  child.stdout.on('data', (chunk: Buffer) => (out += String(chunk)));
+  const code = await new Promise<number | null>((res) => child.on('exit', res));
+  expect(out.trim().split(/\r?\n/)).toEqual(['ok', 'stopped']);
+  expect(code).toBe(0);
+});
+
+describe('conversations: what the third review of task 14 found', () => {
+  test('3. an item of the conversation a turn left neither titles nor uses the one it moved to', async () => {
+    const engine = new Engine();
+    const moving: AgentAdapter = {
+      kind: 'moving',
+      open: () => ({
+        alive: true,
+        async runTurn(_prompt, onEvent) {
+          onEvent({ type: 'text', text: 'said in old' });
+          onEvent({ type: 'session', sessionId: 'new' });
+          return { sessionId: 'new', text: 'failed in new', isError: true };
+        },
+        interrupt() {},
+        close() {},
+      }),
+    };
+    engine.addAgent({ name: 'a', adapter: moving, sessionId: 'old' });
+    await expect(engine.ask(USER, 'a', 'hello there')).rejects.toThrow();
+    const [old, fresh] = engine.snapshot().conversations;
+    expect(old).toMatchObject({ sessionId: 'old', title: 'hello there' });
+    expect(old!.used).toBeGreaterThan(0);
+    expect(fresh).toMatchObject({ sessionId: 'new', used: 0 });
+    expect(fresh).not.toHaveProperty('title');
+    await engine.stop();
+  });
+
+  test('4. the title goes by the order the CLI took messages in, not the order it confirmed them', async () => {
+    const engine = new Engine();
+    let emit: ((event: AdapterEvent) => void) | undefined;
+    let release: ((result: TurnResult) => void) | undefined;
+    const calls: Array<{ id: string; answer: (taken: boolean) => void }> = [];
+    const adapter: AgentAdapter = {
+      kind: 'out-of-order',
+      capabilities: { steer: true },
+      open: () => ({
+        alive: true,
+        runTurn(_prompt, onEvent) {
+          emit = onEvent;
+          onEvent({ type: 'session', sessionId: 'oo-1' });
+          return new Promise<TurnResult>((res) => (release = res));
+        },
+        steer(_text, id) {
+          return new Promise<boolean>((answer) => {
+            calls.push({ id, answer });
+            if (calls.length < 2) return;
+            // The second is confirmed first; the CLI took them in in the order they were written.
+            calls[1]!.answer(true);
+            setImmediate(() => {
+              calls[0]!.answer(true);
+              setImmediate(() => {
+                emit!({ type: 'steered', id: calls[0]!.id });
+                emit!({ type: 'steered', id: calls[1]!.id });
+                release!({ sessionId: 'oo-1', text: 'done', isError: false });
+              });
+            });
+          });
+        },
+        interrupt() {},
+        close() {},
+      }),
+    };
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter: memory('b').adapter });
+    // Started by another agent: its message gives no title.
+    engine.send('b', 'a', 'from b');
+    await tick();
+    const first = engine.dispatch('a', 'first of the user', { mode: 'steer' });
+    const second = engine.dispatch('a', 'second of the user', { mode: 'steer' });
+    expect((await first).delivery).toBe('steered');
+    expect((await second).delivery).toBe('steered');
+    await engine.idle();
+    expect(engine.snapshot().conversations).toMatchObject([{ sessionId: 'oo-1', title: 'first of the user' }]);
     await engine.stop();
   });
 });

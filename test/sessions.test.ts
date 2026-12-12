@@ -1042,8 +1042,13 @@ test('codex: a steer the server accepted but the turn never took in goes to the 
 });
 
 /** An engine with agent `a` of `kind` on the fake CLI started with `flags`. */
-async function forking(kind: string, flags: string[] = [], spec: { sessionId?: string; model?: string; options?: Record<string, unknown> } = {}) {
-  const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')) });
+async function forking(
+  kind: string,
+  flags: string[] = [],
+  spec: { sessionId?: string; model?: string; options?: Record<string, unknown> } = {},
+  options: { interruptGraceMs?: number } = {},
+) {
+  const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')), ...options });
   engines.push(engine);
   await engine.start();
   const adapter =
@@ -1207,8 +1212,10 @@ test('codex: a fork whose first turn in plan mode is refused leaves its new conv
   expect(copy[0]).not.toHaveProperty('title');
 });
 
-test.each(['claude', 'codex'])('%s: a restored agent\'s process starts only once the removed one\'s is gone', async (kind) => {
-  const { engine, events } = await forking(kind);
+test.each(
+  ['claude', 'codex'].flatMap((kind) => [10_000, 0].map((grace) => [kind, grace] as const)),
+)('%s: a restored agent\'s process starts only once the removed one\'s is gone (grace %i ms)', async (kind, grace) => {
+  const { engine, events } = await forking(kind, [], {}, { interruptGraceMs: grace });
   const old = Number(await engine.ask(USER, 'a', 'pid'));
   const hanging = engine.ask(USER, 'a', 'hang').catch(() => 'removed');
   await waitFor(() => turnsStarted(events).length === 2);
@@ -1223,4 +1230,18 @@ test.each(['claude', 'codex'])('%s: a restored agent\'s process starts only once
   const now = Number(await opened);
   expect(now).not.toBe(old);
   expect(oldGoneAtOpen).toBe(true);
+});
+
+test.each(['claude', 'codex'])('%s: a stop while a restored agent waits resolves only once the old process is gone', async (kind) => {
+  const { engine, events } = await forking(kind, [], {}, { interruptGraceMs: 0 });
+  const old = Number(await engine.ask(USER, 'a', 'pid'));
+  const hanging = engine.ask(USER, 'a', 'hang').catch(() => 'removed');
+  await waitFor(() => turnsStarted(events).length === 2);
+  engine.removeAgent('a');
+  engine.restoreAgent('a', adapters[kind]!());
+  const waiting = engine.ask(USER, 'a', 'pid').catch(() => 'dropped');
+  await engine.stop();
+  expect(gone(old)).toBe(true);
+  expect(await hanging).toBe('removed');
+  expect(await waiting).toBe('dropped');
 });
