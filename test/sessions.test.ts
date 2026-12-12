@@ -210,3 +210,95 @@ test.each(['claude', 'codex'])('%s: a conversation that cannot be resumed says s
   expect(engine.resetSession('a')).toBe(true);
   expect(await engine.ask(USER, 'a', 'pid')).toMatch(/^\d+$/);
 });
+
+const statusOf = (engine: Engine) => engine.snapshot().agents[0]!.status;
+
+test("claude: the user's commands reach the CLI as typed; anything else is a framed message", async () => {
+  const { engine } = await setup('claude');
+  engine.addAgent({ name: 'b', adapter: adapters.claude!() });
+  const pid = await engine.ask(USER, 'a', 'pid');
+  // The CLI has listed its commands by now.
+  expect(await engine.ask(USER, 'a', '/compact now')).toBe('ran /compact now');
+  // Not a command of this CLI, or one that needs its terminal: an ordinary prompt.
+  expect(await engine.ask(USER, 'a', '/nope\npid')).toBe(pid);
+  expect(await engine.ask(USER, 'a', '/doctor\npid')).toBe(pid);
+  // Another agent cannot run commands on this one.
+  expect(await engine.ask('b', 'a', '/compact\npid')).toBe(pid);
+});
+
+test('claude: the commands and the status the CLI reports are published', async () => {
+  const { engine, events } = await setup('claude');
+  await engine.ask(USER, 'a', 'pid');
+  await waitFor(() => statusOf(engine)?.context !== undefined);
+  expect(statusOf(engine)).toEqual({
+    model: 'fake-model',
+    permissionMode: 'default',
+    limits: [{ name: '5h', usedPercent: 25, resetsAt: 2000000000000 }],
+    context: { usedTokens: 1000, maxTokens: 200000 },
+  });
+  expect(engine.snapshot().commands).toEqual([
+    { agent: 'a', commands: [{ name: 'compact', description: 'Frees context' }, { name: 'clear' }] },
+  ]);
+  // A new agent of the same CLI starts with that list.
+  engine.addAgent({ name: 'b', adapter: adapters.claude!() });
+  engine.addAgent({ name: 'c', adapter: adapters.codex!() });
+  expect(engine.snapshot().commands.map((list) => [list.agent, list.commands.length])).toEqual([['a', 2], ['b', 2]]);
+  // A list that did not change is not published again.
+  await engine.ask(USER, 'a', 'pid');
+  expect(events.filter((event) => event.type === 'commands')).toHaveLength(3);
+});
+
+test('claude: /clear starts a new conversation and the cost count with it', async () => {
+  const { engine, ends } = await setup('claude');
+  await engine.ask(USER, 'a', 'pid');
+  await engine.ask(USER, 'a', 'pid');
+  expect(await engine.ask(USER, 'a', '/clear')).toBe('Ran /clear.');
+  expect(engine.sessions()).toEqual({ a: 'session-2' });
+  expect(ends().map((turn) => turn.sessionId)).toEqual(['session-1', 'session-1', 'session-2']);
+  expect(ends().at(-1)!.costUsd).toBeCloseTo(0.01);
+});
+
+test('an updated agent keeps its conversation and runs with the new settings', async () => {
+  const { engine } = await setup('claude');
+  const pid = await engine.ask(USER, 'a', 'pid');
+  const hanging = engine.ask(USER, 'a', 'hang').catch(() => 'stopped');
+  await waitFor(() => engine.snapshot().agents[0]!.busy);
+  expect(engine.updateAgent('a', { model: 'big' })).toBe(false);
+  engine.interrupt('a');
+  await hanging;
+
+  expect(engine.updateAgent('a', { model: 'big', options: { effort: 'high', isolated: true } })).toBe(true);
+  expect(engine.updateAgent('a', { options: { isolated: null } })).toBe(true);
+  expect(engine.snapshot().agents[0]).toMatchObject({ model: 'big', options: { effort: 'high' } });
+  const args = JSON.parse(await engine.ask(USER, 'a', 'args')) as string[];
+  expect(args.join(' ')).toContain('--model big');
+  expect(args.join(' ')).toContain('--effort high');
+  expect(args.join(' ')).toContain('--resume session-1');
+  expect(args).not.toContain('--strict-mcp-config');
+  expect(await engine.ask(USER, 'a', 'pid')).not.toBe(pid);
+  expect(engine.updateAgent('nobody', {})).toBe(false);
+});
+
+test('codex: /compact runs a compaction, and usage and quotas are published', async () => {
+  const { engine, ends } = await setup('codex');
+  expect(await engine.ask(USER, 'a', 'usage')).toBe('ok');
+  expect(statusOf(engine)).toEqual({
+    model: 'fake-model',
+    effort: 'medium',
+    permissionMode: 'read-only, never',
+    context: { usedTokens: 1234, maxTokens: 100000 },
+    limits: [
+      { name: '5h', usedPercent: 12, resetsAt: 2000000000000 },
+      { name: '7d', usedPercent: 40 },
+    ],
+  });
+  expect(engine.snapshot().commands).toEqual([{ agent: 'a', commands: [expect.objectContaining({ name: 'compact' })] }]);
+
+  expect(await engine.ask(USER, 'a', '/compact')).toBe('Context compacted.');
+  expect(ends().at(-1)!.status).toBe('completed');
+  // Codex has no other command: the text is a prompt like any other.
+  expect(await engine.ask(USER, 'a', '/model\npid')).toMatch(/^\d+$/);
+
+  expect(engine.updateAgent('a', { options: { effort: 'low' } })).toBe(true);
+  expect(JSON.parse(await engine.ask(USER, 'a', 'policy'))).toMatchObject({ effort: 'low' });
+});

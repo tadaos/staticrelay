@@ -18,7 +18,13 @@ import type {
 } from './types.ts';
 
 export type {
+  AgentCommand,
   AgentRecord,
+  AgentStatus,
+  CommandsRecord,
+  FailureKind,
+  MessageKind,
+  UsageWindow,
   ApprovalDecision,
   EngineEvent,
   ItemRecord,
@@ -45,7 +51,11 @@ export interface AgentDefinition {
 }
 
 export type Command =
-  /** A message from the user to an agent. The answer is the text of the turn it starts. */
+  /**
+   * A message from the user to an agent. The answer is the text of the turn it
+   * starts. A text that starts with `/name`, `name` being one of the agent's
+   * commands, runs that command of the agent's CLI instead (e.g. "/compact").
+   */
   | { type: 'message.send'; to: string; text: string; kind?: MessageKind }
   /** Decides a pending approval request. */
   | { type: 'request.resolve'; requestId: number; decision: ApprovalDecision }
@@ -57,6 +67,12 @@ export type Command =
   | { type: 'agent.remove'; name: string }
   /** Changes who an agent may contact; `peers: null` means everyone. */
   | { type: 'agent.setPeers'; name: string; peers: string[] | null }
+  /**
+   * Changes how an agent runs from its next turn on, keeping its conversation.
+   * Only the fields given change; `null` clears one. `options` is merged key by
+   * key, a `null` value removing the key. Refused in the middle of a turn.
+   */
+  | { type: 'agent.update'; name: string; model?: string | null; role?: string | null; options?: Record<string, unknown> | null }
   /** Forgets an agent's conversation, so its next turn starts a new one. */
   | { type: 'session.reset'; agent: string };
 

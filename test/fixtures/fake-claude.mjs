@@ -8,11 +8,17 @@
 // Started with `--resume missing` it fails at once, as the CLI does for an unknown session.
 //   go        asks permission to run a command and reports what was decided
 //   question  asks the user a question and answers with what came back
+//   args      answers with the command line it was started with
+// A prompt that starts with "/" is a command: /clear starts a new conversation,
+// any other is answered with "ran <prompt>".
+// It lists its commands in the answer to `initialize` and in the init line,
+// reports a quota before each answer and its context on request.
 import { createInterface } from 'node:readline';
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 const resume = process.argv.indexOf('--resume');
-const session_id = resume > 0 ? process.argv[resume + 1] : 'session-1';
+let session_id = resume > 0 ? process.argv[resume + 1] : 'session-1';
+let turns = 0;
 let cost = 0;
 
 const result = (fields) => {
@@ -20,7 +26,11 @@ const result = (fields) => {
   send({ type: 'result', session_id, total_cost_usd: cost, ...fields });
 };
 const answer = (text) => {
-  send({ type: 'assistant', session_id, message: { content: [{ type: 'text', text }] } });
+  send({ type: 'assistant', session_id, message: { model: 'fake-model', content: [{ type: 'text', text }] } });
+  send({
+    type: 'rate_limit_event',
+    rate_limit_info: { status: 'allowed', unifiedWindows: { five_hour: { utilization: 0.25, resetsAt: 2000000000 } } },
+  });
   result({ subtype: 'success', is_error: false, result: text });
 };
 
@@ -47,13 +57,45 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     const scopes = (decided.updatedPermissions ?? []).map((p) => p.destination).join(',');
     return answer(scopes ? `ran, allowed for ${scopes}` : 'ran');
   }
+  if (message.type === 'control_request' && message.request.subtype !== 'interrupt') {
+    const response =
+      message.request.subtype === 'initialize'
+        ? {
+            commands: [
+              { name: 'compact', description: 'Frees context (user)', descriptionEnding: ' (user)', argumentHint: '' },
+              { name: 'doctor', description: 'Checks the installation' },
+            ],
+            current_permission_mode: 'default',
+          }
+        : { totalTokens: 1000 * turns, maxTokens: 200000 };
+    send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } });
+    return;
+  }
   if (message.type === 'control_request') {
     send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id } });
     result({ subtype: 'error_during_execution', is_error: true });
     return;
   }
-  send({ type: 'system', subtype: 'init', session_id });
-  const action = message.message.content[0].text.split('\n').at(-1);
+  turns++;
+  send({
+    type: 'system',
+    subtype: 'init',
+    session_id,
+    model: 'fake-model',
+    permissionMode: 'default',
+    slash_commands: ['compact', 'clear', 'doctor'],
+    terminal_slash_commands: ['doctor'],
+  });
+  const prompt = message.message.content[0].text;
+  if (prompt === '/clear') {
+    session_id = 'session-2';
+    cost = 0;
+    turns = 0;
+    return result({ subtype: 'success', is_error: false, result: '' });
+  }
+  if (prompt.startsWith('/')) return answer(`ran ${prompt}`);
+  const action = prompt.split('\n').at(-1);
+  if (action === 'args') return answer(JSON.stringify(process.argv.slice(2)));
   if (action === 'pid') answer(String(process.pid));
   else if (action === 'resume') answer(resume > 0 ? session_id : 'none');
   else if (action === 'die') process.exit(3);

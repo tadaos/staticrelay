@@ -5,8 +5,11 @@ import { Store } from './store.ts';
 import {
   AgentFailure,
   USER,
+  type AgentCommand,
   type AgentRecord,
   type AgentSession,
+  type AgentStatus,
+  type CommandsRecord,
   type AgentSpec,
   type ApprovalDecision,
   type EngineEvent,
@@ -15,6 +18,7 @@ import {
   type RecordChange,
   type RequestRecord,
   type Snapshot,
+  type AdapterEvent,
   type TurnRecord,
   type TurnFailure,
   type TurnResult,
@@ -73,6 +77,8 @@ interface AgentState {
   /** Instructions the session was opened with; a change means reopening. */
   sessionInstructions?: string;
   idleTimer?: NodeJS.Timeout;
+  /** The command list last stored, as JSON, to store it again only when it changes. */
+  commands?: string;
   /** What the host accepted for the session: asked once, not again. */
   sessionAllowed: Set<string>;
   /** Controls of the turn in progress. */
@@ -176,6 +182,7 @@ export class Engine {
       turns: this.store.all('turn'),
       requests: this.store.all('request'),
       items: this.store.all('item'),
+      commands: this.store.all('commands'),
     };
   }
 
@@ -237,9 +244,24 @@ export class Engine {
       peers: spec.peers,
       sessionId: spec.sessionId ?? known?.sessionId,
       busy: false,
+      status: known?.status,
     };
-    this.agents.set(spec.name, { spec, record, inbox: [], busy: false, sessionAllowed: new Set() });
+    const lists = this.store.all<CommandsRecord>('commands');
+    const commands = lists.find((list) => list.agent === spec.name);
+    // Until a new agent lists its commands, assume those of another agent of the same CLI.
+    const borrowed = commands
+      ? undefined
+      : lists.find((list) => [...this.agents.values()].some((a) => a.spec.name === list.agent && a.record.adapter === record.adapter));
+    this.agents.set(spec.name, {
+      spec,
+      record,
+      inbox: [],
+      busy: false,
+      sessionAllowed: new Set(),
+      commands: commands && JSON.stringify(commands.commands),
+    });
     this.commit({ type: 'agent', record });
+    if (borrowed) this.commit({ type: 'commands', record: { agent: spec.name, commands: borrowed.commands } });
   }
 
   /**
@@ -271,6 +293,62 @@ export class Engine {
     agent.record = { ...agent.record, peers };
     this.commit({ type: 'agent', record: agent.record });
     return true;
+  }
+
+  /**
+   * Changes how `name` runs from its next turn on, keeping its conversation:
+   * only the fields given change, `null` clearing one; `options` is merged key
+   * by key, a `null` value removing the key. False if there is no such agent or
+   * it is in the middle of a turn.
+   */
+  updateAgent(
+    name: string,
+    changes: { model?: string | null; role?: string | null; options?: Record<string, unknown> | null },
+  ): boolean {
+    const agent = this.agents.get(name);
+    if (!agent || agent.busy) return false;
+    const spec = { ...agent.spec };
+    if (changes.model !== undefined) spec.model = changes.model ?? undefined;
+    if (changes.role !== undefined) spec.role = changes.role ?? undefined;
+    if (changes.options !== undefined) {
+      const merged = { ...(changes.options === null ? {} : spec.options), ...changes.options };
+      for (const key of Object.keys(merged)) if (merged[key] === null) delete merged[key];
+      spec.options = Object.keys(merged).length ? merged : undefined;
+    }
+    agent.spec = spec;
+    // The process was started with the old settings; the next turn starts one with the new.
+    this.closeSession(agent);
+    agent.record = {
+      ...agent.record,
+      model: spec.model,
+      role: spec.role,
+      options: spec.options,
+      // What the agent said of itself about a setting that changed no longer holds.
+      status: agent.record.status && {
+        ...agent.record.status,
+        ...(changes.model !== undefined ? { model: undefined } : {}),
+        ...(changes.options !== undefined ? { effort: undefined, permissionMode: undefined } : {}),
+      },
+    };
+    this.commit({ type: 'agent', record: agent.record });
+    return true;
+  }
+
+  /** What an agent said about itself; only the fields given change. */
+  private setStatus(agent: AgentState, status: Partial<AgentStatus>): void {
+    if (this.stopped || this.agents.get(agent.spec.name) !== agent) return;
+    const next = { ...agent.record.status, ...status };
+    if (JSON.stringify(next) === JSON.stringify(agent.record.status ?? {})) return;
+    agent.record = { ...agent.record, status: next };
+    this.commit({ type: 'agent', record: agent.record });
+  }
+
+  private setCommands(agent: AgentState, commands: AgentCommand[]): void {
+    if (this.stopped || this.agents.get(agent.spec.name) !== agent) return;
+    const json = JSON.stringify(commands);
+    if (json === agent.commands) return;
+    agent.commands = json;
+    this.commit({ type: 'commands', record: { agent: agent.spec.name, commands } });
   }
 
   hasAgent(name: string): boolean {
@@ -594,20 +672,21 @@ export class Engine {
         },
         abandon: (reason) => abandon({ text: reason, isError: true }),
       };
-      result = await Promise.race([
-        session.runTurn(this.frame(message), (event) => {
-          if (over) return;
-          if (event.type === 'session') {
-            // Stored at once: a crash in the middle of the turn must not lose the conversation.
-            if (event.sessionId === agent.record.sessionId) return;
-            agent.record = { ...agent.record, sessionId: event.sessionId };
-            this.commit({ type: 'agent', record: agent.record });
-          } else {
-            this.commit({ type: 'item', record: { id: this.nextItemId++, ts: Date.now(), agent: spec.name, turn, event } });
-          }
-        }),
-        abandoned,
-      ]);
+      const onEvent = (event: AdapterEvent) => {
+        if (over) return;
+        if (event.type === 'session') {
+          // Stored at once: a crash in the middle of the turn must not lose the conversation.
+          if (event.sessionId === agent.record.sessionId) return;
+          agent.record = { ...agent.record, sessionId: event.sessionId };
+          this.commit({ type: 'agent', record: agent.record });
+        } else {
+          this.commit({ type: 'item', record: { id: this.nextItemId++, ts: Date.now(), agent: spec.name, turn, event } });
+        }
+      };
+      // Only the user runs the agent's own commands; from another agent the same text is a message.
+      const { from, text } = message.record;
+      const command = from === USER && /^\/\S/.test(text) ? session.runCommand?.(text.trim(), onEvent) : undefined;
+      result = await Promise.race([command ?? session.runTurn(this.frame(message), onEvent), abandoned]);
     } catch (error) {
       result = { text: error instanceof Error ? error.message : String(error), isError: true };
     } finally {
@@ -645,6 +724,7 @@ export class Engine {
           ...record,
           status: !failure ? 'completed' : failure.kind === 'interrupted' ? 'interrupted' : 'failed',
           endedAt: Date.now(),
+          sessionId: agent.record.sessionId,
           text: result.text,
           failure,
           costUsd: result.costUsd,
@@ -690,7 +770,11 @@ export class Engine {
     const agent = this.agents.get(name);
     if (!agent || agent.busy) return false;
     this.closeSession(agent);
-    agent.record = { ...agent.record, sessionId: undefined };
+    agent.record = {
+      ...agent.record,
+      sessionId: undefined,
+      status: agent.record.status && { ...agent.record.status, context: undefined },
+    };
     this.commit({ type: 'agent', record: agent.record });
     agent.sessionAllowed.clear();
     return true;
@@ -717,6 +801,8 @@ export class Engine {
       requestUserInput: this.options.approvals
         ? (questions) => this.requestUserInput(spec.name, questions)
         : undefined,
+      onStatus: (status) => this.setStatus(agent, status),
+      onCommands: (commands) => this.setCommands(agent, commands),
       workDir: this.options.workDir,
       options: spec.options ?? {},
     });
@@ -754,6 +840,7 @@ export class Engine {
       'Every turn you receive starts with a header line "[relay from=<sender> kind=<ask|send>]".',
       'kind=ask: the sender is blocked waiting. Your final message of the turn is returned to it verbatim, so make it the complete answer and do not call ask/send just to reply.',
       'kind=send: nobody is waiting. If the sender needs to hear back, use send.',
+      'A turn without that header is a command the user ran on you directly; your final message goes to the user.',
       'The other agents do not see your conversation: put all the context they need in the message itself.',
     ]
       .filter(Boolean)

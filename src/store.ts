@@ -2,7 +2,11 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { EngineEvent, RecordChange } from './types.ts';
 
 const key = (change: RecordChange): string =>
-  change.type === 'agent' ? change.record.name : String(change.record.id);
+  change.type === 'agent'
+    ? change.record.name
+    : change.type === 'commands'
+      ? change.record.agent
+      : String(change.record.id);
 
 /**
  * Durable state of an engine: the latest version of every record, plus a log

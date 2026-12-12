@@ -3,10 +3,12 @@ import { join } from 'node:path';
 import type {
   AdapterEvent,
   AgentAdapter,
+  AgentCommand,
   AgentSession,
   SessionInput,
   TurnFailure,
   TurnResult,
+  UsageWindow,
   UserQuestion,
 } from '../types.ts';
 import { openJsonl } from './process.ts';
@@ -14,12 +16,14 @@ import { openJsonl } from './process.ts';
 /**
  * Options accepted in the agent spec (`options`):
  * - permissionMode: value for --permission-mode (e.g. "acceptEdits", "plan").
+ * - effort: value for --effort (e.g. "low", "high").
  * - allowedTools: extra tools pre-approved besides the relay's tools.
  * - isolated: true to ignore the user's own MCP servers (--strict-mcp-config).
  * - extraArgs: raw CLI arguments appended last.
  */
 export interface ClaudeOptions {
   permissionMode?: string;
+  effort?: string;
   allowedTools?: string[];
   isolated?: boolean;
   extraArgs?: string[];
@@ -52,6 +56,24 @@ interface ClaudeQuestion {
   multiSelect?: boolean;
 }
 
+/** A command as the CLI lists it in the answer to `initialize`. */
+interface ListedCommand {
+  name?: string;
+  description?: string;
+  argumentHint?: string;
+  /** Suffix of `description` that says where the command comes from. */
+  descriptionEnding?: string;
+}
+
+interface RateLimitInfo {
+  status?: string;
+  resetsAt?: number;
+  unifiedWindows?: Record<string, { utilization?: number; resetsAt?: number } | undefined>;
+}
+
+const WINDOW_NAMES: Record<string, string> = { five_hour: '5h', seven_day: '7d' };
+const DESCRIPTION_LIMIT = 200;
+
 function blockText(content: unknown): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
@@ -69,6 +91,13 @@ export class ClaudeAdapter implements AgentAdapter {
   readonly kind = 'claude';
   private readonly command: string;
   private readonly baseArgs: string[];
+  /**
+   * What the init line of an earlier process added to the command list: names
+   * the CLI takes without describing, and the ones that only work in its
+   * terminal. Kept so that a new process lists the same commands from the start.
+   */
+  private undescribed: string[] = [];
+  private terminalOnly = new Set<string>();
 
   constructor(command = 'claude', baseArgs: string[] = []) {
     this.command = command;
@@ -100,6 +129,7 @@ export class ClaudeAdapter implements AgentAdapter {
     if (options.isolated) args.push('--strict-mcp-config');
     if (input.model) args.push('--model', input.model);
     if (options.permissionMode) args.push('--permission-mode', options.permissionMode);
+    if (options.effort) args.push('--effort', options.effort);
     if (input.sessionId) args.push('--resume', input.sessionId);
     args.push(...(options.extraArgs ?? []));
 
@@ -107,6 +137,8 @@ export class ClaudeAdapter implements AgentAdapter {
       onEvent: (event: AdapterEvent) => void;
       finish: (result: TurnResult) => void;
       interrupting: boolean;
+      /** Last thing the agent said, for a command that ends without a result text. */
+      lastText: string;
     }
     let turn: Turn | undefined;
     let sessionId = input.sessionId;
@@ -115,7 +147,37 @@ export class ClaudeAdapter implements AgentAdapter {
     let totalCost = 0;
     let nextRequest = 1;
     /** Latest quota report of the CLI. */
-    let rateLimit: { status?: string; resetsAt?: number } | undefined;
+    let rateLimit: RateLimitInfo | undefined;
+    /** Commands the CLI described in its answer to `initialize`. */
+    let described: AgentCommand[] | undefined;
+    const commands = (): AgentCommand[] | undefined => {
+      if (!described) return undefined;
+      const known = new Set(described.map((command) => command.name));
+      return [...described, ...this.undescribed.filter((name) => !known.has(name)).map((name) => ({ name }))].filter(
+        (command) => !this.terminalOnly.has(command.name),
+      );
+    };
+    const publishCommands = () => {
+      const list = commands();
+      if (list) input.onCommands?.(list);
+    };
+    /** Requests of ours the CLI answers with data. */
+    const queries = new Map<string, (response: Record<string, unknown>) => void>();
+    const query = (subtype: string, onAnswer: (response: Record<string, unknown>) => void) => {
+      const request_id = `${subtype}-${nextRequest++}`;
+      queries.set(request_id, onAnswer);
+      child.write({ type: 'control_request', request_id, request: { subtype } });
+    };
+    const readContext = () =>
+      query('get_context_usage', (usage) => {
+        if (typeof usage.totalTokens !== 'number') return;
+        input.onStatus?.({
+          context: {
+            usedTokens: usage.totalTokens,
+            maxTokens: typeof usage.maxTokens === 'number' ? usage.maxTokens : undefined,
+          },
+        });
+      });
 
     const settle = (result: TurnResult) => {
       const current = turn;
@@ -197,12 +259,52 @@ export class ClaudeAdapter implements AgentAdapter {
           api_error_status?: number;
           errors?: string[];
           startup_failure_reason?: string;
-          rate_limit_info?: { status?: string; resetsAt?: number };
+          rate_limit_info?: RateLimitInfo;
+          model?: string;
+          permissionMode?: string;
+          slash_commands?: string[];
+          terminal_slash_commands?: string[];
+          response?: { request_id?: string; subtype?: string; response?: Record<string, unknown> };
         };
 
         if (line.type === 'rate_limit_event') {
           rateLimit = line.rate_limit_info;
+          const limits = Object.entries(rateLimit?.unifiedWindows ?? {}).flatMap(([name, window]): UsageWindow[] =>
+            typeof window?.utilization === 'number'
+              ? [
+                  {
+                    name: WINDOW_NAMES[name] ?? name,
+                    usedPercent: Math.round(window.utilization * 100),
+                    resetsAt: window.resetsAt ? window.resetsAt * 1000 : undefined,
+                  },
+                ]
+              : [],
+          );
+          if (limits.length) input.onStatus?.({ limits });
           return;
+        }
+
+        if (line.type === 'control_response') {
+          const id = line.response?.request_id ?? '';
+          const onAnswer = queries.get(id);
+          queries.delete(id);
+          if (line.response?.subtype === 'success') onAnswer?.(line.response.response ?? {});
+          return;
+        }
+
+        if (line.type === 'system') {
+          if (line.subtype === 'init') {
+            // Whatever the CLI takes that it did not describe is still a command.
+            this.undescribed = line.slash_commands ?? [];
+            this.terminalOnly = new Set(line.terminal_slash_commands ?? []);
+            publishCommands();
+          }
+          if (line.model || line.permissionMode) {
+            input.onStatus?.({
+              ...(line.model ? { model: line.model } : {}),
+              ...(line.permissionMode ? { permissionMode: line.permissionMode } : {}),
+            });
+          }
         }
 
         if (line.type === 'control_request') {
@@ -228,6 +330,7 @@ export class ClaudeAdapter implements AgentAdapter {
         if (line.type === 'assistant') {
           for (const block of line.message?.content ?? []) {
             if (block.type === 'text' && block.text) {
+              turn.lastText = block.text;
               turn.onEvent({ type: 'text', text: block.text });
             } else if (block.type === 'tool_use') {
               turn.onEvent({
@@ -252,8 +355,13 @@ export class ClaudeAdapter implements AgentAdapter {
           }
         } else if (line.type === 'result') {
           const isError = line.is_error === true || line.subtype !== 'success';
+          // The count starts over when the CLI starts a new conversation (/clear).
           const costUsd =
-            line.total_cost_usd === undefined ? undefined : line.total_cost_usd - totalCost;
+            line.total_cost_usd === undefined
+              ? undefined
+              : line.total_cost_usd >= totalCost
+                ? line.total_cost_usd - totalCost
+                : line.total_cost_usd;
           totalCost = line.total_cost_usd ?? totalCost;
           // An interrupt that lost the race with a normal ending changes nothing.
           const interrupted = isError && turn.interrupting;
@@ -279,17 +387,41 @@ export class ClaudeAdapter implements AgentAdapter {
             sessionId,
             text: interrupted
               ? 'interrupted'
-              : (line.result ??
-                line.errors?.join('; ') ??
-                `turn ended without an answer (${line.subtype ?? 'unknown'})`),
+              : line.result ||
+                line.errors?.join('; ') ||
+                // A command of the CLI may end with nothing to say.
+                (isError ? `turn ended without an answer (${line.subtype ?? 'unknown'})` : turn.lastText),
             isError,
             failure,
             interrupted: interrupted || undefined,
             costUsd,
           });
+          readContext();
         }
       },
     });
+    // The answer lists the commands; the CLI gives it before the first turn.
+    query('initialize', (info) => {
+      described = ((info.commands ?? []) as ListedCommand[]).flatMap((command): AgentCommand[] => {
+        if (!command.name) return [];
+        const ending = command.descriptionEnding ?? '';
+        let description = command.description ?? '';
+        if (ending && description.endsWith(ending)) description = description.slice(0, -ending.length);
+        if (description.length > DESCRIPTION_LIMIT) description = `${description.slice(0, DESCRIPTION_LIMIT - 1)}…`;
+        return [
+          {
+            name: command.name,
+            description: description || undefined,
+            argumentHint: command.argumentHint || undefined,
+          },
+        ];
+      });
+      publishCommands();
+      if (typeof info.current_permission_mode === 'string') {
+        input.onStatus?.({ permissionMode: info.current_permission_mode });
+      }
+    });
+    if (options.effort) input.onStatus?.({ effort: options.effort });
 
     const died = (detail: string) => {
       alive = false;
@@ -319,12 +451,22 @@ export class ClaudeAdapter implements AgentAdapter {
           });
         }
         return new Promise<TurnResult>((finish) => {
-          turn = { onEvent, finish, interrupting: false };
+          turn = { onEvent, finish, interrupting: false, lastText: '' };
           child.write({
             type: 'user',
             message: { role: 'user', content: [{ type: 'text', text: prompt }] },
           });
         });
+      },
+      runCommand(text, onEvent) {
+        const name = /^\/(\S+)/.exec(text)?.[1];
+        const list = commands();
+        // Until the CLI lists its commands, let it decide what the text is.
+        if (!name || (list && !list.some((command) => command.name === name))) return undefined;
+        // The CLI reads a command off the start of a prompt. Some end with nothing to say.
+        return this.runTurn(text, onEvent).then((result) =>
+          result.isError || result.text ? result : { ...result, text: `Ran /${name}.` },
+        );
       },
       interrupt() {
         if (!turn || turn.interrupting) return;

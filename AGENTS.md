@@ -57,6 +57,8 @@ Estas são as invariantes. Uma mudança que quebre uma delas precisa de um motiv
 - O motor nunca chama `runTurn` enquanto outro turno da mesma sessão roda.
 - Eventos de um turno já encerrado (interrompido ou abandonado) são descartados, não repassados.
 - O adaptador não conhece o motor: tudo o que ele precisa vem em `SessionInput`.
+- `runCommand` segue as regras de `runTurn`. Só mensagens do usuário chegam a ele: um agente não roda comandos em outro.
+- `onStatus` e `onCommands` podem ser chamados fora de um turno. O motor ignora o que chega depois de `stop()` ou da remoção do agente.
 
 **Núcleo**
 
@@ -98,13 +100,16 @@ Não confie na memória: os protocolos mudam de versão para versão.
 - **Custo no Claude:** `total_cost_usd` é acumulado por processo; o adaptador devolve a diferença por turno.
 - **Limite de quota guardado:** o último `rate_limit_event` rejeitado só explica uma falha que não tem status próprio. Não classifique um 401 como limite de uso por causa de um evento antigo.
 - **`cancel` no Claude:** a própria CLI encerra o turno ao receber a recusa com `interrupt`. O motor só chama `interrupt` depois de entregar a recusa (`setImmediate`), para não interromper duas vezes.
+- **Lista de comandos do Claude:** a resposta ao `initialize` descreve os comandos, mas só a linha `init` do primeiro turno diz quais exigem terminal. O adaptador guarda isso entre processos para a lista não mudar a cada reabertura. Antes da resposta ao `initialize`, qualquer `/nome` do usuário vai cru ao CLI.
+- **Custo depois de `/clear`:** o Claude zera o `total_cost_usd` ao começar a conversa nova; o adaptador trata um total menor que o anterior como recomeço.
+- **Descrições de comandos:** são cortadas em 200 caracteres. A lista inteira vai em cada evento `commands`, e o Claude lista perto de cem.
 - **`node:sqlite`** emite um aviso de recurso experimental. A CLI o silencia pelo shebang.
 - **Vite e `ws`:** quem empacota o motor com um bundler precisa resolver pacotes como o Node faz (`mainFields: ['module', 'main']`, `conditions: ['node']`), senão o `ws` vem na versão de navegador, que não tem servidor.
 
 ## Pacote e versões
 
 - O pacote distribui `dist/` (gerado por `npm run build`, que também roda no `prepare`), com três entradas: a biblioteca (`.`), os tipos do protocolo (`./protocol`) e o comando `strelay`.
-- `"private": true` no `package.json` impede uma publicação acidental no registro npm. A instalação é pelo repositório git, por tag: `npm install github:tadaos/staticrelay#v0.1.0`.
+- `"private": true` no `package.json` impede uma publicação acidental no registro npm. A instalação é pelo repositório git, por tag: `npm install github:tadaos/staticrelay#v0.2.0`.
 - Para lançar uma versão: suba `version` no `package.json`, confira `typecheck`, `test` e `build`, faça o commit e crie a tag `vX.Y.Z`.
 - Enquanto a versão for 0.x, uma mudança de contrato sobe o número do meio.
 

@@ -85,6 +85,13 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
           throw new Refusal('rejected', `unknown agent "${command.name}"`);
         }
         return { type: command.type };
+      case 'agent.update': {
+        const { name, type, ...changes } = command;
+        if (!engine.updateAgent(name, changes)) {
+          throw new Refusal('rejected', `"${name}" is unknown or in the middle of a turn`);
+        }
+        return { type };
+      }
       case 'session.reset':
         if (!engine.resetSession(command.agent)) {
           throw new Refusal('rejected', `"${command.agent}" is unknown or in the middle of a turn`);

@@ -6,6 +6,7 @@ import type {
   SessionInput,
   TurnFailure,
   TurnResult,
+  UsageWindow,
 } from '../types.ts';
 import { existsSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
@@ -16,6 +17,7 @@ import { openJsonl } from './process.ts';
  * - sandbox: "read-only" (default), "workspace-write" or "danger-full-access".
  * - approvalPolicy: when the host answers approvals, how often Codex asks:
  *   "on-request" (default) or "untrusted". Without a host it is always "never".
+ * - effort: reasoning effort (e.g. "low", "high"); default: Codex's own.
  * - config: extra Codex config overrides, as dotted keys.
  * - requestTimeoutMs: how long to wait for the server to answer a request
  *   (default: 30 s for `initialize`, 2 min for the others).
@@ -23,6 +25,7 @@ import { openJsonl } from './process.ts';
 export interface CodexOptions {
   sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access';
   approvalPolicy?: 'on-request' | 'untrusted';
+  effort?: string;
   config?: Record<string, unknown>;
   requestTimeoutMs?: number;
 }
@@ -42,10 +45,40 @@ interface TurnError {
   codexErrorInfo?: string | Record<string, unknown> | null;
 }
 
-interface RateLimits {
-  primary?: { usedPercent?: number; resetsAt?: number | null } | null;
-  secondary?: { usedPercent?: number; resetsAt?: number | null } | null;
+interface RateLimitWindow {
+  usedPercent?: number;
+  windowDurationMins?: number | null;
+  resetsAt?: number | null;
 }
+
+interface RateLimits {
+  primary?: RateLimitWindow | null;
+  secondary?: RateLimitWindow | null;
+}
+
+/** "5h", "7d": how the CLIs name an allowance of that many minutes. */
+function windowName(minutes: number | null | undefined, fallback: string): string {
+  if (!minutes) return fallback;
+  if (minutes % 1440 === 0) return `${minutes / 1440}d`;
+  return minutes % 60 === 0 ? `${minutes / 60}h` : `${minutes}min`;
+}
+
+function usageWindows(limits: RateLimits): UsageWindow[] {
+  return ([['primary', limits.primary], ['secondary', limits.secondary]] as const).flatMap(([slot, window]) =>
+    typeof window?.usedPercent === 'number'
+      ? [
+          {
+            name: windowName(window.windowDurationMins, slot),
+            usedPercent: Math.round(window.usedPercent),
+            resetsAt: window.resetsAt ? window.resetsAt * 1000 : undefined,
+          },
+        ]
+      : [],
+  );
+}
+
+/** The only command of the Codex CLI that the server can run for us. */
+const COMPACT = { name: 'compact', description: 'Summarize the conversation so far to free up context.' };
 
 const LIMIT_ERRORS = new Set([
   'usageLimitExceeded',
@@ -374,6 +407,19 @@ export class CodexAdapter implements AgentAdapter {
         const params = message.params ?? {};
         if (message.method === 'account/rateLimits/updated') {
           rateLimits = { ...rateLimits, ...(params.rateLimits as RateLimits) };
+          const limits = usageWindows(rateLimits);
+          if (limits.length) input.onStatus?.({ limits });
+          return;
+        }
+        if (message.method === 'thread/tokenUsage/updated') {
+          const usage = params.tokenUsage as
+            | { last?: { totalTokens?: number }; modelContextWindow?: number | null }
+            | undefined;
+          if (typeof usage?.last?.totalTokens === 'number') {
+            input.onStatus?.({
+              context: { usedTokens: usage.last.totalTokens, maxTokens: usage.modelContextWindow ?? undefined },
+            });
+          }
           return;
         }
         const completed = params.turn as
@@ -470,7 +516,7 @@ export class CodexAdapter implements AgentAdapter {
       await request(
         'initialize',
         {
-          clientInfo: { name: 'staticrelay', title: 'staticRelay', version: '0.1.0' },
+          clientInfo: { name: 'staticrelay', title: 'staticRelay', version: '0.2.0' },
           // `experimentalApi` only adds client methods and fields we do not use.
           capabilities: null,
         },
@@ -505,51 +551,75 @@ export class CodexAdapter implements AgentAdapter {
             });
           })
         : await request('thread/start', settings);
+      input.onStatus?.({
+        model: typeof opened.model === 'string' ? opened.model : undefined,
+        effort: options.effort ?? (typeof opened.reasoningEffort === 'string' ? opened.reasoningEffort : undefined),
+        permissionMode: `${sandbox}, ${approvalPolicy}`,
+      });
       return (opened.thread as { id: string }).id;
     };
     const thread = start();
     // Reported by the turn that awaits it; a server without a thread is of no use.
     thread.catch(() => child.kill());
+    input.onCommands?.([COMPACT]);
 
     const interruptNow = (threadId: string, turnId: string) => {
       request('turn/interrupt', { threadId, turnId }).catch(() => {});
+    };
+
+    /** One turn: `begin` asks the server for it, the events that follow settle it. */
+    const run = async (
+      onEvent: (event: AdapterEvent) => void,
+      /** Answer of a turn in which the agent says nothing. */
+      silentText: string,
+      begin: (threadId: string) => Promise<Record<string, unknown>>,
+    ): Promise<TurnResult> => {
+      const finished = new Promise<TurnResult>((finish) => {
+        turn = { onEvent, finish, interrupting: false, lastMessage: silentText };
+      });
+      const mine = turn!;
+      try {
+        const threadId = await thread;
+        if (threadId !== sessionId) {
+          sessionId = threadId;
+          onEvent({ type: 'session', sessionId });
+        }
+        const started = await begin(threadId);
+        mine.id = (started.turn as { id?: string } | undefined)?.id;
+        if (mine.interrupting && mine.id && turn === mine) interruptNow(threadId, mine.id);
+      } catch (error) {
+        if (turn === mine) {
+          settle({
+            sessionId,
+            text: error instanceof Error ? error.message : String(error),
+            isError: true,
+            failure: error instanceof RequestFailure ? error.failure : undefined,
+          });
+        }
+      }
+      return finished;
     };
 
     return {
       get alive() {
         return alive;
       },
-      async runTurn(prompt, onEvent) {
-        const finished = new Promise<TurnResult>((finish) => {
-          turn = { onEvent, finish, interrupting: false, lastMessage: '' };
-        });
-        const mine = turn!;
-        try {
-          const threadId = await thread;
-          if (threadId !== sessionId) {
-            sessionId = threadId;
-            onEvent({ type: 'session', sessionId });
-          }
-          const started = await request('turn/start', {
+      runTurn(prompt, onEvent) {
+        return run(onEvent, '', (threadId) =>
+          request('turn/start', {
             threadId,
             input: [{ type: 'text', text: prompt, text_elements: [] }],
             // A resumed thread only takes a coarse mode; state the policies every turn.
             approvalPolicy,
             sandboxPolicy: sandboxPolicy(sandbox),
-          });
-          mine.id = (started.turn as { id?: string } | undefined)?.id;
-          if (mine.interrupting && mine.id && turn === mine) interruptNow(threadId, mine.id);
-        } catch (error) {
-          if (turn === mine) {
-            settle({
-              sessionId,
-              text: error instanceof Error ? error.message : String(error),
-              isError: true,
-              failure: error instanceof RequestFailure ? error.failure : undefined,
-            });
-          }
-        }
-        return finished;
+            ...(options.effort ? { effort: options.effort } : {}),
+          }),
+        );
+      },
+      runCommand(text, onEvent) {
+        if (text !== `/${COMPACT.name}`) return undefined;
+        // The server runs the compaction as a turn of its own.
+        return run(onEvent, 'Context compacted.', (threadId) => request('thread/compact/start', { threadId }));
       },
       interrupt() {
         if (!turn || turn.interrupting) return;

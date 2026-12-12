@@ -9,7 +9,7 @@ Cada agente roda como um processo sem terminal, dirigido pelo protocolo do próp
 - **Nada se perde numa queda:** o estado fica em SQLite, e as conversas continuam depois de um reinício.
 - **Qualquer interface se liga:** o servidor manda uma fotografia do estado e depois os eventos, com retomada por cursor.
 
-Versão 0.1.0. Testado só no Windows 11; os caminhos para Linux e macOS existem no código, mas nunca rodaram.
+Versão 0.2.0. Testado só no Windows 11; os caminhos para Linux e macOS existem no código, mas nunca rodaram.
 
 ## Requisitos
 
@@ -21,7 +21,7 @@ Versão 0.1.0. Testado só no Windows 11; os caminhos para Linux e macOS existem
 Como dependência de outro projeto, direto do repositório git:
 
 ```
-npm install github:tadaos/staticrelay#v0.1.0
+npm install github:tadaos/staticrelay#v0.2.0
 ```
 
 O pacote é compilado na instalação (`prepare`). Versões mais novas do npm avisam que há um script de instalação a aprovar; o build roda mesmo assim.
@@ -96,6 +96,7 @@ O `node:sqlite` ainda emite um aviso de recurso experimental. A CLI o silencia; 
 - **Usuário:** o pseudoagente `user`. Um `send` para ele vira uma mensagem entregue; um `ask` para ele só funciona se o host responder (`onUserAsk`, ou um pedido de pergunta no modo servidor).
 - **Pares:** `peers` limita com quem um agente pode falar. Sem `peers`, ele alcança todos.
 - **Sessão viva:** o processo de cada agente fica de pé entre os turnos, então só o primeiro turno paga o arranque. Ele é fechado depois de 10 minutos sem turno e reaberto na mensagem seguinte; se morrer, o motor abre outro. Em todos os casos a conversa continua pelo id de sessão.
+- **Comandos do agente:** uma mensagem do usuário que começa com `/nome` roda o comando do próprio CLI do agente (veja "Comandos e status do agente").
 - **Proteções:**
   - pergunta em ciclo (A espera B, B pergunta a A) é recusada com explicação, em vez de travar;
   - `maxTurns` limita os turnos que se seguem a uma mensagem do usuário;
@@ -139,6 +140,7 @@ O arquivo usado por `strelay run` e `strelay serve`:
 |---|---|
 | `isolated` | Ignora os servidores MCP do usuário (`--strict-mcp-config`). |
 | `permissionMode` | Modo de permissão do CLI: `acceptEdits`, `plan` etc. |
+| `effort` | Esforço de raciocínio (`--effort`): `low`, `high` etc. |
 | `allowedTools` | Ferramentas pré-aprovadas, além das do motor. |
 | `extraArgs` | Argumentos crus, acrescentados no fim. |
 
@@ -148,6 +150,7 @@ O arquivo usado por `strelay run` e `strelay serve`:
 |---|---|
 | `sandbox` | `read-only` (padrão), `workspace-write` ou `danger-full-access`. |
 | `approvalPolicy` | `on-request` (padrão) ou `untrusted`. Só vale quando há quem aprove. |
+| `effort` | Esforço de raciocínio. Padrão: o do próprio Codex. |
 | `config` | Chaves de configuração do Codex, em notação com pontos. |
 | `requestTimeoutMs` | Prazo para o servidor do Codex responder a cada pedido. |
 
@@ -204,9 +207,39 @@ O `ask` rejeita com um `AgentFailure` que carrega os mesmos campos, e o texto di
 
 `sessionReusable: false` avisa que a conversa em si não continua (a sessão a retomar não existe mais, ou o contexto do Codex estourou). O motor não descarta a conversa sozinho: `engine.resetSession(agente)` faz o próximo turno começar uma nova.
 
+## Comandos e status do agente
+
+**Comandos de barra.** Uma mensagem do usuário que começa com `/nome`, sendo `nome` um comando que o agente lista, vai ao CLI do agente como comando, sem o cabeçalho do motor, e roda como um turno. A lista de cada agente fica no registro `commands`.
+
+| Agente | O que roda |
+|---|---|
+| Claude | Os comandos que o Claude Code aceita fora do terminal: `/compact`, `/clear`, `/context`, `/usage`, `/model`, `/effort`, as skills e os comandos do usuário. Os que só funcionam no terminal dele ficam fora da lista. |
+| Codex | Só `/compact`. Os outros comandos de barra do Codex existem apenas na interface de terminal dele. |
+
+- Só o usuário roda comandos. O mesmo texto vindo de outro agente é uma mensagem comum.
+- Um `/nome` que o agente não lista é enviado como mensagem comum.
+- `/clear` no Claude começa uma conversa nova, como `session.reset`.
+- `/model` e `/effort` no Claude valem só enquanto o processo do agente estiver de pé. Para uma troca que dure, use `agent.update` (ou `engine.updateAgent`).
+
+**Status.** O registro do agente tem `status`, com o que a linha de status do CLI dele mostraria. Cada campo só aparece depois que o agente o informa.
+
+| Campo | Conteúdo |
+|---|---|
+| `model` | Modelo em uso, no nome que o agente dá. |
+| `effort` | Esforço de raciocínio em uso. |
+| `permissionMode` | Modo de permissão, nos termos do CLI (no Codex, sandbox e política de aprovação). |
+| `context` | `usedTokens` e `maxTokens`: quanto da janela de contexto a conversa ocupa. |
+| `limits` | Uma entrada por franquia (`5h`, `7d`): `usedPercent` e `resetsAt`. |
+
+O custo de cada turno continua em `costUsd` no registro do turno (só o Claude informa). O turno traz também `sessionId`, a conversa em que rodou, para somar o custo por conversa.
+
+A lista de comandos chega quando o processo do agente abre, isto é, no primeiro turno, e fica guardada no estado. Um agente novo começa com a lista de outro agente do mesmo CLI, se houver.
+
+**Trocar modelo e opções.** `engine.updateAgent(nome, { model, role, options })` muda como o agente roda a partir do próximo turno e mantém a conversa. Só muda o que for passado; `null` limpa o campo; `options` é mesclado chave a chave. O processo do agente é reaberto com a configuração nova. No meio de um turno a troca é recusada.
+
 ## Estado e eventos
 
-Tudo o que o motor sabe são registros de cinco tipos:
+Tudo o que o motor sabe são registros de seis tipos:
 
 | Tipo | O que é | Estados |
 |---|---|---|
@@ -215,6 +248,7 @@ Tudo o que o motor sabe são registros de cinco tipos:
 | `turn` | Um turno de um agente. | `running` → `completed`, `failed` ou `interrupted` |
 | `request` | Uma aprovação ou pergunta. | `pending` → `resolved` ou `expired` |
 | `item` | Algo que o agente disse ou fez num turno. | não muda |
+| `commands` | Os comandos que um agente aceita. | trocado quando a lista muda |
 
 - **Evento:** cada mudança gera `{ seq, ts, type, record }` com o registro inteiro depois da mudança, gravado na mesma transação. Aplicar o mesmo evento duas vezes não causa dano.
 - **Ordem:** `seq` cresce de um em um no motor inteiro, inclusive entre reinícios, e os ouvintes (`engine.on`) recebem nessa ordem.
@@ -247,13 +281,14 @@ Não é persistido: o que foi aceito "na sessão" (volta a perguntar depois de u
 
 | Comando | O que faz |
 |---|---|
-| `message.send { to, text, kind? }` | Mensagem do usuário a um agente. A resposta é o texto do turno que ela inicia. |
+| `message.send { to, text, kind? }` | Mensagem do usuário a um agente. A resposta é o texto do turno que ela inicia. Um texto que começa com `/nome` roda o comando do agente. |
 | `request.resolve { requestId, decision }` | Decide uma aprovação. |
 | `request.answer { requestId, answers }` | Responde uma pergunta; `answers: null` quando não vai responder. |
 | `turn.interrupt { agent? }` | Interrompe o turno de um agente, ou todos. |
 | `agent.add { agent }` | Cria um agente. |
 | `agent.remove { name }` | Remove um agente; a conversa fica guardada. |
 | `agent.setPeers { name, peers }` | Muda com quem ele fala; `null` para todos. |
+| `agent.update { name, model?, role?, options? }` | Muda como o agente roda a partir do próximo turno; a conversa fica. |
 | `session.reset { agent }` | Esquece a conversa do agente. |
 
 **Erros:** `unauthorized`, `bad_request`, `rejected` (o motor recusou: agente desconhecido, nome em uso, limite de turnos) e `already_settled` (o pedido já foi respondido, por este ou por outro cliente, ou expirou).
@@ -288,6 +323,8 @@ Implemente `AgentAdapter` (em `src/types.ts`):
 - `runTurn(prompt, onEvent)` emite eventos e resolve com um `TurnResult`. Nunca rejeita: falha do agente, inclusive morte do processo no meio, vira `isError: true`, de preferência com a classe em `failure`.
 - `interrupt()` pede ao turno que pare; `runTurn` então resolve com `interrupted: true`.
 - `close()` encerra o processo. `alive` vira `false` quando ele morre, e o motor abre outra sessão.
+- `runCommand(texto, onEvent)` é opcional: roda um comando do próprio CLI no lugar de um turno, ou devolve `undefined` se o CLI não tem esse comando.
+- `input.onStatus(parcial)` e `input.onCommands(lista)` informam ao motor o status e os comandos do agente, a qualquer momento enquanto a sessão está aberta.
 - Para aprovações e perguntas, chame `input.requestApproval(ferramenta, entrada)` e `input.requestUserInput(perguntas)` quando o CLI pedir, e traduza a resposta para o protocolo dele. Os dois só existem quando o host responde pedidos.
 
 `openJsonl` (`src/adapters/process.ts`) cuida do processo, do stdin e das linhas JSON. Na biblioteca, basta passar o adaptador em `addAgent`. Para a CLI e o servidor, registre o nome em `adapters`, em `src/cli.ts`.
@@ -345,6 +382,8 @@ O Node 24 roda os `.ts` da fonte sem build; o `dist/` existe só para o pacote, 
 - Um servidor atende uma pasta de estado. Projetos diferentes sobem cada um o seu, com seu próprio `--dir`.
 - Só há adaptadores para Claude Code e Codex.
 - O protocolo ainda não tem número de versão próprio; acompanhe a versão do pacote.
+- O que só existe na interface de terminal dos CLIs (seletor de `/resume`, telas de `/config`, `/mcp` e semelhantes) não passa pelo motor.
+- No Codex, as skills e os comandos de barra além de `/compact` não são oferecidos.
 - Não verificado com agentes reais: o Ctrl+C da CLI num terminal interativo, a forma exata do limite de uso do Claude, e os pedidos de aprovação do Codex no formato antigo.
 
 ## Quem usa

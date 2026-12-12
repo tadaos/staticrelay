@@ -1,6 +1,6 @@
 # Tarefas
 
-> **Situação (2026-12-11):** as sete tarefas abaixo estão feitas. Este arquivo fica como histórico: o que cada tarefa pedia, o que foi decidido e o que foi descoberto dos protocolos dos CLIs. Depois delas o motor virou um pacote instalável (`npm run build` gera `dist/`; entradas `.`, `./protocol` e o comando `strelay`), descrito no `README.md` e no `AGENTS.md`.
+> **Situação (2026-12-11):** as tarefas abaixo estão feitas (a 8 em 2026-12-12). Este arquivo fica como histórico: o que cada tarefa pedia, o que foi decidido e o que foi descoberto dos protocolos dos CLIs. Depois delas o motor virou um pacote instalável (`npm run build` gera `dist/`; entradas `.`, `./protocol` e o comando `strelay`), descrito no `README.md` e no `AGENTS.md`.
 
 Cada tarefa abaixo foi escrita para ser iniciada numa sessão nova, sem o histórico das anteriores. Leia antes o `README.md` (como o motor funciona) e os arquivos citados na tarefa.
 
@@ -213,3 +213,33 @@ Ao terminar uma tarefa: marque-a como feita aqui, atualize o `README.md` se o co
 - Próximos passos possíveis: ligar cards de agente a notas, arquivos e Portais; opções por card (sandbox, modo de permissão); teste de fumaça no `scripts/smoke.mjs` do staticCore.
 
 **O que foi pedido.** A definir quando a tarefa 6 estiver pronta. Ponto de partida: estudar como o staticCore representa cards e conexões hoje, e desenhar um card de agente que seja cliente do servidor (conversa, pedidos de aprovação, interrupção), com as conexões do canvas virando os `peers` do motor.
+
+---
+
+## 8. Comandos de barra e status dos agentes
+
+**Problema.** Pelo motor, o agente era só texto que entra e sai: os comandos de barra do CLI não rodavam (o cabeçalho `[relay from=…]` vem antes do texto) e nada do que a linha de status dos CLIs mostra chegava ao cliente.
+
+**Feita em 2026-12-12 (versão 0.2.0).**
+- Mensagem do usuário que começa com `/nome` vai ao adaptador por `runCommand`, sem cabeçalho. Só o usuário roda comandos.
+- Registro novo `commands` (lista por agente) e campo `status` no registro do agente (`model`, `effort`, `permissionMode`, `context`, `limits`). A lista fica fora do registro do agente por tamanho: ele é regravado a cada turno.
+- `engine.updateAgent` e o comando `agent.update`: trocam modelo, papel e opções fechando o processo; o seguinte retoma a conversa com a configuração nova. Opção `effort` nos dois adaptadores.
+- Mudança de contrato: `Snapshot.commands`, evento `commands`, `AgentRecord.status`, comando `agent.update`. `staticrelay/protocol` passou a exportar também `FailureKind`, `MessageKind`, `AgentStatus`, `AgentCommand`, `UsageWindow` e `CommandsRecord`.
+
+**Levantado no Claude Code 2.1.346** (sonda com `-p --input-format stream-json`):
+- `control_request` `initialize`: responde com `commands` (`name`, `description`, `argumentHint`, `descriptionEnding`), `models`, `account` e `current_permission_mode`. Enviado antes da primeira mensagem, não atrapalha o turno. O adaptador não repassa `account`.
+- Linha `system`/`init` (no primeiro turno): `model`, `permissionMode`, `slash_commands` e `terminal_slash_commands` (os que exigem terminal).
+- `/compact`, `/context`, `/usage` e `/clear` funcionam como texto do prompt e terminam com um `result` de sucesso. `/compact` emite `system`/`status` `compacting` e `compact_boundary`; `/clear` emite `conversation_reset`, troca o `session_id` e zera o `total_cost_usd`. Com o cabeçalho do motor antes, o comando não é reconhecido e o modelo responde como a um texto qualquer.
+- `control_request` `get_context_usage`: `totalTokens`, `maxTokens`, `percentage` e as categorias. Responde sem chamar o modelo; o adaptador pede depois de cada turno.
+- `rate_limit_event` traz `unifiedWindows.five_hour` e `.seven_day`, com `utilization` (0 a 1) e `resetsAt` (segundos).
+- `control_request` `set_model` e `set_permission_mode` existem e funcionam. Não são usados: fechar e reabrir o processo serve para os dois adaptadores e não deixa a configuração viva diferente da guardada.
+
+**Levantado no Codex 0.175.0** (`generate-ts` e uma execução real):
+- `thread/compact/start { threadId }` responde `{}` e roda um turno (`turn/started`, item de compactação, `turn/completed`). O agente lembrou do combinado depois.
+- `thread/tokenUsage/updated`: `tokenUsage.last.totalTokens` e `modelContextWindow`. `account/rateLimits/updated`: `primary` e `secondary` com `usedPercent`, `windowDurationMins` e `resetsAt`.
+- `thread/start` e `thread/resume` respondem com `model` e `reasoningEffort`. `turn/start` aceita `model` e `effort`.
+- O app-server não interpreta comandos de barra no texto. `skills/list` e `model/list` existem e não são usados ainda.
+
+**Verificado de verdade.** Claude haiku pelo motor: `/compact` (a palavra combinada sobreviveu), `/context`, `/clear` (conversa nova, palavra esquecida), status com modelo, contexto e limites de 5h e 7d, e `updateAgent` com `effort` e `permissionMode` mantendo a conversa. Codex pelo motor: `/compact`, status com modelo, esforço, contexto e limites.
+
+**Não verificado.** Skills e comandos do usuário pelo motor; `/model` e `/effort` digitados; `agent.update` pelo servidor com agente real; troca de modelo no Codex.

@@ -30,6 +30,13 @@ export interface SessionInput {
    * answered. Set exactly when `requestApproval` is.
    */
   requestUserInput?: (questions: UserQuestion[]) => Promise<UserAnswers | undefined>;
+  /**
+   * Tells the host what the agent reports about itself. May be called at any
+   * time while the session is open, also between turns; only the fields given change.
+   */
+  onStatus?: (status: Partial<AgentStatus>) => void;
+  /** Tells the host which commands the agent takes. */
+  onCommands?: (commands: AgentCommand[]) => void;
   /** Directory where the adapter may write scratch files. */
   workDir: string;
   /** Adapter-specific options straight from the agent spec. */
@@ -79,6 +86,13 @@ export interface AgentSession {
   readonly alive: boolean;
   /** One prompt in, one final answer out. Resolves, never rejects, on agent failure. */
   runTurn(prompt: string, onEvent: (event: AdapterEvent) => void): Promise<TurnResult>;
+  /**
+   * Runs `text` (which starts with "/") as a command of the agent itself, such
+   * as "/compact", in place of a turn: same rules as `runTurn`. Returns
+   * undefined when this agent has no such command; the text is then an
+   * ordinary prompt.
+   */
+  runCommand?(text: string, onEvent: (event: AdapterEvent) => void): Promise<TurnResult> | undefined;
   /** Asks the running turn to stop; `runTurn` then settles with `interrupted`. */
   interrupt(): void;
   /** Ends the process. A turn still running settles as an error. */
@@ -135,6 +149,39 @@ export interface UserQuestion {
 /** Question id -> chosen option labels, or free text the user wrote instead. */
 export type UserAnswers = Record<string, string[]>;
 
+/** A command of the agent's own CLI, run by a user message that starts with `/name`. */
+export interface AgentCommand {
+  name: string;
+  description?: string;
+  /** What to write after the name, e.g. "[model]". */
+  argumentHint?: string;
+}
+
+/** How much of a usage allowance is spent. */
+export interface UsageWindow {
+  /** Which allowance, e.g. "5h" or "7d". */
+  name: string;
+  usedPercent: number;
+  /** When it starts over (epoch ms). */
+  resetsAt?: number;
+}
+
+/**
+ * What an agent last reported about itself: what the status line of its own
+ * CLI would show. Every field is absent until the agent says it.
+ */
+export interface AgentStatus {
+  /** Model in use, as the agent names it. */
+  model?: string;
+  /** Reasoning effort in use. */
+  effort?: string;
+  /** How the agent treats what needs permission, in its CLI's own terms. */
+  permissionMode?: string;
+  /** Tokens of the conversation that the next request carries, and the model's window. */
+  context?: { usedTokens: number; maxTokens?: number };
+  limits?: UsageWindow[];
+}
+
 /** An agent as the engine knows it. Keyed by `name`. */
 export interface AgentRecord {
   name: string;
@@ -151,6 +198,8 @@ export interface AgentRecord {
   sessionId?: string;
   /** A turn is running. */
   busy: boolean;
+  /** What the agent last reported about itself. */
+  status?: AgentStatus;
   /** Taken out of the engine; kept for the history that mentions it. */
   removed?: boolean;
 }
@@ -179,6 +228,8 @@ export interface TurnRecord {
   id: number;
   agent: string;
   messageId: number;
+  /** Conversation the turn ran in; known once it ends. */
+  sessionId?: string;
   status: 'running' | 'completed' | 'failed' | 'interrupted';
   startedAt: number;
   endedAt?: number;
@@ -216,13 +267,20 @@ export interface ItemRecord {
   event: Exclude<AdapterEvent, { type: 'session' }>;
 }
 
+/** The commands an agent takes, as it last listed them. Keyed by `agent`. */
+export interface CommandsRecord {
+  agent: string;
+  commands: AgentCommand[];
+}
+
 /** A record as it is now, whole. */
 export type RecordChange =
   | { type: 'agent'; record: AgentRecord }
   | { type: 'message'; record: MessageRecord }
   | { type: 'turn'; record: TurnRecord }
   | { type: 'request'; record: RequestRecord }
-  | { type: 'item'; record: ItemRecord };
+  | { type: 'item'; record: ItemRecord }
+  | { type: 'commands'; record: CommandsRecord };
 
 /**
  * Every event carries the full record after the change, so applying one twice,
@@ -239,6 +297,7 @@ export interface Snapshot {
   turns: TurnRecord[];
   requests: RequestRecord[];
   items: ItemRecord[];
+  commands: CommandsRecord[];
 }
 
 /** What an `ask` rejects with when the other agent's turn gave no answer. */

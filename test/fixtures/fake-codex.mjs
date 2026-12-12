@@ -8,7 +8,9 @@
 //   fail-<codexErrorInfo>  fails the turn with that error (after reporting a used-up quota)
 // Resuming the thread "missing" is refused.
 //   mute  never answers `turn/start`
-//   policy       answers with the policies sent in `turn/start`
+//   policy       answers with the policies and effort sent in `turn/start`
+//   usage        reports token usage and quotas, then answers "ok"
+// `thread/compact/start` runs a turn that says nothing.
 //   legacy-exec  asks to run a command in the old request form
 //   legacy-patch asks to apply a patch in the old request form
 // Started with `--mute-initialize` it never answers `initialize`.
@@ -34,8 +36,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       send({ id: message.id, result: {} });
       break;
     case 'thread/start':
-      send({ id: message.id, result: { thread: { id: threadId } } });
+      send({ id: message.id, result: { thread: { id: threadId }, model: message.params.model ?? 'fake-model', reasoningEffort: 'medium' } });
       break;
+    case 'thread/compact/start': {
+      const turnId = `turn-${++turns}`;
+      send({ id: message.id, result: {} });
+      send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+      complete(turnId);
+      break;
+    }
     case 'thread/resume':
       if (message.params.threadId === 'missing') {
         send({ id: message.id, error: { code: -32600, message: 'no rollout found for thread id missing' } });
@@ -58,7 +67,23 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         interrupted = undefined;
       }
       const action = message.params.input[0].text.split('\n').at(-1);
-      if (action === 'pid') {
+      if (action === 'usage') {
+        send({
+          method: 'thread/tokenUsage/updated',
+          params: { threadId, turnId, tokenUsage: { last: { totalTokens: 1234 }, total: { totalTokens: 9999 }, modelContextWindow: 100000 } },
+        });
+        send({
+          method: 'account/rateLimits/updated',
+          params: {
+            rateLimits: {
+              primary: { usedPercent: 12.4, windowDurationMins: 300, resetsAt: 2000000000 },
+              secondary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: null },
+            },
+          },
+        });
+        say(turnId, 'ok');
+        complete(turnId);
+      } else if (action === 'pid') {
         say(turnId, String(process.pid));
         complete(turnId);
       } else if (action === 'die') {
@@ -72,8 +97,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         send({ method: 'error', params: { error: { message: 'retrying' }, willRetry: true, threadId, turnId } });
         send({ method: 'turn/completed', params: { turn: { id: turnId, status: 'failed', error } } });
       } else if (action === 'policy') {
-        const { approvalPolicy, sandboxPolicy } = message.params;
-        say(turnId, JSON.stringify({ approvalPolicy, sandboxPolicy }));
+        const { approvalPolicy, sandboxPolicy, effort } = message.params;
+        say(turnId, JSON.stringify({ approvalPolicy, sandboxPolicy, effort }));
         complete(turnId);
       } else if (action === 'legacy-exec') {
         send({

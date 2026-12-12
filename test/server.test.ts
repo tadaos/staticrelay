@@ -213,6 +213,12 @@ test('clients manage agents, and what the engine refuses comes back as an error'
   await client.command({ type: 'agent.setPeers', name: 'b', peers: null });
   expect(engine.peersOf('b').map((peer) => peer.name)).toEqual(['a', 'user']);
 
+  await client.command({ type: 'agent.update', name: 'b', model: 'big', role: null, options: { effort: 'high' } });
+  expect(engine.snapshot().agents[1]).toMatchObject({ name: 'b', model: 'big', options: { effort: 'high' } });
+  await expect(client.command({ type: 'agent.update', name: 'nobody', model: 'big' })).rejects.toMatchObject({
+    code: 'rejected',
+  });
+
   // Removing an agent in the middle of a turn ends the turn.
   await client.command({ type: 'message.send', to: 'a', text: 'ls' });
   await client.waitFor(pendingRequest);

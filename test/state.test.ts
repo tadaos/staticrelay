@@ -44,7 +44,8 @@ function replica() {
   let seq = 0;
   return {
     apply(event: EngineEvent) {
-      const id = event.type === 'agent' ? event.record.name : event.record.id;
+      const id =
+        event.type === 'agent' ? event.record.name : event.type === 'commands' ? event.record.agent : event.record.id;
       records.set(`${event.type}:${id}`, event.record);
       seq = Math.max(seq, event.seq);
     },
@@ -57,6 +58,7 @@ function replica() {
         turns: of('turn'),
         requests: of('request'),
         items: of('item'),
+        commands: of('commands'),
       } as Snapshot;
     },
   };
