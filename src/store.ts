@@ -9,6 +9,27 @@ const key = (change: RecordChange): string =>
       : String(change.record.id);
 
 /**
+ * Brings a state file one schema version up, inside the transaction that opens
+ * it. Returns `{ recordsReshaped: true }` when it changed the shape of stored
+ * records: the event log, which holds the old shape, is then cleared.
+ */
+export type Migration = (db: DatabaseSync) => void | { recordsReshaped?: boolean };
+
+/**
+ * Migrations of the state file, in order: the first takes version 1 to 2, and
+ * so on. Version 1 is the format of 0.2.0, which had no `meta` table.
+ */
+export const MIGRATIONS: readonly Migration[] = [];
+
+/** Schema version this code writes. */
+export const SCHEMA_VERSION = MIGRATIONS.length + 1;
+
+export interface StoreOptions {
+  /** Replaces `MIGRATIONS`, and so the current version; for tests. */
+  migrations?: readonly Migration[];
+}
+
+/**
  * Durable state of an engine: the latest version of every record, plus a log
  * of the changes in the order they happened. The records are the truth; the
  * log exists for clients to catch up and may be pruned.
@@ -18,30 +39,80 @@ export class Store {
   private readonly upsert: StatementSync;
   private readonly append: StatementSync;
   private open = true;
+  /** Schema version of the open file. */
+  readonly schemaVersion: number;
 
   /** Without a path the state lives in memory and ends with the process. */
-  constructor(path = ':memory:') {
+  constructor(path = ':memory:', options: StoreOptions = {}) {
+    const migrations = options.migrations ?? MIGRATIONS;
+    const current = migrations.length + 1;
     this.db = new DatabaseSync(path);
-    if (path !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS records (
-        type TEXT NOT NULL,
-        id TEXT NOT NULL,
-        data TEXT NOT NULL,
-        PRIMARY KEY (type, id)
-      );
-      CREATE TABLE IF NOT EXISTS events (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts INTEGER NOT NULL,
-        type TEXT NOT NULL,
-        data TEXT NOT NULL
-      );
-    `);
+    try {
+      // Read before writing anything: a file of a newer engine must stay as it is.
+      const found = this.storedVersion();
+      if (found !== undefined && found > current) {
+        throw new Error(
+          `the state in ${path} was written by a newer version of the engine (schema ${found}; this one reads up to ${current})`,
+        );
+      }
+      if (path !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS records (
+            type TEXT NOT NULL,
+            id TEXT NOT NULL,
+            data TEXT NOT NULL,
+            PRIMARY KEY (type, id)
+          );
+          CREATE TABLE IF NOT EXISTS events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts INTEGER NOT NULL,
+            type TEXT NOT NULL,
+            data TEXT NOT NULL
+          );
+          CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        `);
+        let reshaped = false;
+        for (let version = found ?? current; version < current; version++) {
+          reshaped = migrations[version - 1](this.db)?.recordsReshaped === true || reshaped;
+        }
+        // Not a reset of the numbering: sqlite_sequence keeps the last seq.
+        if (reshaped) this.db.exec('DELETE FROM events');
+        this.db
+          .prepare("INSERT INTO meta (key, value) VALUES ('schema', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
+          .run(String(current));
+        this.db.exec('COMMIT');
+      } catch (error) {
+        this.db.exec('ROLLBACK');
+        throw error;
+      }
+    } catch (error) {
+      this.db.close();
+      this.open = false;
+      throw error;
+    }
+    this.schemaVersion = current;
     // Updating in place keeps the row where it was, so records read back in creation order.
     this.upsert = this.db.prepare(
       'INSERT INTO records (type, id, data) VALUES (?, ?, ?) ON CONFLICT (type, id) DO UPDATE SET data = excluded.data',
     );
     this.append = this.db.prepare('INSERT INTO events (ts, type, data) VALUES (?, ?, ?)');
+  }
+
+  /**
+   * Schema version of the file as found: undefined for a new one, 1 for one of
+   * 0.2.0 (records but no `meta`).
+   */
+  private storedVersion(): number | undefined {
+    const tables = new Set(
+      this.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name as string),
+    );
+    if (tables.has('meta')) {
+      const row = this.db.prepare("SELECT value FROM meta WHERE key = 'schema'").get();
+      if (row) return Number(row.value);
+    }
+    return tables.has('records') ? 1 : undefined;
   }
 
   /**
