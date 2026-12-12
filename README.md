@@ -204,11 +204,11 @@ Uma mensagem do usuário (`submit`, `dispatch`, `ask` com `de = "user"`, ou `mes
 | `auto` | O mesmo que `steer`: entra no turno se der, senão vai para a fila. |
 | `interrupt` | Interrompe o turno em andamento e fica em primeiro na fila. Sem turno, é `queue`. |
 
-`steer` vira fila, sem erro, quando: não há turno rodando; o adaptador não tem a capacidade `steer`; o texto é um comando de barra; o agente espera uma aprovação ou uma resposta do usuário; o turno em andamento roda um comando do CLI (`/compact`) ou já foi mandado parar; ou o CLI recusou. Enquanto o adaptador não responde, a mensagem fica `queued` no seu lugar da fila (sem poder ser editada, cancelada nem movida); aceita, ela fica `started`, com `turn` igual ao turno em que entrou e `steered: true`, e o turno ganha um item `message` no ponto em que ela entrou. Se o turno acaba antes de o adaptador responder (abandonado: parada, remoção, tempo-limite), ela continua na fila e roda no turno seguinte. Uma mensagem aceita cujo turno é interrompido termina com ele: quem esperava recebe a interrupção.
+`steer` vira fila, sem erro, quando: não há turno rodando; o adaptador não tem a capacidade `steer`; o texto é um comando de barra; o agente espera uma aprovação ou uma resposta do usuário; o turno em andamento roda um comando do CLI (`/compact`) ou já foi mandado parar; ou o CLI recusou. Enquanto o adaptador não responde, a mensagem fica `queued` no seu lugar da fila (sem poder ser editada, cancelada nem movida); aceita, ela fica `started`, com `turn` igual ao turno em que entrou e `steered: true`, e o turno ganha um item `message` no ponto em que o agente a leu. Recusada pelo CLI, ela fica na fila. **Entrega incerta conta como feita:** se o turno acaba sem o adaptador dizer (processo morto, parada, remoção, tempo-limite), a mensagem pode ter chegado ao agente, então fica direcionada àquele turno e termina com ele; ela não volta à fila nem é descartada com a fila. Só volta à fila quando é certo que não foi entregue (o CLI recusou, ou o texto nem foi escrito). Uma mensagem aceita cujo turno é interrompido termina com ele: quem esperava recebe a interrupção.
 
 Só mensagens do usuário entram no meio do turno; `ask` e `send` entre agentes vão sempre para a fila.
 
-`engine.dispatch(para, texto, { kind?, mode? })` resolve com `{ message, delivery }`, em que `delivery` diz como ela foi entregue: `started` (começou um turno), `queued` (está na fila) ou `steered` (entrou no turno em andamento). `submit` devolve o registro na hora, quando uma mensagem em `steer` ainda pode estar a caminho do turno. A resposta de `message.send` traz o `delivery`.
+`engine.dispatch(para, texto, { kind?, mode? })` resolve com `{ message, delivery }`, em que `delivery` diz como ela estava no momento da resposta: `started` (começou um turno), `queued` (estava na fila) ou `steered` (entrou no turno em andamento). Não é o destino final: uma mensagem `queued` pode depois começar, ser cancelada ou descartada numa parada; quem diz o que aconteceu é o registro da mensagem. `submit` devolve o registro na hora, quando uma mensagem em `steer` ainda pode estar a caminho do turno. A resposta de `message.send` traz o `delivery`, e chega depois de o adaptador decidir um `steer`.
 
 **Fila editável.** Cada mensagem na fila tem `order`: a chave de ordenação na fila do destinatário, a menor primeiro. É uma chave, não a posição: não muda quando as da frente saem. Só mensagens `queued` podem ser mexidas; fora disso, o método devolve `false` (no servidor, o erro `already_settled`):
 
@@ -216,9 +216,9 @@ Só mensagens do usuário entram no meio do turno; `ask` e `send` entre agentes 
 - `cancelMessage(id)` (`message.cancel { messageId }`): tira da fila; a mensagem fica `cancelled`. Se era um `ask` de outro agente, ele recebe a explicação de que o usuário cancelou.
 - `moveMessage(id, antes)` (`message.move { messageId, before }`): põe a mensagem logo antes de `antes`, outra mensagem da mesma fila, ou no fim com `null`.
 
-**Claude.** A mensagem vai ao stdin com um `uuid`, e o CLI conta o que acontece com ela em linhas `command_lifecycle`; o adaptador a dá como aceita quando sai o estado `queued`. O CLI a lê depois da ferramenta que está rodando. Se o turno chega ao fim antes de ela ser lida, o CLI a roda logo em seguida, como um turno dele: o adaptador trata esse turno como continuação do mesmo (um turno só no motor, com o custo e os tokens das duas partes e a resposta da última). A interrupção leva `cancel_queued`, que descarta o que ainda não foi lido; sem isso o CLI rodaria a mensagem depois de parar. Exige um CLI que anuncie `msg_lifecycle_v1` e `interrupt_cancel_queued_v1` na linha `init`; com um mais antigo, a mensagem vai para a fila.
+**Claude.** A mensagem vai ao stdin com um `uuid`, e o CLI conta o que acontece com ela em linhas `command_lifecycle`; o adaptador a dá como aceita quando sai o estado `queued`, e como lida (o ponto do item) no estado `started`. O CLI a lê depois da ferramenta que está rodando. Se o turno chega ao fim antes de ela ser lida, o CLI a roda logo em seguida, como um turno dele: o adaptador trata esse turno como continuação do mesmo, e o turno só fecha quando chega o `result` que a responde (pelo `user_message_uuids` ou `user_message_uuid`) ou o estado `completed` ou `cancelled` dela. É um turno só no motor, com o custo e os tokens de todas as partes (também quando uma delas falha ou o processo morre) e a resposta da última; mas uma parte interrompida ou com erro decide o desfecho, e uma parte posterior não o melhora. A interrupção leva `cancel_queued`, que descarta o que ainda não foi lido; sem isso o CLI rodaria a mensagem depois de parar. Exige um CLI que anuncie `msg_lifecycle_v1` e `interrupt_cancel_queued_v1` na linha `init`; com um mais antigo, a sessão corrige `capabilities.steer` do agente para `false` e a mensagem vai para a fila.
 
-**Codex.** `turn/steer` com o id do turno em andamento; o Codex põe a mensagem no turno como uma mensagem do usuário. Se o turno já acabou, ele recusa, e a mensagem vai para a fila.
+**Codex.** `turn/steer` com o id do turno em andamento; o Codex põe a mensagem no turno como um item `userMessage` com o `clientId` que mandamos, e esse item é a confirmação (e o ponto do item `message`), venha a resposta ao pedido antes, depois ou nunca. Se o turno já acabou, ele recusa, e a mensagem vai para a fila.
 
 ## Falhas
 
@@ -309,7 +309,7 @@ O `event` de um registro `item` é um destes, na ordem em que o agente os produz
 | `tool_use` | `id`, `name`, `input`, `detail?` | Uma chamada de ferramenta, com a entrada crua do CLI. |
 | `tool_result` | `id`, `isError`, `text`, `exitCode?` | O resultado da chamada de mesmo `id`. `exitCode` vem de um comando executado. |
 | `notice` | `level` (`info`, `warning`, `error`), `code?`, `text` | Algo que o CLI avisa fora da resposta. Códigos: `compaction` (a conversa foi compactada) e `model_rerouted` (o provedor trocou o modelo). |
-| `message` | `messageId`, `text` | Uma mensagem do usuário que entrou no turno em andamento, no ponto em que o CLI a aceitou. Não vem do adaptador: o motor a grava. |
+| `message` | `messageId`, `text` | Uma mensagem do usuário que entrou no turno em andamento, no ponto em que o agente a leu. O motor a grava quando o adaptador emite `steered`. |
 
 **`detail`.** O adaptador acrescenta a uma ferramenta que reconhece uma descrição comum aos CLIs, para um cliente mostrar um `Bash` do Claude e um comando do Codex do mesmo jeito. Ferramenta não reconhecida fica sem `detail`.
 
@@ -383,7 +383,7 @@ Os tipos de tudo isso estão em `staticrelay/protocol`, com `PROTOCOL_VERSION`, 
 
 Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comuns (`text`, `reasoning`, `delta`, `tool_use`, `tool_result`, `notice`, `session`) e leva de volta as respostas do host.
 
-**Capacidades.** Cada adaptador declara o que o seu CLI faz em `capabilities`, e o registro do agente leva uma cópia. Clientes e o motor leem isso, não o nome do adaptador. Campo ausente quer dizer que não há.
+**Capacidades.** Cada adaptador declara o que o seu CLI faz em `capabilities`, e o registro do agente leva uma cópia. Clientes e o motor leem isso, não o nome do adaptador. Campo ausente quer dizer que não há. A declaração é o que o adaptador sabe fazer; a sessão corrige o registro do agente quando descobre que o CLI instalado não oferece algo (hoje: `steer` num Claude sem os sinais exigidos). O `auth` mostra a declaração; o registro do agente, o que vale para ele.
 
 | Capacidade | O que quer dizer | Claude | Codex |
 |---|---|---|---|
@@ -421,7 +421,8 @@ Implemente `AgentAdapter` (em `src/types.ts`):
 - `runTurn(prompt, onEvent)` emite eventos e resolve com um `TurnResult`. Nunca rejeita: falha do agente, inclusive morte do processo no meio, vira `isError: true`, de preferência com a classe em `failure`. Os tokens do turno vão em `usage`.
 - Os eventos estão em [Itens e texto parcial](#itens-e-texto-parcial). Um bloco que chega em pedaços leva um `id` nos `delta` e no `text` ou `reasoning` final; ponha `detail` nas ferramentas que reconhecer.
 - `interrupt()` pede ao turno que pare; `runTurn` então resolve com `interrupted: true`. O que foi entregue por `steer` e o agente ainda não leu é descartado.
-- `steer(texto)` é opcional (capacidade `steer`): entrega o texto ao turno em andamento e resolve com `true` quando o CLI o aceitou, `false` quando recusou ou não há turno. Nunca rejeita, e resolve no máximo quando o turno termina ou a sessão fecha. Um texto aceito é respondido pelo resultado daquele turno: se o CLI o rodar depois do fim, o turno continua até ele.
+- `steer(texto, id)` é opcional (capacidade `steer`): entrega o texto ao turno em andamento e resolve com `true` quando o CLI o aceitou, `false` só quando o texto não foi escrito ou o CLI o recusou. Se o processo morre ou a sessão fecha depois de escrito, sem resposta, resolve `true`: entrega incerta conta como feita. Nunca rejeita. Onde o agente lê o texto, emita `{ type: 'steered', id }` com o mesmo `id`; o motor grava ali o item `message`. Um texto aceito é respondido pelo resultado daquele turno: `runTurn` não resolve antes de o CLI terminar com ele (se o CLI o rodar depois do fim, o turno continua até ele). O motor espera a resposta de cada `steer` antes de fechar o turno.
+- `input.onCapabilities(parcial)` corrige, para este agente, o que o adaptador declarou, quando a sessão descobre que o CLI não oferece algo (ou oferece).
 - `close()` encerra o processo. `alive` vira `false` quando ele morre, e o motor abre outra sessão.
 - `runCommand(texto, onEvent)` é opcional: roda um comando do próprio CLI no lugar de um turno, ou devolve `undefined` se o CLI não tem esse comando.
 - `input.onStatus(parcial)` e `input.onCommands(lista)` informam ao motor o status e os comandos do agente, a qualquer momento enquanto a sessão está aberta.
@@ -450,7 +451,7 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 | `on(ouvinte)` | Recebe os eventos; devolve a função que cancela. |
 | `onDelta(ouvinte)` | Recebe os pedaços de texto; devolve a função que cancela. |
 | `snapshot()` / `eventsAfter(seq)` / `pruneEvents(n)` | Estado, eventos perdidos e poda do log. |
-| `idle()` | Resolve quando não há turno rodando nem mensagem na fila. |
+| `idle()` | Resolve quando não há turno rodando nem mensagem que possa começar; a fila de um agente retido (`held`) não conta. |
 | `sessions()` / `peersOf(nome)` / `hasAgent(nome)` | Consultas. |
 | `recovered` | O que a abertura do estado fechou de uma execução anterior. |
 
