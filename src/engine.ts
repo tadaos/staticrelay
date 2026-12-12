@@ -1423,10 +1423,15 @@ export class Engine {
     pending.settle(decision);
     // After the adapter has passed the refusal on: some runtimes stop the turn
     // on it by themselves, and the interrupt is then only a fallback. Kept where
-    // `stop()` can clear it, as the timers are.
+    // `stop()` can clear it, as the timers are. Only for the turn the request was
+    // in, while it runs: a turn that began meanwhile is not the one refused.
     if (decision.type === 'cancel') {
+      const state = context.agent;
+      const turn = pending.record.turn;
       const immediate = setImmediate(() => {
         this.immediates.delete(immediate);
+        const current = state.current;
+        if (this.agents.get(agent) !== state || current?.turn !== turn || current.ending) return;
         this.interrupt(agent);
       });
       this.immediates.add(immediate);
