@@ -277,7 +277,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 | 16 | Catálogo de modelos e opções; troca de provedor com a conversa | 14, 17 | pendente |
 | 17 | Transferência de contexto entre conversas | 14 | pendente |
 | 18 | Projetos, worktrees e checkpoints | 14 | pendente |
-| 19 | Pedidos novos: segredos e saída estruturada | 9 | pendente |
+| 19 | Pedidos novos: segredos e saída estruturada | 9 | em andamento |
 | 20 | Segundo plano: agendamento, compactação automática e continuação após reinício | 12 | pendente |
 | 21 | Servidores MCP e ferramentas por agente | 9 | pendente |
 | 22 | Mais provedores: adaptador ACP | 9, 13 | pendente |
@@ -997,6 +997,46 @@ Descartado por decisão da coordenação: um `close()` de adaptador que chama `s
 - `test/server.test.ts`: `task.start`, `task.cancel`, `turn.interrupt { tasks }`.
 - Teste da ponte: as três ferramentas, a identificação de quem chama pela URL, e a recusa de `task_status` e `task_cancel` para tarefa de outro agente.
 - Verificação com agentes reais (tarefas pequenas, `haiku`): um agente Claude delega uma conta a um filho, continua, e usa o resultado quando ele chega; o mesmo com um agente Codex delegando; `task_cancel` para um filho que está num `sleep`. Diga o que foi e o que não foi conferido.
+- `npm run typecheck`, `npm test` e `npm run build` passam.
+
+---
+
+## 19. Pedidos novos: segredos e saída estruturada
+
+**Problema.** Quando um agente precisa de um token ou de uma senha, o único caminho é o usuário colar o valor na conversa, onde ele fica gravado no estado, no log de eventos e na memória do modelo. E quem chama um agente por programa recebe texto livre: não há como pedir "responda com este formato" e receber um dado conferido.
+
+**No T3** (commit c7c6075; levantamento em `notes/levantamento-t3.md`, seção 6). `request_secret` é uma ferramenta do servidor MCP do orquestrador: o agente pede um valor que só o usuário tem, o usuário o digita num cartão à parte, e o modelo nunca vê o valor; a ferramenta devolve uma referência de uso único ou o caminho de um arquivo só do dono, lido dentro de um comando. O pedido tem prazo (10 minutos por padrão) e pode ser recusado. `t3_submit_output` é a saída estruturada: a mensagem leva um JSON Schema (`outputSchema`), o agente entrega o resultado chamando a ferramenta com um JSON, o servidor confere contra o esquema e, se não bate, a recusa diz o que não coube para o agente corrigir e chamar de novo; o resultado fica no registro do turno. Uma mensagem com esquema nunca entra no meio de um turno. Não copiamos: a referência de uso único consumida por outras ferramentas, segredos colados na conversa, provedores de segredo (1Password), o cartão de link.
+
+**O que fazer.**
+
+*Segredo*
+- Ferramenta nova na ponte: `request_secret { label, reason }`. Abre um pedido novo, `kind: 'secret'`, com `label` e `reason`, preso ao turno e à sessão que chamou, como os outros pedidos (expira com o turno; só o host responde).
+- O host responde com `request.secret { requestId, value }` (`engine.provideSecret(id, value)`), ou recusa com `request.answer { requestId, answers: null }` como numa pergunta.
+- O valor nunca é gravado: não entra em registro, evento, log da CLI, mensagem de erro nem saída de depuração. O registro do pedido guarda só que foi atendido (`resolved`) ou não.
+- O motor grava o valor num arquivo próprio, numa pasta de segredos sob a pasta de rascunho (`<workDir>/secrets/`), com nome aleatório e modo 0600, e a ferramenta devolve ao agente o caminho desse arquivo e a instrução de usá-lo dentro de um comando (por exemplo, `--password-file <caminho>` ou `$(cat <caminho>)`) sem imprimir o conteúdo. O arquivo é apagado quando o turno termina, quando a sessão fecha e no `stop()`; a subida do motor apaga o que sobrou de uma queda.
+- Limites: o valor tem tamanho máximo (64 KiB); um turno tem no máximo 8 segredos vivos.
+- Limite conhecido, a dizer no README: o agente que recebe o caminho pode ler o arquivo e, com isso, o valor pode aparecer na saída de um comando. O motor garante que ele não passa pelo estado nem pelo texto da conversa por conta própria, não que o agente não o exponha.
+- Sem host que responda pedidos (`approvals: false`), a ferramenta devolve a recusa na hora.
+
+*Saída estruturada*
+- `message.send`, `engine.ask`, `engine.submit` e `engine.dispatch` (mensagens do usuário) e `task.start` / `delegate` ganham `outputSchema?`: um JSON Schema. A mensagem com esquema nunca entra no meio de um turno (vira fila) e não pode ser um comando.
+- Ferramenta nova na ponte: `submit_output { json }` (uma string com JSON). Só existe para o turno cuja mensagem pediu um esquema; fora disso é recusada. O motor confere o valor contra o esquema; se não bate, a recusa diz o caminho e o motivo, para o agente corrigir e chamar de novo; se bate, o valor é gravado no registro do turno (`output`) e a ferramenta confirma. Uma segunda chamada válida substitui a primeira.
+- As instruções do turno dizem ao agente que a resposta tem de ser entregue por `submit_output` e mostram o esquema.
+- O turno que termina sem `output` válido termina como falha (classe nova `output`, com a explicação), e quem esperava recebe a falha. Com `output`, `engine.ask` continua devolvendo o texto final; o dado está em `turn.output` (e em `task.output` quando é uma tarefa).
+- Conferência do esquema: um validador pequeno, escrito aqui, para o subconjunto que importa (`type`, `properties`, `required`, `additionalProperties` booleano, `items`, `enum`, `const`, `minimum`, `maximum`, `minLength`, `maxLength`, `minItems`, `maxItems`, `anyOf`). Um esquema que usa outra coisa é recusado no envio, com a palavra-chave não suportada no erro. Sem dependência nova. Tamanho máximo do esquema e do valor: 256 KiB.
+- `submit_output` tem de funcionar em modo de plano e nos modos que pedem aprovação: é uma ferramenta do motor, pré-aprovada como `ask` e `send`.
+
+*Contrato.* `RequestRecord` com `kind: 'secret'`; `MessageRecord.outputSchema`; `TurnRecord.output`; `TaskRecord.output`; `FailureKind` com `output`; comando `request.secret`. Versão 0.10.0. `PROTOCOL_VERSION` não sobe. Uma linha em "Pendências do staticCore".
+
+*CLI.* `strelay run` pede o segredo no terminal sem eco, e ganha `--output-schema <arquivo>`, imprimindo o JSON entregue.
+
+**Fora do escopo.** Usar o esquema nativo de saída dos CLIs; segredo como variável de ambiente do processo do agente; guardar segredos entre turnos; esquemas com `$ref`, `oneOf`, `allOf`, `pattern` ou `format`.
+
+**Pronto quando.**
+- Teste da ponte e do motor, com adaptador falso: o segredo chega como arquivo e o valor não aparece em nenhum registro, evento, fotografia nem log (o teste procura o valor em tudo o que o motor gravou e emitiu); recusa; prazo do turno; arquivo apagado no fim do turno, no fechamento da sessão, no `stop()` e na subida depois de uma queda; limites; pedido de uma sessão que não é mais a viva.
+- Saída estruturada: valor válido gravado; valor inválido recusado com o caminho; segunda chamada; turno sem `output` falha; esquema não suportado recusado no envio; a mensagem com esquema nunca entra no meio de um turno; tarefa com esquema; `submit_output` fora de um turno com esquema.
+- `test/server.test.ts`: `request.secret`, `message.send` com `outputSchema`.
+- Verificação com agentes reais (tarefas pequenas, `haiku`): nos dois CLIs, um agente pede um segredo, usa o arquivo num comando que confere o tamanho dele sem imprimir o conteúdo, e responde; e um agente entrega um objeto pequeno pelo esquema. Diga o que foi e o que não foi conferido.
 - `npm run typecheck`, `npm test` e `npm run build` passam.
 
 ---
