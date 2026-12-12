@@ -1245,3 +1245,23 @@ test.each(['claude', 'codex'])('%s: a stop while a restored agent waits resolves
   expect(await hanging).toBe('removed');
   expect(await waiting).toBe('dropped');
 });
+
+test('claude: after the adapter kills its own process (plan mode left without leave), the next session opens only once it is gone', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  const pids = join(dir, 'pids.txt');
+  const engine = new Engine({ workDir: dir, approvals: true, interruptGraceMs: 0 });
+  engines.push(engine);
+  await engine.start();
+  const adapter = new ClaudeAdapter(process.execPath, [fixture('fake-claude.mjs'), '--leave-plan', '--ack-only-interrupt', '--pid-file', pids]);
+  engine.addAgent({ name: 'a', adapter, interaction: 'plan' });
+  await expect(engine.ask(USER, 'a', 'go')).rejects.toThrow(/not in plan mode/);
+  const [killed] = readFileSync(pids, 'utf8').trim().split('\n').map(Number);
+  let killedGoneAtStart: boolean | undefined;
+  engine.on((event) => {
+    if (event.type === 'turn' && event.record.status === 'running' && killedGoneAtStart === undefined) killedGoneAtStart = gone(killed!);
+  });
+  expect(engine.updateAgent('a', { interaction: 'default' })).toBe(true);
+  const now = Number(await engine.ask(USER, 'a', 'pid'));
+  expect(now).not.toBe(killed);
+  expect(killedGoneAtStart).toBe(true);
+});
