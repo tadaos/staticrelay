@@ -2740,3 +2740,123 @@ test.each(['queue', 'reopen'])(
   },
   20_000,
 );
+
+describe('stop(): what the fifth review of task 14 found', () => {
+  test('1. it waits for every process the engine opened, also one opened during the stop', async () => {
+    const engine = new Engine();
+    let stopping: Promise<void> | undefined;
+    let exitedAt = 0;
+    const adapter: AgentAdapter = {
+      kind: 'stops-in-open',
+      open() {
+        // The stop begins while the session opens.
+        stopping = engine.stop();
+        let exit!: () => void;
+        const exited = new Promise<void>((done) => (exit = done));
+        return {
+          alive: true,
+          exited,
+          runTurn: () => Promise.resolve({ text: 'ok', isError: false }),
+          interrupt() {},
+          close() {
+            setTimeout(() => {
+              exitedAt = Date.now();
+              exit();
+            }, 150);
+          },
+        };
+      },
+    };
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'go').catch(() => {});
+    expect(stopping).toBeDefined();
+    await stopping;
+    const stoppedAt = Date.now();
+    expect(exitedAt).toBeGreaterThan(0);
+    expect(exitedAt).toBeLessThanOrEqual(stoppedAt);
+  });
+
+  test('2. a stop called from inside close() is the same stop, and closes each session once', async () => {
+    const engine = new Engine({ exitCapMs: 50 });
+    const stops: Array<Promise<void>> = [];
+    let closes = 0;
+    const adapter: AgentAdapter = {
+      kind: 'stops-in-close',
+      open: () => ({
+        alive: true,
+        exited: new Promise<void>(() => {}),
+        runTurn: () => Promise.resolve({ text: 'ok', isError: false }),
+        interrupt() {},
+        close() {
+          closes++;
+          stops.push(engine.stop());
+        },
+      }),
+    };
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'go');
+    engine.removeAgent('a');
+    const outside = engine.stop();
+    await outside;
+    expect(stops.length).toBeGreaterThan(0);
+    for (const stop of stops) expect(stop).toBe(outside);
+    expect(closes).toBe(1);
+  });
+
+  test('3. a wait that ended leaves nothing registered behind', async () => {
+    const engine = new Engine();
+    const adapter: AgentAdapter = {
+      kind: 'quick-exit',
+      open() {
+        let exit!: () => void;
+        const exited = new Promise<void>((done) => (exit = done));
+        return {
+          alive: true,
+          exited,
+          runTurn: () => Promise.resolve({ text: 'ok', isError: false }),
+          interrupt() {},
+          close() {
+            setImmediate(exit);
+          },
+        };
+      },
+    };
+    engine.addAgent({ name: 'a', adapter });
+    for (let i = 0; i < 200; i++) {
+      await engine.ask(USER, 'a', 'go');
+      engine.updateAgent('a', { role: `r${i}` });
+    }
+    const internals = engine as unknown as { haltListeners: Set<unknown>; timers: Set<unknown>; unexited: Set<unknown> };
+    expect(internals.haltListeners.size).toBe(0);
+    // Only the open session's process is left to wait for, and no wait's timer.
+    expect(internals.unexited.size).toBe(1);
+    expect(internals.timers.size).toBe(0);
+    await engine.stop();
+  });
+
+  test('4. a queue waiting for an old process gives up at the stop without closing it again', async () => {
+    const engine = new Engine({ exitCapMs: 50 });
+    let closes = 0;
+    const adapter: AgentAdapter = {
+      kind: 'never-exits',
+      open: () => ({
+        alive: true,
+        exited: new Promise<void>(() => {}),
+        runTurn: () => Promise.resolve({ text: 'ok', isError: false }),
+        interrupt() {},
+        close() {
+          closes++;
+        },
+      }),
+    };
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'one');
+    engine.removeAgent('a');
+    engine.restoreAgent('a', adapter);
+    const waiting = engine.ask(USER, 'a', 'two').catch((error: Error) => error.message);
+    await tick(20);
+    await engine.stop();
+    expect(await waiting).toMatch(/stopped/);
+    expect(closes).toBe(1);
+  });
+});

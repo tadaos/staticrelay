@@ -890,3 +890,35 @@ test('a turn cut by a crash keeps the conversation it ran in', async () => {
     await after.stop();
   }
 });
+
+test('a queue waiting for an old process gives up when a failed write stops the engine, without closing it again', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const engine = new Engine({ dbPath, exitCapMs: 50, onFailure: () => {} });
+  engines.push(engine);
+  let closes = 0;
+  const adapter: AgentAdapter = {
+    kind: 'never-exits',
+    open: () => ({
+      alive: true,
+      exited: new Promise<void>(() => {}),
+      runTurn: () => Promise.resolve({ text: 'ok', isError: false }),
+      interrupt() {},
+      close() {
+        closes++;
+      },
+    }),
+  };
+  engine.addAgent({ name: 'a', adapter });
+  await engine.ask(USER, 'a', 'one');
+  engine.removeAgent('a');
+  engine.restoreAgent('a', adapter);
+  const waiting = engine.ask(USER, 'a', 'two').catch((error: Error) => error.message);
+  await new Promise((res) => setTimeout(res, 20));
+  const healed = failWrites(dbPath, `NEW.type = 'agent'`);
+  engine.setPeers('a', []);
+  await engine.stop();
+  healed();
+  expect(engine.failure).toBeInstanceOf(StateFailure);
+  expect(await waiting).toMatch(/state could not be saved/);
+  expect(closes).toBe(1);
+});
