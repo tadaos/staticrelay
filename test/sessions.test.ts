@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -549,7 +549,8 @@ test.each(['cut', 'cut-thinking'])('claude: a block an interrupt cut short is no
 
 describe('codex: tokens of a turn', () => {
   /** A Codex whose counts survive its process, kept in a file, as the real one restores them on resume. */
-  const counted = (state: string) => new CodexAdapter(process.execPath, [fixture('fake-codex.mjs'), '--state', state], false);
+  const counted = (state: string, ...flags: string[]) =>
+    new CodexAdapter(process.execPath, [fixture('fake-codex.mjs'), '--state', state, ...flags], false);
   const stateFile = () => join(mkdtempSync(join(tmpdir(), 'strelay-')), 'counts.json');
 
   async function withAgent(adapter: AgentAdapter, sessionId?: string) {
@@ -589,13 +590,39 @@ describe('codex: tokens of a turn', () => {
     expect(again.usage()).toMatchObject({ inputTokens: 20, outputTokens: 2 });
   });
 
-  test('after a restart, a first count with no mark is not charged rather than charged wrongly', async () => {
+  test('the counts restored on resume are not charged, even when the thread grew elsewhere in between', async () => {
+    const state = stateFile();
+    const adapter = counted(state);
+    const { engine, usage } = await withAgent(adapter);
+    await engine.ask(USER, 'a', 'spend'); // The mark is now 100 in, 10 out.
+    // Another client spent 30 on the thread: Codex restores 130 and sends it right after thread/resume.
+    const saved = JSON.parse(readFileSync(state, 'utf8')) as { total: Record<string, number> };
+    saved.total.inputTokens! += 30;
+    saved.total.totalTokens! += 30;
+    writeFileSync(state, JSON.stringify(saved));
+    expect(engine.updateAgent('a', { options: { effort: 'low' } })).toBe(true);
+    await engine.ask(USER, 'a', 'spend-20');
+    expect(usage()).toMatchObject({ inputTokens: 20, outputTokens: 2 });
+  });
+
+  test('after a restart, the counts Codex sends on resume set the mark, and the first turn is charged exactly', async () => {
     const state = stateFile();
     const first = await withAgent(counted(state));
     await first.engine.ask(USER, 'a', 'spend');
     await first.engine.stop();
 
     const again = await withAgent(counted(state), 'thread-1');
+    await again.engine.ask(USER, 'a', 'spend-20');
+    expect(again.usage()).toMatchObject({ inputTokens: 20, outputTokens: 2 });
+  });
+
+  test('after a restart with no counts sent on resume, a first count with no mark is not charged rather than charged wrongly', async () => {
+    const state = stateFile();
+    const first = await withAgent(counted(state));
+    await first.engine.ask(USER, 'a', 'spend');
+    await first.engine.stop();
+
+    const again = await withAgent(counted(state, '--no-replay'), 'thread-1');
     await again.engine.ask(USER, 'a', 'spend');
     expect(again.usage()).toBeUndefined();
     await again.engine.ask(USER, 'a', 'spend');
@@ -606,10 +633,23 @@ describe('codex: tokens of a turn', () => {
     const { engine, usage } = await withAgent(counted(stateFile()));
     await engine.ask(USER, 'a', 'spend');
     const stopped = expect(engine.ask(USER, 'a', 'spend-hang')).rejects.toThrow(/interrupted/);
-    await waitFor(() => engine.snapshot().agents[0]!.busy);
-    await new Promise((res) => setTimeout(res, 50)); // Let the count arrive.
+    // The count also updates the context in the status: wait for that, not for a time.
+    await waitFor(() => engine.snapshot().agents[0]!.status?.context?.usedTokens === 8);
     engine.interrupt('a');
     await stopped;
     expect(usage()).toMatchObject({ inputTokens: 7, outputTokens: 1 });
+  });
+
+  test('the mark of a conversation the agent left is forgotten', async () => {
+    const adapter = counted(stateFile());
+    const marks = (adapter as unknown as { tokenTotals: Map<string, unknown> }).tokenTotals;
+    const { engine } = await withAgent(adapter);
+    expect(engine.updateAgent('a', { options: { config: { fake_thread: 'thread-a' } } })).toBe(true);
+    await engine.ask(USER, 'a', 'spend');
+    expect([...marks.keys()]).toEqual(['thread-a']);
+    expect(engine.resetSession('a')).toBe(true);
+    expect(engine.updateAgent('a', { options: { config: { fake_thread: 'thread-b' } } })).toBe(true);
+    await engine.ask(USER, 'a', 'spend');
+    expect([...marks.keys()]).toEqual(['thread-b']);
   });
 });

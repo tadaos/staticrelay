@@ -24,8 +24,12 @@
 //   resend       sends the thread's counts again with nothing spent, as a quota update
 //                does, then spends 20 in and 2 out and answers "ok"
 //   spend-hang   spends 7 in and 1 out, then never ends by itself
-// With `--state <file>` the counts are kept in that file, and a resumed thread
-// starts from them, as Codex restores them from the thread's record.
+//   spend-20     spends 20 in and 2 out, then answers "ok"
+// `thread/start` names the thread after `config.fake_thread` when given.
+// With `--state <file>` the counts are kept in that file. A resumed thread starts
+// from them, as Codex restores them from the thread's record, and sends them again
+// right after the answer to `thread/resume`, as Codex 0.175.0 does (`--no-replay`
+// leaves that out, as Codex does when it cannot tell which turn they belong to).
 // Token counts are thread-wide totals that grow across turns, as Codex's do.
 // Started with `--mute-initialize` it never answers `initialize`; with
 // `--slow-compact` a compaction only ends when interrupted.
@@ -36,7 +40,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
-const threadId = 'thread-1';
+let threadId = 'thread-1';
 let turns = 0;
 let interrupted;
 let running;
@@ -72,6 +76,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       send({ id: message.id, result: {} });
       break;
     case 'thread/start':
+      threadId = message.params.config?.fake_thread ?? threadId;
       send({ id: message.id, result: { thread: { id: threadId }, model: message.params.model ?? 'fake-model', reasoningEffort: 'medium' } });
       break;
     case 'thread/compact/start': {
@@ -93,8 +98,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         send({ id: message.id, error: { code: -32600, message: 'no rollout found for thread id missing' } });
         break;
       }
-      if (stateFile && existsSync(stateFile)) ({ total, lastSpent } = JSON.parse(readFileSync(stateFile, 'utf8')));
+      threadId = message.params.threadId;
+      const restored = stateFile && existsSync(stateFile);
+      if (restored) ({ total, lastSpent } = JSON.parse(readFileSync(stateFile, 'utf8')));
       send({ id: message.id, result: { thread: { id: message.params.threadId } } });
+      if (restored && !process.argv.includes('--no-replay')) usageUpdate('restored-turn');
       break;
     case 'turn/interrupt':
       if (message.params.turnId !== running) {
@@ -177,6 +185,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         complete(turnId);
       } else if (action === 'spend') {
         tokens(turnId, { totalTokens: 110, inputTokens: 100, outputTokens: 10 });
+        say(turnId, 'ok');
+        complete(turnId);
+      } else if (action === 'spend-20') {
+        tokens(turnId, { totalTokens: 22, inputTokens: 20, outputTokens: 2 });
         say(turnId, 'ok');
         complete(turnId);
       } else if (action === 'resend') {

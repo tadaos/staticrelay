@@ -333,6 +333,8 @@ export class CodexAdapter implements AgentAdapter {
    * again before it spends anything.
    */
   private readonly tokenTotals = new Map<string, TokenBreakdown>();
+  /** Thread of each agent, to forget the mark of one it left (a reset session). */
+  private readonly threadOf = new Map<string, string>();
 
   constructor(command = 'codex', args = ['app-server'], shell?: boolean) {
     const shim =
@@ -549,12 +551,13 @@ export class CodexAdapter implements AgentAdapter {
           }
           const threadId = typeof params.threadId === 'string' ? params.threadId : sessionId;
           if (usage?.total && threadId) {
-            // Without a mark (a thread resumed in another run of the engine), the
-            // first count only sets it: it may be the restored totals sent again.
+            // Only growth seen while Codex has the turn open is the turn's. A count
+            // before that (the restored totals, which Codex sends right after
+            // thread/resume) or of an earlier turn, or with no mark yet, only moves the mark.
             const before = this.tokenTotals.get(threadId);
             const spent = before && grownSince(before, usage.total);
-            // A late count of an earlier turn only moves the mark.
-            if (current && spent) current.usage = addUsage(current.usage, spent);
+            const open = current?.id !== undefined && current.id === turnId;
+            if (current && open && spent) current.usage = addUsage(current.usage, spent);
             this.tokenTotals.set(threadId, usage.total);
           }
           return;
@@ -660,6 +663,8 @@ export class CodexAdapter implements AgentAdapter {
       method: string,
       params: unknown,
       timeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS,
+      /** Runs as the answer is read, before any line that came after it. */
+      onAnswer?: (value: Record<string, unknown>) => void,
     ): Promise<Record<string, unknown>> => {
       if (!alive) return Promise.reject(new RequestFailure('codex app-server is not running', { kind: 'transport' }));
       const id = nextId++;
@@ -679,6 +684,7 @@ export class CodexAdapter implements AgentAdapter {
         pending.set(id, {
           resolve: (value) => {
             clearTimeout(timer);
+            onAnswer?.(value);
             resolve(value);
           },
           reject: (error) => {
@@ -753,6 +759,9 @@ export class CodexAdapter implements AgentAdapter {
       const id = (opened.thread as { id: string }).id;
       // A new thread has spent nothing yet: its first count is all spending.
       if (!sessionId) this.tokenTotals.set(id, NOTHING_SPENT);
+      const left = this.threadOf.get(input.agent);
+      if (left !== undefined && left !== id) this.tokenTotals.delete(left);
+      this.threadOf.set(input.agent, id);
       return id;
     };
     const thread = start();
@@ -772,7 +781,7 @@ export class CodexAdapter implements AgentAdapter {
       onEvent: (event: AdapterEvent) => void,
       /** Answer of a turn in which the agent says nothing. */
       silentText: string,
-      begin: (threadId: string) => Promise<Record<string, unknown>>,
+      begin: (threadId: string, answered: (value: Record<string, unknown>) => void) => Promise<Record<string, unknown>>,
       idFromStarted = false,
     ): Promise<TurnResult> => {
       const finished = new Promise<TurnResult>((finish) => {
@@ -794,8 +803,10 @@ export class CodexAdapter implements AgentAdapter {
           sessionId = threadId;
           onEvent({ type: 'session', sessionId });
         }
-        const started = await begin(threadId);
-        if (!idFromStarted) mine.id = (started.turn as { id?: string } | undefined)?.id;
+        // The id is taken as the answer is read: what comes in the same burst of output may need it.
+        await begin(threadId, (started) => {
+          if (!idFromStarted && !mine.id) mine.id = (started.turn as { id?: string } | undefined)?.id;
+        });
         // It may have ended in the same burst of output as the answer, before its id was known.
         if (turn !== mine && mine.id) stale.add(mine.id);
         followUp(mine);
@@ -817,15 +828,20 @@ export class CodexAdapter implements AgentAdapter {
         return alive;
       },
       runTurn(prompt, onEvent) {
-        return run(onEvent, '', (threadId) =>
-          request('turn/start', {
+        return run(onEvent, '', (threadId, answered) =>
+          request(
+            'turn/start',
+            {
             threadId,
             input: [{ type: 'text', text: prompt, text_elements: [] }],
             // A resumed thread only takes a coarse mode; state the policies every turn.
             approvalPolicy,
             sandboxPolicy: sandboxPolicy(sandbox),
             ...(options.effort ? { effort: options.effort } : {}),
-          }),
+            },
+            undefined,
+            answered,
+          ),
         );
       },
       runCommand(text, onEvent) {
