@@ -852,3 +852,62 @@ test('an agent whose adapter the server does not have cannot be restored', async
     message: expect.stringContaining('"talker", which this server does not have'),
   });
 });
+
+test('task.start, task.cancel and turn.interrupt with tasks', async () => {
+  const engine = new Engine();
+  /** Hangs until stopped; on "delegate", hands "hang" to a new child first. */
+  const worker: AgentAdapter = {
+    kind: 'worker',
+    capabilities: { interrupt: true },
+    open: (input) => {
+      let stop: (() => void) | undefined;
+      return {
+        alive: true,
+        runTurn(prompt) {
+          const body = prompt.split('\n').slice(1).join('\n');
+          if (body === 'quick') return Promise.resolve({ text: 'quick answer', isError: false });
+          if (body === 'delegate') {
+            const internal = engine as unknown as {
+              agents: Map<string, { context?: { secret: string } }>;
+              callerFor(secret: string): { delegate(request: { task: string }): unknown } | undefined;
+            };
+            internal.callerFor(internal.agents.get(input.agent)!.context!.secret)!.delegate({ task: 'hang' });
+          }
+          return new Promise((res) => (stop = () => res({ text: 'interrupted', isError: true, interrupted: true })));
+        },
+        interrupt: () => stop?.(),
+        close: () => stop?.(),
+      };
+    },
+  };
+  const { server } = await serve({ worker: () => worker }, engine);
+  const client = await connect(server);
+  await client.call('subscribe', {});
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'worker' } });
+  const taskDone = (id: number) => (event: EngineEvent) =>
+    event.type === 'task' && event.record.id === id && event.record.status !== 'running' ? event.record : undefined;
+
+  const quick = await client.command({ type: 'task.start', to: 'a', text: 'quick' });
+  expect(quick).toEqual({ type: 'task.start', taskId: 1, messageId: expect.any(Number) });
+  expect(await client.waitFor(taskDone(1))).toMatchObject({ from: 'user', to: 'a', status: 'completed', result: 'quick answer' });
+
+  const hanging = (await client.command({ type: 'task.start', to: 'a', text: 'hang' })) as { taskId: number };
+  await client.waitFor((event) => event.type === 'turn' && event.record.status === 'running' && event.record.id === 2);
+  expect(await client.command({ type: 'task.cancel', taskId: hanging.taskId })).toMatchObject({
+    type: 'task.cancel',
+    task: { id: hanging.taskId, status: 'cancelled' },
+  });
+  await expect(client.command({ type: 'task.cancel', taskId: 99 })).rejects.toMatchObject({ code: 'rejected', message: 'unknown task 99' });
+  await expect(client.command({ type: 'task.start', to: 'nobody', text: 'x' })).rejects.toMatchObject({ code: 'rejected' });
+  await expect(client.command({ type: 'task.start', to: 'a', text: '' } as Command)).rejects.toMatchObject({ code: 'bad_request' });
+
+  // The turn of a delegated "hang" to a-1: interrupted with tasks, both stop.
+  await client.command({ type: 'message.send', to: 'a', text: 'delegate' });
+  const child = await client.waitFor((event) => (event.type === 'task' && event.record.to === 'a-1' ? event.record : undefined));
+  await client.waitFor((event) => event.type === 'turn' && event.record.agent === 'a-1' && event.record.status === 'running');
+  expect(await client.command({ type: 'turn.interrupt', agent: 'a', tasks: true })).toEqual({ type: 'turn.interrupt', interrupted: 1 });
+  expect(await client.waitFor(taskDone(child.id))).toMatchObject({ status: 'cancelled', child: true });
+  await engine.idle();
+  expect(engine.snapshot().tasks.map((task) => task.status)).toEqual(['completed', 'cancelled', 'cancelled']);
+  expect(engine.snapshot().messages.filter((message) => message.kind === 'task_result')).toEqual([]);
+});

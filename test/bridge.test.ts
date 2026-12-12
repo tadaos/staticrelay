@@ -164,3 +164,60 @@ test('a session whose process exited serves nothing, though a child of it still 
   await vi.waitFor(() => expect(callerFor(secret)).toBeUndefined(), { timeout: 1000 });
   expect(await dying).toBe('died');
 }, 15_000);
+
+test('delegate, task_status and task_cancel act for the session the URL names, and only on its own tasks', async () => {
+  const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')) });
+  engines.push(engine);
+  await engine.start();
+  const { adapter, opened } = hanging();
+  engine.addAgent({ name: 'a', adapter });
+  engine.addAgent({ name: 'b', adapter });
+  engine.addAgent({ name: 'c', adapter });
+  const turns = ['a', 'c'].map((name) => engine.ask(USER, name, 'work').catch(() => 'stopped'));
+  await vi.waitFor(() => expect(opened.map((input) => input.agent).sort()).toEqual(['a', 'c']));
+  const urlOf = (agent: string) => opened.find((input) => input.agent === agent)!.mcp.url;
+  const a = await connect(urlOf('a'));
+  const c = await connect(urlOf('c'));
+  const json = (result: unknown) => JSON.parse(said(result)) as Record<string, unknown>;
+
+  const listed = await a.listTools();
+  expect(listed.tools.map((tool) => tool.name).sort()).toEqual(['ask', 'delegate', 'list_agents', 'send', 'task_cancel', 'task_status']);
+
+  // To a peer, and to a child made for it: the answer names the task and says not to poll.
+  const toPeer = json(await a.callTool({ name: 'delegate', arguments: { task: 'look into x', agent: 'b' } }));
+  expect(toPeer).toMatchObject({ taskId: 1, agent: 'b', next: expect.stringMatching(/comes to you by itself.*Do not poll/) });
+  const toChild = json(await a.callTool({ name: 'delegate', arguments: { task: 'look into y', role: 'looker' } }));
+  expect(toChild).toMatchObject({ taskId: 2, agent: 'a-1' });
+  // The caller is the URL's session, whatever the arguments say.
+  expect(engine.snapshot().tasks.map((task) => [task.from, task.to])).toEqual([
+    ['a', 'b'],
+    ['a', 'a-1'],
+  ]);
+  expect(engine.agentRecord('a-1')).toMatchObject({ parent: 'a', role: 'looker' });
+
+  expect(json(await a.callTool({ name: 'task_status', arguments: { taskId: 1 } }))).toMatchObject({ id: 1, status: 'running' });
+  // c did not delegate it: it can neither read it nor stop it.
+  for (const name of ['task_status', 'task_cancel']) {
+    const refused = await c.callTool({ name, arguments: { taskId: 1 } });
+    expect(refused.isError).toBe(true);
+    expect(said(refused)).toBe('task 1 is not one you delegated');
+  }
+  const refused = await a.callTool({ name: 'delegate', arguments: { task: 'x', agent: 'b', model: 'm' } });
+  expect(refused.isError).toBe(true);
+
+  // a stops its task: it gets the task as it ended.
+  expect(json(await a.callTool({ name: 'task_cancel', arguments: { taskId: 1 } }))).toMatchObject({ id: 1, status: 'cancelled' });
+  expect(engine.snapshot().tasks[0]).toMatchObject({ status: 'cancelled', delivered: false });
+
+  // Removed and added again, a is another agent: its old URL reaches nothing, and the new one sees none of the old tasks.
+  engine.removeAgent('a');
+  await expect(a.callTool({ name: 'task_status', arguments: { taskId: 2 } })).rejects.toThrow();
+  engine.addAgent({ name: 'a', adapter });
+  turns.push(engine.ask(USER, 'a', 'again').catch(() => 'stopped'));
+  await vi.waitFor(() => expect(opened.filter((input) => input.agent === 'a')).toHaveLength(2));
+  const again = await connect(opened.filter((input) => input.agent === 'a').at(-1)!.mcp.url);
+  const notMine = await again.callTool({ name: 'task_status', arguments: { taskId: 2 } });
+  expect([notMine.isError, said(notMine)]).toEqual([true, 'task 2 is not one you delegated']);
+  await engine.stop();
+  await Promise.all(turns);
+});
