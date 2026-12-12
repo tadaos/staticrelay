@@ -1392,3 +1392,30 @@ test('codex: a server that refuses image inputs fails that message, and the next
   expect(last.input.map((item) => item.type)).toEqual(['text']);
   expect(last.input[0]!.text).toContain(`${image.id}.png`);
 });
+
+test.each(['claude', 'codex'])('%s: one adapter in two engines sends each its own attachments', async (kind) => {
+  const log = join(mkdtempSync(join(tmpdir(), 'strelay-')), 'input.jsonl');
+  const args = [fixture(kind === 'claude' ? 'fake-claude.mjs' : 'fake-codex.mjs'), `--input-log=${log}`];
+  const adapter = kind === 'claude' ? new ClaudeAdapter(process.execPath, args) : new CodexAdapter(process.execPath, args, false);
+  // Told apart by their size.
+  const pngOf = (n: number) => new Uint8Array([...Buffer.from('89504e470d0a1a0a', 'hex'), ...new Uint8Array(n)]);
+  const sent: string[] = [];
+  for (const n of [1, 2]) {
+    const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')) });
+    engines.push(engine);
+    await engine.start();
+    engine.addAgent({ name: 'a', adapter });
+    const image = engine.addAttachment({ name: `${n}.png`, mimeType: 'image/png', data: pngOf(n) });
+    sent.push(image.id);
+    await engine.ask(USER, 'a', 'pid', 'queue', { attachments: [image.id] });
+  }
+  const inputs = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, any>);
+  if (kind === 'claude') {
+    expect(inputs.map((input) => input.blocks[1].bytes)).toEqual([9, 10]);
+  } else {
+    expect(inputs.map((input) => input.input[1].path)).toEqual([
+      expect.stringMatching(new RegExp(`${sent[0]}\\.png$`)),
+      expect.stringMatching(new RegExp(`${sent[1]}\\.png$`)),
+    ]);
+  }
+});
