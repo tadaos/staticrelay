@@ -641,3 +641,26 @@ test('a command still running is not forgotten, however many finish after it', a
   expect(await again).toEqual(await pending);
   expect(handed).toHaveLength(1);
 });
+
+test('a subscribe while the engine is busy gets every event after its snapshot once, in order', async () => {
+  const { engine, server } = await serve({ steerer: () => steerer }, new Engine({ approvals: true, maxTurns: 10_000 }));
+  await connect(server).then((setup) => setup.command({ type: 'agent.add', agent: { name: 'a', adapter: 'steerer' } }));
+  engine.submit('a', 'running');
+  let writing = true;
+  const writer = (async () => {
+    for (let i = 0; writing && i < 400; i++) {
+      engine.submit('a', `queued ${i}`);
+      await new Promise((res) => setImmediate(res));
+    }
+  })();
+  const client = await connect(server);
+  const { seq } = await client.call('subscribe', {});
+  await new Promise((res) => setTimeout(res, 50));
+  writing = false;
+  await writer;
+  await new Promise((res) => setTimeout(res, 50));
+  const seqs = client.events().map((event) => event.seq);
+  expect(seqs.length).toBeGreaterThan(0);
+  expect(seqs).toEqual(Array.from({ length: seqs.length }, (_, i) => seq + 1 + i));
+  expect(seqs.at(-1)).toBe(engine.snapshot().seq);
+});

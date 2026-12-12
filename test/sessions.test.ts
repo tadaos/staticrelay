@@ -958,3 +958,68 @@ test('codex: a server that dies with a steer unanswered does not get it again', 
   await engine.idle();
   expect(ends()).toHaveLength(1);
 });
+
+test.each(['stop', 'interrupt', 'remove'] as const)(
+  'claude: a listener that acts (%s) on the first block of a two-block line does not break the reading of the line',
+  async (action) => {
+    const { engine, events } = await setup('claude');
+    const pid = Number(await engine.ask(USER, 'a', 'pid'));
+    const stops: Array<Promise<void>> = [];
+    engine.on((event) => {
+      if (event.type !== 'item' || event.record.event.type !== 'text' || event.record.event.text !== 'one') return;
+      if (action === 'stop') stops.push(engine.stop());
+      else if (action === 'interrupt') engine.interrupt('a');
+      else engine.removeAgent('a');
+    });
+    const asked = engine.ask(USER, 'a', 'two-blocks').then(String, (error: Error) => `rejected: ${error.message}`);
+    expect(await asked).toMatch(/^(two|rejected: .*)$/);
+    await Promise.all(stops);
+    await engine.stop();
+    await waitFor(() => gone(pid));
+    void events;
+  },
+);
+
+test('claude: a continuation that dies does not hide the failure of the part before it', async () => {
+  const { engine, events, ends } = await setup('claude');
+  const first = engine.ask(USER, 'a', 'steer-401').catch((error: AgentFailure) => error);
+  await waitFor(saidWaiting(events));
+  await engine.dispatch('a', 'pid', { mode: 'steer' });
+  const failure = await first;
+  expect(failure).toBeInstanceOf(AgentFailure);
+  expect((failure as AgentFailure).kind).toBe('permission');
+  expect(ends()[0]).toMatchObject({ status: 'failed', failure: { kind: 'permission' }, costUsd: 0.01 });
+});
+
+test('codex: a steer taken in whose request is never answered does not take the next turn down', async () => {
+  const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')) });
+  engines.push(engine);
+  await engine.start();
+  engine.addAgent({ name: 'a', adapter: adapters.codex!(), options: { requestTimeoutMs: 300 } });
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+  const pid = await engine.ask(USER, 'a', 'pid');
+  const first = engine.ask(USER, 'a', 'steer-silent');
+  await waitFor(saidWaiting(events));
+  expect((await engine.dispatch('a', 'x', { mode: 'steer' })).delivery).toBe('steered');
+  expect(await first).toBe('got it');
+  // Longer than the request's time limit: nothing of it is left to fire.
+  await new Promise((res) => setTimeout(res, 500));
+  expect(await engine.ask(USER, 'a', 'pid')).toBe(pid);
+});
+
+test('codex: a refusal that came before the stop wins over the stop', async () => {
+  const { engine, events } = await setup('codex');
+  void engine.ask(USER, 'a', 'steer-refuse-note').catch(() => {});
+  await waitFor(saidWaiting(events));
+  let stopping: Promise<void> | undefined;
+  engine.on((event) => {
+    if (event.type === 'item' && event.record.event.type === 'text' && event.record.event.text === 'note') stopping ??= engine.stop();
+  });
+  const steered = engine.ask(USER, 'a', 'pid', 'steer').then(String, (error: Error) => `rejected: ${error.message}`);
+  expect(await steered).toMatch(/^rejected: .*stopped/);
+  await stopping;
+  const message = events.flatMap((event) => (event.type === 'message' && event.record.text === 'pid' ? [event.record] : [])).at(-1);
+  expect(message).toMatchObject({ status: 'dropped' });
+  expect(message?.steered).toBeUndefined();
+});

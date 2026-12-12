@@ -367,16 +367,18 @@ export class ClaudeAdapter implements AgentAdapter {
       for (const steer of current?.steers.values() ?? []) steer.answer?.(true);
       current?.finish(result);
     };
-    /** The turn ends without an answer; what its parts already spent still counts. */
-    const fail = (text: string, failure: TurnFailure) =>
+    /**
+     * The turn ends without an answer; what its parts already spent still counts,
+     * and a part that already failed or was interrupted says how it ended.
+     */
+    const fail = (text: string, failure: TurnFailure) => {
+      const first = turn?.partial?.isError ? turn.partial : undefined;
       settle({
-        sessionId,
-        text,
-        isError: true,
-        failure,
+        ...(first ?? { sessionId, text, isError: true, failure }),
         costUsd: turn?.spent.costUsd,
         usage: turn?.spent.usage,
       });
+    };
     const answerSteer = (steer: Steer | undefined, taken: boolean) => steer?.answer?.(taken);
     /** The agent began on it: where its item goes in the turn. */
     const consume = (current: Turn, steer: Steer) => {
@@ -573,52 +575,54 @@ export class ClaudeAdapter implements AgentAdapter {
           turn?.onEvent({ type: 'session', sessionId });
         }
         if (!turn) return;
+        // The turn this line belongs to, held for the whole line: what it emits cannot take it away midway.
+        const now = turn;
 
         if (line.type === 'stream_event') {
           const event = line.event ?? {};
-          if (event.type === 'message_start') turn.streaming = event.message?.id;
-          const message = line.api_message_id ?? turn.streaming;
+          if (event.type === 'message_start') now.streaming = event.message?.id;
+          const message = line.api_message_id ?? now.streaming;
           if (!message || event.index === undefined) return;
           if (event.type === 'content_block_start') {
-            turn.open.set(message, { index: event.index, type: event.content_block?.type });
+            now.open.set(message, { index: event.index, type: event.content_block?.type });
             return;
           }
           if (event.type === 'content_block_stop') {
-            if (turn.open.get(message)?.index === event.index) turn.open.delete(message);
+            if (now.open.get(message)?.index === event.index) now.open.delete(message);
             return;
           }
           if (event.type !== 'content_block_delta') return;
           const id = `${message}:${event.index}`;
           if (event.delta?.type === 'text_delta' && event.delta.text) {
-            turn.onEvent({ type: 'delta', kind: 'text', id, text: event.delta.text });
+            now.onEvent({ type: 'delta', kind: 'text', id, text: event.delta.text });
           } else if (event.delta?.type === 'thinking_delta' && event.delta.thinking) {
-            turn.onEvent({ type: 'delta', kind: 'reasoning', id, text: event.delta.thinking });
+            now.onEvent({ type: 'delta', kind: 'reasoning', id, text: event.delta.thinking });
           }
         } else if (line.type === 'assistant') {
           // A block cut short by an interrupt: what it has is not what the agent said.
           if (line.aborted) return;
           const message = line.message?.id ?? '';
           const content = line.message?.content ?? [];
-          const open = turn.open.get(message);
+          const open = now.open.get(message);
           for (const block of content) {
             // With partial messages each block comes alone, while the stream has it open.
             let id: string;
             if (content.length === 1 && open && (open.type === undefined || open.type === block.type)) {
               id = `${message}:${open.index}`;
             } else {
-              const count = turn.unstreamed.get(message) ?? 0;
-              turn.unstreamed.set(message, count + 1);
+              const count = now.unstreamed.get(message) ?? 0;
+              now.unstreamed.set(message, count + 1);
               id = `${message}#${count}`;
             }
             if (block.type === 'text' && block.text) {
-              turn.lastText = block.text;
-              turn.onEvent({ type: 'text', text: block.text, id });
+              now.lastText = block.text;
+              now.onEvent({ type: 'text', text: block.text, id });
             } else if (block.type === 'thinking' && block.thinking) {
-              turn.onEvent({ type: 'reasoning', text: block.thinking, id });
+              now.onEvent({ type: 'reasoning', text: block.thinking, id });
             } else if (block.type === 'tool_use') {
               const name = block.name ?? '';
               const detail = toolDetail(name, block.input, input.cwd);
-              turn.onEvent({
+              now.onEvent({
                 type: 'tool_use',
                 id: block.id ?? '',
                 name,
@@ -630,7 +634,7 @@ export class ClaudeAdapter implements AgentAdapter {
         } else if (line.type === 'system' && line.subtype === 'compact_boundary') {
           const { pre_tokens: before, post_tokens: after, trigger } = line.compact_metadata ?? {};
           const tokens = before !== undefined && after !== undefined ? ` (${before} → ${after} tokens)` : '';
-          turn.onEvent({
+          now.onEvent({
             type: 'notice',
             level: 'info',
             code: 'compaction',
@@ -640,7 +644,7 @@ export class ClaudeAdapter implements AgentAdapter {
           const content = line.message?.content;
           for (const block of Array.isArray(content) ? content : []) {
             if (block.type === 'tool_result') {
-              turn.onEvent({
+              now.onEvent({
                 type: 'tool_result',
                 id: block.tool_use_id ?? '',
                 isError: block.is_error === true,
@@ -659,7 +663,7 @@ export class ClaudeAdapter implements AgentAdapter {
                 : line.total_cost_usd;
           totalCost = line.total_cost_usd ?? totalCost;
           // An interrupt that lost the race with a normal ending changes nothing.
-          const interrupted = isError && turn.interrupting;
+          const interrupted = isError && now.interrupting;
           const status = line.api_error_status;
           // The quota report only explains a failure that has no status of its own.
           const limited = status === 429 || (status === undefined && rateLimit?.status === 'rejected');
@@ -685,12 +689,12 @@ export class ClaudeAdapter implements AgentAdapter {
               : line.result ||
                 line.errors?.join('; ') ||
                 // A command of the CLI may end with nothing to say.
-                (isError ? `turn ended without an answer (${line.subtype ?? 'unknown'})` : turn.lastText),
+                (isError ? `turn ended without an answer (${line.subtype ?? 'unknown'})` : now.lastText),
             isError,
             failure,
             interrupted: interrupted || undefined,
           };
-          const current = turn;
+          const current = now;
           if (costUsd !== undefined) current.spent.costUsd = (current.spent.costUsd ?? 0) + costUsd;
           current.spent.usage = addUsage(current.spent.usage, turnUsage(line.usage));
           const answered = line.user_message_uuids ?? (line.user_message_uuid ? [line.user_message_uuid] : []);
@@ -797,7 +801,16 @@ export class ClaudeAdapter implements AgentAdapter {
             },
           };
           current.steers.set(uuid, steer);
-          child.write({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] }, uuid });
+          // Not written: surely not delivered.
+          const notWritten = () => {
+            // Only while nothing of it was heard: then it surely never reached the CLI.
+            if (!steer.answer || steer.consumed || steer.resolved) return;
+            current.steers.delete(uuid);
+            steer.answer(false);
+            if (turn === current) settleIfDone(current);
+          };
+          const message = { type: 'user', message: { role: 'user', content: [{ type: 'text', text }] }, uuid };
+          if (!child.write(message, notWritten)) notWritten();
         });
       },
       interrupt() {

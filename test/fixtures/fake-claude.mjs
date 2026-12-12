@@ -25,6 +25,9 @@
 //             a refusal that interrupts ends the turn, and the queued message runs right after
 //   steer-die   a message written during the turn is applied ("applied"), and the process
 //             dies before reporting anything of it
+//   steer-401   a message written during the turn is queued; the turn fails with API error 401,
+//             and the process exits before running the message
+//   two-blocks  answers with one assistant line of two text blocks, "one" and "two"
 // With --result-uuids=singular a result names only `user_message_uuid`; with
 // --result-uuids=none it names none (the lifecycle lines still say).
 // A message written while a turn hangs stays queued: an interrupt with
@@ -152,6 +155,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   }
   if (current) {
     // Written while a turn runs.
+    if (current.action === 'steer-401') {
+      stage(message.uuid, 'queued');
+      result({ subtype: 'success', is_error: true, api_error_status: 401, result: 'API Error 401' });
+      process.exit(3);
+    }
     if (current.action === 'steer-die') {
       assistant('msg-applied', [{ type: 'text', text: 'applied' }]);
       process.exit(3);
@@ -209,6 +217,10 @@ function turn(message) {
   if (prompt.startsWith('/')) return answer(`ran ${prompt}`);
   const action = prompt.split('\n').at(-1);
   if (action.startsWith('steer-')) assistant(`msg-wait-${turns}`, [{ type: 'text', text: 'waiting' }]);
+  if (action === 'two-blocks') {
+    assistant('msg-two', [{ type: 'text', text: 'one' }, { type: 'text', text: 'two' }]);
+    return result({ subtype: 'success', is_error: false, result: 'two' });
+  }
   if (action === 'args') return answer(JSON.stringify(process.argv.slice(2)));
   if (action === 'rich') {
     stream({ type: 'message_start', message: { id: 'msg-1' } });

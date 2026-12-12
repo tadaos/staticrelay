@@ -45,6 +45,9 @@ class RequestFailure extends Error {
   }
 }
 
+/** The request could not even be written: the server surely never saw it. */
+class NotWritten extends RequestFailure {}
+
 interface TurnError {
   message?: string;
   /** A name, or an object whose only key is the name. */
@@ -403,7 +406,15 @@ export class CodexAdapter implements AgentAdapter {
   open(input: SessionInput): AgentSession {
     const options = input.options as CodexOptions;
     const items = new Map<string, Item>();
-    const pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
+    const pending = new Map<
+      number,
+      { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void; forget: () => void }
+    >();
+    /** Stops waiting for the answer to a request, whatever it would have said. */
+    const forget = (requestId: number) => {
+      pending.get(requestId)?.forget();
+      pending.delete(requestId);
+    };
     let nextId = 1;
     let sessionId = input.sessionId;
     let alive = true;
@@ -444,19 +455,24 @@ export class CodexAdapter implements AgentAdapter {
      * Texts handed to `turn/steer`, by the `clientUserMessageId` sent with them.
      * Kept past the turn's end: the answer to the request may come after it.
      */
-    const steers = new Map<
-      string,
-      { id: string; turn: Turn; consumed: boolean; answered: boolean; answer: (taken: boolean) => void }
-    >();
+    const steers = new Map<string, { id: string; turn: Turn; answer: (taken: boolean) => void }>();
     /** Turns already settled here; Codex may still send events for them. */
     const stale = new Set<string>();
 
-    const settle = (result: TurnResult) => {
+    /**
+     * `died`: the server went away, so a steer it did not confirm may still have
+     * reached the agent. Otherwise the turn ended without its `userMessage`: not delivered.
+     */
+    const settle = (result: TurnResult, died = false) => {
       const current = turn;
       turn = undefined;
       if (current?.id) stale.add(current.id);
-      // Kept only while the request still waits for its answer.
-      for (const [clientId, steer] of steers) if (steer.turn === current && steer.answered) steers.delete(clientId);
+      // Nothing of a steer outlives its turn: no request left waiting, no record.
+      for (const [clientId, steer] of steers) {
+        if (steer.turn !== current) continue;
+        steers.delete(clientId);
+        steer.answer(died);
+      }
       current?.finish(result);
     };
 
@@ -636,9 +652,10 @@ export class CodexAdapter implements AgentAdapter {
         const itemId = typeof params.itemId === 'string' ? params.itemId : undefined;
         if ((message.method === 'item/started' || message.method === 'item/completed') && item?.type === 'userMessage') {
           // The steered text, in the turn: delivered, whatever the answer to the request says or when.
-          const steer = steers.get(item.clientId ?? '');
-          if (!steer || steer.consumed) return;
-          steer.consumed = true;
+          const clientId = item.clientId ?? '';
+          const steer = steers.get(clientId);
+          if (!steer) return;
+          steers.delete(clientId);
           steer.answer(true);
           turn.onEvent({ type: 'steered', id: steer.id });
           return;
@@ -742,9 +759,12 @@ export class CodexAdapter implements AgentAdapter {
       timeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS,
       /** Runs as the answer is read, before any line that came after it. */
       onAnswer?: (value: Record<string, unknown>) => void,
+      /** Told the request's id, for `forget`. */
+      sent?: (id: number) => void,
     ): Promise<Record<string, unknown>> => {
-      if (!alive) return Promise.reject(new RequestFailure('codex app-server is not running', { kind: 'transport' }));
+      if (!alive) return Promise.reject(new NotWritten('codex app-server is not running', { kind: 'transport' }));
       const id = nextId++;
+      sent?.(id);
       return new Promise((resolve, reject) => {
         // A server that stops answering is of no use: replace it.
         const timer = setTimeout(() => {
@@ -768,8 +788,14 @@ export class CodexAdapter implements AgentAdapter {
             clearTimeout(timer);
             reject(error);
           },
+          forget: () => clearTimeout(timer),
         });
-        child.write({ method, id, params });
+        const notWritten = () => {
+          if (!pending.has(id)) return;
+          forget(id);
+          reject(new NotWritten(`could not write ${method} to codex app-server`, { kind: 'transport' }));
+        };
+        if (!child.write({ method, id, params }, notWritten)) notWritten();
       });
     };
 
@@ -779,7 +805,7 @@ export class CodexAdapter implements AgentAdapter {
       const error = new RequestFailure(detail, { kind: 'transport' });
       for (const waiter of pending.values()) waiter.reject(error);
       pending.clear();
-      settle({ sessionId, text: detail, isError: true, failure: error.failure });
+      settle({ sessionId, text: detail, isError: true, failure: error.failure }, true);
     };
     child.closed.then(
       ({ code, stderr }) => died(`codex app-server exited with code ${code}. ${stderr.trim()}`.trim()),
@@ -935,20 +961,24 @@ export class CodexAdapter implements AgentAdapter {
         }
         const clientId = randomUUID();
         return new Promise<boolean>((resolve) => {
+          let requestId: number | undefined;
           let told = false;
-          const answer = (taken: boolean) => {
-            if (told) return;
-            told = true;
-            resolve(taken);
+          const steer = {
+            id,
+            turn: current,
+            /**
+             * Settles the steer once, and stops waiting for the request. Its record stays
+             * while it may be taken in: the `userMessage` item says where, and the turn's end clears it.
+             */
+            answer: (taken: boolean) => {
+              if (told) return;
+              told = true;
+              if (requestId !== undefined) forget(requestId);
+              if (!taken) steers.delete(clientId);
+              resolve(taken);
+            },
           };
-          const steer = { id, turn: current, consumed: false, answered: false, answer };
           steers.set(clientId, steer);
-          // The item may still come while the turn runs; after it, nothing of this one will.
-          const done = (taken: boolean) => {
-            answer(taken);
-            steer.answered = true;
-            if (turn !== current) steers.delete(clientId);
-          };
           request(
             'turn/steer',
             {
@@ -958,10 +988,12 @@ export class CodexAdapter implements AgentAdapter {
               input: [{ type: 'text', text, text_elements: [] }],
             },
             undefined,
-            () => done(true),
+            () => steer.answer(true),
+            (sent) => (requestId = sent),
           ).catch((error: unknown) =>
-            // A refusal (-32600: no such turn running) is certain; a dead or silent server is not.
-            done(error instanceof RequestFailure),
+            // Not written, or refused (-32600: no such turn running): surely not delivered.
+            // A server that died or went silent after reading it may have delivered it.
+            steer.answer(!(error instanceof NotWritten) && error instanceof RequestFailure),
           );
         });
       },

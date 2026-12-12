@@ -154,8 +154,15 @@ export class Engine {
     Pick<EngineOptions, 'onUserAsk'>;
   private readonly store: Store;
   /** Events written but not yet handed to the listeners. */
-  private readonly outbox: EngineEvent[] = [];
+  /**
+   * Events written and pieces of text gathered, not yet handed to the listeners.
+   * A piece carries the check that says, as it goes out, whether it still counts.
+   */
+  private readonly outbox: Array<{ event: EngineEvent } | { delta: () => TextDelta | undefined; counts: () => boolean }> = [];
+  /** A hand-on of the outbox is scheduled or running. */
   private delivering = false;
+  /** Stopped and the outbox handed on: nothing more goes to the listeners. */
+  private silent = false;
   private stopped = false;
   private bridge?: Bridge;
   /** Turns since the user's last message, against `maxTurns`. */
@@ -274,6 +281,10 @@ export class Engine {
     await this.idle(); // Let the abandoned turns record their end.
     await this.bridge?.close();
     this.bridge = undefined;
+    // What happened before the stop reaches the listeners; nothing after it does.
+    if (!this.delivering) this.handOut();
+    this.silent = true;
+    this.outbox.length = 0;
     this.store.close();
   }
 
@@ -521,9 +532,6 @@ export class Engine {
     if (refusal) throw this.reject(USER, to, kind, refusal);
     const agent = this.agents.get(to)!;
     this.release(agent);
-    // A listener of the release may have stopped the engine or removed the agent.
-    const gone = this.gone(agent);
-    if (gone) throw new Error(gone);
     const message: Message = { record: this.message(USER, to, kind, text, 'queued'), ...waiter };
     const current = agent.current;
     if ((mode === 'steer' || mode === 'auto') && current && this.canSteer(agent, text)) {
@@ -568,10 +576,6 @@ export class Engine {
     agent.inbox.push(message);
     message.record = { ...message.record, order: this.orderAtEnd(agent) };
     this.commit({ type: 'message', record: message.record });
-    // A listener may have ended the turn, stopped the engine or asked for a stop.
-    if (!message.steering || agent.current !== current || !this.canSteer(agent, message.record.text)) {
-      return Promise.resolve(this.unsteer(agent, message));
-    }
     const id = String(message.record.id);
     let fallBack!: () => void;
     const fellBack = new Promise<Delivery>((resolve) => {
@@ -611,10 +615,23 @@ export class Engine {
     this.commit({ type: 'message', record: message.record });
   }
 
-  /** A message that did not go into the running turn waits in the queue like any other. */
+  /**
+   * A message that did not go into the running turn waits in the queue like any
+   * other; if the engine stopped or the agent left meanwhile, it is dropped.
+   */
   private unsteer(agent: AgentState, message: Message): Delivery {
     message.steering = false;
-    if (agent.inbox.includes(message)) this.pump(agent);
+    const index = agent.inbox.indexOf(message);
+    if (index < 0) return deliveryOf(message);
+    const gone = this.gone(agent);
+    if (!gone) {
+      this.pump(agent);
+      return deliveryOf(message);
+    }
+    agent.inbox.splice(index, 1);
+    message.record = { ...message.record, status: 'dropped', reason: this.stopped ? 'engine stopped' : 'agent removed' };
+    if (!this.silent) this.commit({ type: 'message', record: message.record });
+    message.reject?.(new Error(gone));
     return deliveryOf(message);
   }
 
@@ -628,12 +645,7 @@ export class Engine {
       this.commit({ type: 'message', record: this.message(from, to, 'send', text, 'delivered') });
       return;
     }
-    if (from === USER) {
-      const agent = this.agents.get(to)!;
-      this.release(agent);
-      const gone = this.gone(agent);
-      if (gone) throw new Error(gone);
-    }
+    if (from === USER) this.release(this.agents.get(to)!);
     this.enqueue({ record: this.message(from, to, 'send', text, 'queued') });
   }
 
@@ -655,8 +667,7 @@ export class Engine {
           agent.record = { ...agent.record, held: true };
           this.commit({ type: 'agent', record: agent.record });
         }
-        // A listener of the hold may have stopped the engine, which ends the turn anyway.
-        if (!this.stopped && agent.current === current) current.interrupt();
+        current.interrupt();
       }
     }
     return count;
@@ -964,6 +975,7 @@ export class Engine {
       status: 'running',
       startedAt: Date.now(),
     };
+    const before = { message: message.record, agent: agent.record };
     message.record = { ...message.record, status: 'started', turn };
     agent.record = { ...agent.record, busy: true };
     clearTimeout(agent.idleTimer);
@@ -982,26 +994,25 @@ export class Engine {
      * adapter finish the block, whose item is then already out. `ending` is for
      * the pieces the block's own item takes out just before it.
      */
-    const handOn = (id: string, kind: TextDelta['kind'], text: string, ending = false) => {
+    /** The pieces that go out just before their block's item: they count while the item does. */
+    const handOn = (id: string, kind: TextDelta['kind'], text: string) => {
       const delta: TextDelta = { agent: spec.name, turn, kind, id, text };
-      for (const listener of this.deltaListeners) {
-        if (over || this.stopped || (!ending && ended.has(id))) return;
-        try {
-          listener(delta);
-        } catch {
-          // A broken listener must not take a turn down with it.
-        }
-      }
+      this.post({ delta: () => delta, counts: () => !this.stopped });
     };
     const flushDeltas = () => {
       deltaTimer = undefined;
-      // One block at a time: an item that comes in the middle (a listener made the
-      // adapter finish its block) takes its own pieces out before it is stored.
-      for (const id of [...gathered.keys()]) {
-        const open = gathered.get(id);
-        if (!open) continue;
-        gathered.delete(id);
-        handOn(id, open.kind, open.text);
+      // Each block's pieces are taken as they go out, one block at a time: an item that
+      // comes before (a listener made the adapter finish its block) takes them out itself.
+      for (const id of gathered.keys()) {
+        this.post({
+          delta: () => {
+            const open = gathered.get(id);
+            if (!open) return undefined;
+            gathered.delete(id);
+            return { agent: spec.name, turn, kind: open.kind, id, text: open.text };
+          },
+          counts: () => !over && !this.stopped && !ended.has(id),
+        });
       }
     };
     /** From here on nothing the adapter emits for this turn counts. */
@@ -1072,14 +1083,31 @@ export class Engine {
       abandon: (reason) => abandon({ text: reason, isError: true }),
     });
     // Only now that it can be stopped do the listeners hear of the turn.
-    this.commit(
-      { type: 'turn', record },
-      { type: 'message', record: message.record },
-      { type: 'agent', record: agent.record },
-    );
+    try {
+      this.commit(
+        { type: 'turn', record },
+        { type: 'message', record: message.record },
+        { type: 'agent', record: agent.record },
+      );
+    } catch (error) {
+      // Not stored, so it never began: nothing of it is left in memory either.
+      agent.current = undefined;
+      clearTimeout(timer);
+      end();
+      message.record = before.message;
+      agent.record = before.agent;
+      message.reject?.(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
     try {
       if (current.interrupting || abandonedWith) throw new Error('interrupted');
       const session = this.sessionFor(agent);
+      // Opening may have taken a while, or ended in a stop: the turn runs only if it still may.
+      if (abandonedWith || this.gone(agent)) {
+        this.closeSession(agent);
+        throw new Error(this.gone(agent) ?? 'abandoned');
+      }
+      if (current.interrupting) throw new Error('interrupted');
       current.session = session;
       const onEvent = (event: AdapterEvent) => {
         if (over) return;
@@ -1113,10 +1141,8 @@ export class Engine {
                 clearTimeout(deltaTimer);
                 deltaTimer = undefined;
               }
-              handOn(event.id, open.kind, open.text, true);
+              handOn(event.id, open.kind, open.text);
             }
-            // A listener that stopped the engine or the turn ends it here.
-            if (over) return;
           }
           current.note(event);
         }
@@ -1309,16 +1335,51 @@ export class Engine {
    * already on their way, so everyone sees the events in `seq` order.
    */
   private commit(...changes: RecordChange[]): void {
-    this.outbox.push(...this.store.put(changes));
+    for (const event of this.store.put(changes)) this.post({ event });
+  }
+
+  /**
+   * Queues something for the listeners. They get it once the synchronous work
+   * under way is over, never from inside an operation of the engine or a
+   * callback of an adapter: what they call back finds the engine whole.
+   */
+  private post(entry: Engine['outbox'][number]): void {
+    if (this.silent) return;
+    this.outbox.push(entry);
     if (this.delivering) return;
     this.delivering = true;
+    queueMicrotask(() => this.handOut());
+  }
+
+  /** Hands the outbox to the listeners, in order; what they cause goes out after it. */
+  private handOut(): void {
+    this.delivering = true;
     try {
-      for (let event = this.outbox.shift(); event; event = this.outbox.shift()) {
-        for (const listener of this.listeners) {
-          try {
-            listener(event);
-          } catch {
-            // A broken listener must not take a turn down with it.
+      for (let entry = this.outbox.shift(); entry; entry = this.outbox.shift()) {
+        if ('event' in entry) {
+          for (const listener of [...this.listeners]) {
+            // One taken off meanwhile gets nothing more.
+            if (!this.listeners.has(listener)) continue;
+            try {
+              listener(entry.event);
+            } catch {
+              // A broken listener must not take a turn down with it.
+            }
+          }
+        } else {
+          if (!entry.counts()) continue;
+          const delta = entry.delta();
+          if (!delta) continue;
+          for (const listener of [...this.deltaListeners]) {
+            // Checked before each call: a listener may end the turn, stop the engine or
+            // make the adapter finish the block.
+            if (!entry.counts()) break;
+            if (!this.deltaListeners.has(listener)) continue;
+            try {
+              listener(delta);
+            } catch {
+              // A broken listener must not take a turn down with it.
+            }
           }
         }
       }

@@ -18,8 +18,12 @@ export interface JsonlOptions {
 }
 
 export interface JsonlProcess {
-  /** Writes one JSON document as a line on the child's stdin. */
-  write(value: unknown): void;
+  /**
+   * Writes one JSON document as a line on the child's stdin. False when stdin is
+   * already closed, so the line surely went nowhere; true does not say the child read it.
+   * `failed` is called if the pipe breaks before the line is out (the child closed it).
+   */
+  write(value: unknown, failed?: () => void): boolean;
   /** Closes the child's stdin. */
   end(text?: string): void;
   /** Kills the child and everything it started. */
@@ -100,7 +104,13 @@ export function openJsonl(options: JsonlOptions): JsonlProcess {
   child.stdin.on('error', () => {}); // The child may exit before reading it all.
 
   return {
-    write: (value) => void child.stdin.write(`${JSON.stringify(value)}\n`),
+    write: (value, failed) => {
+      if (!child.stdin.writable) return false;
+      child.stdin.write(`${JSON.stringify(value)}\n`, (error) => {
+        if (error) failed?.();
+      });
+      return true;
+    },
     end: (text) => void child.stdin.end(text),
     kill,
     pid: child.pid,
