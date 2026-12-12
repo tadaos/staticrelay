@@ -38,6 +38,18 @@ export interface ServerOptions {
    * `CLOSE_TOO_SLOW`; the client resumes from its cursor. Default 32 MiB.
    */
   bufferLimit?: number;
+  /**
+   * Largest frame a client may send, in bytes; a larger one closes the
+   * connection (1009). Default: enough for the largest attachment the engine
+   * takes, in base64, and never less than 16 MiB.
+   */
+  maxFrameBytes?: number;
+}
+
+/** Bytes of what `data`, base64, decodes to; undefined if it is not base64. */
+function base64Size(data: string): number | undefined {
+  if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) return undefined;
+  return (data.length / 4) * 3 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0);
 }
 
 /** Close code of a connection that fell too far behind on what it was sent. */
@@ -97,10 +109,29 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   const run = (command: Command): CommandResult | Promise<CommandResult> => {
     switch (command.type) {
       case 'message.send': {
-        const { to, text, kind, mode } = command;
+        const { to, text, kind, mode, attachments } = command;
         return engine
-          .dispatch(to, text, { kind: kind ?? 'ask', mode: mode ?? 'queue' })
+          .dispatch(to, text, { kind: kind ?? 'ask', mode: mode ?? 'queue', ...(attachments !== undefined ? { attachments } : {}) })
           .then(({ message, delivery }) => ({ type: command.type, messageId: message.id, delivery }));
+      }
+      case 'attachment.add': {
+        if (typeof command.data !== 'string') throw new Refusal('bad_request', 'data must be the content in base64');
+        // Measured before it is decoded: nothing larger than the engine takes is ever allocated.
+        const size = base64Size(command.data);
+        if (size === undefined) throw new Refusal('bad_request', 'data must be the content in base64');
+        if (size > largestAttachment) {
+          throw new Refusal('rejected', `an attachment may have at most ${largestAttachment} bytes; this one has ${size}`);
+        }
+        const attachment = engine.addAttachment({
+          name: command.name,
+          mimeType: command.mimeType,
+          data: new Uint8Array(Buffer.from(command.data, 'base64')),
+        });
+        return { type: command.type, attachment };
+      }
+      case 'attachment.read': {
+        const { attachment, data } = engine.readAttachment(text(command.id, 'id'));
+        return { type: command.type, attachment, data: Buffer.from(data).toString('base64') };
       }
       case 'message.edit':
         if (!engine.editMessage(command.messageId, command.text)) throw notQueued(command.messageId);
@@ -220,6 +251,14 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
 
   /** Runs a command once per id; one that settles later (`message.send`) is remembered as it runs. */
   const runOnce = (commandId: string, command: Command): CommandResult | Promise<CommandResult> => {
+    // A read changes nothing, and its outcome holds the whole content: not kept.
+    if (command.type === 'attachment.read') {
+      try {
+        return run(command);
+      } catch (error) {
+        throw refusalOf(error);
+      }
+    }
     const known = outcomes.get(commandId);
     if (known) return unwrap(known);
     let outcome: Outcome | Promise<Outcome>;
@@ -247,7 +286,10 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   };
 
   const http = createServer((_req, res) => res.writeHead(426).end());
-  const wss = new WebSocketServer({ server: http, maxPayload: 16 * 1024 * 1024 });
+  // A frame of `attachment.add` holds the content in base64 (4 bytes for every 3), and the rest of the command.
+  const largestAttachment = Math.max(engine.attachmentLimits.maxImageBytes, engine.attachmentLimits.maxFileBytes);
+  const maxPayload = options.maxFrameBytes ?? Math.max(16 * 1024 * 1024, Math.ceil(largestAttachment / 3) * 4 + 64 * 1024);
+  const wss = new WebSocketServer({ server: http, maxPayload });
 
   const deltaBufferLimit = options.deltaBufferLimit ?? 8 * 1024 * 1024;
   const bufferLimit = options.bufferLimit ?? 32 * 1024 * 1024;
@@ -294,6 +336,9 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
       stopStreams();
       clients.delete(socket);
     });
+    // A frame past `maxPayload` (or a broken one) comes as an error and then the close (1009):
+    // without a listener the error would take the whole server down.
+    socket.on('error', () => {});
 
     const handle = (request: Request): unknown => {
       if (request.method === 'auth') {

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { EngineEvent, RecordChange } from './types.ts';
 
@@ -81,6 +82,11 @@ export class Store {
   /** Schema version of the open file. */
   readonly schemaVersion: number;
   /**
+   * Made once for the file (random, kept in `meta`): names what belongs to this
+   * state outside it, such as its folder of attachments. A new one for a state in memory.
+   */
+  readonly stateId: string;
+  /**
    * Last seq of a log that a migration cleared because the records changed
    * shape: a client that saw no later event needs a snapshot. Undefined when
    * no migration did; 0 is a real value (cleared before any event).
@@ -129,6 +135,11 @@ export class Store {
           setMeta(this.db, 'log_cleared_through', String(this.lastSeq()));
         }
         setMeta(this.db, 'schema', String(current));
+        // Not a change of format: an older engine ignores the key. It goes into paths: only what this code makes.
+        const known = this.db.prepare("SELECT value FROM meta WHERE key = 'state_id'").get()?.value;
+        const valid = typeof known === 'string' && /^[0-9a-f]{16}$/.test(known);
+        this.stateId = valid ? known : randomBytes(8).toString('hex');
+        if (!valid) setMeta(this.db, 'state_id', this.stateId);
         // Everything the store needs is read here, under the lock: after the
         // commit another connection may hold the file.
         const cleared = this.db.prepare("SELECT value FROM meta WHERE key = 'log_cleared_through'").get();
