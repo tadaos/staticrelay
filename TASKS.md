@@ -355,6 +355,16 @@ Fora do roteiro, por serem da interface ou do host e não do motor: PRs, issues 
 - *Capacidades no `auth`.* O servidor chama cada fábrica de `adapters` uma vez, ao subir, para ler as capacidades. As fábricas de hoje só constroem o objeto, sem subir processo.
 - *Não verificado:* um cliente real (o staticCore) contra a resposta nova do `auth`; o motor empacotado por bundler lendo `VERSION`; agentes reais (nada nesta tarefa depende do CLI de verdade).
 
+*Correções da revisão (2026-12-12).* A revisão sobre `dcc5e4a` achou sete pontos; todos se reproduziram e cada um tem teste.
+
+- *Arquivo de versão maior com WAL pendente era alterado.* A conexão normal, ao fechar, incorporava o WAL ao arquivo e apagava `-wal` e `-shm`. Conferido à parte: uma conexão `readOnly` também não serve, porque reescreve o `-shm` de um WAL pendente e, num arquivo fechado direito, deixa `-wal` e `-shm` novos para trás. Por isso há uma sondagem antes de abrir para escrita: sem WAL a ler, ela abre o arquivo com `immutable=1` (URI `file:`; o `node:sqlite` aceita `URL`), que não cria nada; com `-wal` não vazio, ela lê uma cópia do arquivo e do `-wal` numa pasta temporária. A cópia só acontece depois de uma queda. Se a sondagem falha, ela não decide; a verificação sob o bloqueio decide. O teste mata um processo filho (`test/fixtures/newer-state.ts`) para deixar o WAL e confere os três arquivos por hash.
+- *Versão lida fora do bloqueio.* A versão que vale é a lida depois de `BEGIN IMMEDIATE`, na mesma transação que cria as tabelas, migra e carimba; maior que a do código, é `ROLLBACK` e erro. A sondagem só evita abrir para escrita um arquivo que já se sabe recusado. Resta uma janela: se outro motor, mais novo, migra o arquivo entre a sondagem e o bloqueio, a recusa vem do bloqueio, e o fechamento da conexão pode incorporar o WAL dele ao arquivo; nenhum dado muda, só onde ele está. O teste usa um gancho `beforeLock` do `Store` (só para testes) para migrar o arquivo nesse intervalo.
+- *Cursor mais recente depois de uma migração que remodela.* A migração grava em `meta` a chave `log_cleared_through`, o último `seq` do log apagado; `eventsAfter` devolve `undefined` para todo cursor menor ou igual a ele, inclusive depois de o motor reabrir. Testado no `Store` e pelo servidor (`subscribe { afterSequence }` dá `mode: 'snapshot'`). Para o teste pelo servidor, o `Engine` ganhou a opção `migrations`, só para testes, como a do `Store`.
+- *`/compact` do Codex não era interrompido pelo protocolo.* A resposta a `thread/compact/start` não traz o turno; agora o id vem também de `turn/started`, e o `turn/interrupt` sai uma vez só, venha o id por onde vier. A CLI falsa ganhou `--slow-compact`. A capacidade `interrupt: true` do Codex passa a valer também para `/compact`.
+- *Fábrica de adaptador que lança derrubava o servidor.* Agora o adaptador dela fica fora de `adapters` no `auth` (escolhido em vez de capacidades vazias, que diriam que ele existe), e o `agent.add` com ele falha como antes.
+- *Adaptador chamado `__proto__`.* O mapa do `auth` é montado com `Object.fromEntries`, que cria a chave própria.
+- *Modo de journal depois de uma migração que falha.* O `PRAGMA journal_mode = WAL` só roda depois de a abertura dar certo; um arquivo recusado ou com migração que falhou mantém o modo que tinha.
+
 ---
 
 ## Pendências do staticCore

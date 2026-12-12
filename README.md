@@ -259,10 +259,12 @@ Tudo o que o motor sabe são registros de seis tipos:
 
 - arquivo novo recebe a versão atual;
 - arquivo da 0.2.0 (tem registros e não tem `meta`) vale como versão 1 e é carimbado;
-- arquivo de versão menor passa pelas migrações, em ordem, numa transação só: ou todas valem, ou o arquivo fica como estava e o motor não abre;
-- arquivo de versão maior, gravado por um motor mais novo, não é aberto nem alterado: o `Engine` lança um erro que diz isso.
+- arquivo de versão menor passa pelas migrações, em ordem, numa transação só: ou todas valem, ou o arquivo fica como estava (inclusive o modo de journal) e o motor não abre;
+- arquivo de versão maior, gravado por um motor mais novo, não é aberto nem alterado, nem ele nem o `-wal` e o `-shm` que uma queda tenha deixado: o `Engine` lança um erro que diz isso.
 
-Uma migração que muda a forma dos registros apaga o log de eventos, que guarda a forma antiga. A numeração continua de onde estava, e um cliente com cursor antigo recebe uma fotografia, como depois de uma poda.
+A decisão vale pela versão lida dentro da transação que grava: se outro motor migrou o arquivo no meio da abertura, ele é recusado, não carimbado de volta.
+
+Uma migração que muda a forma dos registros apaga o log de eventos, que guarda a forma antiga. A numeração continua de onde estava, e um cliente com qualquer cursor de antes da migração, mesmo o mais recente, recebe uma fotografia, como depois de uma poda.
 
 Não é persistido: o que foi aceito "na sessão" (volta a perguntar depois de um reinício) e a contagem de turnos.
 
@@ -282,7 +284,7 @@ Não é persistido: o que foi aceito "na sessão" (volta a perguntar depois de u
 
 | Método | O que faz |
 |---|---|
-| `auth { token, protocol? }` | Tem de ser o primeiro pedido. Token errado fecha a conexão (código 4401). `protocol` é a versão do protocolo que o cliente fala; diferente da do servidor, a resposta é `incompatible` e a conexão fecha (código 4426). Sem `protocol` o cliente entra. A resposta é `{ ok, protocol, version, adapters }`: a versão do protocolo do servidor, a do pacote e as capacidades de cada adaptador que os clientes podem usar, por nome. |
+| `auth { token, protocol? }` | Tem de ser o primeiro pedido. Token errado fecha a conexão (código 4401). `protocol` é a versão do protocolo que o cliente fala; diferente da do servidor, a resposta é `incompatible` e a conexão fecha (código 4426). Sem `protocol` o cliente entra. A resposta é `{ ok, protocol, version, adapters }`: a versão do protocolo do servidor, a do pacote e as capacidades de cada adaptador que os clientes podem usar, por nome. Um adaptador cuja fábrica falha ao subir o servidor (o CLI dele não está instalado, por exemplo) fica fora da lista, e criar um agente com ele falha como antes. |
 | `subscribe { afterSequence? }` | Sem cursor: uma fotografia (`item.kind: "snapshot"`) e depois os eventos. Com cursor: só o que o cliente perdeu (`item.kind: "event"`). Se o log não alcança mais o cursor, vem uma fotografia. A resposta diz o `mode` e até que `seq` vai. |
 | `command { commandId, command }` | Executa um comando. Repetir o mesmo `commandId` devolve o primeiro resultado sem executar de novo. |
 
