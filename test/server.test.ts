@@ -532,3 +532,135 @@ async function startLimited(bufferLimit: number) {
   closers.push(() => engine.stop(), () => server.close());
   return { engine, server };
 }
+
+/** Runs each turn until a message is steered into it ("got: …") or it is interrupted. */
+const steerer: AgentAdapter = {
+  kind: 'steerer',
+  capabilities: { interrupt: true, steer: true },
+  open: () => {
+    let finish: ((result: { text: string; isError: boolean; interrupted?: boolean }) => void) | undefined;
+    return {
+      alive: true,
+      runTurn: () => new Promise((res) => (finish = res)),
+      async steer(text) {
+        const end = finish;
+        if (!end) return false;
+        finish = undefined;
+        setImmediate(() => end({ text: `got: ${text.split('\n').at(-1)}`, isError: false }));
+        return true;
+      },
+      interrupt() {
+        finish?.({ text: 'interrupted', isError: true, interrupted: true });
+        finish = undefined;
+      },
+      close() {},
+    };
+  },
+};
+
+test('clients steer messages, edit the queue and hold an agent', async () => {
+  const { engine, server } = await serve({ steerer: () => steerer });
+  const client = await connect(server);
+  await client.call('subscribe', {});
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'steerer' } });
+  const send = (text: string, mode?: 'queue' | 'steer' | 'auto' | 'interrupt') =>
+    client.command({ type: 'message.send', to: 'a', text, ...(mode ? { mode } : {}) }) as Promise<
+      Extract<CommandResult, { type: 'message.send' }>
+    >;
+  const messageOf = (id: number) => engine.snapshot().messages.find((message) => message.id === id)!;
+
+  expect(await send('first')).toMatchObject({ delivery: 'started' });
+  const one = await send('one');
+  const two = await send('two', 'queue');
+  expect([one.delivery, two.delivery]).toEqual(['queued', 'queued']);
+
+  await client.command({ type: 'message.edit', messageId: one.messageId, text: 'one, edited' });
+  await client.command({ type: 'message.move', messageId: two.messageId, before: one.messageId });
+  expect(messageOf(two.messageId).order).toBeLessThan(messageOf(one.messageId).order!);
+  await client.command({ type: 'message.cancel', messageId: one.messageId });
+  expect(messageOf(one.messageId)).toMatchObject({ status: 'cancelled', text: 'one, edited' });
+  for (const command of [
+    { type: 'message.edit', messageId: one.messageId, text: 'x' },
+    { type: 'message.cancel', messageId: one.messageId },
+    { type: 'message.move', messageId: one.messageId, before: null },
+  ] as const) {
+    await expect(client.command(command)).rejects.toMatchObject({ code: 'already_settled' });
+  }
+  await expect(client.command({ type: 'message.move', messageId: two.messageId, before: 12345 })).rejects.toMatchObject({
+    code: 'rejected',
+  });
+
+  // Into the running turn; the same command id again gives the same outcome without sending it twice.
+  const steered = await client.command({ type: 'message.send', to: 'a', text: 'steer me', mode: 'steer' }, 'steer-1');
+  expect(steered).toMatchObject({ delivery: 'steered' });
+  expect(await client.command({ type: 'message.send', to: 'a', text: 'steer me', mode: 'steer' }, 'steer-1')).toEqual(steered);
+  expect(await client.waitFor(turnDone)).toMatchObject({ status: 'completed', text: 'got: steer me' });
+
+  // "two" runs now; stopped with hold, the queue behind it waits.
+  await client.waitFor((event) => event.type === 'message' && event.record.id === two.messageId && event.record.status === 'started');
+  const three = await send('three');
+  expect(await client.command({ type: 'turn.interrupt', agent: 'a', hold: true })).toEqual({ type: 'turn.interrupt', interrupted: 1 });
+  await client.waitFor((event) => event.type === 'agent' && event.record.held === true);
+  await engine.idle();
+  expect(messageOf(three.messageId).status).toBe('queued');
+  await client.command({ type: 'agent.resume', name: 'a' });
+  await client.waitFor((event) => event.type === 'message' && event.record.id === three.messageId && event.record.status === 'started');
+  await expect(client.command({ type: 'agent.resume', name: 'nobody' })).rejects.toMatchObject({ code: 'rejected' });
+});
+
+test('a command still running is not forgotten, however many finish after it', async () => {
+  const handed: string[] = [];
+  let release!: (taken: boolean) => void;
+  const slow: AgentAdapter = {
+    kind: 'slow',
+    capabilities: { interrupt: true, steer: true },
+    open: () => {
+      let finish: ((result: { text: string; isError: boolean; interrupted?: boolean }) => void) | undefined;
+      return {
+        alive: true,
+        runTurn: () => new Promise((res) => (finish = res)),
+        steer(text) {
+          handed.push(text);
+          return new Promise<boolean>((res) => (release = res));
+        },
+        interrupt: () => finish?.({ text: 'interrupted', isError: true, interrupted: true }),
+        close: () => finish?.({ text: 'closed', isError: true }),
+      };
+    },
+  };
+  const { server } = await serve({ slow: () => slow });
+  const client = await connect(server);
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'slow' } });
+  await client.command({ type: 'message.send', to: 'a', text: 'first' });
+  const steer = { type: 'message.send', to: 'a', text: 'steer me', mode: 'steer' } as const;
+  const pending = client.command(steer, 'slow-1');
+  while (handed.length === 0) await new Promise((res) => setTimeout(res, 5));
+  await Promise.all(Array.from({ length: 2001 }, () => client.command({ type: 'turn.interrupt', agent: 'nobody' })));
+  const again = client.command(steer, 'slow-1');
+  release(true);
+  expect(await again).toEqual(await pending);
+  expect(handed).toHaveLength(1);
+});
+
+test('a subscribe while the engine is busy gets every event after its snapshot once, in order', async () => {
+  const { engine, server } = await serve({ steerer: () => steerer }, new Engine({ approvals: true, maxTurns: 10_000 }));
+  await connect(server).then((setup) => setup.command({ type: 'agent.add', agent: { name: 'a', adapter: 'steerer' } }));
+  engine.submit('a', 'running');
+  let writing = true;
+  const writer = (async () => {
+    for (let i = 0; writing && i < 400; i++) {
+      engine.submit('a', `queued ${i}`);
+      await new Promise((res) => setImmediate(res));
+    }
+  })();
+  const client = await connect(server);
+  const { seq } = await client.call('subscribe', {});
+  await new Promise((res) => setTimeout(res, 50));
+  writing = false;
+  await writer;
+  await new Promise((res) => setTimeout(res, 50));
+  const seqs = client.events().map((event) => event.seq);
+  expect(seqs.length).toBeGreaterThan(0);
+  expect(seqs).toEqual(Array.from({ length: seqs.length }, (_, i) => seq + 1 + i));
+  expect(seqs.at(-1)).toBe(engine.snapshot().seq);
+});

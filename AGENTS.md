@@ -68,6 +68,9 @@ Estas são as invariantes. Uma mudança que quebre uma delas precisa de um motiv
 - Toda mudança de estado passa por `commit`, que grava os registros e os eventos numa transação e só depois avisa os ouvintes.
 - Um evento leva o registro inteiro. Não crie eventos do tipo "aconteceu X" sem registro.
 - Os ouvintes recebem os eventos em ordem de `seq`, mesmo quando um ouvinte causa outra mudança durante a entrega.
+- **Os ouvintes nunca rodam dentro de uma operação do motor.** `commit` grava na hora, mas a entrega aos ouvintes (`on` e `onDelta`) é adiada para quando a pilha síncrona em curso termina (`queueMicrotask`, um dreno por vez). Assim o que um ouvinte chamar (`stop`, `interrupt`, `removeAgent`, `submit`…) encontra o motor inteiro, e nunca roda dentro de um callback de adaptador. `stop()` entrega o que estiver na fila antes de resolver, e nada depois; um ouvinte removido não recebe o que ainda esperava. Não acrescente defesa contra reentrância síncrona de ouvinte: ela não acontece.
+- Depois de cada `await` numa operação do motor (abrir a sessão, esperar um `steer`, esperar o turno), a continuação confere de novo se o motor parou, se o agente ainda existe e se o turno ainda é o corrente.
+- **Falha de gravação é fatal.** Um `commit` que não grava leva o motor ao encerramento de `stop()` (logo depois da operação em curso): quem espera é rejeitado com `StateFailure`, `engine.failure` fica preenchido, as gravações seguintes são ignoradas e todo método recusa. A recuperação na próxima abertura cuida do arquivo. Não trate falhas de gravação ponto a ponto.
 - Todo pedido pendente termina: respondido, ou expirado quando o turno acaba. Um pedido fora de um turno é recusado na hora.
 - Depois de um pedido de interrupção, qualquer falha do turno conta como interrompido.
 - `stop()` precisa deixar tudo encerrado: turnos abandonados, processos fechados, arquivo de estado fechado.
@@ -110,6 +113,7 @@ Não confie na memória: os protocolos mudam de versão para versão.
 - **Custo no Claude:** `total_cost_usd` é acumulado por processo; o adaptador devolve a diferença por turno.
 - **Limite de quota guardado:** o último `rate_limit_event` rejeitado só explica uma falha que não tem status próprio. Não classifique um 401 como limite de uso por causa de um evento antigo.
 - **`cancel` no Claude:** a própria CLI encerra o turno ao receber a recusa com `interrupt`. O motor só chama `interrupt` depois de entregar a recusa (`setImmediate`), para não interromper duas vezes.
+- **Mensagem no meio do turno, no Claude:** o `interrupt` sem `cancel_queued: true` deixa na fila do CLI o que foi escrito durante o turno e não foi lido, e o CLI roda isso depois de parar. E uma mensagem que perde a corrida com o fim do turno vira um segundo `result`; o adaptador trata os dois como um turno só (veja a tarefa 12 no `TASKS.md`).
 - **Lista de comandos do Claude:** a resposta ao `initialize` descreve os comandos, mas só a linha `init` do primeiro turno diz quais exigem terminal. O adaptador guarda isso entre processos para a lista não mudar a cada reabertura. Antes da resposta ao `initialize`, qualquer `/nome` do usuário vai cru ao CLI.
 - **Custo depois de `/clear`:** o Claude zera o `total_cost_usd` ao começar a conversa nova; o adaptador trata um total menor que o anterior como recomeço.
 - **Descrições de comandos:** são cortadas em 200 caracteres. A lista inteira vai em cada evento `commands`, e o Claude lista perto de cem.

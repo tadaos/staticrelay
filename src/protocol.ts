@@ -12,6 +12,8 @@
 import type {
   AdapterCapabilities,
   ApprovalDecision,
+  Delivery,
+  DeliveryMode,
   EngineEvent,
   MessageKind,
   Snapshot,
@@ -34,6 +36,9 @@ export type {
   CommandsRecord,
   FailureKind,
   MessageKind,
+  DeliveryMode,
+  Delivery,
+  ItemEvent,
   UsageWindow,
   ApprovalDecision,
   EngineEvent,
@@ -68,16 +73,31 @@ export interface AgentDefinition {
 export type Command =
   /**
    * A message from the user to an agent. The answer is the text of the turn it
-   * starts. A text that starts with `/name`, `name` being one of the agent's
-   * commands, runs that command of the agent's CLI instead (e.g. "/compact").
+   * starts, or of the running turn it goes into. A text that starts with
+   * `/name`, `name` being one of the agent's commands, runs that command of
+   * the agent's CLI instead (e.g. "/compact"). `mode` (default `queue`) says
+   * what to do when the agent is busy; see `DeliveryMode`. A message of the
+   * user also lets a held agent go on.
    */
-  | { type: 'message.send'; to: string; text: string; kind?: MessageKind }
+  | { type: 'message.send'; to: string; text: string; kind?: MessageKind; mode?: DeliveryMode }
+  /** Changes the text of a queued message of the user. */
+  | { type: 'message.edit'; messageId: number; text: string }
+  /** Takes a queued message out of the queue; an agent that asked it is told so. */
+  | { type: 'message.cancel'; messageId: number }
+  /** Moves a queued message just ahead of `before`, in the same queue, or to the end with `null`. */
+  | { type: 'message.move'; messageId: number; before: number | null }
   /** Decides a pending approval request. */
   | { type: 'request.resolve'; requestId: number; decision: ApprovalDecision }
   /** Answers a pending question request; `answers: null` when the user will not answer. */
   | { type: 'request.answer'; requestId: number; answers: UserAnswers | null }
-  /** Stops the turn of `agent`, or every running turn when omitted. */
-  | { type: 'turn.interrupt'; agent?: string }
+  /**
+   * Stops the turn of `agent`, or every running turn when omitted. With `hold`,
+   * the agent keeps its queue waiting (`held`) until `agent.resume` or a new
+   * message of the user.
+   */
+  | { type: 'turn.interrupt'; agent?: string; hold?: boolean }
+  /** Lets a held agent go on with its queue. */
+  | { type: 'agent.resume'; name: string }
   | { type: 'agent.add'; agent: AgentDefinition }
   | { type: 'agent.remove'; name: string }
   /** Changes who an agent may contact; `peers: null` means everyone. */
@@ -129,7 +149,7 @@ export interface Methods {
 }
 
 export type CommandResult =
-  | { type: 'message.send'; messageId: number }
+  | { type: 'message.send'; messageId: number; delivery: Delivery }
   | { type: 'turn.interrupt'; interrupted: number }
   | { type: Exclude<Command['type'], 'message.send' | 'turn.interrupt'> };
 
@@ -146,7 +166,10 @@ export type ErrorCode =
   | 'bad_request'
   /** The engine refused: unknown agent, turn budget, name in use... */
   | 'rejected'
-  /** The request was already answered (by this or another client) or expired. */
+  /**
+   * The request was already answered (by this or another client) or expired;
+   * the message is no longer queued (or is on its way into a running turn).
+   */
   | 'already_settled';
 
 export type Response =

@@ -6,9 +6,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, test } from 'vitest';
 import { ClaudeAdapter } from '../src/adapters/claude.ts';
-import { Engine } from '../src/engine.ts';
+import { Engine, StateFailure } from '../src/engine.ts';
 import { SCHEMA_VERSION, Store, type Migration } from '../src/store.ts';
-import { USER, type AgentAdapter, type EngineEvent, type Snapshot } from '../src/types.ts';
+import { USER, type AdapterEvent, type AgentAdapter, type EngineEvent, type Snapshot, type TurnResult } from '../src/types.ts';
 import { approvalAsked } from './helpers.ts';
 
 const fixture = (name: string) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
@@ -455,4 +455,137 @@ test('a writer that holds the file right after the commit cannot leave the open 
     other.close();
   }
   expect(schemaOf(dbPath)).toBe('2');
+});
+
+test('a queue left behind with its order, and a held agent, recover like any other', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  // What a crash leaves: a held agent and its queue, in an order the user changed.
+  const store = new Store(dbPath);
+  store.put([
+    { type: 'agent', record: { name: 'a', adapter: 'fake', busy: false, held: true } },
+    { type: 'message', record: { id: 1, ts: 1, from: USER, to: 'a', kind: 'ask', text: 'second', status: 'queued', order: 2 } },
+    { type: 'message', record: { id: 2, ts: 2, from: USER, to: 'a', kind: 'ask', text: 'first', status: 'queued', order: 0.5 } },
+  ]);
+  store.close();
+
+  const engine = open({ dbPath, approvals: true });
+  expect(engine.recovered.messages).toMatchObject([
+    { id: 1, status: 'dropped', order: 2 },
+    { id: 2, status: 'dropped', order: 0.5 },
+  ]);
+  expect(engine.snapshot().agents[0]!.held).toBeUndefined();
+  engine.addAgent({ name: 'a', adapter: asker });
+  engine.on((event) => {
+    const asked = approvalAsked(event);
+    if (asked) engine.resolveApproval(asked.id, { type: 'accept' });
+  });
+  // Nothing holds it: a new message runs, and gets the next ids.
+  expect(await engine.ask(USER, 'a', 'go')).toBe('accept');
+  expect(engine.snapshot().messages.at(-1)).toMatchObject({ id: 3, status: 'started', order: 1 });
+});
+
+/**
+ * A turn that runs until its session is closed, can be steered, and says "hi"
+ * when told to; it records which sessions are still open.
+ */
+function holding() {
+  const open = new Set<object>();
+  const turns: Array<{ emit: (event: AdapterEvent) => void }> = [];
+  const adapter: AgentAdapter = {
+    kind: 'fake',
+    capabilities: { steer: true, interrupt: true },
+    open: () => {
+      let finish: ((result: TurnResult) => void) | undefined;
+      const session = {
+        alive: true,
+        runTurn: (_prompt: string, onEvent: (event: AdapterEvent) => void) =>
+          new Promise<TurnResult>((res) => {
+            finish = res;
+            turns.push({ emit: onEvent });
+          }),
+        steer: async () => finish !== undefined,
+        interrupt: () => finish?.({ text: 'interrupted', isError: true, interrupted: true }),
+        close: () => {
+          open.delete(session);
+          finish?.({ text: 'closed', isError: true });
+        },
+      };
+      open.add(session);
+      return session;
+    },
+  };
+  return { adapter, open, turns };
+}
+
+/** Makes the engine's writes of what `when` matches fail, as a full disk would. */
+function failWrites(dbPath: string, when: string): () => void {
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TRIGGER fail_writes BEFORE INSERT ON records WHEN ${when} BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+  db.close();
+  return () => {
+    const again = new DatabaseSync(dbPath);
+    again.exec('DROP TRIGGER fail_writes');
+    again.close();
+  };
+}
+
+async function failsWholly(engine: Engine, open: Set<object>, failures: unknown[]) {
+  await engine.stop();
+  expect(engine.failure).toBeInstanceOf(StateFailure);
+  expect(engine.failure!.message).toMatch(/state could not be saved: disk full/);
+  expect(failures).toEqual([engine.failure]);
+  expect(open.size).toBe(0);
+  expect(() => engine.submit('a', 'more')).toThrow(/state could not be saved/);
+  expect(() => engine.addAgent({ name: 'b', adapter: asker })).toThrow(/state could not be saved/);
+  expect(engine.interrupt()).toBe(0);
+}
+
+test('a write that fails as a turn starts shuts the engine down, and the file recovers', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const failures: unknown[] = [];
+  const engine = open({ dbPath, onFailure: (failure) => failures.push(failure) });
+  const { adapter, open: sessions, turns } = holding();
+  engine.addAgent({ name: 'a', adapter });
+  const healed = failWrites(dbPath, `NEW.type = 'turn' AND json_extract(NEW.data, '$.status') = 'running'`);
+  await expect(engine.ask(USER, 'a', 'go')).rejects.toBeInstanceOf(StateFailure);
+  await failsWholly(engine, sessions, failures);
+  expect(turns).toHaveLength(0);
+  healed();
+  const reopened = open({ dbPath });
+  expect(reopened.recovered.messages).toMatchObject([{ text: 'go', status: 'dropped' }]);
+});
+
+test('a write that fails as a message steers into a turn shuts the engine down; nobody is left waiting', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const failures: unknown[] = [];
+  const engine = open({ dbPath, onFailure: (failure) => failures.push(failure) });
+  const { adapter, open: sessions, turns } = holding();
+  engine.addAgent({ name: 'a', adapter });
+  const first = engine.ask(USER, 'a', 'go').catch((error: Error) => error);
+  while (turns.length === 0) await new Promise((res) => setTimeout(res, 5));
+  const healed = failWrites(dbPath, `NEW.type = 'message' AND json_extract(NEW.data, '$.text') = 'steer me'`);
+  const steered = engine.ask(USER, 'a', 'steer me', 'steer').catch((error: Error) => error);
+  expect(await steered).toBeInstanceOf(StateFailure);
+  expect(await first).toBeInstanceOf(StateFailure);
+  await failsWholly(engine, sessions, failures);
+  healed();
+  const reopened = open({ dbPath });
+  expect(reopened.recovered.turns).toMatchObject([{ status: 'interrupted' }]);
+});
+
+test('a write that fails in the middle of a turn shuts the engine down; the asker hears why', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const failures: unknown[] = [];
+  const engine = open({ dbPath, onFailure: (failure) => failures.push(failure) });
+  const { adapter, open: sessions, turns } = holding();
+  engine.addAgent({ name: 'a', adapter });
+  const asked = engine.ask(USER, 'a', 'go').catch((error: Error) => error);
+  while (turns.length === 0) await new Promise((res) => setTimeout(res, 5));
+  const healed = failWrites(dbPath, `NEW.type = 'item'`);
+  turns[0]!.emit({ type: 'text', text: 'hi' });
+  expect(await asked).toBeInstanceOf(StateFailure);
+  await failsWholly(engine, sessions, failures);
+  healed();
+  const reopened = open({ dbPath });
+  expect(reopened.recovered.turns).toMatchObject([{ status: 'interrupted' }]);
 });

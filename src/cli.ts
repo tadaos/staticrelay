@@ -108,7 +108,7 @@ function renderTurn(turn: TurnRecord): string {
 function render(event: EngineEvent): string | undefined {
   switch (event.type) {
     case 'agent':
-      return undefined;
+      return event.record.held ? `  [${event.record.name}] fila retida ate uma nova mensagem` : undefined;
     case 'message': {
       const message = event.record;
       if (message.status === 'rejected') {
@@ -117,6 +117,8 @@ function render(event: EngineEvent): string | undefined {
       if (message.status === 'dropped') {
         return `  ✗ ${message.from} → ${message.to} descartada: ${message.reason}`;
       }
+      if (message.status === 'cancelled') return `  ✗ ${message.from} → ${message.to} cancelada`;
+      if (message.steered) return `  [${message.to}] recebeu no meio do turno ${message.turn}`;
       // "started" is the same message again, now taken by a turn.
       if (message.status === 'started') return undefined;
       return `\n${message.from} → ${message.to} (${message.kind}): ${short(message.text, 600)}`;
@@ -265,12 +267,21 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
     return 2;
   }
 
+  // The engine shuts itself down if its state cannot be saved; the server goes with it.
+  let failed: Error | undefined;
+  let finish!: () => void;
+  const finished = new Promise<void>((done) => (finish = done));
   const engine: Engine = new Engine({
     maxTurns: config.maxTurns,
     turnTimeoutMs: config.turnTimeoutMs,
     workDir,
     dbPath,
     approvals: true,
+    onFailure: (failure) => {
+      failed = failure;
+      console.error(`o estado nao pode ser gravado; encerrando: ${failure.message}`);
+      finish();
+    },
     // An agent's question to the user becomes a request any client can answer.
     onUserAsk: async (from, text) => {
       const answers = await engine.requestUserInput(from, [{ id: 'answer', question: text, options: [] }]);
@@ -315,18 +326,17 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
   // Whoever started us reads the port here.
   console.log(JSON.stringify({ listening: server.port }));
 
-  await new Promise<void>((done) => {
-    process.once('SIGINT', done);
-    process.once('SIGTERM', done);
-    // Started by another program: when it goes away, so do we.
-    if (flags['token-stdin']) input.once('close', done);
-  });
+  process.once('SIGINT', finish);
+  process.once('SIGTERM', finish);
+  // Started by another program: when it goes away, so do we.
+  if (flags['token-stdin']) input.once('close', finish);
+  await finished;
   console.log('encerrando');
   rmSync(connectionPath, { force: true });
   await server.close();
   await engine.stop();
   input.close();
-  return 0;
+  return failed ? 1 : 0;
 }
 
 async function main(): Promise<number> {
@@ -403,6 +413,7 @@ async function main(): Promise<number> {
     await engine.idle(); // Let any `send` still in flight finish.
     console.log(`\n=== resposta de ${to} ===\n${answer}`);
   } catch (error) {
+    // A state that could not be saved stops the engine; its cause is in the message.
     console.error(`\nfalhou: ${error instanceof Error ? error.message : String(error)}`);
     exit = 1;
   } finally {

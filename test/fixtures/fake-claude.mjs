@@ -14,6 +14,26 @@
 //   gap       streams an empty block at index 0, which gets no assistant line, then text at index 1
 //   cut, cut-thinking  streams part of a text (or thinking) block and waits; an interrupt
 //             then sends the block cut short, marked "aborted", as the CLI does
+// Actions that start with "steer-" first say "waiting", once the turn takes messages.
+//   steer-hang  never ends by itself, as hang
+//   steer-wait  waits for a message written during the turn, takes it in and answers
+//             "got: <its last line>" in the same turn
+//   steer-race  a message written during the turn is queued, but the turn ends first
+//             ("first"); the CLI then runs the message as a turn of its own
+//   steer-started  as steer-race, but the message is reported "started" before the turn ends
+//   steer-go    queues a message written during the turn, then asks permission for a command;
+//             a refusal that interrupts ends the turn, and the queued message runs right after
+//   steer-die   a message written during the turn is applied ("applied"), and the process
+//             dies before reporting anything of it
+//   steer-401   a message written during the turn is queued; the turn fails with API error 401,
+//             and the process exits before running the message
+//   two-blocks  answers with one assistant line of two text blocks, "one" and "two"
+// With --result-uuids=singular a result names only `user_message_uuid`; with
+// --result-uuids=none it names none (the lifecycle lines still say).
+// A message written while a turn hangs stays queued: an interrupt with
+// cancel_queued drops it, one without runs it after the interrupted turn.
+// Messages with a uuid get command_lifecycle lines and the result lists the uuids
+// it answers, unless started with --no-lifecycle (as an older CLI).
 // Every result reports the usage of its turn. /compact reports the compaction.
 // A prompt that starts with "/" is a command: /clear starts a new conversation,
 // any other is answered with "ran <prompt>".
@@ -21,13 +41,30 @@
 // reports a quota before each answer and its context on request.
 import { createInterface } from 'node:readline';
 
-const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+/** Lines held back to go out in one write, as one burst of output. */
+let burst;
+const send = (message) => {
+  const line = `${JSON.stringify(message)}\n`;
+  if (burst) burst.push(line);
+  else process.stdout.write(line);
+};
 const resume = process.argv.indexOf('--resume');
 let session_id = resume > 0 ? process.argv[resume + 1] : 'session-1';
 let turns = 0;
 let cost = 0;
 /** A block the stream is in the middle of, sent cut short if the turn is interrupted. */
 let cutting;
+const lifecycle = !process.argv.includes('--no-lifecycle');
+// With --quiet-start a message taken in during a turn gets no "started" line.
+const quietStart = process.argv.includes('--quiet-start');
+const resultUuids = process.argv.find((arg) => arg.startsWith('--result-uuids='))?.slice(15) ?? 'list';
+/** The turn running: the uuid of the message that started it, and those it took in since. */
+let current;
+/** Messages written during a turn that it has not taken in. */
+let queued = [];
+const stage = (uuid, state) => {
+  if (lifecycle && uuid) send({ type: 'command_lifecycle', command_uuid: uuid, state, session_id });
+};
 
 const usage = {
   input_tokens: 3,
@@ -38,7 +75,17 @@ const usage = {
 };
 const result = (fields) => {
   cost += 0.01;
-  send({ type: 'result', session_id, total_cost_usd: cost, usage, ...fields });
+  const uuids = current ? [current.uuid, ...current.taken].filter(Boolean) : [];
+  const named = !lifecycle || resultUuids === 'none' ? {} : resultUuids === 'singular' ? { user_message_uuid: uuids[0] } : { user_message_uuids: uuids };
+  send({ type: 'result', session_id, total_cost_usd: cost, usage, ...named, ...fields });
+  for (const uuid of uuids) stage(uuid, 'completed');
+  current = undefined;
+  // What was written during the turn and not taken in runs next, as a turn of its own.
+  const next = queued.shift();
+  if (next) {
+    stage(next.uuid, 'started');
+    turn(next);
+  }
 };
 const stream = (event, message) => send({ type: 'stream_event', session_id, event, api_message_id: message });
 const assistant = (id, content) => send({ type: 'assistant', session_id, message: { id, model: 'fake-model', content } });
@@ -89,7 +136,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     return;
   }
   if (message.type === 'control_request') {
-    send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id } });
+    // An idle CLI has nothing to stop.
+    if (!current) {
+      send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response: { still_queued: [], cancelled: [] } } });
+      return;
+    }
+    const dropped = message.request.cancel_queued ? queued.splice(0) : [];
+    for (const { uuid } of dropped) stage(uuid, 'cancelled');
+    const response = { still_queued: queued.map(({ uuid }) => uuid), cancelled: dropped.map(({ uuid }) => uuid) };
+    send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } });
     if (cutting) {
       send({ type: 'assistant', session_id, message: { id: 'msg-cut', model: 'fake-model', content: [cutting] }, aborted: true });
       stream({ type: 'content_block_stop', index: 0 }, 'msg-cut');
@@ -98,6 +153,45 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     result({ subtype: 'error_during_execution', is_error: true });
     return;
   }
+  if (current) {
+    // Written while a turn runs.
+    if (current.action === 'steer-401') {
+      stage(message.uuid, 'queued');
+      result({ subtype: 'success', is_error: true, api_error_status: 401, result: 'API Error 401' });
+      process.exit(3);
+    }
+    if (current.action === 'steer-die') {
+      assistant('msg-applied', [{ type: 'text', text: 'applied' }]);
+      process.exit(3);
+    }
+    // Taken in and answered in the same write as its receipt.
+    if (current.action === 'steer-wait') burst = [];
+    stage(message.uuid, 'queued');
+    if (current.action === 'steer-wait') {
+      if (!quietStart) stage(message.uuid, 'started');
+      current.taken.push(message.uuid);
+      answer(`got: ${message.message.content[0].text.split('\n').at(-1)}`);
+      process.stdout.write(burst.join(''));
+      burst = undefined;
+      return;
+    }
+    const { action } = current;
+    if (action === 'steer-started') stage(message.uuid, 'started');
+    queued.push(message);
+    if (action === 'steer-race' || action === 'steer-started') answer('first');
+    if (action === 'steer-go') {
+      send({ type: 'control_request', request_id: 'perm-2', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'touch y' }, permission_suggestions: [] } });
+    }
+    return;
+  }
+  stage(message.uuid, 'queued');
+  stage(message.uuid, 'started');
+  turn(message);
+});
+
+function turn(message) {
+  const prompt = message.message.content[0].text;
+  current = { uuid: message.uuid, action: prompt.split('\n').at(-1), taken: [] };
   turns++;
   send({
     type: 'system',
@@ -107,8 +201,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     permissionMode: 'default',
     slash_commands: ['compact', 'clear', 'doctor'],
     terminal_slash_commands: ['doctor'],
+    ...(lifecycle ? { capabilities: ['msg_lifecycle_v1', 'interrupt_cancel_queued_v1'] } : {}),
   });
-  const prompt = message.message.content[0].text;
   if (prompt === '/clear') {
     session_id = 'session-2';
     cost = 0;
@@ -122,6 +216,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   }
   if (prompt.startsWith('/')) return answer(`ran ${prompt}`);
   const action = prompt.split('\n').at(-1);
+  if (action.startsWith('steer-')) assistant(`msg-wait-${turns}`, [{ type: 'text', text: 'waiting' }]);
+  if (action === 'two-blocks') {
+    assistant('msg-two', [{ type: 'text', text: 'one' }, { type: 'text', text: 'two' }]);
+    return result({ subtype: 'success', is_error: false, result: 'two' });
+  }
   if (action === 'args') return answer(JSON.stringify(process.argv.slice(2)));
   if (action === 'rich') {
     stream({ type: 'message_start', message: { id: 'msg-1' } });
@@ -208,4 +307,4 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           };
     send({ type: 'control_request', request_id: 'perm-1', request: { subtype: 'can_use_tool', ...request } });
   }
-});
+}

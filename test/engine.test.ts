@@ -9,9 +9,10 @@ import {
   type TurnRecord,
   type AdapterEvent,
   type TextDelta,
+  type MessageRecord,
 } from '../src/types.ts';
 
-import { approvalAsked, questionAsked, questionsAsked, turnsEnded, turnsStarted } from './helpers.ts';
+import { approvalAsked, items, questionAsked, questionsAsked, turnsEnded, turnsStarted } from './helpers.ts';
 
 type TurnInput = SessionInput & { prompt: string };
 
@@ -75,6 +76,8 @@ function live() {
 }
 
 const tick = (ms = 5) => new Promise((res) => setTimeout(res, ms));
+/** Lets the listeners get what was already done: they hear of it once the work under way is over. */
+const handedOut = () => new Promise<void>((res) => queueMicrotask(res));
 
 test('ask delivers a framed prompt and returns the final answer', async () => {
   const engine = new Engine();
@@ -541,23 +544,29 @@ test('pieces are handed on every 50 ms per block, and an item takes out only the
     emit(notice);
     emit(piece('r', 'Hm', 'reasoning'));
     vi.advanceTimersByTime(49);
+    await handedOut();
     expect(seen).toEqual(['item notice', 'item notice']);
     vi.advanceTimersByTime(1);
+    await handedOut();
     expect(seen.slice(2)).toEqual(['t: Hello', 'r: Hm']);
 
     // The item of "t" takes out the pieces of "t" only; "r" keeps its pace.
     emit(piece('t', ' there'));
     emit(piece('r', ' more', 'reasoning'));
     emit({ type: 'text', text: 'Hello there', id: 't' });
+    await handedOut();
     expect(seen.slice(4)).toEqual(['t:  there', 'item t']);
     vi.advanceTimersByTime(49);
+    await handedOut();
     expect(seen).toHaveLength(6);
     vi.advanceTimersByTime(1);
+    await handedOut();
     expect(seen.slice(6)).toEqual(['r:  more']);
 
     // A piece after the item of its block is dropped, even when the timer comes.
     emit(piece('t', 'late'));
     vi.advanceTimersByTime(100);
+    await handedOut();
     expect(seen).toHaveLength(7);
 
     turn.finish!();
@@ -690,7 +699,7 @@ test('reasoning and notices are items, and the turn record carries the usage', a
   await engine.stop();
 });
 
-test('a piece is checked again just before it goes: a listener of an earlier one may end its block or the turn', async () => {
+test('pieces already handed on go out in order, before their item, even when a listener of an earlier one ends the turn or stops the engine', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   try {
     for (const how of ['interrupt', 'stop'] as const) {
@@ -717,8 +726,8 @@ test('a piece is checked again just before it goes: a listener of an earlier one
       turn.emit(piece('b', 'B'));
       vi.advanceTimersByTime(50);
       expect(await asked).toBe('failed');
-      // The pieces of "b" go before its item, or not at all once the engine stops.
-      expect(seen).toEqual(how === 'interrupt' ? ['piece a', 'piece b', 'item b'] : ['piece a']);
+      // Both pieces were out before the stop began; those of "b" go before its item.
+      expect(seen).toEqual(how === 'interrupt' ? ['piece a', 'piece b', 'item b'] : ['piece a', 'piece b']);
       await engine.stop();
     }
   } finally {
@@ -749,7 +758,7 @@ test.each(['stop', 'removal', 'timeout', 'interrupt grace'])(
   },
 );
 
-test('with two listeners, a piece is checked again before each of them: the first may end its block or the turn', async () => {
+test('with two listeners, each gets a piece before the item of its block, even when the first ends the turn or stops the engine', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   try {
     for (const how of ['interrupt', 'stop'] as const) {
@@ -775,11 +784,736 @@ test('with two listeners, a piece is checked again before each of them: the firs
       turn.emit(piece('a', 'A'));
       vi.advanceTimersByTime(50);
       expect(await asked).toBe('failed');
-      // The second listener never sees the piece after the item of its block, nor after the stop.
-      expect(seen).toEqual(how === 'interrupt' ? ['first: piece a', 'item a'] : ['first: piece a']);
+      // The item the interrupt brings comes after the piece, for both listeners.
+      expect(seen).toEqual(
+        how === 'interrupt' ? ['first: piece a', 'second: piece a', 'item a'] : ['first: piece a', 'second: piece a'],
+      );
       await engine.stop();
     }
   } finally {
     vi.useRealTimers();
   }
+});
+
+/**
+ * Adapter that takes messages into its running turn. A turn runs until the test
+ * ends it (`turns[i].finish`); its last line "approve" asks for an approval
+ * first. `answer` decides what `steer` says; `handed` keeps what it was given.
+ * An interrupt ends the turn at once, unless `deaf`.
+ */
+function steerable(options: { steer?: boolean; deaf?: boolean } = {}) {
+  const handed: string[] = [];
+  const turns: Array<{ prompt: string; onEvent: (event: AdapterEvent) => void; finish: (text: string) => void }> = [];
+  const control = {
+    answer: (_text: string): boolean | Promise<boolean> => true,
+  };
+  const adapter: AgentAdapter = {
+    kind: 'fake',
+    capabilities: { interrupt: true, steer: options.steer ?? true },
+    open(input) {
+      let running: { stop(): void; onEvent: (event: AdapterEvent) => void } | undefined;
+      const runTurn = (prompt: string, onEvent: (event: AdapterEvent) => void) =>
+        new Promise<TurnResult>((res) => {
+          const end = (result: TurnResult) => {
+            running = undefined;
+            res(result);
+          };
+          running = { onEvent, stop: () => end({ text: 'interrupted', isError: true, interrupted: true }) };
+          turns.push({ prompt, onEvent, finish: (text) => end({ text, isError: false }) });
+          if (prompt.endsWith('approve')) void input.requestApproval!('Bash', {});
+        });
+      return {
+        alive: true,
+        runTurn,
+        runCommand: (text, onEvent) => (text === '/compact' ? runTurn(text, onEvent) : undefined),
+        async steer(text, id) {
+          const turn = running;
+          if (!turn) return false;
+          handed.push(text);
+          const taken = await control.answer(text);
+          // Where the agent took it in.
+          if (taken) turn.onEvent({ type: 'steered', id });
+          return taken;
+        },
+        interrupt() {
+          if (!options.deaf) running?.stop();
+        },
+        close() {
+          running?.stop();
+        },
+      };
+    },
+  };
+  return { adapter, handed, turns, control };
+}
+
+/** The last state of each message, by id. */
+function messagesOf(events: EngineEvent[]) {
+  const latest = new Map<number, MessageRecord>();
+  for (const event of events) if (event.type === 'message') latest.set(event.record.id, event.record);
+  return latest;
+}
+
+async function until(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 200 && !check(); i++) await tick(2);
+  expect(check()).toBe(true);
+}
+
+test('a steered message goes into the running turn, in place among its items, and gets its answer', async () => {
+  const engine = new Engine();
+  const { adapter, handed, turns } = steerable();
+  engine.addAgent({ name: 'a', adapter });
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+
+  const first = engine.ask(USER, 'a', 'work');
+  await until(() => turns.length === 1);
+  turns[0]!.onEvent({ type: 'text', text: 'before' });
+  const second = engine.ask(USER, 'a', 'also this', 'steer');
+  await until(() => handed.length === 1);
+  await tick();
+  turns[0]!.onEvent({ type: 'text', text: 'after' });
+  turns[0]!.finish('did both');
+
+  expect(await first).toBe('did both');
+  expect(await second).toBe('did both');
+  expect(handed).toEqual(['[relay from=user kind=ask]\nalso this']);
+  const [turn] = turnsStarted(events);
+  expect(turnsStarted(events)).toHaveLength(1);
+  const steered = [...messagesOf(events).values()].find((message) => message.text === 'also this')!;
+  expect(steered).toMatchObject({ status: 'started', steered: true, turn: turn!.id });
+  expect(items(events).map(({ event }) => (event.type === 'message' ? `message ${event.messageId}` : event.type === 'text' ? event.text : ''))).toEqual([
+    'before',
+    `message ${steered.id}`,
+    'after',
+  ]);
+  await engine.stop();
+});
+
+test('dispatch tells how each message was handed over', async () => {
+  const engine = new Engine();
+  const { adapter, turns } = steerable();
+  engine.addAgent({ name: 'a', adapter });
+
+  const started = await engine.dispatch('a', 'one', { mode: 'steer' });
+  expect(started).toMatchObject({ delivery: 'started', message: { status: 'started' } });
+  await until(() => turns.length === 1);
+  expect(await engine.dispatch('a', 'two')).toMatchObject({ delivery: 'queued', message: { status: 'queued' } });
+  expect(await engine.dispatch('a', 'three', { mode: 'auto' })).toMatchObject({
+    delivery: 'steered',
+    message: { status: 'started', steered: true },
+  });
+  // Synchronous: the record as it is right away, still on its way into the turn.
+  expect(engine.submit('a', 'four', 'ask', 'steer')).toMatchObject({ status: 'queued' });
+  await engine.stop();
+});
+
+test('a steer falls back to the queue whenever it cannot go into the turn', async () => {
+  const cases: Array<{
+    name: string;
+    setup?: (control: ReturnType<typeof steerable>) => void;
+    options?: { steer?: boolean; deaf?: boolean };
+    prompt?: string;
+    text?: string;
+    before?: (engine: Engine) => void;
+  }> = [
+    { name: 'adapter without the capability', options: { steer: false } },
+    { name: 'command of the CLI', text: '/compact' },
+    { name: 'pending approval', prompt: 'approve' },
+    { name: 'turn running a command', prompt: '/compact' },
+    { name: 'adapter refuses', setup: (fake) => (fake.control.answer = () => false) },
+    { name: 'turn being interrupted', options: { deaf: true }, before: (engine) => engine.interrupt('a') },
+  ];
+  for (const each of cases) {
+    const engine = new Engine({ approvals: true });
+    const fake = steerable(each.options);
+    each.setup?.(fake);
+    engine.addAgent({ name: 'a', adapter: fake.adapter });
+    const events: EngineEvent[] = [];
+    engine.on((event) => events.push(event));
+    void engine.ask(USER, 'a', each.prompt ?? 'work').catch(() => {});
+    await until(() => fake.turns.length === 1 && (each.prompt !== 'approve' || approvalsAskedIn(events)));
+    each.before?.(engine);
+    const { delivery, message } = await engine.dispatch('a', each.text ?? 'steer me', { mode: 'steer' });
+    expect({ name: each.name, delivery, status: message.status }).toEqual({ name: each.name, delivery: 'queued', status: 'queued' });
+    // It still runs, as the next turn.
+    if (!each.options?.deaf) fake.turns[0]!.finish('done');
+    else await engine.stop();
+    if (!each.options?.deaf) {
+      await until(() => fake.turns.length === 2);
+      expect(fake.turns[1]!.prompt).toContain(each.text ?? 'steer me');
+    }
+    await engine.stop();
+  }
+});
+
+const approvalsAskedIn = (events: EngineEvent[]) => events.some((event) => approvalAsked(event));
+
+test('interrupt mode stops the running turn and puts the message first in the queue', async () => {
+  const engine = new Engine();
+  const { adapter, turns } = steerable();
+  engine.addAgent({ name: 'a', adapter });
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+
+  const running = engine.ask(USER, 'a', 'long').catch((error: Error) => error.message);
+  await until(() => turns.length === 1);
+  const later = engine.submit('a', 'later');
+  const urgent = await engine.dispatch('a', 'urgent', { mode: 'interrupt' });
+  expect(urgent.delivery).toBe('queued');
+  expect(urgent.message.order).toBeLessThan(later.order!);
+  expect(await running).toMatch(/interrupted/);
+  await until(() => turns.length === 2);
+  expect(turns[1]!.prompt).toMatch(/urgent$/);
+  turns[1]!.finish('ok');
+  await until(() => turns.length === 3);
+  expect(turns[2]!.prompt).toMatch(/later$/);
+  // Without a running turn it is a plain message.
+  turns[2]!.finish('ok');
+  await engine.idle();
+  expect(await engine.dispatch('a', 'calm', { mode: 'interrupt' })).toMatchObject({ delivery: 'started' });
+  await engine.stop();
+});
+
+test('queued messages can be edited, cancelled and moved; started ones cannot', async () => {
+  const engine = new Engine();
+  const { adapter, turns } = steerable();
+  engine.addAgent({ name: 'a', adapter });
+  engine.addAgent({ name: 'b', adapter: scripted(async () => 'b') });
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+
+  const running = engine.submit('a', 'running');
+  await until(() => turns.length === 1);
+  const one = engine.submit('a', 'one');
+  const two = engine.submit('a', 'two');
+  const three = engine.submit('a', 'three');
+  expect([one.order, two.order, three.order]).toEqual([1, 2, 3]);
+
+  expect(engine.editMessage(two.id, 'two, edited')).toBe(true);
+  expect(engine.moveMessage(three.id, one.id)).toBe(true);
+  expect(engine.cancelMessage(one.id)).toBe(true);
+  await handedOut();
+  const latest = messagesOf(events);
+  expect(latest.get(two.id)).toMatchObject({ text: 'two, edited', status: 'queued' });
+  expect(latest.get(three.id)!.order).toBeLessThan(latest.get(two.id)!.order!);
+  expect(latest.get(one.id)).toMatchObject({ status: 'cancelled' });
+
+  // Outside the queue: refused, nothing changes.
+  expect(engine.editMessage(running.id, 'x')).toBe(false);
+  expect(engine.cancelMessage(running.id)).toBe(false);
+  expect(engine.moveMessage(one.id, null)).toBe(false);
+  expect(engine.cancelMessage(999)).toBe(false);
+  expect(() => engine.moveMessage(two.id, running.id)).toThrow(/not queued/);
+  expect(() => engine.moveMessage(two.id, two.id)).toThrow(/not queued/);
+
+  turns[0]!.finish('ok');
+  await until(() => turns.length === 2);
+  expect(turns[1]!.prompt).toMatch(/three$/);
+  turns[1]!.finish('ok');
+  await until(() => turns.length === 3);
+  expect(turns[2]!.prompt).toMatch(/two, edited$/);
+  turns[2]!.finish('ok');
+  await engine.idle();
+  expect(turns).toHaveLength(3);
+  await engine.stop();
+});
+
+test('only the user’s queued messages can be edited, and moving keeps the order strict', async () => {
+  const engine = new Engine();
+  const { adapter, turns } = steerable();
+  engine.addAgent({ name: 'a', adapter });
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+  void engine.ask(USER, 'a', 'running').catch(() => {});
+  await until(() => turns.length === 1);
+  engine.send(USER, 'a', 'from the user');
+  const [, y, z] = ['x', 'y', 'z'].map((text) => engine.submit('a', text));
+  // Squeezing one message between the same two, again and again, runs out of room between them.
+  for (let i = 0; i < 80; i++) engine.moveMessage(i % 2 ? y!.id : z!.id, i % 2 ? z!.id : y!.id);
+  await handedOut();
+  const queued = [...messagesOf(events).values()].filter((message) => message.status === 'queued');
+  const sorted = [...queued].sort((p, q) => p.order! - q.order!);
+  expect(new Set(sorted.map((message) => message.order)).size).toBe(queued.length);
+  expect(sorted.map((message) => message.text)).toEqual(['from the user', 'x', 'y', 'z']);
+  await engine.stop();
+});
+
+test('cancelling an agent’s queued ask tells the asker that the user cancelled it', async () => {
+  const engine = new Engine();
+  const { adapter, turns } = steerable();
+  engine.addAgent({ name: 'a', adapter });
+  let told = '';
+  engine.addAgent({
+    name: 'b',
+    adapter: scripted(async () => {
+      told = await engine.ask('b', 'a', 'question').catch((error: Error) => error.message);
+      return told;
+    }),
+  });
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+  void engine.ask(USER, 'a', 'busy').catch(() => {});
+  await until(() => turns.length === 1);
+  const asked = engine.ask(USER, 'b', 'go');
+  await until(() => [...messagesOf(events).values()].some((message) => message.from === 'b' && message.status === 'queued'));
+  const queued = [...messagesOf(events).values()].find((message) => message.from === 'b')!;
+  expect(() => engine.editMessage(queued.id, 'changed')).toThrow(/not the user's/);
+  expect(engine.cancelMessage(queued.id)).toBe(true);
+  expect(await asked).toMatch(/user cancelled the message to a/);
+  await engine.stop();
+});
+
+test('hold keeps the queue waiting until resume or a message of the user; a message of an agent does not release it', async () => {
+  const engine = new Engine();
+  const { adapter, turns } = steerable();
+  engine.addAgent({ name: 'a', adapter });
+  engine.addAgent({ name: 'b', adapter: scripted(async () => 'b') });
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+  const agentRecord = () => engine.snapshot().agents.find((agent) => agent.name === 'a')!;
+
+  void engine.ask(USER, 'a', 'first').catch(() => {});
+  await until(() => turns.length === 1);
+  const next = engine.submit('a', 'next');
+  expect(engine.interrupt('a', { hold: true })).toBe(1);
+  await until(() => turnsEnded(events).length === 1);
+  await tick();
+  expect(agentRecord().held).toBe(true);
+  expect(messagesOf(events).get(next.id)!.status).toBe('queued');
+
+  engine.send('b', 'a', 'from b');
+  await tick();
+  expect(turns).toHaveLength(1);
+  expect(engine.resume('a')).toBe(true);
+  expect(agentRecord().held).toBeUndefined();
+  await until(() => turns.length === 2);
+  expect(turns[1]!.prompt).toMatch(/next$/);
+
+  // A message of the user releases it too, and the queue goes on in order.
+  engine.interrupt('a', { hold: true });
+  await until(() => turnsEnded(events).length === 2);
+  await tick();
+  expect(turns).toHaveLength(2);
+  engine.submit('a', 'new');
+  await until(() => turns.length === 3);
+  expect(turns[2]!.prompt).toMatch(/from b$/);
+  turns[2]!.finish('ok');
+  await until(() => turns.length === 4);
+  expect(turns[3]!.prompt).toMatch(/new$/);
+  expect(engine.resume('nobody')).toBe(false);
+  await engine.stop();
+});
+
+test('a failed turn does not hold the queue', async () => {
+  const engine = new Engine();
+  const { adapter } = live();
+  engine.addAgent({ name: 'a', adapter });
+  await expect(engine.ask(USER, 'a', 'die')).rejects.toThrow();
+  expect(await engine.ask(USER, 'a', 'after')).toBe('after');
+  expect(engine.snapshot().agents[0]!.held).toBeUndefined();
+  await engine.stop();
+});
+
+test('a steered message whose turn is interrupted gets the interruption; one still on its way when the turn is abandoned ends with it', async () => {
+  // Accepted, then the turn is interrupted: the message shares the turn's end.
+  {
+    const engine = new Engine();
+    const { adapter, turns } = steerable();
+    engine.addAgent({ name: 'a', adapter });
+    void engine.ask(USER, 'a', 'work').catch(() => {});
+    await until(() => turns.length === 1);
+    const steered = engine.ask(USER, 'a', 'and this', 'steer');
+    await tick();
+    engine.interrupt('a');
+    await expect(steered).rejects.toThrow(/interrupted/);
+    await engine.stop();
+  }
+  // The adapter never answers, and the turn times out: it may have reached the agent,
+  // so it ends with the turn instead of running again.
+  {
+    const engine = new Engine({ turnTimeoutMs: 50 });
+    const { adapter, turns, control } = steerable();
+    control.answer = () => new Promise<boolean>(() => {});
+    engine.addAgent({ name: 'a', adapter });
+    const events: EngineEvent[] = [];
+    engine.on((event) => events.push(event));
+    void engine.ask(USER, 'a', 'work').catch(() => {});
+    await until(() => turns.length === 1);
+    const waiting = engine.ask(USER, 'a', 'on its way', 'steer');
+    await expect(waiting).rejects.toThrow(/timed out/);
+    await engine.idle();
+    expect(turns).toHaveLength(1);
+    expect([...messagesOf(events).values()].at(-1)).toMatchObject({ status: 'started', steered: true, turn: 1 });
+    await engine.stop();
+  }
+  // Stopped while the adapter has not answered: the same, and dispatch still settles.
+  {
+    const engine = new Engine();
+    const { adapter, turns, control } = steerable();
+    control.answer = () => new Promise<boolean>(() => {});
+    engine.addAgent({ name: 'a', adapter });
+    void engine.ask(USER, 'a', 'work').catch(() => {});
+    await until(() => turns.length === 1);
+    const dispatched = engine.dispatch('a', 'on its way', { mode: 'steer' });
+    await tick();
+    await engine.stop();
+    expect(await dispatched).toMatchObject({ delivery: 'steered', message: { status: 'started', steered: true } });
+  }
+});
+
+test('listeners that act on the queue as messages start or go into a turn', async () => {
+  const engine = new Engine();
+  const { adapter, turns, handed } = steerable();
+  engine.addAgent({ name: 'a', adapter });
+  const events: EngineEvent[] = [];
+  const refused: string[] = [];
+  let victim = -1;
+  engine.on((event) => {
+    events.push(event);
+    if (event.type !== 'message') return;
+    const { record } = event;
+    // On the start of a message: cancelling it is refused, cancelling another queued one works.
+    if (record.status === 'started' && record.text === 'second') {
+      if (!engine.cancelMessage(record.id)) refused.push('started');
+      engine.cancelMessage(victim);
+    }
+    // On its way into the turn: it cannot be cancelled. The listener hears of it only once
+    // the adapter has it, so it goes in, and the interrupt ends the turn with it.
+    if (record.status === 'queued' && record.text === 'steered') {
+      if (!engine.cancelMessage(record.id)) refused.push('steering');
+      engine.interrupt('a');
+    }
+  });
+
+  void engine.ask(USER, 'a', 'first').catch(() => {});
+  await until(() => turns.length === 1);
+  const steered = await engine.dispatch('a', 'steered', { mode: 'steer' });
+  expect(steered).toMatchObject({ delivery: 'steered' });
+  expect(handed).toHaveLength(1);
+  expect(refused).toEqual(['steering']);
+  await engine.idle();
+  expect(turnsEnded(events).map((turn) => turn.status)).toEqual(['interrupted']);
+  // Queue three more: the start of the second cancels the third.
+  engine.submit('a', 'next');
+  await until(() => turns.length === 2);
+  engine.submit('a', 'second');
+  victim = engine.submit('a', 'victim').id;
+  turns[1]!.finish('ok');
+  await until(() => turns.length === 3);
+  turns[2]!.finish('ok');
+  await engine.idle();
+  expect(refused).toEqual(['steering', 'started']);
+  expect(messagesOf(events).get(victim)).toMatchObject({ status: 'cancelled' });
+  expect(turns.map((turn) => turn.prompt.split('\n').at(-1))).toEqual(['first', 'next', 'second']);
+  await engine.stop();
+});
+
+/** Settles with `promise`, or with "pending" if it has not settled after a while. */
+const settledOrPending = <T>(promise: Promise<T>) =>
+  Promise.race([promise.then(String, (error: Error) => `rejected: ${error.message}`), tick(100).then(() => 'pending')]);
+
+test('a stop by a listener of the release of a held queue settles the message that released it', async () => {
+  const engine = new Engine();
+  const { adapter, turns } = steerable();
+  engine.addAgent({ name: 'a', adapter });
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+  void engine.ask(USER, 'a', 'first').catch(() => {});
+  await until(() => turns.length === 1);
+  engine.interrupt('a', { hold: true });
+  await until(() => turnsEnded(events).length === 1);
+  let stopping: Promise<void> | undefined;
+  engine.on((event) => {
+    if (event.type === 'agent' && !event.record.held && !stopping) stopping = engine.stop();
+  });
+  expect(await settledOrPending(engine.ask(USER, 'a', 'release'))).toMatch(/^rejected: .*stopped/);
+  await stopping;
+  expect([...messagesOf(events).values()].some((message) => message.status === 'queued')).toBe(false);
+});
+
+test('a turn can be stopped as soon as listeners hear of it, and a hold is in place before they hear of it', async () => {
+  // Interrupted with hold from the start of its message: the adapter, which has the turn by then, is asked to stop.
+  {
+    const engine = new Engine();
+    const { adapter, turns } = steerable();
+    engine.addAgent({ name: 'a', adapter });
+    const counted: number[] = [];
+    engine.on((event) => {
+      if (event.type === 'message' && event.record.status === 'started' && event.record.text === 'first') {
+        counted.push(engine.interrupt('a', { hold: true }));
+      }
+    });
+    await expect(engine.ask(USER, 'a', 'first')).rejects.toThrow(/interrupted/);
+    expect(counted).toEqual([1]);
+    expect(turns).toHaveLength(1);
+    expect(engine.snapshot().agents[0]!.held).toBe(true);
+    await engine.stop();
+  }
+  // Stopped from the start of its message: the turn ends, and the stop does not wait for a timeout.
+  {
+    const engine = new Engine();
+    const { adapter, turns } = steerable();
+    engine.addAgent({ name: 'a', adapter });
+    let stopping: Promise<void> | undefined;
+    engine.on((event) => {
+      if (event.type === 'message' && event.record.status === 'started') stopping ??= engine.stop();
+    });
+    const asked = engine.ask(USER, 'a', 'first').catch((error: Error) => error.message);
+    await until(() => stopping !== undefined);
+    expect(await settledOrPending(stopping!)).not.toBe('pending');
+    expect(await asked).toMatch(/stopped/);
+    expect(turns).toHaveLength(1);
+  }
+  // While the hold is being told, the turn already counts as stopping: no message steers into it.
+  {
+    const engine = new Engine();
+    const { adapter, turns, handed } = steerable({ deaf: true });
+    engine.addAgent({ name: 'a', adapter });
+    const deliveries: Array<Promise<unknown>> = [];
+    engine.on((event) => {
+      if (event.type === 'agent' && event.record.held && deliveries.length === 0) {
+        deliveries.push(engine.dispatch('a', 'sneak in', { mode: 'steer' }).then((d) => d.delivery));
+      }
+    });
+    void engine.ask(USER, 'a', 'first').catch(() => {});
+    await until(() => turns.length === 1);
+    engine.interrupt('a', { hold: true });
+    await until(() => deliveries.length === 1);
+    expect(await deliveries[0]).toBe('queued');
+    expect(handed).toEqual([]);
+    await engine.stop();
+  }
+});
+
+test('an abandoned turn keeps the cost and tokens its adapter reported', async () => {
+  const engine = new Engine({ turnTimeoutMs: 30 });
+  const usage = { inputTokens: 10, outputTokens: 2 };
+  engine.addAgent({
+    name: 'a',
+    adapter: {
+      kind: 'fake',
+      open: () => {
+        let settle: ((result: TurnResult) => void) | undefined;
+        return {
+          alive: true,
+          runTurn: () => new Promise<TurnResult>((res) => (settle = res)),
+          interrupt() {},
+          // As the Claude adapter does: what the parts that ended spent, at once.
+          close: () => settle?.({ text: 'closed', isError: true, costUsd: 0.5, usage }),
+        };
+      },
+    },
+  });
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+  await expect(engine.ask(USER, 'a', 'go')).rejects.toThrow(/timed out/);
+  expect(turnsEnded(events)[0]).toMatchObject({ status: 'failed', costUsd: 0.5, usage });
+  await engine.stop();
+});
+
+test('idle() does not wait for the queue of a held agent', async () => {
+  const engine = new Engine();
+  const { adapter, turns } = steerable();
+  engine.addAgent({ name: 'a', adapter });
+  void engine.ask(USER, 'a', 'first').catch(() => {});
+  await until(() => turns.length === 1);
+  engine.send(USER, 'a', 'waits');
+  engine.interrupt('a', { hold: true });
+  expect(await settledOrPending(engine.idle())).not.toBe('pending');
+  expect(engine.snapshot().messages.at(-1)).toMatchObject({ text: 'waits', status: 'queued' });
+  await engine.stop();
+});
+
+test('a session that finds its CLI without steer corrects the agent record, and the engine then queues', async () => {
+  const engine = new Engine();
+  const { adapter, turns, handed } = steerable();
+  const opener = adapter.open.bind(adapter);
+  adapter.open = (input) => {
+    input.onCapabilities?.({ steer: false });
+    return opener(input);
+  };
+  engine.addAgent({ name: 'a', adapter });
+  expect(engine.snapshot().agents[0]!.capabilities).toMatchObject({ steer: true });
+  void engine.ask(USER, 'a', 'first').catch(() => {});
+  await until(() => turns.length === 1);
+  expect(engine.snapshot().agents[0]!.capabilities).toMatchObject({ steer: false, interrupt: true });
+  expect((await engine.dispatch('a', 'later', { mode: 'steer' })).delivery).toBe('queued');
+  expect(handed).toEqual([]);
+  await engine.stop();
+});
+
+test('listeners hear of what the engine did after it is done, in order, and stop() hands out what was left first', async () => {
+  const engine = new Engine();
+  engine.addAgent({ name: 'a', adapter: scripted(async () => 'ok') });
+  const seen: number[] = [];
+  engine.on((event) => seen.push(event.seq));
+  const removed: number[] = [];
+  const off = engine.on((event) => removed.push(event.seq));
+  engine.submit('a', 'one');
+  // Not inside the call: once the work under way is over.
+  expect(seen).toEqual([]);
+  off();
+  await handedOut();
+  expect(seen.length).toBeGreaterThan(0);
+  expect(seen).toEqual([...seen].sort((p, q) => p - q));
+  // Taken off before the hand-out: it gets nothing of what was waiting.
+  expect(removed).toEqual([]);
+  engine.submit('a', 'two');
+  const before = seen.length;
+  await engine.stop();
+  expect(seen.length).toBeGreaterThan(before);
+});
+
+/**
+ * An adapter that makes every kind of event: it lists commands when opened,
+ * says something, then asks for an approval nobody gives.
+ */
+function eventful() {
+  const sessions: Array<{ closed: boolean }> = [];
+  const adapter: AgentAdapter = {
+    kind: 'fake',
+    open(input) {
+      input.onCommands?.([{ name: 'x' }]);
+      const session = { closed: false };
+      sessions.push(session);
+      return {
+        alive: true,
+        async runTurn(_prompt, onEvent) {
+          onEvent({ type: 'text', text: 'hi' });
+          const decision = await input.requestApproval!('Bash', {});
+          return { text: decision.type, isError: false };
+        },
+        interrupt() {},
+        close() {
+          session.closed = true;
+        },
+      };
+    },
+  };
+  return { adapter, sessions };
+}
+
+test.each(
+  (['agent', 'message', 'turn', 'request', 'item', 'commands'] as const).flatMap((type) =>
+    (['stop', 'interrupt', 'remove'] as const).map((action) => [type, action] as const),
+  ),
+)('a listener that acts on every %s event (%s) leaves nothing hanging', async (type, action) => {
+  const engine = new Engine({ approvals: true, interruptGraceMs: 20 });
+  const { adapter, sessions } = eventful();
+  engine.addAgent({ name: 'a', adapter });
+  const events: EngineEvent[] = [];
+  const stops: Array<Promise<void>> = [];
+  engine.on((event) => {
+    events.push(event);
+    if (event.type !== type) return;
+    if (action === 'stop') stops.push(engine.stop());
+    else if (action === 'interrupt') engine.interrupt('a', { hold: true });
+    else engine.removeAgent('a');
+  });
+  const asked = engine.ask(USER, 'a', 'go').then(String, (error: Error) => `rejected: ${error.message}`);
+  expect(await Promise.race([asked, tick(1000).then(() => 'pending')])).not.toBe('pending');
+  await Promise.all(stops);
+  await engine.stop();
+  const started = new Set(turnsStarted(events).map((turn) => turn.id));
+  for (const turn of turnsEnded(events)) started.delete(turn.id);
+  expect([...started]).toEqual([]);
+  expect(sessions.every((session) => session.closed)).toBe(true);
+});
+
+test('a session that opens with a capability correction: a stop or a hold it leads to still ends the turn and closes the session', async () => {
+  for (const action of ['stop', 'hold'] as const) {
+    const engine = new Engine();
+    const { adapter, turns } = steerable();
+    const closed: boolean[] = [];
+    const opener = adapter.open.bind(adapter);
+    adapter.open = (input) => {
+      input.onCapabilities?.({ steer: false });
+      const session = opener(input);
+      const close = session.close.bind(session);
+      closed.push(false);
+      const index = closed.length - 1;
+      session.close = () => {
+        closed[index] = true;
+        close();
+      };
+      return session;
+    };
+    engine.addAgent({ name: 'a', adapter });
+    let stopping: Promise<void> | undefined;
+    engine.on((event) => {
+      if (event.type !== 'agent' || event.record.capabilities?.steer !== false) return;
+      if (action === 'stop') stopping ??= engine.stop();
+      else engine.interrupt('a', { hold: true });
+    });
+    const asked = engine.ask(USER, 'a', 'go').then(String, (error: Error) => `rejected: ${error.message}`);
+    expect(await settledOrPending(asked)).toMatch(action === 'stop' ? /stopped/ : /interrupted/);
+    if (action === 'stop') {
+      await stopping;
+      expect(closed).toEqual([true]);
+    } else {
+      expect(engine.snapshot().agents[0]!.held).toBe(true);
+      await engine.stop();
+      expect(closed).toEqual([true]);
+    }
+    void turns;
+  }
+});
+
+test.each(['stop', 'remove'] as const)('a steer refused while the engine stops (%s) still settles who waits on it', async (how) => {
+  const engine = new Engine();
+  const { adapter, turns, control } = steerable();
+  let refuse!: (taken: boolean) => void;
+  control.answer = () => new Promise<boolean>((res) => (refuse = res));
+  engine.addAgent({ name: 'a', adapter });
+  void engine.ask(USER, 'a', 'work').catch(() => {});
+  await until(() => turns.length === 1);
+  const steered = engine.ask(USER, 'a', 'on its way', 'steer').then(String, (error: Error) => `rejected: ${error.message}`);
+  await until(() => refuse !== undefined);
+  const stopping = how === 'stop' ? engine.stop() : (engine.removeAgent('a'), Promise.resolve());
+  refuse(false);
+  expect(await settledOrPending(steered)).toMatch(how === 'stop' ? /^rejected: .*stopped/ : /^rejected: .*removed/);
+  await stopping;
+  if (how === 'remove') await engine.stop();
+});
+
+test('the item of a steered message is kept when a listener stops the engine on seeing it go in', async () => {
+  const engine = new Engine();
+  const { adapter, turns } = steerable();
+  engine.addAgent({ name: 'a', adapter });
+  const events: EngineEvent[] = [];
+  let stopping: Promise<void> | undefined;
+  engine.on((event) => {
+    events.push(event);
+    if (event.type === 'message' && event.record.steered) stopping ??= engine.stop();
+  });
+  void engine.ask(USER, 'a', 'work').catch(() => {});
+  await until(() => turns.length === 1);
+  void engine.ask(USER, 'a', 'and this', 'steer').catch(() => {});
+  await until(() => stopping !== undefined);
+  await stopping;
+  expect(items(events).map(({ event }) => event.type)).toEqual(['message']);
+});
+
+
+test('a piece and the item of its block, emitted together, both reach the listeners when a listener of an earlier event stops the engine', async () => {
+  const engine = new Engine();
+  const seen: string[] = [];
+  const { adapter, turn } = driven();
+  engine.addAgent({ name: 'a', adapter });
+  engine.onDelta((delta) => seen.push(`piece ${delta.id}`));
+  let stopping: Promise<void> | undefined;
+  engine.on((event) => {
+    if (event.type === 'item' && event.record.event.type === 'notice') stopping ??= engine.stop();
+    if (event.type === 'item' && 'id' in event.record.event) seen.push(`item ${event.record.event.id}`);
+  });
+  void engine.ask(USER, 'a', 'go').catch(() => {});
+  while (!turn.emit) await tick();
+  // One stack: the notice's listener stops the engine only after all three are out.
+  turn.emit(notice);
+  turn.emit(piece('t', 'Hi'));
+  turn.emit({ type: 'text', text: 'Hi', id: 't' });
+  await until(() => stopping !== undefined);
+  await stopping;
+  expect(seen).toEqual(['piece t', 'item t']);
 });

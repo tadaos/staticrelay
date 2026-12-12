@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type {
@@ -114,6 +115,18 @@ function turnUsage(usage: ResultUsage | undefined): TokenUsage | undefined {
   };
 }
 
+function addUsage(a: TokenUsage | undefined, b: TokenUsage | undefined): TokenUsage | undefined {
+  if (!a || !b) return a ?? b;
+  const add = (x?: number, y?: number) => (x === undefined && y === undefined ? undefined : (x ?? 0) + (y ?? 0));
+  return {
+    inputTokens: a.inputTokens + b.inputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    cachedInputTokens: add(a.cachedInputTokens, b.cachedInputTokens),
+    cacheCreationTokens: add(a.cacheCreationTokens, b.cacheCreationTokens),
+    reasoningTokens: add(a.reasoningTokens, b.reasoningTokens),
+  };
+}
+
 const str = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined);
 
 /** Every line of `text` with `sign` in front, as in a diff. */
@@ -211,6 +224,7 @@ export class ClaudeAdapter implements AgentAdapter {
     reasoning: true, // thinking blocks, with showThinkingSummaries on
     streaming: true, // --include-partial-messages
     usage: true, // usage of the result line
+    steer: true, // a user message written during the turn; only on CLIs that report its lifecycle
   } satisfies Required<AdapterCapabilities>;
   private readonly command: string;
   private readonly baseArgs: string[];
@@ -276,8 +290,37 @@ export class ClaudeAdapter implements AgentAdapter {
       unstreamed: Map<string, number>;
       /** Message the stream events are about now. */
       streaming?: string;
+      /**
+       * Messages written into the turn by `steer`, by uuid. One the CLI has not
+       * taken in when the turn's result comes runs as a turn of its own right
+       * after; that turn is still this one, so the turn ends only when none is left.
+       */
+      steers: Map<string, Steer>;
+      /**
+       * Result of the parts that ended while a steered message was still waiting:
+       * the last one, unless one before it failed or was interrupted, which then
+       * decides how the turn ends (a later part never makes it better).
+       */
+      partial?: TurnResult;
+      /** Cost and tokens of the parts that ended. */
+      spent: { costUsd?: number; usage?: TokenUsage };
+    }
+    interface Steer {
+      /** The engine's id for it. */
+      id: string;
+      /** The agent began on it (`steered` went out). */
+      consumed: boolean;
+      /** A result answered it, the CLI reported it completed, or it was dropped: nothing more of it will run. */
+      resolved: boolean;
+      /** Tells `steer` the outcome; unset once told. */
+      answer?: (taken: boolean) => void;
     }
     let turn: Turn | undefined;
+    /**
+     * The CLI reports what becomes of each message (`command_lifecycle`) and can
+     * drop the ones still waiting on an interrupt: without both, `steer` refuses.
+     */
+    let steerable = false;
     let sessionId = input.sessionId;
     let alive = true;
     /** The CLI reports the cost of the whole process; turns get the difference. */
@@ -319,8 +362,43 @@ export class ClaudeAdapter implements AgentAdapter {
     const settle = (result: TurnResult) => {
       const current = turn;
       turn = undefined;
+      // Written and not refused, then the process died or was closed: it may have been
+      // read, and an uncertain delivery counts as made (it must not run a second time).
+      for (const steer of current?.steers.values() ?? []) steer.answer?.(true);
       current?.finish(result);
     };
+    /**
+     * The turn ends without an answer; what its parts already spent still counts,
+     * and a part that already failed or was interrupted says how it ended.
+     */
+    const fail = (text: string, failure: TurnFailure) => {
+      const first = turn?.partial?.isError ? turn.partial : undefined;
+      settle({
+        ...(first ?? { sessionId, text, isError: true, failure }),
+        costUsd: turn?.spent.costUsd,
+        usage: turn?.spent.usage,
+      });
+    };
+    const answerSteer = (steer: Steer | undefined, taken: boolean) => steer?.answer?.(taken);
+    /** The agent began on it: where its item goes in the turn. */
+    const consume = (current: Turn, steer: Steer) => {
+      answerSteer(steer, true);
+      if (steer.consumed) return;
+      steer.consumed = true;
+      current.onEvent({ type: 'steered', id: steer.id });
+    };
+    const waiting = (current: Turn) => [...current.steers.values()].some((steer) => !steer.resolved);
+    /** Ends the turn once it has a result and no steered message is left to run. */
+    const settleIfDone = (current: Turn) => {
+      if (!current.partial || waiting(current) || turn !== current) return;
+      settle({ ...current.partial, costUsd: current.spent.costUsd, usage: current.spent.usage });
+    };
+    const interruptRequest = () => ({
+      type: 'control_request',
+      request_id: `interrupt-${nextRequest++}`,
+      // Without it the CLI keeps the messages written during the turn and runs them after.
+      request: { subtype: 'interrupt', cancel_queued: true },
+    });
 
     /** What to answer to a permission prompt; also covers the tools that talk to the user. */
     const decide = async (request: PermissionRequest): Promise<Record<string, unknown>> => {
@@ -407,6 +485,11 @@ export class ClaudeAdapter implements AgentAdapter {
           slash_commands?: string[];
           terminal_slash_commands?: string[];
           response?: { request_id?: string; subtype?: string; response?: Record<string, unknown> };
+          capabilities?: string[];
+          command_uuid?: string;
+          state?: string;
+          user_message_uuids?: string[];
+          user_message_uuid?: string;
         };
 
         if (line.type === 'rate_limit_event') {
@@ -434,8 +517,32 @@ export class ClaudeAdapter implements AgentAdapter {
           return;
         }
 
+        if (line.type === 'command_lifecycle') {
+          const current = turn;
+          const steer = current?.steers.get(line.command_uuid ?? '');
+          if (!steer || !current) return;
+          // `started` comes before the result that answers it: only that result, or
+          // `completed` after it, says nothing more of it will run.
+          if (line.state === 'queued') answerSteer(steer, true);
+          else if (line.state === 'started') consume(current, steer);
+          else if (line.state === 'completed') {
+            consume(current, steer);
+            steer.resolved = true;
+          } else if (line.state === 'cancelled') {
+            answerSteer(steer, false);
+            steer.resolved = true;
+          }
+          settleIfDone(current);
+          return;
+        }
+
         if (line.type === 'system') {
           if (line.subtype === 'init') {
+            steerable =
+              line.capabilities?.includes('msg_lifecycle_v1') === true &&
+              line.capabilities.includes('interrupt_cancel_queued_v1');
+            // The adapter declares steer; this CLI may be too old to give it.
+            input.onCapabilities?.({ steer: steerable });
             // Whatever the CLI takes that it did not describe is still a command.
             this.undescribed = line.slash_commands ?? [];
             this.terminalOnly = new Set(line.terminal_slash_commands ?? []);
@@ -468,52 +575,54 @@ export class ClaudeAdapter implements AgentAdapter {
           turn?.onEvent({ type: 'session', sessionId });
         }
         if (!turn) return;
+        // The turn this line belongs to, held for the whole line: what it emits cannot take it away midway.
+        const now = turn;
 
         if (line.type === 'stream_event') {
           const event = line.event ?? {};
-          if (event.type === 'message_start') turn.streaming = event.message?.id;
-          const message = line.api_message_id ?? turn.streaming;
+          if (event.type === 'message_start') now.streaming = event.message?.id;
+          const message = line.api_message_id ?? now.streaming;
           if (!message || event.index === undefined) return;
           if (event.type === 'content_block_start') {
-            turn.open.set(message, { index: event.index, type: event.content_block?.type });
+            now.open.set(message, { index: event.index, type: event.content_block?.type });
             return;
           }
           if (event.type === 'content_block_stop') {
-            if (turn.open.get(message)?.index === event.index) turn.open.delete(message);
+            if (now.open.get(message)?.index === event.index) now.open.delete(message);
             return;
           }
           if (event.type !== 'content_block_delta') return;
           const id = `${message}:${event.index}`;
           if (event.delta?.type === 'text_delta' && event.delta.text) {
-            turn.onEvent({ type: 'delta', kind: 'text', id, text: event.delta.text });
+            now.onEvent({ type: 'delta', kind: 'text', id, text: event.delta.text });
           } else if (event.delta?.type === 'thinking_delta' && event.delta.thinking) {
-            turn.onEvent({ type: 'delta', kind: 'reasoning', id, text: event.delta.thinking });
+            now.onEvent({ type: 'delta', kind: 'reasoning', id, text: event.delta.thinking });
           }
         } else if (line.type === 'assistant') {
           // A block cut short by an interrupt: what it has is not what the agent said.
           if (line.aborted) return;
           const message = line.message?.id ?? '';
           const content = line.message?.content ?? [];
-          const open = turn.open.get(message);
+          const open = now.open.get(message);
           for (const block of content) {
             // With partial messages each block comes alone, while the stream has it open.
             let id: string;
             if (content.length === 1 && open && (open.type === undefined || open.type === block.type)) {
               id = `${message}:${open.index}`;
             } else {
-              const count = turn.unstreamed.get(message) ?? 0;
-              turn.unstreamed.set(message, count + 1);
+              const count = now.unstreamed.get(message) ?? 0;
+              now.unstreamed.set(message, count + 1);
               id = `${message}#${count}`;
             }
             if (block.type === 'text' && block.text) {
-              turn.lastText = block.text;
-              turn.onEvent({ type: 'text', text: block.text, id });
+              now.lastText = block.text;
+              now.onEvent({ type: 'text', text: block.text, id });
             } else if (block.type === 'thinking' && block.thinking) {
-              turn.onEvent({ type: 'reasoning', text: block.thinking, id });
+              now.onEvent({ type: 'reasoning', text: block.thinking, id });
             } else if (block.type === 'tool_use') {
               const name = block.name ?? '';
               const detail = toolDetail(name, block.input, input.cwd);
-              turn.onEvent({
+              now.onEvent({
                 type: 'tool_use',
                 id: block.id ?? '',
                 name,
@@ -525,7 +634,7 @@ export class ClaudeAdapter implements AgentAdapter {
         } else if (line.type === 'system' && line.subtype === 'compact_boundary') {
           const { pre_tokens: before, post_tokens: after, trigger } = line.compact_metadata ?? {};
           const tokens = before !== undefined && after !== undefined ? ` (${before} → ${after} tokens)` : '';
-          turn.onEvent({
+          now.onEvent({
             type: 'notice',
             level: 'info',
             code: 'compaction',
@@ -535,7 +644,7 @@ export class ClaudeAdapter implements AgentAdapter {
           const content = line.message?.content;
           for (const block of Array.isArray(content) ? content : []) {
             if (block.type === 'tool_result') {
-              turn.onEvent({
+              now.onEvent({
                 type: 'tool_result',
                 id: block.tool_use_id ?? '',
                 isError: block.is_error === true,
@@ -554,7 +663,7 @@ export class ClaudeAdapter implements AgentAdapter {
                 : line.total_cost_usd;
           totalCost = line.total_cost_usd ?? totalCost;
           // An interrupt that lost the race with a normal ending changes nothing.
-          const interrupted = isError && turn.interrupting;
+          const interrupted = isError && now.interrupting;
           const status = line.api_error_status;
           // The quota report only explains a failure that has no status of its own.
           const limited = status === 429 || (status === undefined && rateLimit?.status === 'rejected');
@@ -573,20 +682,33 @@ export class ClaudeAdapter implements AgentAdapter {
                   : status !== undefined
                     ? { kind: 'provider' }
                     : undefined;
-          settle({
+          const outcome: TurnResult = {
             sessionId,
             text: interrupted
               ? 'interrupted'
               : line.result ||
                 line.errors?.join('; ') ||
                 // A command of the CLI may end with nothing to say.
-                (isError ? `turn ended without an answer (${line.subtype ?? 'unknown'})` : turn.lastText),
+                (isError ? `turn ended without an answer (${line.subtype ?? 'unknown'})` : now.lastText),
             isError,
             failure,
             interrupted: interrupted || undefined,
-            costUsd,
-            usage: turnUsage(line.usage),
-          });
+          };
+          const current = now;
+          if (costUsd !== undefined) current.spent.costUsd = (current.spent.costUsd ?? 0) + costUsd;
+          current.spent.usage = addUsage(current.spent.usage, turnUsage(line.usage));
+          const answered = line.user_message_uuids ?? (line.user_message_uuid ? [line.user_message_uuid] : []);
+          for (const uuid of answered) {
+            const steer = current.steers.get(uuid);
+            if (!steer) continue;
+            consume(current, steer);
+            steer.resolved = true;
+          }
+          if (!current.partial?.isError) current.partial = outcome;
+          // A steered message still waiting runs next, as part of this turn. After an
+          // interrupt that did not drop it (a cancelled approval ends the turn by itself), drop it now.
+          if (waiting(current) && current.interrupting) child.write(interruptRequest());
+          settleIfDone(current);
           readContext();
         }
       },
@@ -616,12 +738,7 @@ export class ClaudeAdapter implements AgentAdapter {
 
     const died = (detail: string) => {
       alive = false;
-      settle({
-        sessionId,
-        text: detail,
-        isError: true,
-        failure: { kind: 'transport', sessionReusable: !/No conversation found/i.test(detail) },
-      });
+      fail(detail, { kind: 'transport', sessionReusable: !/No conversation found/i.test(detail) });
     };
     child.closed.then(
       ({ code, stderr }) => died(`claude exited with code ${code}. ${stderr.trim()}`.trim()),
@@ -642,10 +759,20 @@ export class ClaudeAdapter implements AgentAdapter {
           });
         }
         return new Promise<TurnResult>((finish) => {
-          turn = { onEvent, finish, interrupting: false, lastText: '', open: new Map(), unstreamed: new Map() };
+          turn = {
+            onEvent,
+            finish,
+            interrupting: false,
+            lastText: '',
+            open: new Map(),
+            unstreamed: new Map(),
+            steers: new Map(),
+            spent: {},
+          };
           child.write({
             type: 'user',
             message: { role: 'user', content: [{ type: 'text', text: prompt }] },
+            uuid: randomUUID(),
           });
         });
       },
@@ -659,16 +786,41 @@ export class ClaudeAdapter implements AgentAdapter {
           result.isError || result.text ? result : { ...result, text: `Ran /${name}.` },
         );
       },
+      steer(text, id) {
+        const current = turn;
+        if (!alive || !current || current.interrupting || !steerable) return Promise.resolve(false);
+        const uuid = randomUUID();
+        return new Promise<boolean>((resolve) => {
+          const steer: Steer = {
+            id,
+            consumed: false,
+            resolved: false,
+            answer: (taken) => {
+              steer.answer = undefined;
+              resolve(taken);
+            },
+          };
+          current.steers.set(uuid, steer);
+          // Not written: surely not delivered.
+          const notWritten = () => {
+            // Only while nothing of it was heard: then it surely never reached the CLI.
+            if (!steer.answer || steer.consumed || steer.resolved) return;
+            current.steers.delete(uuid);
+            steer.answer(false);
+            if (turn === current) settleIfDone(current);
+          };
+          const message = { type: 'user', message: { role: 'user', content: [{ type: 'text', text }] }, uuid };
+          if (!child.write(message, notWritten)) notWritten();
+        });
+      },
       interrupt() {
         if (!turn || turn.interrupting) return;
         turn.interrupting = true;
-        child.write({
-          type: 'control_request',
-          request_id: `interrupt-${nextRequest++}`,
-          request: { subtype: 'interrupt' },
-        });
+        child.write(interruptRequest());
       },
       close() {
+        // Settled here, not when the process is gone: the engine reads the cost of an abandoned turn now.
+        fail('claude was closed', { kind: 'transport' });
         child.kill();
       },
     };

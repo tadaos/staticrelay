@@ -5,6 +5,7 @@ import { Store, type Migration } from './store.ts';
 import {
   AgentFailure,
   USER,
+  type AdapterCapabilities,
   type AgentCommand,
   type AgentRecord,
   type AgentSession,
@@ -12,6 +13,9 @@ import {
   type CommandsRecord,
   type AgentSpec,
   type ApprovalDecision,
+  type Delivery,
+  type DeliveryMode,
+  type ItemEvent,
   type EngineEvent,
   type MessageKind,
   type MessageRecord,
@@ -57,6 +61,23 @@ export interface EngineOptions {
    * False (default): whatever an agent has not been pre-approved for is denied.
    */
   approvals?: boolean;
+  /**
+   * Called once the engine has shut itself down because its state could not be
+   * saved (`failure`). The host should end too: nothing more can be done with it.
+   */
+  onFailure?: (failure: StateFailure) => void;
+}
+
+/**
+ * The state could not be written. The engine stops then, as `stop()` would:
+ * without its state it cannot keep its promises. Opening the file again
+ * recovers it as after a crash.
+ */
+export class StateFailure extends Error {
+  constructor(cause: unknown) {
+    super(`the engine's state could not be saved: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+    this.name = 'StateFailure';
+  }
 }
 
 /** Something an agent is waiting for the host to answer. */
@@ -69,6 +90,45 @@ interface Message {
   record: MessageRecord;
   resolve?: (text: string) => void;
   reject?: (error: Error) => void;
+  /**
+   * Being handed to the running turn: it keeps its place in the queue, but
+   * cannot be edited, cancelled, moved or started until the adapter says.
+   */
+  steering?: boolean;
+}
+
+/** Controls and state of the turn in progress. */
+interface CurrentTurn {
+  turn: number;
+  /** Set once the process is open; a stop asked before then means the turn never runs. */
+  session?: AgentSession;
+  /** The turn runs a command of the agent's CLI. */
+  command: boolean;
+  /** Asked to stop. */
+  interrupting: boolean;
+  /** The adapter gave its result; what comes now only closes the turn. */
+  ending: boolean;
+  /** Messages that went into this turn while it ran; the turn's result answers them too. */
+  steered: Message[];
+  /**
+   * Messages being handed to it, by the id given to `steer`: the outcome of
+   * each, and what takes it into the turn if the turn ends before the adapter
+   * says (it was abandoned, so delivery is uncertain and counts as done).
+   */
+  steers: Map<string, { message: Message; outcome: Promise<Delivery>; fallBack(): void }>;
+  /** Messages whose item is stored. */
+  noted: Set<Message>;
+  /** Stores an item of the turn; false once the turn is over. */
+  note(event: ItemEvent): boolean;
+  interrupt(): void;
+  abandon(reason: string): void;
+}
+
+/** What `dispatch` tells of a message of the user. */
+export interface Dispatched {
+  /** The message as it is once handed over. */
+  message: MessageRecord;
+  delivery: Delivery;
 }
 
 interface AgentState {
@@ -84,12 +144,14 @@ interface AgentState {
   commands?: string;
   /** What the host accepted for the session: asked once, not again. */
   sessionAllowed: Set<string>;
-  /** Controls of the turn in progress. */
-  current?: { turn: number; interrupt(): void; abandon(reason: string): void };
+  current?: CurrentTurn;
 }
 
 type Listener = (event: EngineEvent) => void;
 type DeltaListener = (delta: TextDelta) => void;
+
+const deliveryOf = (message: Message): Delivery =>
+  message.record.steered ? 'steered' : message.record.status === 'started' ? 'started' : 'queued';
 
 /** Pieces of text are gathered and handed on at most this often. */
 const DELTA_INTERVAL_MS = 50;
@@ -105,13 +167,33 @@ export class Engine {
   private readonly deltaListeners = new Set<DeltaListener>();
   /** asker -> agents it is currently blocked on. */
   private readonly waiting = new Map<string, Map<string, number>>();
-  private readonly options: Required<Omit<EngineOptions, 'onUserAsk' | 'dbPath' | 'migrations'>> &
-    Pick<EngineOptions, 'onUserAsk'>;
+  private readonly options: Required<Omit<EngineOptions, 'onUserAsk' | 'dbPath' | 'migrations' | 'onFailure'>> &
+    Pick<EngineOptions, 'onUserAsk' | 'onFailure'>;
   private readonly store: Store;
   /** Events written but not yet handed to the listeners. */
-  private readonly outbox: EngineEvent[] = [];
+  /**
+   * Events written and pieces of text handed on, not yet given to the listeners.
+   * What is here goes out in order, also when a stop begins meanwhile.
+   */
+  private readonly outbox: Array<{ event: EngineEvent } | { delta: TextDelta }> = [];
+  /** A hand-on of the outbox is scheduled or running. */
   private delivering = false;
+  /** Stopped and the outbox handed on: nothing more goes to the listeners. */
+  private silent = false;
   private stopped = false;
+  /** The stop under way, so that a second call waits for the same one. */
+  private stopping?: Promise<void>;
+  private failed?: StateFailure;
+
+  /** Why the engine shut itself down, if its state could not be saved. */
+  get failure(): StateFailure | undefined {
+    return this.failed;
+  }
+
+  /** What a refusal says once the engine stopped. */
+  private stoppedReason(): string {
+    return this.failed ? `the engine stopped: ${this.failed.message}` : 'the engine is stopped';
+  }
   private bridge?: Bridge;
   /** Turns since the user's last message, against `maxTurns`. */
   private turns = 0;
@@ -138,6 +220,7 @@ export class Engine {
       idleCloseMs: options.idleCloseMs ?? 10 * 60_000,
       workDir: resolve(options.workDir ?? '.relay'),
       onUserAsk: options.onUserAsk,
+      onFailure: options.onFailure,
     };
     this.store = new Store(options.dbPath, { migrations: options.migrations });
     this.nextMessageId = this.store.maxId('message') + 1;
@@ -168,10 +251,11 @@ export class Engine {
       .all<MessageRecord>('message')
       .filter((message) => message.status === 'queued')
       .map((message): MessageRecord => ({ ...message, status: 'dropped', reason: 'lost in a restart' }));
+    // A held queue was dropped with the rest: nothing is left to hold.
     const agents = this.store
       .all<AgentRecord>('agent')
-      .filter((agent) => agent.busy)
-      .map((agent): AgentRecord => ({ ...agent, busy: false }));
+      .filter((agent) => agent.busy || agent.held)
+      .map((agent): AgentRecord => ({ ...agent, busy: false, held: undefined }));
     this.commit(
       ...turns.map((record) => ({ type: 'turn' as const, record })),
       ...requests.map((record) => ({ type: 'request' as const, record })),
@@ -214,21 +298,64 @@ export class Engine {
   }
 
   /** Ends running turns, closes every agent process, the bridge and the state file. */
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    this.stopping ??= this.shutDown();
+    return this.stopping;
+  }
+
+  private async shutDown(): Promise<void> {
     this.stopped = true;
+    const reason = this.failed ?? new Error('engine stopped');
     for (const agent of this.agents.values()) {
-      for (const message of agent.inbox.splice(0)) {
-        message.record = { ...message.record, status: 'dropped', reason: 'engine stopped' };
+      for (const message of this.drain(agent)) {
+        message.record = { ...message.record, status: 'dropped', reason: reason.message };
         this.commit({ type: 'message', record: message.record });
-        message.reject?.(new Error('engine stopped'));
+        message.reject?.(reason);
       }
-      agent.current?.abandon('engine stopped');
+      agent.current?.abandon(reason.message);
       this.closeSession(agent);
     }
     await this.idle(); // Let the abandoned turns record their end.
-    await this.bridge?.close();
+    try {
+      await this.bridge?.close();
+    } catch {
+      // Closing anyway.
+    }
     this.bridge = undefined;
-    this.store.close();
+    // What happened before the stop reaches the listeners; nothing after it does.
+    if (!this.delivering) this.handOut();
+    this.silent = true;
+    this.outbox.length = 0;
+    try {
+      this.store.close();
+    } catch {
+      // A file that failed may fail to close too; the next open recovers it.
+    }
+  }
+
+  /**
+   * The state could not be written: the engine shuts down, once the operation
+   * under way is over. Writes from then on are skipped; the next open recovers
+   * the file as after a crash.
+   */
+  private fail(cause: unknown): void {
+    if (this.failed) return;
+    this.failed = new StateFailure(cause);
+    // Nothing new starts meanwhile; the shutdown itself runs outside the operation that failed.
+    this.stopped = true;
+    queueMicrotask(() => {
+      void this.stop().then(() => this.options.onFailure?.(this.failed!));
+    });
+  }
+
+  /**
+   * Takes the queue out, but for the messages on their way into the running
+   * turn: they may have reached it, so they end with it.
+   */
+  private drain(agent: AgentState): Message[] {
+    const out = agent.inbox.filter((message) => !message.steering);
+    agent.inbox.splice(0, agent.inbox.length, ...agent.inbox.filter((message) => message.steering));
+    return out;
   }
 
   on(listener: Listener): () => void {
@@ -247,6 +374,7 @@ export class Engine {
   }
 
   addAgent(spec: AgentSpec): void {
+    if (this.stopped) throw new Error(this.stoppedReason());
     if (spec.name === USER) throw new Error(`"${USER}" is reserved`);
     if (!/^[\w-]+$/.test(spec.name)) throw new Error(`invalid agent name "${spec.name}"`);
     if (this.agents.has(spec.name)) throw new Error(`agent "${spec.name}" already exists`);
@@ -293,7 +421,7 @@ export class Engine {
     if (!agent) return false;
     this.agents.delete(name);
     agent.record = { ...agent.record, removed: true };
-    for (const message of agent.inbox.splice(0)) {
+    for (const message of this.drain(agent)) {
       message.record = { ...message.record, status: 'dropped', reason: 'agent removed' };
       this.commit({ type: 'message', record: message.record });
       message.reject?.(new Error(`${name} was removed`));
@@ -325,7 +453,7 @@ export class Engine {
     changes: { model?: string | null; role?: string | null; options?: Record<string, unknown> | null },
   ): boolean {
     const agent = this.agents.get(name);
-    if (!agent || agent.busy) return false;
+    if (!agent || agent.record.busy) return false;
     const spec = { ...agent.spec };
     if (changes.model !== undefined) spec.model = changes.model ?? undefined;
     if (changes.role !== undefined) spec.role = changes.role ?? undefined;
@@ -362,6 +490,15 @@ export class Engine {
     this.commit({ type: 'agent', record: agent.record });
   }
 
+  /** What the session found its CLI does, over what the adapter declared. */
+  private setCapabilities(agent: AgentState, capabilities: Partial<AdapterCapabilities>): void {
+    if (this.stopped || this.agents.get(agent.spec.name) !== agent) return;
+    const next = { ...agent.record.capabilities, ...capabilities };
+    if (JSON.stringify(next) === JSON.stringify(agent.record.capabilities ?? {})) return;
+    agent.record = { ...agent.record, capabilities: next };
+    this.commit({ type: 'agent', record: agent.record });
+  }
+
   private setCommands(agent: AgentState, commands: AgentCommand[]): void {
     if (this.stopped || this.agents.get(agent.spec.name) !== agent) return;
     const json = JSON.stringify(commands);
@@ -394,8 +531,21 @@ export class Engine {
   }
 
   /** Delivers `text` to `to` and resolves with the final answer of its turn. */
-  ask(from: string, to: string, text: string): Promise<string> {
-    if (from === USER) this.turns = 0;
+  /**
+   * Delivers `text` to `to` and resolves with the final answer of its turn.
+   * `mode` applies to a message of the user only (see `DeliveryMode`); one
+   * that goes into a running turn gets that turn's answer.
+   */
+  ask(from: string, to: string, text: string, mode: DeliveryMode = 'queue'): Promise<string> {
+    if (from === USER && to !== USER) {
+      return new Promise<string>((resolve, reject) => {
+        try {
+          this.deliver(to, text, 'ask', mode, { resolve, reject });
+        } catch (error) {
+          reject(error);
+        }
+      });
+    }
     const refusal = this.refusal(from, to, 'ask');
     if (refusal) return Promise.reject(this.reject(from, to, 'ask', refusal));
 
@@ -412,15 +562,143 @@ export class Engine {
 
   /**
    * A message from the user that nobody awaits here: the answer is the text of
-   * the turn it starts, seen in the events. Throws if it cannot be delivered.
+   * the turn it starts (or of the running turn it went into), seen in the
+   * events. Returns the message as it is now; with `steer` or `auto` it may
+   * still be on its way into the running turn: `dispatch` waits for that.
+   * Throws if it cannot be delivered.
    */
-  submit(to: string, text: string, kind: MessageKind = 'ask'): MessageRecord {
+  submit(to: string, text: string, kind: MessageKind = 'ask', mode: DeliveryMode = 'queue'): MessageRecord {
+    return this.deliver(to, text, kind, mode).record;
+  }
+
+  /** `submit`, resolving once it is known how the message was handed over. Rejects if it cannot be delivered. */
+  async dispatch(
+    to: string,
+    text: string,
+    options: { kind?: MessageKind; mode?: DeliveryMode } = {},
+  ): Promise<Dispatched> {
+    const { message, delivery } = this.deliver(to, text, options.kind ?? 'ask', options.mode ?? 'queue');
+    return { delivery: await delivery, message: message.record };
+  }
+
+  private deliver(
+    to: string,
+    text: string,
+    kind: MessageKind,
+    mode: DeliveryMode,
+    waiter: Pick<Message, 'resolve' | 'reject'> = {},
+  ): { record: MessageRecord; message: Message; delivery: Promise<Delivery> } {
     this.turns = 0;
     const refusal = to === USER ? 'the user cannot message themselves' : this.refusal(USER, to, kind);
     if (refusal) throw this.reject(USER, to, kind, refusal);
-    const record = this.message(USER, to, kind, text, 'queued');
-    this.enqueue({ record });
-    return record;
+    const agent = this.agents.get(to)!;
+    this.release(agent);
+    const message: Message = { record: this.message(USER, to, kind, text, 'queued'), ...waiter };
+    const current = agent.current;
+    if ((mode === 'steer' || mode === 'auto') && current && this.canSteer(agent, text)) {
+      const delivery = this.steer(agent, current, message);
+      return { record: message.record, message, delivery };
+    }
+    const interrupting = mode === 'interrupt' && agent.current !== undefined;
+    // Stopping before anyone hears of the message: nothing may steer into the turn meanwhile.
+    if (interrupting) agent.current!.interrupting = true;
+    this.enqueue(message, interrupting);
+    // Taken before the interrupt: a listener may already have changed it.
+    const record = message.record;
+    if (interrupting && agent.current) this.interrupt(to);
+    return { record, message, delivery: Promise.resolve(record.status === 'started' ? 'started' : 'queued') };
+  }
+
+  /** Why `agent` can take no message anymore, if it cannot. */
+  private gone(agent: AgentState): string | undefined {
+    if (this.stopped) return this.stoppedReason();
+    if (this.agents.get(agent.spec.name) !== agent) return `${agent.spec.name} was removed`;
+    return undefined;
+  }
+
+  /** Whether a message of the user with `text` may go into the turn `agent` is running. */
+  private canSteer(agent: AgentState, text: string): boolean {
+    const current = agent.current;
+    if (!current || current.command || current.interrupting || current.ending) return false;
+    if (!agent.record.capabilities?.steer || !current.session?.steer) return false;
+    // A command of the agent's CLI needs a turn of its own.
+    if (/^\/\S/.test(text)) return false;
+    // The agent is stopped on a question to the user: the answer is what it waits for.
+    for (const pending of this.requests.values()) if (pending.record.agent === agent.spec.name) return false;
+    return true;
+  }
+
+  /**
+   * Hands `message` to the running turn. It waits in the queue, in its place,
+   * until the adapter answers: taken, it joins the turn; refused, it stays queued.
+   */
+  private steer(agent: AgentState, current: CurrentTurn, message: Message): Promise<Delivery> {
+    message.steering = true;
+    agent.inbox.push(message);
+    message.record = { ...message.record, order: this.orderAtEnd(agent) };
+    this.commit({ type: 'message', record: message.record });
+    // Not saved: the engine is shutting down and drops it with the queue; the adapter never hears of it.
+    if (this.failed) {
+      message.steering = false;
+      return Promise.resolve<Delivery>('queued');
+    }
+    const id = String(message.record.id);
+    let fallBack!: () => void;
+    const fellBack = new Promise<Delivery>((resolve) => {
+      fallBack = () => {
+        this.takeIn(agent, current, message);
+        resolve(deliveryOf(message));
+      };
+    });
+    // Known before the adapter has it: it may say where the agent took it in right away.
+    const entry = { message, outcome: fellBack, fallBack };
+    current.steers.set(id, entry);
+    let accepted: Promise<boolean>;
+    try {
+      accepted = current.session!.steer!(this.frame(message), id).catch(() => false);
+    } catch {
+      accepted = Promise.resolve(false);
+    }
+    const answered = accepted.then((ok): Delivery => {
+      // Already decided: taken in where the adapter said, or when the turn ended.
+      if (!message.steering) return deliveryOf(message);
+      if (!ok) return this.unsteer(agent, message);
+      this.takeIn(agent, current, message);
+      return 'steered';
+    });
+    entry.outcome = Promise.race([answered, fellBack]);
+    return entry.outcome;
+  }
+
+  /** `message` went into `current`: the turn's result answers it. */
+  private takeIn(agent: AgentState, current: CurrentTurn, message: Message): void {
+    if (!message.steering) return;
+    message.steering = false;
+    const index = agent.inbox.indexOf(message);
+    if (index >= 0) agent.inbox.splice(index, 1);
+    message.record = { ...message.record, status: 'started', turn: current.turn, steered: true };
+    current.steered.push(message);
+    this.commit({ type: 'message', record: message.record });
+  }
+
+  /**
+   * A message that did not go into the running turn waits in the queue like any
+   * other; if the engine stopped or the agent left meanwhile, it is dropped.
+   */
+  private unsteer(agent: AgentState, message: Message): Delivery {
+    message.steering = false;
+    const index = agent.inbox.indexOf(message);
+    if (index < 0) return deliveryOf(message);
+    const gone = this.gone(agent);
+    if (!gone) {
+      this.pump(agent);
+      return deliveryOf(message);
+    }
+    agent.inbox.splice(index, 1);
+    message.record = { ...message.record, status: 'dropped', reason: this.stopped ? 'engine stopped' : 'agent removed' };
+    if (!this.silent) this.commit({ type: 'message', record: message.record });
+    message.reject?.(this.failed ?? new Error(gone));
+    return deliveryOf(message);
   }
 
   /** Queues `text` for `to` without waiting. Throws if it cannot be delivered. */
@@ -433,23 +711,127 @@ export class Engine {
       this.commit({ type: 'message', record: this.message(from, to, 'send', text, 'delivered') });
       return;
     }
+    if (from === USER) this.release(this.agents.get(to)!);
     this.enqueue({ record: this.message(from, to, 'send', text, 'queued') });
   }
 
   /**
    * Stops the turn `name` is running (every running turn when omitted). The
-   * turn ends as interrupted and whoever was waiting on it is told so. Returns
-   * how many turns were asked to stop.
+   * turn ends as interrupted and whoever was waiting on it is told so. With
+   * `hold`, the agent does not start the next message of its queue until
+   * `resume` or a new message of the user. Returns how many turns were asked to stop.
    */
-  interrupt(name?: string): number {
+  interrupt(name?: string, options: { hold?: boolean } = {}): number {
     let count = 0;
-    for (const agent of this.agents.values()) {
-      if ((name === undefined || agent.spec.name === name) && agent.current) {
-        agent.current.interrupt();
+    for (const agent of [...this.agents.values()]) {
+      const current = agent.current;
+      if ((name === undefined || agent.spec.name === name) && current) {
         count++;
+        // Stopping before anyone hears of it: no message may steer into it meanwhile.
+        current.interrupting = true;
+        if (options.hold && !agent.record.held) {
+          agent.record = { ...agent.record, held: true };
+          this.commit({ type: 'agent', record: agent.record });
+        }
+        current.interrupt();
       }
     }
     return count;
+  }
+
+  /** Lets a held agent go on with its queue. False if there is no such agent. */
+  resume(name: string): boolean {
+    const agent = this.agents.get(name);
+    if (!agent) return false;
+    this.release(agent);
+    this.pump(agent);
+    return true;
+  }
+
+  private release(agent: AgentState): void {
+    if (!agent.record.held) return;
+    agent.record = { ...agent.record, held: undefined };
+    this.commit({ type: 'agent', record: agent.record });
+  }
+
+  /** The queued message `id` and its receiver, unless it is on its way into a turn. */
+  private queuedMessage(id: number): { agent: AgentState; message: Message } | undefined {
+    for (const agent of this.agents.values()) {
+      const message = agent.inbox.find((queued) => queued.record.id === id);
+      if (message) return message.steering ? undefined : { agent, message };
+    }
+    return undefined;
+  }
+
+  /**
+   * Changes the text of a queued message of the user. False if it is not
+   * queued (anymore); throws if it is not the user's.
+   */
+  editMessage(id: number, text: string): boolean {
+    const found = this.queuedMessage(id);
+    if (!found) return false;
+    const { message } = found;
+    if (message.record.from !== USER) throw new Error(`message ${id} is not the user's`);
+    message.record = { ...message.record, text };
+    this.commit({ type: 'message', record: message.record });
+    return true;
+  }
+
+  /**
+   * Takes a queued message out of its receiver's queue. An agent that asked it
+   * is told the user cancelled it. False if it is not queued (anymore).
+   */
+  cancelMessage(id: number): boolean {
+    const found = this.queuedMessage(id);
+    if (!found) return false;
+    const { agent, message } = found;
+    agent.inbox.splice(agent.inbox.indexOf(message), 1);
+    message.record = { ...message.record, status: 'cancelled', reason: 'cancelled by the user' };
+    this.commit({ type: 'message', record: message.record });
+    message.reject?.(
+      new AgentFailure(
+        agent.spec.name,
+        `the user cancelled the message to ${agent.spec.name} before it started; ${agent.spec.name} gave no answer`,
+        { kind: 'interrupted' },
+      ),
+    );
+    return true;
+  }
+
+  /**
+   * Moves a queued message just ahead of `before`, another message in the same
+   * queue, or to the end with `null`. False if the message is not queued
+   * (anymore); throws if `before` is not in its queue.
+   */
+  moveMessage(id: number, before: number | null): boolean {
+    const found = this.queuedMessage(id);
+    if (!found) return false;
+    const { agent, message } = found;
+    const { inbox } = agent;
+    if (before !== null && (before === id || !inbox.some((queued) => queued.record.id === before))) {
+      throw new Error(`message ${before} is not queued for ${agent.spec.name} with message ${id}`);
+    }
+    inbox.splice(inbox.indexOf(message), 1);
+    const at = before === null ? inbox.length : inbox.findIndex((queued) => queued.record.id === before);
+    inbox.splice(at, 0, message);
+    const prev = inbox[at - 1]?.record.order;
+    const next = inbox[at + 1]?.record.order;
+    let order =
+      prev === undefined ? (next === undefined ? 1 : next - 1) : next === undefined ? prev + 1 : (prev + next) / 2;
+    const changes: RecordChange[] = [];
+    if ((prev !== undefined && order <= prev) || (next !== undefined && order >= next)) {
+      // No room left between the two: number the whole queue again.
+      inbox.forEach((queued, index) => {
+        if (queued === message) order = index + 1;
+        else if (queued.record.order !== index + 1) {
+          queued.record = { ...queued.record, order: index + 1 };
+          changes.push({ type: 'message', record: queued.record });
+        }
+      });
+    }
+    message.record = { ...message.record, order };
+    this.commit({ type: 'message', record: message.record }, ...changes);
+    return true;
   }
 
   /** Called by an adapter when `agent` wants to use a tool it is not pre-approved for. */
@@ -533,14 +915,17 @@ export class Engine {
     }
   }
 
-  /** Resolves once no turn is running and every inbox is empty. */
+  /**
+   * Resolves once no turn is running and no queued message can start: the
+   * queues of held agents wait for them, not for this.
+   */
   idle(): Promise<void> {
     if (this.running === 0) return Promise.resolve();
     return new Promise((res) => this.idleWaiters.push(res));
   }
 
   private refusal(from: string, to: string, kind: MessageKind): string | undefined {
-    if (this.stopped) return 'the engine is stopped';
+    if (this.stopped) return this.stoppedReason();
     if (from === to) return 'you cannot message yourself';
     if (to !== USER && !this.agents.has(to)) {
       const known = this.peersOf(from).map((p) => p.name).join(', ');
@@ -609,15 +994,28 @@ export class Engine {
     else targets.delete(to);
   }
 
-  private enqueue(message: Message): void {
-    this.commit({ type: 'message', record: message.record });
+  private orderAtEnd(agent: AgentState): number {
+    let last = 0;
+    for (const queued of agent.inbox) last = Math.max(last, queued.record.order ?? 0);
+    return last + 1;
+  }
+
+  /** Puts a message in its receiver's queue, at the end or, with `first`, ahead of the others. */
+  private enqueue(message: Message, first = false): void {
     const agent = this.agents.get(message.record.to)!;
-    agent.inbox.push(message);
+    const order = first ? (agent.inbox[0]?.record.order ?? 1) - 1 : this.orderAtEnd(agent);
+    message.record = { ...message.record, order };
+    // In the queue before anyone hears of it, so that a listener can already edit or cancel it.
+    if (first) agent.inbox.unshift(message);
+    else agent.inbox.push(message);
+    this.commit({ type: 'message', record: message.record });
     this.pump(agent);
   }
 
   private pump(agent: AgentState): void {
-    if (agent.busy || this.stopped) return;
+    if (agent.busy || this.stopped || agent.record.held || this.agents.get(agent.spec.name) !== agent) return;
+    // Its turn to start comes once the running turn has said whether it took it.
+    if (agent.inbox[0]?.steering) return;
     const message = agent.inbox.shift();
     if (!message) return;
     agent.busy = true;
@@ -645,11 +1043,6 @@ export class Engine {
     };
     message.record = { ...message.record, status: 'started', turn };
     agent.record = { ...agent.record, busy: true };
-    this.commit(
-      { type: 'turn', record },
-      { type: 'message', record: message.record },
-      { type: 'agent', record: agent.record },
-    );
     clearTimeout(agent.idleTimer);
 
     let grace: NodeJS.Timeout | undefined;
@@ -666,27 +1059,17 @@ export class Engine {
      * adapter finish the block, whose item is then already out. `ending` is for
      * the pieces the block's own item takes out just before it.
      */
-    const handOn = (id: string, kind: TextDelta['kind'], text: string, ending = false) => {
-      const delta: TextDelta = { agent: spec.name, turn, kind, id, text };
-      for (const listener of this.deltaListeners) {
-        if (over || this.stopped || (!ending && ended.has(id))) return;
-        try {
-          listener(delta);
-        } catch {
-          // A broken listener must not take a turn down with it.
-        }
-      }
+    /**
+     * Puts a block's pieces in the outbox. From there they go out in order, so
+     * always before the item of their block, which can only be posted after them.
+     */
+    const handOn = (id: string, kind: TextDelta['kind'], text: string) => {
+      this.post({ delta: { agent: spec.name, turn, kind, id, text } });
     };
     const flushDeltas = () => {
       deltaTimer = undefined;
-      // One block at a time: an item that comes in the middle (a listener made the
-      // adapter finish its block) takes its own pieces out before it is stored.
-      for (const id of [...gathered.keys()]) {
-        const open = gathered.get(id);
-        if (!open) continue;
-        gathered.delete(id);
-        handOn(id, open.kind, open.text);
-      }
+      for (const [id, open] of gathered) handOn(id, open.kind, open.text);
+      gathered.clear();
     };
     /** From here on nothing the adapter emits for this turn counts. */
     const end = () => {
@@ -722,27 +1105,68 @@ export class Engine {
     );
 
     let result: TurnResult;
+    // Only the user runs the agent's own commands; from another agent the same text is a message.
+    const isCommand = message.record.from === USER && /^\/\S/.test(message.record.text);
+    /** What `runTurn` resolved with, also when the turn was abandoned first: its cost still counts. */
+    let settledWith: TurnResult | undefined;
+    const current: CurrentTurn = (agent.current = {
+      turn,
+      command: false,
+      interrupting: false,
+      ending: false,
+      steered: [],
+      steers: new Map(),
+      noted: new Set(),
+      note: (event) => {
+        if (over) return false;
+        this.commit({ type: 'item', record: { id: this.nextItemId++, ts: Date.now(), agent: spec.name, turn, event } });
+        return true;
+      },
+      interrupt: () => {
+        current.interrupting = true;
+        // Asked before the process is open, the turn just does not run.
+        if (!current.session || grace) return;
+        grace = setTimeout(
+          () => abandon({ text: 'interrupted', isError: true, interrupted: true }),
+          this.options.interruptGraceMs,
+        );
+        try {
+          current.session.interrupt();
+        } catch {
+          // The grace timer covers an adapter that could not ask.
+        }
+      },
+      abandon: (reason) => abandon({ text: reason, isError: true }),
+    });
+    // Only now that it can be stopped do the listeners hear of the turn.
+    this.commit(
+      { type: 'turn', record },
+      { type: 'message', record: message.record },
+      { type: 'agent', record: agent.record },
+    );
     try {
+      if (current.interrupting || abandonedWith) throw new Error('interrupted');
+      // Its start could not be saved: the engine is shutting down, so do not open the agent's process.
+      if (this.stopped) throw new Error(this.stoppedReason());
       const session = this.sessionFor(agent);
-      agent.current = {
-        turn,
-        interrupt: () => {
-          if (grace) return;
-          grace = setTimeout(
-            () => abandon({ text: 'interrupted', isError: true, interrupted: true }),
-            this.options.interruptGraceMs,
-          );
-          try {
-            session.interrupt();
-          } catch {
-            // The grace timer covers an adapter that could not ask.
-          }
-        },
-        abandon: (reason) => abandon({ text: reason, isError: true }),
-      };
+      // Opening may have taken a while, or ended in a stop: the turn runs only if it still may.
+      if (abandonedWith || this.gone(agent)) {
+        this.closeSession(agent);
+        throw new Error(this.gone(agent) ?? 'abandoned');
+      }
+      if (current.interrupting) throw new Error('interrupted');
+      current.session = session;
       const onEvent = (event: AdapterEvent) => {
         if (over) return;
-        if (event.type === 'session') {
+        if (event.type === 'steered') {
+          const steer = current.steers.get(event.id);
+          if (!steer) return;
+          this.takeIn(agent, current, steer.message);
+          // Taken in here: its item goes among the turn's items at this point, once.
+          if (!steer.message.record.steered || current.noted.has(steer.message)) return;
+          current.noted.add(steer.message);
+          current.note({ type: 'message', messageId: steer.message.record.id, text: steer.message.record.text });
+        } else if (event.type === 'session') {
           // Stored at once: a crash in the middle of the turn must not lose the conversation.
           if (event.sessionId === agent.record.sessionId) return;
           agent.record = { ...agent.record, sessionId: event.sessionId };
@@ -764,26 +1188,36 @@ export class Engine {
                 clearTimeout(deltaTimer);
                 deltaTimer = undefined;
               }
-              handOn(event.id, open.kind, open.text, true);
+              handOn(event.id, open.kind, open.text);
             }
-            // A listener that stopped the engine or the turn ends it here.
-            if (over) return;
           }
-          this.commit({ type: 'item', record: { id: this.nextItemId++, ts: Date.now(), agent: spec.name, turn, event } });
+          current.note(event);
         }
       };
-      // Only the user runs the agent's own commands; from another agent the same text is a message.
-      const { from, text } = message.record;
-      const command = from === USER && /^\/\S/.test(text) ? session.runCommand?.(text.trim(), onEvent) : undefined;
-      result = await Promise.race([command ?? session.runTurn(this.frame(message), onEvent), abandoned]);
+      const command = isCommand ? session.runCommand?.(message.record.text.trim(), onEvent) : undefined;
+      current.command = command !== undefined;
+      const running = command ?? session.runTurn(this.frame(message), onEvent);
+      running.then((settled) => (settledWith = settled), () => {});
+      result = await Promise.race([running, abandoned]);
+      current.ending = true;
+      // The adapter answers every text it was handed; take the answers in before closing the turn.
+      if (current.steers.size > 0) {
+        await Promise.race([Promise.all([...current.steers.values()].map((steer) => steer.outcome)), abandoned]);
+      }
     } catch (error) {
       result = { text: error instanceof Error ? error.message : String(error), isError: true };
     } finally {
-      if (abandonedWith) result = abandonedWith;
+      // Abandoned: that is how the turn ends, but what the agent reported spending still counts.
+      if (abandonedWith) result = { ...abandonedWith, costUsd: settledWith?.costUsd, usage: settledWith?.usage };
+      // Stopped before the process was even asked.
+      else if (!current.session && current.interrupting) result = { text: 'interrupted', isError: true, interrupted: true };
       end();
       clearTimeout(timer);
       clearTimeout(grace);
       agent.current = undefined;
+      // The adapter had them and did not say (the turn was abandoned): they may have
+      // reached the agent, so they end with the turn instead of running again.
+      for (const { message: steering, fallBack } of current.steers.values()) if (steering.steering) fallBack();
       // The turn is over (ended, interrupted, or its process died): nothing is left to answer.
       this.expireRequests(spec.name);
     }
@@ -824,10 +1258,15 @@ export class Engine {
       { type: 'agent', record: agent.record },
     );
 
-    if (failure) {
-      message.reject?.(new AgentFailure(spec.name, this.explain(spec.name, result.text, failure), failure));
-    } else {
-      message.resolve?.(result.text);
+    // Messages that went into the turn get its answer, as the one that started it does.
+    for (const answered of [message, ...current.steered]) {
+      // Whatever the turn gave, it could not be saved: the cause is what the asker should hear.
+      if (this.failed) answered.reject?.(this.failed);
+      else if (failure) {
+        answered.reject?.(new AgentFailure(spec.name, this.explain(spec.name, result.text, failure), failure));
+      } else {
+        answered.resolve?.(result.text);
+      }
     }
   }
 
@@ -859,7 +1298,7 @@ export class Engine {
    */
   resetSession(name: string): boolean {
     const agent = this.agents.get(name);
-    if (!agent || agent.busy) return false;
+    if (!agent || agent.record.busy) return false;
     this.closeSession(agent);
     agent.record = {
       ...agent.record,
@@ -894,6 +1333,7 @@ export class Engine {
         : undefined,
       onStatus: (status) => this.setStatus(agent, status),
       onCommands: (commands) => this.setCommands(agent, commands),
+      onCapabilities: (capabilities) => this.setCapabilities(agent, capabilities),
       workDir: this.options.workDir,
       options: spec.options ?? {},
     });
@@ -943,17 +1383,55 @@ export class Engine {
    * listeners. A listener that causes more changes gets them after the ones
    * already on their way, so everyone sees the events in `seq` order.
    */
+  /** A write that fails is fatal: see `fail`. After that, writes are skipped. */
   private commit(...changes: RecordChange[]): void {
-    this.outbox.push(...this.store.put(changes));
+    if (this.failed) return;
+    let events: EngineEvent[];
+    try {
+      events = this.store.put(changes);
+    } catch (error) {
+      this.fail(error);
+      return;
+    }
+    for (const event of events) this.post({ event });
+  }
+
+  /**
+   * Queues something for the listeners. They get it once the synchronous work
+   * under way is over, never from inside an operation of the engine or a
+   * callback of an adapter: what they call back finds the engine whole.
+   */
+  private post(entry: Engine['outbox'][number]): void {
+    if (this.silent) return;
+    this.outbox.push(entry);
     if (this.delivering) return;
     this.delivering = true;
+    queueMicrotask(() => this.handOut());
+  }
+
+  /** Hands the outbox to the listeners, in order; what they cause goes out after it. */
+  private handOut(): void {
+    this.delivering = true;
     try {
-      for (let event = this.outbox.shift(); event; event = this.outbox.shift()) {
-        for (const listener of this.listeners) {
-          try {
-            listener(event);
-          } catch {
-            // A broken listener must not take a turn down with it.
+      for (let entry = this.outbox.shift(); entry; entry = this.outbox.shift()) {
+        if ('event' in entry) {
+          for (const listener of [...this.listeners]) {
+            // One taken off meanwhile gets nothing more.
+            if (!this.listeners.has(listener)) continue;
+            try {
+              listener(entry.event);
+            } catch {
+              // A broken listener must not take a turn down with it.
+            }
+          }
+        } else {
+          for (const listener of [...this.deltaListeners]) {
+            if (!this.deltaListeners.has(listener)) continue;
+            try {
+              listener(entry.delta);
+            } catch {
+              // A broken listener must not take a turn down with it.
+            }
           }
         }
       }
