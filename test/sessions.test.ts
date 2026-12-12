@@ -742,14 +742,14 @@ describe('codex: tokens of a turn', () => {
 });
 
 describe.each(['claude', 'codex'])('%s: a message into the running turn', (kind) => {
-  /** Lets the turn reach the point where the CLI takes messages (Claude: its init line; Codex: the turn's id). */
-  const settle = () => new Promise((res) => setTimeout(res, 100));
+  /** The turn says "waiting" once it takes messages (Claude: after its init line; Codex: once its id is known). */
+  const waiting = (events: EngineEvent[]) => () =>
+    items(events).some(({ event }) => event.type === 'text' && event.text === 'waiting');
 
   test('is taken in and answered by that turn', async () => {
     const { engine, events } = await setup(kind);
     const first = engine.ask(USER, 'a', 'steer-wait');
-    await waitFor(() => turnsStarted(events).length === 1);
-    await settle();
+    await waitFor(waiting(events));
     const steered = engine.ask(USER, 'a', 'pid', 'steer');
     expect(await first).toBe('got: pid');
     expect(await steered).toBe('got: pid');
@@ -772,9 +772,8 @@ describe.each(['claude', 'codex'])('%s: a message into the running turn', (kind)
             return { engine, events };
           })()
         : await setup(kind);
-    const first = engine.ask(USER, 'a', kind === 'claude' ? 'hang' : 'steer-refuse').catch((error: Error) => error.message);
-    await waitFor(() => turnsStarted(events).length === 1);
-    await settle();
+    const first = engine.ask(USER, 'a', kind === 'claude' ? 'steer-hang' : 'steer-refuse').catch((error: Error) => error.message);
+    await waitFor(waiting(events));
     const { delivery } = await engine.dispatch('a', 'pid', { mode: 'steer' });
     expect(delivery).toBe('queued');
     if (kind === 'claude') engine.interrupt('a');
@@ -786,8 +785,7 @@ describe.each(['claude', 'codex'])('%s: a message into the running turn', (kind)
   test('sent as the turn ends is never lost nor run twice', async () => {
     const { engine, events, ends } = await setup(kind);
     const first = engine.ask(USER, 'a', 'steer-race');
-    await waitFor(() => turnsStarted(events).length === 1);
-    await settle();
+    await waitFor(waiting(events));
     const { delivery } = await engine.dispatch('a', 'pid', { mode: 'steer' });
     await engine.idle();
     const texts = items(events).flatMap(({ event }) => (event.type === 'text' ? [event.text] : []));
@@ -796,7 +794,7 @@ describe.each(['claude', 'codex'])('%s: a message into the running turn', (kind)
       expect(delivery).toBe('steered');
       expect(ends()).toHaveLength(1);
       expect(await first).toMatch(/^\d+$/);
-      expect(texts).toEqual(['first', ends()[0]!.text]);
+      expect(texts).toEqual(['waiting', 'first', ends()[0]!.text]);
       expect(ends()[0]!.costUsd?.toFixed(2)).toBe('0.02');
       expect(ends()[0]!.usage?.outputTokens).toBe(40);
     } else {
@@ -809,12 +807,22 @@ describe.each(['claude', 'codex'])('%s: a message into the running turn', (kind)
   });
 });
 
+test('codex: a steer taken in by a turn that ends in the same burst of output', async () => {
+  const { engine, events } = await setup('codex');
+  const first = engine.ask(USER, 'a', 'steer-burst');
+  await waitFor(() => items(events).some(({ event }) => event.type === 'text' && event.text === 'waiting'));
+  const { delivery } = await engine.dispatch('a', 'pid', { mode: 'steer' });
+  expect(delivery).toBe('steered');
+  expect(await first).toBe('got: pid');
+  await engine.idle();
+  expect(turnsEnded(events)).toHaveLength(1);
+});
+
 test('claude: an interrupt drops a steered message the CLI has not taken in yet', async () => {
   const { engine, events, ends } = await setup('claude');
   const pid = await engine.ask(USER, 'a', 'pid');
-  const hanging = engine.ask(USER, 'a', 'hang').catch((error: Error) => error.message);
-  await waitFor(() => turnsStarted(events).length === 2);
-  await new Promise((res) => setTimeout(res, 100));
+  const hanging = engine.ask(USER, 'a', 'steer-hang').catch((error: Error) => error.message);
+  await waitFor(() => items(events).some(({ event }) => event.type === 'text' && event.text === 'waiting'));
   const steered = engine.ask(USER, 'a', 'resume', 'steer').catch((error: Error) => error.message);
   await waitFor(() => events.some((event) => event.type === 'message' && event.record.steered === true));
   engine.interrupt('a');
@@ -825,5 +833,5 @@ test('claude: an interrupt drops a steered message the CLI has not taken in yet'
   await engine.idle();
   expect(ends().map((turn) => turn.status)).toEqual(['completed', 'interrupted', 'completed']);
   const texts = items(events).flatMap(({ event }) => (event.type === 'text' ? [event.text] : []));
-  expect(texts).toEqual([pid, pid]);
+  expect(texts).toEqual([pid, 'waiting', pid]);
 });

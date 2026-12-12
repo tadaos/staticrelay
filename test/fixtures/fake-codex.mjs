@@ -35,6 +35,8 @@
 //   old-repeat   an old count of the previous turn comes again (20 in, 2 out under the
 //                total), then this turn spends 20 in, 2 out and answers "ok"
 //   other-threads  reports counts of 70 other threads, then spends 100 in, 10 out and answers "ok"
+// Actions that start with "steer-" first say "waiting", once turn/start is answered.
+//   steer-burst  takes in a `turn/steer` and ends, all in the same burst of output as the answer
 //   steer-wait   waits for `turn/steer`, takes it in and answers "got: <its last line>"
 //   steer-race   ends in the same burst of output as the refusal of a `turn/steer`
 //                that came too late ("first")
@@ -164,10 +166,26 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         break;
       }
       const turnId = active;
-      send({ id: message.id, result: { turnId } });
       const item = { type: 'userMessage', id: `user-${message.id}`, clientId: clientUserMessageId, content: input };
-      started(turnId, item);
-      finished(turnId, item);
+      if (activeAction === 'steer-burst') {
+        active = undefined;
+        process.stdout.write(
+          [
+            { id: message.id, result: { turnId } },
+            { method: 'item/started', params: { turnId, item } },
+            { method: 'item/completed', params: { turnId, item } },
+            { method: 'item/completed', params: { turnId, item: { type: 'agentMessage', id: `msg-${turnId}`, text: `got: ${input[0].text.split('\n').at(-1)}` } } },
+            { method: 'turn/completed', params: { turn: { id: turnId, status: 'completed', error: null } } },
+          ]
+            .map((line) => `${JSON.stringify(line)}\n`)
+            .join(''),
+        );
+        break;
+      }
+      send({ id: message.id, result: { turnId } });
+      const userItem = { type: 'userMessage', id: `user-${message.id}`, clientId: clientUserMessageId, content: input };
+      started(turnId, userItem);
+      finished(turnId, userItem);
       if (activeAction === 'steer-wait') {
         say(turnId, `got: ${input[0].text.split('\n').at(-1)}`);
         complete(turnId);
@@ -229,6 +247,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         complete(interrupted, 'interrupted');
         interrupted = undefined;
       }
+      if (action.startsWith('steer-')) finished(turnId, { type: 'agentMessage', id: `wait-${turnId}`, text: 'waiting' });
       if (action === 'rich') {
         started(turnId, { type: 'reasoning', id: 'rs-1', summary: [], content: [] });
         const delta = (method, extra, text) => send({ method, params: { threadId, turnId, itemId: 'rs-1', delta: text, ...extra } });

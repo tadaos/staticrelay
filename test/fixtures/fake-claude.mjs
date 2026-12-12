@@ -14,6 +14,8 @@
 //   gap       streams an empty block at index 0, which gets no assistant line, then text at index 1
 //   cut, cut-thinking  streams part of a text (or thinking) block and waits; an interrupt
 //             then sends the block cut short, marked "aborted", as the CLI does
+// Actions that start with "steer-" first say "waiting", once the turn takes messages.
+//   steer-hang  never ends by itself, as hang
 //   steer-wait  waits for a message written during the turn, takes it in and answers
 //             "got: <its last line>" in the same turn
 //   steer-race  a message written during the turn is queued, but the turn ends first
@@ -170,6 +172,7 @@ function turn(message) {
   }
   if (prompt.startsWith('/')) return answer(`ran ${prompt}`);
   const action = prompt.split('\n').at(-1);
+  if (action.startsWith('steer-')) assistant(`msg-wait-${turns}`, [{ type: 'text', text: 'waiting' }]);
   if (action === 'args') return answer(JSON.stringify(process.argv.slice(2)));
   if (action === 'rich') {
     stream({ type: 'message_start', message: { id: 'msg-1' } });
