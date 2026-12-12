@@ -768,7 +768,7 @@ test('clients go back to, name and forget conversations, restore agents and fork
   await engine.ask(USER, 'a', 'hello');
   await client.command({ type: 'session.reset', agent: 'a' });
   await engine.ask(USER, 'a', 'again');
-  const conversation = await client.waitFor((event) => event.type === 'conversation' && event.record.sessionId === 't-2' && event.record);
+  const conversation = await client.waitFor((event) => event.type === 'conversation' && event.record.sessionId === 't-2' && event.record.title !== undefined && event.record);
   expect(conversation).toMatchObject({ agent: 'a', adapter: 'talker', title: 'again' });
 
   await client.command({ type: 'session.switch', agent: 'a', sessionId: 't-1' });

@@ -2400,3 +2400,163 @@ describe('conversations: what the review of task 14 found', () => {
     await engine.stop();
   });
 });
+
+/**
+ * Adapter whose turns report conversation `id` (or the one resumed) and wait;
+ * a text handed to `steer` goes in, and the turn then answers "done".
+ */
+function steeredInto(id = 'st-1'): AgentAdapter {
+  return {
+    kind: 'steering',
+    capabilities: { steer: true, resume: true },
+    open: (input) => {
+      let emit: ((event: AdapterEvent) => void) | undefined;
+      let release: ((result: TurnResult) => void) | undefined;
+      const sessionId = input.sessionId ?? id;
+      return {
+        alive: true,
+        runTurn(_prompt, onEvent) {
+          emit = onEvent;
+          onEvent({ type: 'session', sessionId });
+          return new Promise<TurnResult>((res) => (release = res));
+        },
+        async steer(_text, steerId) {
+          setImmediate(() => {
+            emit?.({ type: 'steered', id: steerId });
+            release?.({ sessionId, text: 'done', isError: false });
+          });
+          return true;
+        },
+        interrupt() {
+          release?.({ sessionId, text: 'interrupted', isError: true, interrupted: true });
+        },
+        close() {},
+      };
+    },
+  };
+}
+
+describe('conversations: what the second review of task 14 found', () => {
+  test('1. a turn names the record of its conversation: two kinds of CLI with the same id stay apart', async () => {
+    const engine = new Engine();
+    engine.addAgent({ name: 'a', adapter: fixedId('k1', 'equal') });
+    await engine.ask(USER, 'a', 'first');
+    engine.removeAgent('a');
+    engine.addAgent({ name: 'a', adapter: fixedId('k2', 'equal') });
+    await engine.ask(USER, 'a', 'second');
+    const { conversations, turns } = engine.snapshot();
+    expect(conversations.map((c) => [c.id, c.adapter])).toEqual([
+      [1, 'k1'],
+      [2, 'k2'],
+    ]);
+    expect(turns.map((t) => [t.sessionId, t.conversation])).toEqual([
+      ['equal', 1],
+      ['equal', 2],
+    ]);
+    // Resumed from the start, a turn says it before it ends.
+    const started: TurnRecord[] = [];
+    engine.on((event) => {
+      if (event.type === 'turn' && event.record.status === 'running') started.push(event.record);
+    });
+    await engine.ask(USER, 'a', 'x');
+    expect(started[0]).toMatchObject({ sessionId: 'equal', conversation: 2 });
+    await engine.stop();
+  });
+
+  test('2. a turn that ends with nothing from the CLI neither titles nor uses the conversation', async () => {
+    const engine = new Engine();
+    const { adapter } = memory();
+    // A conversation the CLI does not have: the resume fails before anything is said.
+    engine.addAgent({ name: 'a', adapter, sessionId: 'gone' });
+    const before = engine.snapshot().conversations;
+    expect(before).toMatchObject([{ sessionId: 'gone', used: 0 }]);
+    await expect(engine.ask(USER, 'a', 'never heard')).rejects.toMatchObject({ sessionReusable: false });
+    expect(engine.snapshot().conversations).toEqual(before);
+    // A refusal that says nothing, the same.
+    const refusing: AgentAdapter = {
+      kind: 'refusing',
+      open: () => ({
+        alive: true,
+        async runTurn(_prompt, onEvent) {
+          onEvent({ type: 'session', sessionId: 'r-1' });
+          return { sessionId: 'r-1', text: 'refused', isError: true, failure: { kind: 'permission' } };
+        },
+        interrupt() {},
+        close() {},
+      }),
+    };
+    engine.addAgent({ name: 'b', adapter: refusing });
+    await expect(engine.ask(USER, 'b', 'not taken')).rejects.toThrow();
+    const made = engine.snapshot().conversations.find((c) => c.agent === 'b')!;
+    expect(made).toMatchObject({ sessionId: 'r-1', used: 0 });
+    expect(made).not.toHaveProperty('title');
+    expect(engine.snapshot().turns.at(-1)).toMatchObject({ sessionId: 'r-1', conversation: made.id });
+    await engine.stop();
+  });
+
+  test('3. the message that started the turn titles the conversation before one steered into it', async () => {
+    const engine = new Engine();
+    engine.addAgent({ name: 'a', adapter: steeredInto(), sessionId: 'st-1' });
+    const first = engine.ask(USER, 'a', 'the first words');
+    await tick();
+    const { delivery } = await engine.dispatch('a', 'the second words', { mode: 'steer' });
+    expect(delivery).toBe('steered');
+    expect(await first).toBe('done');
+    expect(engine.snapshot().conversations).toMatchObject([{ sessionId: 'st-1', title: 'the first words' }]);
+    await engine.stop();
+  });
+
+  test('5. no session of an agent opens before the process of its last one is gone, or the grace passed', async () => {
+    const engine = new Engine({ interruptGraceMs: 200 });
+    const exits: Array<() => void> = [];
+    let opened = 0;
+    const adapter: AgentAdapter = {
+      kind: 'slow-exit',
+      open() {
+        opened++;
+        let exit!: () => void;
+        const exited = new Promise<void>((res) => (exit = res));
+        exits.push(exit);
+        let stop: ((result: TurnResult) => void) | undefined;
+        return {
+          alive: true,
+          exited,
+          runTurn(prompt) {
+            if (prompt.endsWith('hang')) return new Promise<TurnResult>((res) => (stop = res));
+            return Promise.resolve({ text: 'ok', isError: false });
+          },
+          interrupt() {},
+          close() {
+            stop?.({ text: 'closed', isError: true });
+          },
+        };
+      },
+    };
+    engine.addAgent({ name: 'a', adapter });
+    const old = engine.ask(USER, 'a', 'hang').catch(() => 'removed');
+    await tick();
+    engine.removeAgent('a');
+    engine.restoreAgent('a', adapter);
+    let answered = false;
+    const next = engine.ask(USER, 'a', 'go').then((text) => ((answered = true), text));
+    let idle = false;
+    void engine.idle().then(() => (idle = true));
+    await old;
+    await tick(30);
+    // The message waits in the queue, and the engine is not idle meanwhile.
+    expect(opened).toBe(1);
+    expect(answered).toBe(false);
+    expect(idle).toBe(false);
+    expect(engine.snapshot().messages.at(-1)).toMatchObject({ text: 'go', status: 'queued' });
+    exits[0]!();
+    expect(await next).toBe('ok');
+    expect(opened).toBe(2);
+    // A process that never says it is gone holds the next session back only for the grace.
+    engine.updateAgent('a', { role: 'reopened' });
+    const started = Date.now();
+    expect(await engine.ask(USER, 'a', 'go')).toBe('ok');
+    expect(Date.now() - started).toBeGreaterThanOrEqual(150);
+    expect(opened).toBe(3);
+    await engine.stop();
+  });
+});

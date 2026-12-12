@@ -1188,3 +1188,39 @@ test('claude: what one agent\'s CLI takes as a command is its own, also when the
     copy.close();
   }
 });
+
+test.each(['claude', 'codex'])('%s: a conversation the CLI refuses to resume is neither titled nor used by the message', async (kind) => {
+  const { engine } = await forking(kind, [], { sessionId: 'missing' });
+  const before = engine.snapshot().conversations;
+  expect(before).toMatchObject([{ sessionId: 'missing', used: 0 }]);
+  await expect(engine.ask(USER, 'a', 'pid')).rejects.toMatchObject({ sessionReusable: false });
+  expect(engine.snapshot().conversations).toEqual(before);
+});
+
+test('codex: a fork whose first turn in plan mode is refused leaves its new conversation untitled and unused', async () => {
+  const { engine } = await forking('codex', ['--no-plan']);
+  await engine.ask(USER, 'a', 'pid');
+  engine.forkAgent('a', { name: 'b', interaction: 'plan' });
+  await expect(engine.ask(USER, 'b', 'plan this')).rejects.toThrow();
+  const copy = conversationsOf(engine, 'b');
+  expect(copy).toMatchObject([{ sessionId: 'thread-1-fork', used: 0 }]);
+  expect(copy[0]).not.toHaveProperty('title');
+});
+
+test.each(['claude', 'codex'])('%s: a restored agent\'s process starts only once the removed one\'s is gone', async (kind) => {
+  const { engine, events } = await forking(kind);
+  const old = Number(await engine.ask(USER, 'a', 'pid'));
+  const hanging = engine.ask(USER, 'a', 'hang').catch(() => 'removed');
+  await waitFor(() => turnsStarted(events).length === 2);
+  engine.removeAgent('a');
+  engine.restoreAgent('a', adapters[kind]!());
+  let oldGoneAtOpen: boolean | undefined;
+  const opened = engine.ask(USER, 'a', 'pid');
+  engine.on((event) => {
+    if (event.type === 'turn' && event.record.status === 'running' && oldGoneAtOpen === undefined) oldGoneAtOpen = gone(old);
+  });
+  expect(await hanging).toBe('removed');
+  const now = Number(await opened);
+  expect(now).not.toBe(old);
+  expect(oldGoneAtOpen).toBe(true);
+});

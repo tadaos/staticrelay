@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, test } from 'vitest';
+import { createRenderer } from '../src/render.ts';
 import { Store } from '../src/store.ts';
 import type { AgentRecord } from '../src/types.ts';
 
@@ -81,3 +82,16 @@ test('an agent of the config that does not pass stops the start', async () => {
   expect(run.code).not.toBe(0);
   expect(run.stderr).toContain('extraArgs has --settings');
 }, 30_000);
+
+test('the terminal announces a turn once, though it comes again running when its conversation is known', () => {
+  const render = createRenderer();
+  const turn = { id: 7, agent: 'a', messageId: 1, status: 'running' as const, startedAt: 1 };
+  const lines = [
+    render({ seq: 1, ts: 1, type: 'turn', record: turn }),
+    render({ seq: 2, ts: 1, type: 'turn', record: { ...turn, sessionId: 's-1', conversation: 1 } }),
+    render({ seq: 3, ts: 2, type: 'turn', record: { ...turn, status: 'completed', endedAt: 2, text: 'ok' } }),
+  ];
+  expect(lines[0]).toMatch(/turno 7 iniciado/);
+  expect(lines[1]).toBeUndefined();
+  expect(lines[2]).toMatch(/turno 7 ok/);
+});
