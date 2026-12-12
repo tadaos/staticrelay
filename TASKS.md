@@ -268,7 +268,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 | # | Tarefa | Depende de | Estado |
 |---|---|---|---|
 | 9 | Versão do protocolo, versão do esquema e capacidades declaradas | — | **feita** (2026-12-12) |
-| 10 | Itens ricos: raciocínio, texto parcial, tipos de item e uso de tokens | 9 | pendente |
+| 10 | Itens ricos: raciocínio, texto parcial, tipos de item e uso de tokens | 9 | em andamento |
 | 11 | Anexos e imagens nas mensagens | 10 | pendente |
 | 12 | Fila editável e mensagem no meio do turno | 9 | pendente |
 | 13 | Modos de execução e de interação unificados | 9 | pendente |
@@ -366,6 +366,62 @@ Fora do roteiro, por serem da interface ou do host e não do motor: PRs, issues 
 - *Fábrica de adaptador que lança derrubava o servidor.* Agora o adaptador dela fica fora de `adapters` no `auth` (escolhido em vez de capacidades vazias, que diriam que ele existe), e o `agent.add` com ele falha como antes.
 - *Adaptador chamado `__proto__`.* O mapa do `auth` é montado com `Object.fromEntries`, que cria a chave própria.
 - *Modo de journal depois de uma migração que falha.* O `PRAGMA journal_mode = WAL` só roda depois de a abertura dar certo; um arquivo recusado ou com migração que falhou mantém o modo que tinha. Na segunda revisão: se a troca falha porque outra conexão segura o arquivo logo depois do `COMMIT` (`database is locked`), a abertura não lança mais, e o motor segue no modo que o arquivo tem; o teste usa o gancho `afterCommit` para abrir um leitor nesse ponto.
+
+---
+
+## 10. Itens ricos: raciocínio, texto parcial, tipos de item e uso de tokens
+
+**Problema.** O adaptador repassa só `text`, `tool_use` e `tool_result`. O raciocínio do agente se perde, o texto só aparece quando o bloco termina, toda ferramenta é um JSON cru diferente em cada CLI (um cliente não sabe mostrar um comando do Codex e um `Bash` do Claude do mesmo jeito), e o turno não diz quantos tokens gastou.
+
+**No T3** (commit c7c6075). Os itens são uma união por `type` em `packages/contracts/src/orchestrationV2.ts` (`OrchestrationV2TurnItem`): `assistant_message`, `reasoning`, `command_execution`, `file_change`, `web_search`, `todo_list`, `dynamic_tool`, `subagent`, `compaction`, `system_notice`, `error` e outros. O texto parcial é acumulado por item num coalescedor (`Adapters/ProviderTextDeltaCoalescer.ts`, 50 ms no Claude) e vai ao cliente como quadros `text-delta` só para quem pediu; o registro guardado leva o texto inteiro. O buffer por assinante tem teto (`LiveStreamBudget.ts`: 1000 itens ou 8 MiB) e, ao estourar, o assinante recebe um erro e retoma pelo cursor. Tokens por turno ficam em `TurnTokenUsage` (`providerRuntime.ts`). Não copiamos: itens que mudam de estado, corpos omitidos e `getTurnItem`.
+
+**Decisões de desenho.**
+- O registro `item` continua sem mudar depois de gravado. O texto parcial não é estado: vai por um canal à parte, não é gravado e não tem `seq`. Quando o bloco termina, o item inteiro é gravado como hoje, com o mesmo `id` que os pedaços levavam, e o cliente troca o rascunho pelo item.
+- Ferramenta continua sendo `tool_use` e `tool_result`, com a entrada crua. O adaptador acrescenta um `detail` normalizado quando reconhece a ferramenta, para o cliente mostrar igual nos dois CLIs.
+
+**O que fazer.**
+
+*Eventos do adaptador* (`AdapterEvent` em `src/types.ts`)
+- `reasoning { id?, text }`: um bloco de raciocínio inteiro.
+- `text` ganha `id?`, que liga o bloco aos seus pedaços.
+- `delta { kind: 'text' | 'reasoning', id, text }`: um pedaço de um bloco ainda aberto.
+- `tool_use` ganha `detail?`, uma união por `kind`:
+  - `command { command, cwd? }`
+  - `file_change { changes: [{ path, operation: 'add' | 'update' | 'delete', diff? }] }`
+  - `web_search { query }`
+  - `todo { steps: [{ text, status: 'pending' | 'running' | 'completed' }] }`
+  - `subagent { prompt, description? }`
+  - `mcp { server, tool }`
+- `tool_result` ganha `exitCode?`.
+- `notice { level: 'info' | 'warning' | 'error', code?, text }`: o que o CLI avisa fora da resposta. Códigos iniciais: `compaction` e `model_rerouted`.
+- `TurnResult` ganha `usage? { inputTokens, outputTokens, cachedInputTokens?, cacheCreationTokens?, reasoningTokens? }`: o gasto do turno, não o acumulado do processo.
+
+*Motor*
+- `reasoning` e `notice` viram registros `item`, como `text`. `delta` não vira registro.
+- `engine.onDelta(ouvinte)` entrega `{ agent, turn, kind, id, text }`. O motor junta os pedaços de um mesmo `id` e entrega no máximo a cada 50 ms; o que estiver juntado sai antes do item final do mesmo `id`. Pedaços de um turno já encerrado são descartados, como os eventos.
+- O registro do turno ganha `usage`.
+
+*Servidor*
+- `subscribe` aceita `deltas?: boolean`. Quem pede recebe quadros `{ stream: 'deltas', item: { agent, turn, kind, id, text } }`.
+- Teto por conexão, medido por `bufferedAmount`: acima de 8 MiB os pedaços daquela conexão são descartados (os itens finais chegam de qualquer jeito); acima de 32 MiB a conexão é fechada com um código próprio e o cliente retoma pelo cursor. Os dois limites são opções de `startServer`, para o teste usar valores pequenos.
+
+*Adaptadores.* Antes de implementar, levante os formatos de verdade (veja "Antes de mexer num protocolo de CLI" no `AGENTS.md`) e anote aqui o que achou.
+- Claude: `--include-partial-messages` faz a CLI emitir linhas `stream_event`; os pedaços são `content_block_delta` com `text_delta` e `thinking_delta`. Blocos `thinking` das mensagens `assistant` viram `reasoning`. `detail` para `Bash`, `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `WebSearch`, `TodoWrite`, `Agent`/`Task` e ferramentas `mcp__servidor__ferramenta`. `usage` vem da linha `result`; confira se é do turno ou acumulado do processo, como o custo. `compact_boundary` vira `notice`.
+- Codex: `item/agentMessage/delta`, `item/reasoning/textDelta` e `item/reasoning/summaryTextDelta` viram `delta`; o item `reasoning` completo vira `reasoning`. `detail` para `commandExecution` (com `exitCode` no resultado), `fileChange`, `webSearch`, `mcpToolCall` e a lista de `turn/plan/updated` (como `todo`). `usage` vem de `thread/tokenUsage/updated` (`last`). `thread/compacted` e `model/rerouted` viram `notice`. Os tipos da versão instalada: `codex app-server generate-ts`.
+- Capacidades novas: `reasoning`, `streaming` e `usage`, declaradas só onde valem.
+
+*CLI.* `strelay run` mostra raciocínio e avisos em uma linha cada, e os tokens do turno junto do custo. Sem texto parcial no terminal.
+
+*Documentação.* `README.md` (eventos do adaptador, registros, servidor, "Escrever um adaptador") e as notas aqui. Versão 0.4.0. `PROTOCOL_VERSION` não sobe: só há acréscimos. Uma linha em "Pendências do staticCore".
+
+**Fora do escopo.** Itens que mudam depois de gravados; saída parcial de comando (`outputDelta`); anexos e imagens (tarefa 11); subagentes nativos como entidade própria (tarefa 15); diff por turno a partir do git (tarefa 18).
+
+**Pronto quando.**
+- CLIs falsas com ações novas e testes em `test/sessions.test.ts` e `test/codex.test.ts`: raciocínio, pedaços seguidos do bloco inteiro com o mesmo `id`, `detail` de cada tipo reconhecido, `exitCode`, aviso de compactação e `usage`.
+- `test/engine.test.ts`: pedaços juntados e entregues antes do item final; pedaços de turno encerrado descartados; `delta` não gera registro nem evento com `seq`; `usage` no registro do turno.
+- `test/server.test.ts`: só quem pediu `deltas` os recebe; conexão lenta perde pedaços mas recebe os itens; acima do teto maior a conexão é fechada e a retomada pelo cursor não perde eventos.
+- Verificação com agentes reais (tarefa pequena, `haiku` no Claude): texto parcial e `usage` nos dois CLIs, e `detail` de um comando. Diga no relato o que foi e o que não foi conferido; raciocínio pode não aparecer com `haiku`.
+- `npm run typecheck`, `npm test` e `npm run build` passam.
 
 ---
 
