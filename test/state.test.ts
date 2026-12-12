@@ -456,3 +456,30 @@ test('a writer that holds the file right after the commit cannot leave the open 
   }
   expect(schemaOf(dbPath)).toBe('2');
 });
+
+test('a queue left behind with its order, and a held agent, recover like any other', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  // What a crash leaves: a held agent and its queue, in an order the user changed.
+  const store = new Store(dbPath);
+  store.put([
+    { type: 'agent', record: { name: 'a', adapter: 'fake', busy: false, held: true } },
+    { type: 'message', record: { id: 1, ts: 1, from: USER, to: 'a', kind: 'ask', text: 'second', status: 'queued', order: 2 } },
+    { type: 'message', record: { id: 2, ts: 2, from: USER, to: 'a', kind: 'ask', text: 'first', status: 'queued', order: 0.5 } },
+  ]);
+  store.close();
+
+  const engine = open({ dbPath, approvals: true });
+  expect(engine.recovered.messages).toMatchObject([
+    { id: 1, status: 'dropped', order: 2 },
+    { id: 2, status: 'dropped', order: 0.5 },
+  ]);
+  expect(engine.snapshot().agents[0]!.held).toBeUndefined();
+  engine.addAgent({ name: 'a', adapter: asker });
+  engine.on((event) => {
+    const asked = approvalAsked(event);
+    if (asked) engine.resolveApproval(asked.id, { type: 'accept' });
+  });
+  // Nothing holds it: a new message runs, and gets the next ids.
+  expect(await engine.ask(USER, 'a', 'go')).toBe('accept');
+  expect(engine.snapshot().messages.at(-1)).toMatchObject({ id: 3, status: 'started', order: 1 });
+});

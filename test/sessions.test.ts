@@ -171,6 +171,7 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     reasoning: true,
     streaming: true,
     usage: true,
+    steer: true,
   });
   expect(adapters.codex!().capabilities).toEqual({
     interrupt: true,
@@ -184,6 +185,7 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     reasoning: true,
     streaming: true,
     usage: true,
+    steer: true,
   });
   for (const kind of ['claude', 'codex']) {
     const { engine } = await setup(kind);
@@ -737,4 +739,91 @@ describe('codex: tokens of a turn', () => {
     await engine.ask(USER, 'a', 'spend');
     expect(usage()).toMatchObject({ inputTokens: 100, outputTokens: 10 });
   });
+});
+
+describe.each(['claude', 'codex'])('%s: a message into the running turn', (kind) => {
+  /** Lets the turn reach the point where the CLI takes messages (Claude: its init line; Codex: the turn's id). */
+  const settle = () => new Promise((res) => setTimeout(res, 100));
+
+  test('is taken in and answered by that turn', async () => {
+    const { engine, events } = await setup(kind);
+    const first = engine.ask(USER, 'a', 'steer-wait');
+    await waitFor(() => turnsStarted(events).length === 1);
+    await settle();
+    const steered = engine.ask(USER, 'a', 'pid', 'steer');
+    expect(await first).toBe('got: pid');
+    expect(await steered).toBe('got: pid');
+    expect(turnsStarted(events)).toHaveLength(1);
+    const message = events.flatMap((event) => (event.type === 'message' && event.record.text === 'pid' ? [event.record] : [])).at(-1);
+    expect(message).toMatchObject({ status: 'started', steered: true, turn: turnsStarted(events)[0]!.id });
+  });
+
+  test('refused, it waits in the queue and runs as the next turn', async () => {
+    // Claude: a CLI that does not report what becomes of each message. Codex: turn/steer refused.
+    const { engine, events } =
+      kind === 'claude'
+        ? await (async () => {
+            const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')) });
+            engines.push(engine);
+            await engine.start();
+            engine.addAgent({ name: 'a', adapter: new ClaudeAdapter(process.execPath, [fixture('fake-claude.mjs'), '--no-lifecycle']) });
+            const events: EngineEvent[] = [];
+            engine.on((event) => events.push(event));
+            return { engine, events };
+          })()
+        : await setup(kind);
+    const first = engine.ask(USER, 'a', kind === 'claude' ? 'hang' : 'steer-refuse').catch((error: Error) => error.message);
+    await waitFor(() => turnsStarted(events).length === 1);
+    await settle();
+    const { delivery } = await engine.dispatch('a', 'pid', { mode: 'steer' });
+    expect(delivery).toBe('queued');
+    if (kind === 'claude') engine.interrupt('a');
+    expect(await first).toMatch(kind === 'claude' ? /interrupted/ : /^refused$/);
+    await waitFor(() => turnsEnded(events).length === 2);
+    expect(turnsEnded(events)[1]!.text).toMatch(/^\d+$/);
+  });
+
+  test('sent as the turn ends is never lost nor run twice', async () => {
+    const { engine, events, ends } = await setup(kind);
+    const first = engine.ask(USER, 'a', 'steer-race');
+    await waitFor(() => turnsStarted(events).length === 1);
+    await settle();
+    const { delivery } = await engine.dispatch('a', 'pid', { mode: 'steer' });
+    await engine.idle();
+    const texts = items(events).flatMap(({ event }) => (event.type === 'text' ? [event.text] : []));
+    if (kind === 'claude') {
+      // The CLI had it: it runs right after, as part of the same turn, whose answer is the last one.
+      expect(delivery).toBe('steered');
+      expect(ends()).toHaveLength(1);
+      expect(await first).toMatch(/^\d+$/);
+      expect(texts).toEqual(['first', ends()[0]!.text]);
+      expect(ends()[0]!.costUsd?.toFixed(2)).toBe('0.02');
+      expect(ends()[0]!.usage?.outputTokens).toBe(40);
+    } else {
+      // Codex refused it: it runs as the next turn.
+      expect(delivery).toBe('queued');
+      expect(await first).toBe('first');
+      expect(ends()).toHaveLength(2);
+      expect(ends()[1]!.text).toMatch(/^\d+$/);
+    }
+  });
+});
+
+test('claude: an interrupt drops a steered message the CLI has not taken in yet', async () => {
+  const { engine, events, ends } = await setup('claude');
+  const pid = await engine.ask(USER, 'a', 'pid');
+  const hanging = engine.ask(USER, 'a', 'hang').catch((error: Error) => error.message);
+  await waitFor(() => turnsStarted(events).length === 2);
+  await new Promise((res) => setTimeout(res, 100));
+  const steered = engine.ask(USER, 'a', 'resume', 'steer').catch((error: Error) => error.message);
+  await waitFor(() => events.some((event) => event.type === 'message' && event.record.steered === true));
+  engine.interrupt('a');
+  expect(await hanging).toMatch(/interrupted/);
+  expect(await steered).toMatch(/interrupted/);
+  // The CLI does not run it afterwards: the next turn is the next message, in the same process.
+  expect(await engine.ask(USER, 'a', 'pid')).toBe(pid);
+  await engine.idle();
+  expect(ends().map((turn) => turn.status)).toEqual(['completed', 'interrupted', 'completed']);
+  const texts = items(events).flatMap(({ event }) => (event.type === 'text' ? [event.text] : []));
+  expect(texts).toEqual([pid, pid]);
 });

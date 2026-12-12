@@ -14,6 +14,14 @@
 //   gap       streams an empty block at index 0, which gets no assistant line, then text at index 1
 //   cut, cut-thinking  streams part of a text (or thinking) block and waits; an interrupt
 //             then sends the block cut short, marked "aborted", as the CLI does
+//   steer-wait  waits for a message written during the turn, takes it in and answers
+//             "got: <its last line>" in the same turn
+//   steer-race  a message written during the turn is queued, but the turn ends first
+//             ("first"); the CLI then runs the message as a turn of its own
+// A message written while a turn hangs stays queued: an interrupt with
+// cancel_queued drops it, one without runs it after the interrupted turn.
+// Messages with a uuid get command_lifecycle lines and the result lists the uuids
+// it answers, unless started with --no-lifecycle (as an older CLI).
 // Every result reports the usage of its turn. /compact reports the compaction.
 // A prompt that starts with "/" is a command: /clear starts a new conversation,
 // any other is answered with "ran <prompt>".
@@ -28,6 +36,14 @@ let turns = 0;
 let cost = 0;
 /** A block the stream is in the middle of, sent cut short if the turn is interrupted. */
 let cutting;
+const lifecycle = !process.argv.includes('--no-lifecycle');
+/** The turn running: the uuid of the message that started it, and those it took in since. */
+let current;
+/** Messages written during a turn that it has not taken in. */
+let queued = [];
+const stage = (uuid, state) => {
+  if (lifecycle && uuid) send({ type: 'command_lifecycle', command_uuid: uuid, state, session_id });
+};
 
 const usage = {
   input_tokens: 3,
@@ -38,7 +54,16 @@ const usage = {
 };
 const result = (fields) => {
   cost += 0.01;
-  send({ type: 'result', session_id, total_cost_usd: cost, usage, ...fields });
+  const uuids = current ? [current.uuid, ...current.taken].filter(Boolean) : [];
+  send({ type: 'result', session_id, total_cost_usd: cost, usage, ...(lifecycle ? { user_message_uuids: uuids } : {}), ...fields });
+  for (const uuid of uuids) stage(uuid, 'completed');
+  current = undefined;
+  // What was written during the turn and not taken in runs next, as a turn of its own.
+  const next = queued.shift();
+  if (next) {
+    stage(next.uuid, 'started');
+    turn(next);
+  }
 };
 const stream = (event, message) => send({ type: 'stream_event', session_id, event, api_message_id: message });
 const assistant = (id, content) => send({ type: 'assistant', session_id, message: { id, model: 'fake-model', content } });
@@ -89,7 +114,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     return;
   }
   if (message.type === 'control_request') {
-    send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id } });
+    const dropped = message.request.cancel_queued ? queued.splice(0) : [];
+    for (const { uuid } of dropped) stage(uuid, 'cancelled');
+    const response = { still_queued: queued.map(({ uuid }) => uuid), cancelled: dropped.map(({ uuid }) => uuid) };
+    send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } });
     if (cutting) {
       send({ type: 'assistant', session_id, message: { id: 'msg-cut', model: 'fake-model', content: [cutting] }, aborted: true });
       stream({ type: 'content_block_stop', index: 0 }, 'msg-cut');
@@ -98,6 +126,26 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     result({ subtype: 'error_during_execution', is_error: true });
     return;
   }
+  if (current) {
+    // Written while a turn runs.
+    stage(message.uuid, 'queued');
+    if (current.action === 'steer-wait') {
+      stage(message.uuid, 'started');
+      current.taken.push(message.uuid);
+      return answer(`got: ${message.message.content[0].text.split('\n').at(-1)}`);
+    }
+    queued.push(message);
+    if (current.action === 'steer-race') answer('first');
+    return;
+  }
+  stage(message.uuid, 'queued');
+  stage(message.uuid, 'started');
+  turn(message);
+});
+
+function turn(message) {
+  const prompt = message.message.content[0].text;
+  current = { uuid: message.uuid, action: prompt.split('\n').at(-1), taken: [] };
   turns++;
   send({
     type: 'system',
@@ -107,8 +155,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     permissionMode: 'default',
     slash_commands: ['compact', 'clear', 'doctor'],
     terminal_slash_commands: ['doctor'],
+    ...(lifecycle ? { capabilities: ['msg_lifecycle_v1', 'interrupt_cancel_queued_v1'] } : {}),
   });
-  const prompt = message.message.content[0].text;
   if (prompt === '/clear') {
     session_id = 'session-2';
     cost = 0;
@@ -208,4 +256,4 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           };
     send({ type: 'control_request', request_id: 'perm-1', request: { subtype: 'can_use_tool', ...request } });
   }
-});
+}

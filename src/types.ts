@@ -149,7 +149,18 @@ export interface AgentSession {
    * ordinary prompt.
    */
   runCommand?(text: string, onEvent: (event: AdapterEvent) => void): Promise<TurnResult> | undefined;
-  /** Asks the running turn to stop; `runTurn` then settles with `interrupted`. */
+  /**
+   * Hands `text` to the turn that is running, for the agent to read before it
+   * ends. Resolves true once the CLI took it into that turn, false when it
+   * refused or no turn is running; never rejects. It settles no later than the
+   * turn does, or than `close`, and a text it accepted is answered by that
+   * turn's result. Offered when `capabilities.steer` is declared.
+   */
+  steer?(text: string): Promise<boolean>;
+  /**
+   * Asks the running turn to stop; `runTurn` then settles with `interrupted`.
+   * Texts handed to it with `steer` that the agent has not read yet are dropped.
+   */
   interrupt(): void;
   /** Ends the process. A turn still running settles as an error. */
   close(): void;
@@ -182,6 +193,8 @@ export interface AdapterCapabilities {
   streaming?: boolean;
   /** Reports the tokens of each turn (`usage`). */
   usage?: boolean;
+  /** Takes a message into the turn that is running (`steer`). */
+  steer?: boolean;
 }
 
 /**
@@ -210,6 +223,19 @@ export interface AgentSpec {
 }
 
 export type MessageKind = 'ask' | 'send';
+
+/**
+ * How a message of the user is handed to its receiver:
+ * - queue: waits for the turns before it (default).
+ * - steer: goes into the turn that is running, for the agent to read before it
+ *   ends; falls back to `queue` when that cannot be done.
+ * - auto: the same as `steer`: into the running turn when possible, else queued.
+ * - interrupt: stops the running turn and goes first in the queue.
+ */
+export type DeliveryMode = 'queue' | 'steer' | 'auto' | 'interrupt';
+
+/** How a message was handed over: it started a turn, waits in the queue, or went into a running turn. */
+export type Delivery = 'started' | 'queued' | 'steered';
 
 /** The host's answer to an agent that wants to use a tool. */
 export type ApprovalDecision =
@@ -291,15 +317,19 @@ export interface AgentRecord {
   status?: AgentStatus;
   /** Taken out of the engine; kept for the history that mentions it. */
   removed?: boolean;
+  /** Stopped with `hold`: its queue waits until the user resumes it or sends it a message. */
+  held?: boolean;
 }
 
 /**
  * A message between agents or with the user.
  * - queued: waiting for the receiver to be free.
- * - started: the receiver's turn `turn` took it.
+ * - started: the receiver's turn `turn` took it; with `steered`, it went into
+ *   that turn while it ran instead of starting it.
  * - delivered: handed to the user.
  * - rejected: refused before delivery; `reason` says why.
  * - dropped: was still queued when the engine stopped.
+ * - cancelled: taken out of the queue by the user.
  */
 export interface MessageRecord {
   id: number;
@@ -308,9 +338,16 @@ export interface MessageRecord {
   to: string;
   kind: MessageKind;
   text: string;
-  status: 'queued' | 'started' | 'delivered' | 'rejected' | 'dropped';
+  status: 'queued' | 'started' | 'delivered' | 'rejected' | 'dropped' | 'cancelled';
   reason?: string;
   turn?: number;
+  /**
+   * Place in the receiver's queue, lower first. A sort key, not a position: it
+   * does not change when the messages ahead of it leave the queue.
+   */
+  order?: number;
+  /** Went into turn `turn` while it was running. */
+  steered?: boolean;
 }
 
 export interface TurnRecord {
@@ -349,13 +386,21 @@ export type RequestRecord = {
   | { kind: 'question'; questions: UserQuestion[]; answers?: UserAnswers }
 );
 
+/**
+ * What an item holds: something the agent said or did, or a message of the user
+ * that went into the turn while it ran, at the point where it went in.
+ */
+export type ItemEvent =
+  | Exclude<AdapterEvent, { type: 'session' } | { type: 'delta' }>
+  | { type: 'message'; messageId: number; text: string };
+
 /** One thing an agent said or did during a turn. Never changes once written. */
 export interface ItemRecord {
   id: number;
   ts: number;
   agent: string;
   turn: number;
-  event: Exclude<AdapterEvent, { type: 'session' } | { type: 'delta' }>;
+  event: ItemEvent;
 }
 
 /**

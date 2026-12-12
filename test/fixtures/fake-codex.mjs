@@ -35,6 +35,11 @@
 //   old-repeat   an old count of the previous turn comes again (20 in, 2 out under the
 //                total), then this turn spends 20 in, 2 out and answers "ok"
 //   other-threads  reports counts of 70 other threads, then spends 100 in, 10 out and answers "ok"
+//   steer-wait   waits for `turn/steer`, takes it in and answers "got: <its last line>"
+//   steer-race   ends in the same burst of output as the refusal of a `turn/steer`
+//                that came too late ("first")
+//   steer-refuse refuses `turn/steer` as for another turn, then answers "refused"
+// `turn/steer` for a turn that is not running is refused with -32600, as Codex does.
 // `thread/start` names the thread after `config.fake_thread` when given.
 // With `--state <file>` the counts are kept in that file. A resumed thread starts
 // from them, as Codex restores them from the thread's record, and sends them again
@@ -54,11 +59,16 @@ let threadId = 'thread-1';
 let turns = 0;
 let interrupted;
 let running;
+/** The turn that has not completed yet, and what it does. */
+let active;
+let activeAction;
 
 const say = (turnId, text) =>
   send({ method: 'item/completed', params: { turnId, item: { type: 'agentMessage', id: `msg-${turnId}`, text } } });
-const complete = (turnId, status = 'completed') =>
+const complete = (turnId, status = 'completed') => {
+  if (active === turnId) active = undefined;
   send({ method: 'turn/completed', params: { turn: { id: turnId, status, error: null } } });
+};
 const COUNTS = ['totalTokens', 'inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens', 'outputTokens', 'reasoningOutputTokens'];
 const stateFile = process.argv.includes('--state') ? process.argv[process.argv.indexOf('--state') + 1] : undefined;
 let total = Object.fromEntries(COUNTS.map((key) => [key, 0]));
@@ -123,10 +133,53 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       interrupted = message.params.turnId;
       complete(interrupted, 'interrupted');
       break;
+    case 'turn/steer': {
+      const { expectedTurnId, clientUserMessageId, input } = message.params;
+      const refuse = (text) => ({ id: message.id, error: { code: -32600, message: text } });
+      if (!active) {
+        send(refuse('no active turn to steer'));
+        break;
+      }
+      if (activeAction === 'steer-race') {
+        // The turn ended just before the request was read.
+        const turnId = active;
+        active = undefined;
+        process.stdout.write(
+          [
+            { method: 'item/completed', params: { turnId, item: { type: 'agentMessage', id: `msg-${turnId}`, text: 'first' } } },
+            { method: 'turn/completed', params: { turn: { id: turnId, status: 'completed', error: null } } },
+            refuse('no active turn to steer'),
+          ]
+            .map((line) => `${JSON.stringify(line)}\n`)
+            .join(''),
+        );
+        break;
+      }
+      if (activeAction === 'steer-refuse' || expectedTurnId !== active) {
+        send(refuse(`expected active turn id \`${expectedTurnId}\` but found \`${active}\``));
+        if (activeAction === 'steer-refuse') {
+          say(active, 'refused');
+          complete(active);
+        }
+        break;
+      }
+      const turnId = active;
+      send({ id: message.id, result: { turnId } });
+      const item = { type: 'userMessage', id: `user-${message.id}`, clientId: clientUserMessageId, content: input };
+      started(turnId, item);
+      finished(turnId, item);
+      if (activeAction === 'steer-wait') {
+        say(turnId, `got: ${input[0].text.split('\n').at(-1)}`);
+        complete(turnId);
+      }
+      break;
+    }
     case 'turn/start': {
       const turnId = `turn-${++turns}`;
       running = turnId;
       const action = message.params.input[0].text.split('\n').at(-1);
+      active = turnId;
+      activeAction = action;
       if (action === 'mute') break;
       if (action === 'burst') {
         process.stdout.write(

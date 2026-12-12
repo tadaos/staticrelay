@@ -532,3 +532,78 @@ async function startLimited(bufferLimit: number) {
   closers.push(() => engine.stop(), () => server.close());
   return { engine, server };
 }
+
+/** Runs each turn until a message is steered into it ("got: …") or it is interrupted. */
+const steerer: AgentAdapter = {
+  kind: 'steerer',
+  capabilities: { interrupt: true, steer: true },
+  open: () => {
+    let finish: ((result: { text: string; isError: boolean; interrupted?: boolean }) => void) | undefined;
+    return {
+      alive: true,
+      runTurn: () => new Promise((res) => (finish = res)),
+      async steer(text) {
+        const end = finish;
+        if (!end) return false;
+        finish = undefined;
+        setImmediate(() => end({ text: `got: ${text.split('\n').at(-1)}`, isError: false }));
+        return true;
+      },
+      interrupt() {
+        finish?.({ text: 'interrupted', isError: true, interrupted: true });
+        finish = undefined;
+      },
+      close() {},
+    };
+  },
+};
+
+test('clients steer messages, edit the queue and hold an agent', async () => {
+  const { engine, server } = await serve({ steerer: () => steerer });
+  const client = await connect(server);
+  await client.call('subscribe', {});
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'steerer' } });
+  const send = (text: string, mode?: 'queue' | 'steer' | 'auto' | 'interrupt') =>
+    client.command({ type: 'message.send', to: 'a', text, ...(mode ? { mode } : {}) }) as Promise<
+      Extract<CommandResult, { type: 'message.send' }>
+    >;
+  const messageOf = (id: number) => engine.snapshot().messages.find((message) => message.id === id)!;
+
+  expect(await send('first')).toMatchObject({ delivery: 'started' });
+  const one = await send('one');
+  const two = await send('two', 'queue');
+  expect([one.delivery, two.delivery]).toEqual(['queued', 'queued']);
+
+  await client.command({ type: 'message.edit', messageId: one.messageId, text: 'one, edited' });
+  await client.command({ type: 'message.move', messageId: two.messageId, before: one.messageId });
+  expect(messageOf(two.messageId).order).toBeLessThan(messageOf(one.messageId).order!);
+  await client.command({ type: 'message.cancel', messageId: one.messageId });
+  expect(messageOf(one.messageId)).toMatchObject({ status: 'cancelled', text: 'one, edited' });
+  for (const command of [
+    { type: 'message.edit', messageId: one.messageId, text: 'x' },
+    { type: 'message.cancel', messageId: one.messageId },
+    { type: 'message.move', messageId: one.messageId, before: null },
+  ] as const) {
+    await expect(client.command(command)).rejects.toMatchObject({ code: 'already_settled' });
+  }
+  await expect(client.command({ type: 'message.move', messageId: two.messageId, before: 12345 })).rejects.toMatchObject({
+    code: 'rejected',
+  });
+
+  // Into the running turn; the same command id again gives the same outcome without sending it twice.
+  const steered = await client.command({ type: 'message.send', to: 'a', text: 'steer me', mode: 'steer' }, 'steer-1');
+  expect(steered).toMatchObject({ delivery: 'steered' });
+  expect(await client.command({ type: 'message.send', to: 'a', text: 'steer me', mode: 'steer' }, 'steer-1')).toEqual(steered);
+  expect(await client.waitFor(turnDone)).toMatchObject({ status: 'completed', text: 'got: steer me' });
+
+  // "two" runs now; stopped with hold, the queue behind it waits.
+  await client.waitFor((event) => event.type === 'message' && event.record.id === two.messageId && event.record.status === 'started');
+  const three = await send('three');
+  expect(await client.command({ type: 'turn.interrupt', agent: 'a', hold: true })).toEqual({ type: 'turn.interrupt', interrupted: 1 });
+  await client.waitFor((event) => event.type === 'agent' && event.record.held === true);
+  await engine.idle();
+  expect(messageOf(three.messageId).status).toBe('queued');
+  await client.command({ type: 'agent.resume', name: 'a' });
+  await client.waitFor((event) => event.type === 'message' && event.record.id === three.messageId && event.record.status === 'started');
+  await expect(client.command({ type: 'agent.resume', name: 'nobody' })).rejects.toMatchObject({ code: 'rejected' });
+});

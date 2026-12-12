@@ -56,6 +56,8 @@ class Refusal extends Error {
   }
 }
 
+type Outcome = { result: CommandResult } | { error: Refusal };
+
 /** Outcomes of commands already run, so that a repeated id does not run again. */
 const REMEMBERED_COMMANDS = 2000;
 
@@ -65,7 +67,7 @@ const REMEMBERED_COMMANDS = 2000;
  */
 export async function startServer(engine: Engine, options: ServerOptions): Promise<EngineServer> {
   const expected = Buffer.from(options.token);
-  const outcomes = new Map<string, { result: CommandResult } | { error: Refusal }>();
+  const outcomes = new Map<string, Outcome | Promise<Outcome>>();
   const clients = new Set<WebSocket>();
   // A factory that throws (its CLI is not installed, say) only keeps its adapter
   // out of the list: `agent.add` with it fails as it always did.
@@ -80,12 +82,29 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   );
   const welcome: Methods['auth']['result'] = { ok: true, protocol: PROTOCOL_VERSION, version: VERSION, adapters: capabilities };
 
-  const run = (command: Command): CommandResult => {
+  const notQueued = (id: number) =>
+    new Refusal('already_settled', `message ${id} is not queued: it started, ended, or is going into a running turn`);
+
+  const run = (command: Command): CommandResult | Promise<CommandResult> => {
     switch (command.type) {
       case 'message.send': {
-        const record = engine.submit(command.to, command.text, command.kind ?? 'ask');
-        return { type: command.type, messageId: record.id };
+        const { to, text, kind, mode } = command;
+        return engine
+          .dispatch(to, text, { kind: kind ?? 'ask', mode: mode ?? 'queue' })
+          .then(({ message, delivery }) => ({ type: command.type, messageId: message.id, delivery }));
       }
+      case 'message.edit':
+        if (!engine.editMessage(command.messageId, command.text)) throw notQueued(command.messageId);
+        return { type: command.type };
+      case 'message.cancel':
+        if (!engine.cancelMessage(command.messageId)) throw notQueued(command.messageId);
+        return { type: command.type };
+      case 'message.move':
+        if (!engine.moveMessage(command.messageId, command.before ?? null)) throw notQueued(command.messageId);
+        return { type: command.type };
+      case 'agent.resume':
+        if (!engine.resume(command.name)) throw new Refusal('rejected', `unknown agent "${command.name}"`);
+        return { type: command.type };
       case 'request.resolve':
         if (!engine.resolveApproval(command.requestId, command.decision)) {
           throw new Refusal('already_settled', `request ${command.requestId} was already answered or has expired`);
@@ -97,7 +116,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         }
         return { type: command.type };
       case 'turn.interrupt':
-        return { type: command.type, interrupted: engine.interrupt(command.agent) };
+        return { type: command.type, interrupted: engine.interrupt(command.agent, { hold: command.hold === true }) };
       case 'agent.add': {
         const { adapter, cwd, ...spec } = command.agent;
         const make = Object.hasOwn(options.adapters, adapter) ? options.adapters[adapter] : undefined;
@@ -130,25 +149,35 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     }
   };
 
-  const runOnce = (commandId: string, command: Command): CommandResult => {
+  // What the engine refuses comes as a plain error with the reason.
+  const refusalOf = (error: unknown) =>
+    error instanceof Refusal ? error : new Refusal('rejected', error instanceof Error ? error.message : String(error));
+  const unwrap = (outcome: Outcome | Promise<Outcome>): CommandResult | Promise<CommandResult> => {
+    if (outcome instanceof Promise) return outcome.then((settled) => unwrap(settled));
+    if ('error' in outcome) throw outcome.error;
+    return outcome.result;
+  };
+
+  /** Runs a command once per id; one that settles later (`message.send`) is remembered as it runs. */
+  const runOnce = (commandId: string, command: Command): CommandResult | Promise<CommandResult> => {
     const known = outcomes.get(commandId);
-    if (known) {
-      if ('error' in known) throw known.error;
-      return known.result;
-    }
-    let outcome: { result: CommandResult } | { error: Refusal };
+    if (known) return unwrap(known);
+    let outcome: Outcome | Promise<Outcome>;
     try {
-      outcome = { result: run(command) };
+      const result = run(command);
+      outcome =
+        result instanceof Promise
+          ? result.then(
+              (settled): Outcome => ({ result: settled }),
+              (error: unknown): Outcome => ({ error: refusalOf(error) }),
+            )
+          : { result };
     } catch (error) {
-      // What the engine refuses comes as a plain error with the reason.
-      outcome = {
-        error: error instanceof Refusal ? error : new Refusal('rejected', error instanceof Error ? error.message : String(error)),
-      };
+      outcome = { error: refusalOf(error) };
     }
     outcomes.set(commandId, outcome);
     if (outcomes.size > REMEMBERED_COMMANDS) outcomes.delete(outcomes.keys().next().value!);
-    if ('error' in outcome) throw outcome.error;
-    return outcome.result;
+    return unwrap(outcome);
   };
 
   const http = createServer((_req, res) => res.writeHead(426).end());
@@ -289,15 +318,20 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         send({ id: null, error: { code: 'bad_request', message: 'frames must be JSON objects with an id' } });
         return;
       }
-      try {
-        const result = handle(request);
-        if (result !== undefined) send({ id: request.id, result } as ServerFrame);
-      } catch (error) {
+      const fail = (error: unknown) => {
         const refusal =
           error instanceof Refusal ? error : new Refusal('bad_request', error instanceof Error ? error.message : String(error));
         send({ id: request.id, error: { code: refusal.code, message: refusal.message } });
         if (refusal.code === 'unauthorized') socket.close(4401, 'unauthorized');
         if (refusal.code === 'incompatible') socket.close(4426, 'incompatible protocol');
+      };
+      try {
+        const result = handle(request);
+        if (result instanceof Promise) {
+          result.then((settled) => send({ id: request.id, result: settled } as ServerFrame), fail);
+        } else if (result !== undefined) send({ id: request.id, result } as ServerFrame);
+      } catch (error) {
+        fail(error);
       }
     });
   });

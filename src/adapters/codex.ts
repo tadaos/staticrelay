@@ -13,6 +13,7 @@ import type {
   TurnResult,
   UsageWindow,
 } from '../types.ts';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { openJsonl } from './process.ts';
@@ -343,6 +344,7 @@ export class CodexAdapter implements AgentAdapter {
     reasoning: true, // reasoning items
     streaming: true, // item/agentMessage/delta, item/reasoning/*Delta
     usage: true, // thread/tokenUsage/updated
+    steer: true, // turn/steer
   } satisfies Required<AdapterCapabilities>;
   private readonly command: string;
   private readonly args: string[];
@@ -432,6 +434,8 @@ export class CodexAdapter implements AgentAdapter {
        * handled once the answer says which turn is this one.
        */
       early: Incoming[];
+      /** `steer` calls not answered yet; the turn's end answers them false. */
+      steers: Set<(taken: boolean) => void>;
     }
     /** Latest quota report of the server. */
     let rateLimits: RateLimits | undefined;
@@ -443,6 +447,7 @@ export class CodexAdapter implements AgentAdapter {
       const current = turn;
       turn = undefined;
       if (current?.id) stale.add(current.id);
+      for (const answer of current?.steers ?? []) answer(false);
       current?.finish(result);
     };
 
@@ -846,6 +851,7 @@ export class CodexAdapter implements AgentAdapter {
           reasoning: new Map(),
           plans: 0,
           early: [],
+          steers: new Set(),
         };
       });
       const mine = turn!;
@@ -904,6 +910,33 @@ export class CodexAdapter implements AgentAdapter {
         // The server runs the compaction as a turn of its own.
         return run(onEvent, 'Context compacted.', (threadId) => request('thread/compact/start', { threadId }), true);
       },
+      steer(text) {
+        const current = turn;
+        // Only into a turn whose id is known: `turn/steer` names the turn it expects.
+        if (!alive || !current || !current.answered || !current.id || !sessionId || current.interrupting) {
+          return Promise.resolve(false);
+        }
+        const { id: turnId } = current;
+        return new Promise<boolean>((resolve) => {
+          const answer = (taken: boolean) => {
+            if (!current.steers.delete(answer)) return;
+            resolve(taken);
+          };
+          current.steers.add(answer);
+          request(
+            'turn/steer',
+            {
+              threadId: sessionId,
+              expectedTurnId: turnId,
+              clientUserMessageId: randomUUID(),
+              input: [{ type: 'text', text, text_elements: [] }],
+            },
+            undefined,
+            // As the answer is read: the turn may end in the lines that follow it.
+            (value) => answer(turn === current && value.turnId === turnId),
+          ).catch(() => answer(false)); // -32600: that turn is no longer running.
+        });
+      },
       interrupt() {
         if (!turn || turn.interrupting) return;
         turn.interrupting = true;
@@ -911,6 +944,7 @@ export class CodexAdapter implements AgentAdapter {
         followUp(turn);
       },
       close() {
+        for (const answer of turn?.steers ?? []) answer(false);
         child.kill();
       },
     };

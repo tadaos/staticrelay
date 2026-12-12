@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type {
@@ -114,6 +115,18 @@ function turnUsage(usage: ResultUsage | undefined): TokenUsage | undefined {
   };
 }
 
+function addUsage(a: TokenUsage | undefined, b: TokenUsage | undefined): TokenUsage | undefined {
+  if (!a || !b) return a ?? b;
+  const add = (x?: number, y?: number) => (x === undefined && y === undefined ? undefined : (x ?? 0) + (y ?? 0));
+  return {
+    inputTokens: a.inputTokens + b.inputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    cachedInputTokens: add(a.cachedInputTokens, b.cachedInputTokens),
+    cacheCreationTokens: add(a.cacheCreationTokens, b.cacheCreationTokens),
+    reasoningTokens: add(a.reasoningTokens, b.reasoningTokens),
+  };
+}
+
 const str = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined);
 
 /** Every line of `text` with `sign` in front, as in a diff. */
@@ -211,6 +224,7 @@ export class ClaudeAdapter implements AgentAdapter {
     reasoning: true, // thinking blocks, with showThinkingSummaries on
     streaming: true, // --include-partial-messages
     usage: true, // usage of the result line
+    steer: true, // a user message written during the turn; only on CLIs that report its lifecycle
   } satisfies Required<AdapterCapabilities>;
   private readonly command: string;
   private readonly baseArgs: string[];
@@ -276,8 +290,31 @@ export class ClaudeAdapter implements AgentAdapter {
       unstreamed: Map<string, number>;
       /** Message the stream events are about now. */
       streaming?: string;
+      /**
+       * Messages written into the turn by `steer`, by uuid. One the CLI has not
+       * taken in when the turn's result comes runs as a turn of its own right
+       * after; that turn is still this one, so the turn ends only when none is left.
+       */
+      steers: Map<string, Steer>;
+      /** Result of the part of the turn that ended while a steered message was still waiting. */
+      partial?: TurnResult;
+      /** Cost and tokens of the parts that ended. */
+      spent: { costUsd?: number; usage?: TokenUsage };
+      /** An interrupt that also drops the steered messages still waiting went out after the last result. */
+      dropSent?: boolean;
+    }
+    interface Steer {
+      /** Taken in by the agent, or dropped. */
+      done: boolean;
+      /** Tells `steer` the outcome; unset once told. */
+      answer?: (taken: boolean) => void;
     }
     let turn: Turn | undefined;
+    /**
+     * The CLI reports what becomes of each message (`command_lifecycle`) and can
+     * drop the ones still waiting on an interrupt: without both, `steer` refuses.
+     */
+    let steerable = false;
     let sessionId = input.sessionId;
     let alive = true;
     /** The CLI reports the cost of the whole process; turns get the difference. */
@@ -319,8 +356,23 @@ export class ClaudeAdapter implements AgentAdapter {
     const settle = (result: TurnResult) => {
       const current = turn;
       turn = undefined;
+      // Nothing that waits on the turn outlives it (the process died, or was closed).
+      for (const steer of current?.steers.values() ?? []) steer.answer?.(false);
       current?.finish(result);
     };
+    const answerSteer = (steer: Steer | undefined, taken: boolean) => steer?.answer?.(taken);
+    const waiting = (current: Turn) => [...current.steers.values()].some((steer) => !steer.done);
+    /** Ends the turn with its last result once no steered message is left to run. */
+    const settleIfDone = (current: Turn) => {
+      if (!current.partial || waiting(current) || turn !== current) return;
+      settle({ ...current.partial, costUsd: current.spent.costUsd, usage: current.spent.usage });
+    };
+    const interruptRequest = () => ({
+      type: 'control_request',
+      request_id: `interrupt-${nextRequest++}`,
+      // Without it the CLI keeps the messages written during the turn and runs them after.
+      request: { subtype: 'interrupt', cancel_queued: true },
+    });
 
     /** What to answer to a permission prompt; also covers the tools that talk to the user. */
     const decide = async (request: PermissionRequest): Promise<Record<string, unknown>> => {
@@ -407,6 +459,10 @@ export class ClaudeAdapter implements AgentAdapter {
           slash_commands?: string[];
           terminal_slash_commands?: string[];
           response?: { request_id?: string; subtype?: string; response?: Record<string, unknown> };
+          capabilities?: string[];
+          command_uuid?: string;
+          state?: string;
+          user_message_uuids?: string[];
         };
 
         if (line.type === 'rate_limit_event') {
@@ -434,8 +490,26 @@ export class ClaudeAdapter implements AgentAdapter {
           return;
         }
 
+        if (line.type === 'command_lifecycle') {
+          const steer = turn?.steers.get(line.command_uuid ?? '');
+          if (!steer || !turn) return;
+          if (line.state === 'queued') answerSteer(steer, true);
+          else if (line.state === 'started' || line.state === 'completed') {
+            steer.done = true;
+            answerSteer(steer, true);
+          } else if (line.state === 'cancelled') {
+            steer.done = true;
+            answerSteer(steer, false);
+            settleIfDone(turn);
+          }
+          return;
+        }
+
         if (line.type === 'system') {
           if (line.subtype === 'init') {
+            steerable =
+              line.capabilities?.includes('msg_lifecycle_v1') === true &&
+              line.capabilities.includes('interrupt_cancel_queued_v1');
             // Whatever the CLI takes that it did not describe is still a command.
             this.undescribed = line.slash_commands ?? [];
             this.terminalOnly = new Set(line.terminal_slash_commands ?? []);
@@ -573,7 +647,7 @@ export class ClaudeAdapter implements AgentAdapter {
                   : status !== undefined
                     ? { kind: 'provider' }
                     : undefined;
-          settle({
+          const outcome: TurnResult = {
             sessionId,
             text: interrupted
               ? 'interrupted'
@@ -584,9 +658,24 @@ export class ClaudeAdapter implements AgentAdapter {
             isError,
             failure,
             interrupted: interrupted || undefined,
-            costUsd,
-            usage: turnUsage(line.usage),
-          });
+          };
+          const current = turn;
+          if (costUsd !== undefined) current.spent.costUsd = (current.spent.costUsd ?? 0) + costUsd;
+          current.spent.usage = addUsage(current.spent.usage, turnUsage(line.usage));
+          for (const uuid of line.user_message_uuids ?? []) {
+            const steer = current.steers.get(uuid);
+            if (!steer) continue;
+            steer.done = true;
+            answerSteer(steer, true);
+          }
+          current.partial = outcome;
+          current.dropSent = false;
+          // A steered message still waiting runs next, as part of this turn; after an interrupt, drop it.
+          if (waiting(current) && current.interrupting && !current.dropSent) {
+            current.dropSent = true;
+            child.write(interruptRequest());
+          }
+          settleIfDone(current);
           readContext();
         }
       },
@@ -642,10 +731,20 @@ export class ClaudeAdapter implements AgentAdapter {
           });
         }
         return new Promise<TurnResult>((finish) => {
-          turn = { onEvent, finish, interrupting: false, lastText: '', open: new Map(), unstreamed: new Map() };
+          turn = {
+            onEvent,
+            finish,
+            interrupting: false,
+            lastText: '',
+            open: new Map(),
+            unstreamed: new Map(),
+            steers: new Map(),
+            spent: {},
+          };
           child.write({
             type: 'user',
             message: { role: 'user', content: [{ type: 'text', text: prompt }] },
+            uuid: randomUUID(),
           });
         });
       },
@@ -659,16 +758,29 @@ export class ClaudeAdapter implements AgentAdapter {
           result.isError || result.text ? result : { ...result, text: `Ran /${name}.` },
         );
       },
+      steer(text) {
+        const current = turn;
+        if (!alive || !current || current.interrupting || !steerable) return Promise.resolve(false);
+        const uuid = randomUUID();
+        return new Promise<boolean>((resolve) => {
+          const steer: Steer = {
+            done: false,
+            answer: (taken) => {
+              steer.answer = undefined;
+              resolve(taken);
+            },
+          };
+          current.steers.set(uuid, steer);
+          child.write({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] }, uuid });
+        });
+      },
       interrupt() {
         if (!turn || turn.interrupting) return;
         turn.interrupting = true;
-        child.write({
-          type: 'control_request',
-          request_id: `interrupt-${nextRequest++}`,
-          request: { subtype: 'interrupt' },
-        });
+        child.write(interruptRequest());
       },
       close() {
+        for (const steer of turn?.steers.values() ?? []) steer.answer?.(false);
         child.kill();
       },
     };
