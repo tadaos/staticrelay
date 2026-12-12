@@ -21,6 +21,10 @@
 //                done-then-legacy, but turn/start is answered only 50 ms after that write; "req"
 //                asks in the current form, naming the turn that ended; "legacy-then-done" asks
 //                before the turn/completed, in the same write
+//   stale-then-legacy, foreign-then-legacy, goal-then-legacy  before it answers turn/start, a
+//                turn/completed of the previous turn (late), of a turn of another thread, or of a turn
+//                of this thread the client never heard of (as for /goal), and, in the same write, a
+//                request in the old form; turn/start is answered once the request is
 //   net-<host>  asks for network access to <host>, as Codex does: no command and no cwd, the
 //         destination in `networkApprovalContext`, the same reason for every host
 //   question  asks the user a question and answers with what came back
@@ -390,6 +394,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         const burst = action === 'unanswered-legacy-then-done' ? [request, ...done] : [...done, request];
         process.stdout.write(burst.map((line) => `${JSON.stringify(line)}\n`).join(''));
         setTimeout(() => send({ id: message.id, result: { turn: { id: turnId } } }), 50);
+        break;
+      }
+      if (action === 'stale-then-legacy' || action === 'foreign-then-legacy' || action === 'goal-then-legacy') {
+        const [thread, ended] =
+          action === 'stale-then-legacy' ? [threadId, `turn-${turns - 1}`] : action === 'foreign-then-legacy' ? ['thread-other', 'turn-other'] : [threadId, 'turn-goal'];
+        const end = { method: 'turn/completed', params: { threadId: thread, turn: { id: ended, status: 'completed', error: null } } };
+        const request = { method: 'execCommandApproval', id: 800 + turns, params: { conversationId: threadId, callId: 'c', approvalId: null, command: ['touch', 'x'], cwd: '.', reason: null, parsedCmd: [] } };
+        process.stdout.write([end, request].map((line) => `${JSON.stringify(line)}\n`).join(''));
+        heldStart = message.id;
         break;
       }
       if (action === 'legacy-early' || action === 'elicit-early') {

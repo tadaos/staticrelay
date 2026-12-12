@@ -1171,12 +1171,17 @@ export class CodexAdapter implements AgentAdapter {
 
     /**
      * A `turn/completed` waits among the early events of `current` for the turn the request
-     * names, or for any turn when it names none.
+     * names, or for any turn when it names none. Only one that may be the end of `current`
+     * counts: not one of another thread, nor of a turn already known here to be over.
      */
     const endedEarly = (current: Turn, named: string | undefined) =>
       current.early.some((event) => {
         if (event.method !== 'turn/completed') return false;
-        const ended = (event.params?.turn as { id?: string } | undefined)?.id;
+        const params = event.params ?? {};
+        const thread = params.threadId ?? params.conversationId;
+        if (thread !== undefined && thread !== sessionId) return false;
+        const ended = (params.turn as { id?: string } | undefined)?.id;
+        if (ended !== undefined && stale.has(ended)) return false;
         return named === undefined || ended === named;
       });
 
