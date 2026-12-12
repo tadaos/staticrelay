@@ -165,6 +165,8 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     questions: true,
     declineMessage: true,
     planMode: true,
+    planApproval: true,
+    modes: ['approval-required', 'auto-accept-edits', 'auto', 'full-access'],
     commands: true,
     cost: true,
     resume: true,
@@ -178,7 +180,9 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     approvals: true,
     questions: true,
     declineMessage: false,
-    planMode: false,
+    planMode: true,
+    planApproval: false,
+    modes: ['approval-required', 'auto-accept-edits', 'auto', 'full-access'],
     commands: true,
     cost: false,
     resume: true,
@@ -995,7 +999,7 @@ test('codex: a steer taken in whose request is never answered does not take the 
   const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')) });
   engines.push(engine);
   await engine.start();
-  engine.addAgent({ name: 'a', adapter: adapters.codex!(), options: { requestTimeoutMs: 300 } });
+  engine.addAgent({ name: 'a', adapter: adapters.codex!(), options: { requestTimeoutMs: { 'turn/steer': 300 } } });
   const events: EngineEvent[] = [];
   engine.on((event) => events.push(event));
   const pid = await engine.ask(USER, 'a', 'pid');

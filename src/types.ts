@@ -2,6 +2,26 @@
 export const USER = 'user';
 
 /**
+ * What an agent may do without asking, the same for every CLI, from the most
+ * to the least restricted:
+ * - approval-required: asks before writing files or running commands that change anything.
+ * - auto-accept-edits: edits files in its directory without asking; asks for the rest.
+ * - auto: the CLI decides by itself what is safe (a classifier or a reviewer of its own).
+ * - full-access: never asks; nothing is sandboxed.
+ */
+export type RunMode = 'approval-required' | 'auto-accept-edits' | 'auto' | 'full-access';
+
+export const RUN_MODES: readonly RunMode[] = ['approval-required', 'auto-accept-edits', 'auto', 'full-access'];
+
+/**
+ * How the agent works on a message: `default` carries it out; `plan` only
+ * proposes a plan (`plan` event) and carries nothing out.
+ */
+export type InteractionMode = 'default' | 'plan';
+
+export const INTERACTION_MODES: readonly InteractionMode[] = ['default', 'plan'];
+
+/**
  * What a tool call does, in terms every adapter shares, so that a client shows
  * a Bash of Claude and a command of Codex the same way. The adapter adds it
  * only for tools it recognizes; the raw input stays in `input`.
@@ -51,12 +71,14 @@ export type AdapterEvent =
   | { type: 'text'; text: string; id?: string }
   /** A block of the agent's reasoning, whole. */
   | { type: 'reasoning'; text: string; id?: string }
+  /** The plan the agent proposes, in markdown, whole: what a turn in plan mode gives. */
+  | { type: 'plan'; text: string; id?: string }
   /**
    * A piece of a block that is still open. Not state: the engine passes it on
-   * (`Engine.onDelta`) and never stores it. The whole block follows as a `text`
-   * or `reasoning` with the same `id`.
+   * (`Engine.onDelta`) and never stores it. The whole block follows as a `text`,
+   * `reasoning` or `plan` with the same `id`.
    */
-  | { type: 'delta'; kind: 'text' | 'reasoning'; id: string; text: string }
+  | { type: 'delta'; kind: 'text' | 'reasoning' | 'plan'; id: string; text: string }
   | { type: 'tool_use'; id: string; name: string; input: unknown; detail?: ToolDetail }
   | { type: 'tool_result'; id: string; isError: boolean; text: string; exitCode?: number }
   /** Something the CLI reports outside the answer. Codes so far: `compaction`, `model_rerouted`. */
@@ -66,7 +88,32 @@ export type AdapterEvent =
    * of the turn: the engine stores the message's item here. Also confirms the
    * text reached the turn.
    */
-  | { type: 'steered'; id: string };
+  | { type: 'steered'; id: string }
+  /**
+   * The CLI changed the interaction mode by itself during the turn: Claude
+   * leaves plan mode when the user approves its plan. Not an item: the agent's
+   * record follows it.
+   */
+  | { type: 'interaction'; interaction: InteractionMode };
+
+/** How an adapter asks the host. */
+export interface RequestOptions {
+  /**
+   * The request may not be what it seems (its turn is not known yet to be this
+   * one): never answered from what was accepted for the session, and an
+   * `acceptForSession` for it counts this once.
+   */
+  once?: boolean;
+  /** Withdraws the request: it expires, and the adapter gets a refusal (or no answers). */
+  signal?: AbortSignal;
+}
+
+/**
+ * Why a turn of an agent set to plan (`interaction: 'plan'`) whose CLI has no
+ * plan mode runs nothing: it never carries a message out by itself.
+ */
+export const PLANLESS =
+  'its CLI has no plan mode, and an agent set to plan carries nothing out; change interaction to "default" with agent.update to let it run';
 
 /** What an adapter needs to open a session for one agent. */
 export interface SessionInput {
@@ -76,20 +123,33 @@ export interface SessionInput {
   sessionId?: string;
   cwd: string;
   model?: string;
+  /**
+   * How the agent runs, as the engine settled it from what the agent asks and
+   * what the adapter offers (`capabilities.modes`). When given, the adapter's own
+   * permission options are ignored. Absent: those options decide.
+   */
+  mode?: RunMode;
+  /**
+   * `plan` puts the CLI in its plan mode, `default` keeps it out of it (and takes
+   * a conversation out of it). Given only to an adapter that declares `planMode`.
+   * Absent: the adapter's options decide.
+   */
+  interaction?: InteractionMode;
   /** Relay protocol + role text, appended to the agent's system prompt. */
   instructions: string;
   /** MCP endpoint the agent uses to reach the other agents. */
   mcp: { name: string; url: string };
   /**
    * Asks the host whether the agent may use a tool. Set when the host decides
-   * approvals; otherwise anything not pre-approved is denied.
+   * approvals; otherwise anything not pre-approved is denied. Refused once the
+   * session is not the agent's live one.
    */
-  requestApproval?: (tool: string, input: unknown) => Promise<ApprovalDecision>;
+  requestApproval?: (tool: string, input: unknown, options?: RequestOptions) => Promise<ApprovalDecision>;
   /**
    * Puts the agent's questions to the user. Resolves with undefined when nobody
    * answered. Set exactly when `requestApproval` is.
    */
-  requestUserInput?: (questions: UserQuestion[]) => Promise<UserAnswers | undefined>;
+  requestUserInput?: (questions: UserQuestion[], options?: RequestOptions) => Promise<UserAnswers | undefined>;
   /**
    * Tells the host what the agent reports about itself. May be called at any
    * time while the session is open, also between turns; only the fields given change.
@@ -194,8 +254,18 @@ export interface AdapterCapabilities {
   questions?: boolean;
   /** The `message` of a `decline` reaches the agent. */
   declineMessage?: boolean;
-  /** Has a plan mode whose plan comes as an approval. */
+  /**
+   * Has a plan mode (`interaction: 'plan'`): the agent answers with a plan
+   * (`plan` event) and carries nothing out.
+   */
   planMode?: boolean;
+  /**
+   * Leaving plan mode comes as an approval request (the agent asks to carry its
+   * plan out). Without it, the client leaves plan mode itself (`interaction: 'default'`).
+   */
+  planApproval?: boolean;
+  /** Run modes the CLI guarantees; a mode asked for and not here runs as `approval-required`. */
+  modes?: RunMode[];
   /** Runs commands of its own CLI (`runCommand`) and lists them (`onCommands`). */
   commands?: boolean;
   /** Reports the cost of each turn (`costUsd`). */
@@ -220,6 +290,18 @@ export interface AgentAdapter {
   readonly kind: string;
   /** What it does; absent means nothing was declared. */
   readonly capabilities?: AdapterCapabilities;
+  /**
+   * Throws, naming what is wrong, when the options contradict the modes (an
+   * option that changes permissions next to a `mode`) or touch the engine's own
+   * MCP server, `mcpName` (`SessionInput.mcp.name`), whatever the mode. Called
+   * when an agent is added or updated, before anything changes.
+   */
+  checkSpec?(spec: {
+    mode?: RunMode;
+    interaction?: InteractionMode;
+    options: Record<string, unknown>;
+    mcpName: string;
+  }): void;
   open(input: SessionInput): AgentSession;
 }
 
@@ -234,6 +316,10 @@ export interface AgentSpec {
   peers?: string[];
   /** Session to resume from a previous run. */
   sessionId?: string;
+  /** What it may do without asking; overrides the adapter's permission options. */
+  mode?: RunMode;
+  /** Whether it carries out messages or only plans. */
+  interaction?: InteractionMode;
   options?: Record<string, unknown>;
 }
 
@@ -305,6 +391,10 @@ export interface AgentStatus {
   effort?: string;
   /** How the agent treats what needs permission, in its CLI's own terms. */
   permissionMode?: string;
+  /** The run mode in effect, which may be less than the one asked for (`AgentRecord.mode`). */
+  mode?: RunMode;
+  /** The interaction mode in effect. */
+  interaction?: InteractionMode;
   /** Tokens of the conversation that the next request carries, and the model's window. */
   context?: { usedTokens: number; maxTokens?: number };
   limits?: UsageWindow[];
@@ -322,6 +412,10 @@ export interface AgentRecord {
   cwd?: string;
   /** Adapter-specific options, as given when the agent was added. */
   options?: Record<string, unknown>;
+  /** Run mode asked for; `status.mode` says the one in effect. Absent: the options decide. */
+  mode?: RunMode;
+  /** Interaction mode asked for; `status.interaction` says the one in effect. */
+  interaction?: InteractionMode;
   /** Agents it may contact; absent means everyone. */
   peers?: string[];
   /** Conversation the next turn continues. */
@@ -406,7 +500,7 @@ export type RequestRecord = {
  * that went into the turn while it ran, at the point where it went in.
  */
 export type ItemEvent =
-  | Exclude<AdapterEvent, { type: 'session' } | { type: 'delta' } | { type: 'steered' }>
+  | Exclude<AdapterEvent, { type: 'session' } | { type: 'delta' } | { type: 'steered' } | { type: 'interaction' }>
   | { type: 'message'; messageId: number; text: string };
 
 /** One thing an agent said or did during a turn. Never changes once written. */
@@ -427,8 +521,8 @@ export interface ItemRecord {
 export interface TextDelta {
   agent: string;
   turn: number;
-  kind: 'text' | 'reasoning';
-  /** The adapter's id of the block, as in the `text` or `reasoning` event of its item. */
+  kind: 'text' | 'reasoning' | 'plan';
+  /** The adapter's id of the block, as in the `text`, `reasoning` or `plan` event of its item. */
   id: string;
   text: string;
 }

@@ -119,6 +119,7 @@ O arquivo usado por `strelay run` e `strelay serve`:
       "role": "Coordenadora. Delega ao beto e entrega a resposta final.",
       "cwd": ".",
       "peers": ["beto"],
+      "mode": "auto-accept-edits",
       "options": { "isolated": true }
     }
   ]
@@ -133,6 +134,8 @@ O arquivo usado por `strelay run` e `strelay serve`:
 | `cwd` | Pasta de trabalho, relativa ao config. |
 | `model` | Modelo, no nome que o CLI aceita. Padrão: o do CLI. |
 | `peers` | Com quem pode falar. Padrão: todos, mais `user`. |
+| `mode` | O que pode fazer sem perguntar: `approval-required`, `auto-accept-edits`, `auto` ou `full-access` (veja [Modos](#modos)). Padrão: as opções do adaptador decidem. |
+| `interaction` | `plan` para só propor planos; `default` para executar. Padrão: as opções do adaptador decidem. |
 | `options` | Opções do adaptador (abaixo). |
 
 **Opções do Claude**
@@ -140,7 +143,7 @@ O arquivo usado por `strelay run` e `strelay serve`:
 | Opção | Efeito |
 |---|---|
 | `isolated` | Ignora os servidores MCP do usuário (`--strict-mcp-config`). |
-| `permissionMode` | Modo de permissão do CLI: `acceptEdits`, `plan` etc. |
+| `permissionMode` | Modo de permissão do CLI: `acceptEdits`, `plan` etc. Ignorado quando o agente tem `mode`; com `interaction`, o `plan` daqui também. |
 | `effort` | Esforço de raciocínio (`--effort`): `low`, `high` etc. |
 | `allowedTools` | Ferramentas pré-aprovadas, além das do motor. |
 | `extraArgs` | Argumentos crus, acrescentados no fim. |
@@ -151,9 +154,11 @@ O arquivo usado por `strelay run` e `strelay serve`:
 |---|---|
 | `sandbox` | `read-only` (padrão), `workspace-write` ou `danger-full-access`. |
 | `approvalPolicy` | `on-request` (padrão) ou `untrusted`. Só vale quando há quem aprove. |
+
+`sandbox` e `approvalPolicy` são ignorados quando o agente tem `mode`.
 | `effort` | Esforço de raciocínio. Padrão: o do próprio Codex. |
 | `config` | Chaves de configuração do Codex, em notação com pontos. |
-| `requestTimeoutMs` | Prazo para o servidor do Codex responder a cada pedido. |
+| `requestTimeoutMs` | Prazo para o servidor do Codex responder a cada pedido: um número para todos, ou um por método (`{ "turn/start": 300 }`). |
 
 **Opções do motor** (`new Engine({...})`)
 
@@ -166,7 +171,7 @@ O arquivo usado por `strelay run` e `strelay serve`:
 | `turnTimeoutMs` | 30 min | Tempo-limite de um turno. |
 | `interruptGraceMs` | 10 s | Quanto um turno interrompido pode demorar a parar antes de o processo ser morto. |
 | `idleCloseMs` | 10 min | Ociosidade depois da qual o processo do agente é fechado. |
-| `onUserAsk` | — | Responde um `ask` de um agente ao usuário. |
+| `onUserAsk` | — | Responde um `ask` de um agente ao usuário: `(de, texto, sessão)`, em que `sessão.askUser(perguntas)` abre um pedido de pergunta preso à sessão que perguntou. |
 
 ## Aprovações e perguntas
 
@@ -183,9 +188,59 @@ Com `approvals: true`, cada ferramenta que o agente não tem pré-aprovada vira 
 
 **Pergunta** (`kind: "question"`, com `questions`), respondida por `engine.answerQuestion(id, respostas)`. As respostas são `{ [id da pergunta]: [rótulos escolhidos ou texto livre] }`; `undefined` quer dizer que ninguém respondeu. Vem de `AskUserQuestion` no Claude e de `request_user_input` no Codex.
 
-**Plano do Claude.** Com `permissionMode: "plan"`, o `ExitPlanMode` chega como uma aprovação comum, com o plano em `input.plan`. Aceitar faz o Claude executar no mesmo turno; recusar com texto faz ele revisar.
-
 **Validade.** Um pedido pendente expira quando o turno acaba, é interrompido ou o processo morre. Um pedido que chegue fora de um turno é recusado na hora.
+
+**"Sempre nesta sessão".** O que foi aceito com `acceptForSession` não é perguntado de novo (a mesma ferramenta com a mesma entrada, as chaves do JSON em qualquer ordem) enquanto o processo do agente estiver de pé e a conversa for a mesma. Não é gravado: depois de o processo ser reaberto (ociosidade, `agent.update`, morte do processo, reinício do motor), o motor pergunta de novo, mesmo na mesma conversa. O aceito pertence à sessão do agente (cada processo que o motor abre), nunca ao nome do agente:
+
+- Quando a conversa da sessão muda (`/clear`, outro id), a lista se esvazia. Dois agentes na mesma conversa não compartilham nada.
+- Um "sempre nesta sessão" só é lembrado se, na hora da resposta, a sessão que perguntou ainda é a viva e não trocou de conversa desde o pedido (nem para voltar à mesma); senão vale como `accept`, só daquela vez (o registro do pedido diz `accept`).
+- O que uma sessão encerrada ainda chama (aprovação, pergunta, status, ferramentas do motor) é recusado na hora: aprovação negada, pergunta sem resposta, status ignorado. Cada sessão fala com o servidor MCP do motor por uma URL com um segredo só dela, revogado quando a sessão fecha; uma chamada também é recusada quando o processo da sessão já morreu, e cada ferramenta confere isso na hora de agir. Um pedido de um agente removido expira com ele, e `resolveApproval` devolve `false`.
+- No Codex, um pedido de outra thread ou de outro turno é recusado pelo adaptador sem chegar ao host. Todo pedido que chega antes de o Codex confirmar o turno (resposta a `turn/start`, ou `turn/started` numa compactação), com ou sem `turnId`, vai ao host na hora, nunca é respondido pelo que foi aceito, vale só daquela vez, e é retirado (expira) se a confirmação mostra que o turno era outro.
+
+O que o motor compara é a ferramenta e a entrada inteira do pedido. O Codex passa todos os parâmetros do pedido, menos os ids da ocorrência (thread, turno, item, aprovação, chamada): um pedido de rede, por exemplo, só diz o destino em `networkApprovalContext`. No Claude é a entrada da ferramenta, que é o que roda. O Claude recebe ainda, na aceitação, as regras que ele mesmo sugere (como `mkdir sub *`), que valem enquanto o processo dele vive.
+
+## Modos
+
+Dois eixos, os mesmos para todo CLI, escolhidos por agente (`mode` e `interaction` em `addAgent`, `agent.add`, `agent.update` e no config):
+
+| `mode` | O agente |
+|---|---|
+| `approval-required` | Pergunta antes de escrever arquivos ou rodar o que muda alguma coisa. |
+| `auto-accept-edits` | Edita arquivos da sua pasta sem perguntar; pergunta o resto. |
+| `auto` | O próprio CLI decide o que é seguro (um classificador ou um revisor dele). |
+| `full-access` | Não pergunta nada; nada fica em sandbox. |
+
+| `interaction` | O agente |
+|---|---|
+| `default` | Executa o que a mensagem pede. |
+| `plan` | Só propõe um plano (item `plan`, em markdown) e não executa nada. |
+
+**Tradução** (conferida no Claude Code 2.1.346 e no Codex 0.175.0):
+
+| Modo | Claude (`--permission-mode`) | Codex (política de aprovação + sandbox + revisor) |
+|---|---|---|
+| `approval-required` | `default` | `untrusted` + `readOnly` + `user` |
+| `auto-accept-edits` | `acceptEdits` | `on-request` + `workspaceWrite` + `user` |
+| `auto` | `auto` | `on-request` + `workspaceWrite` + `auto_review` |
+| `full-access` | `bypassPermissions`, com `--allow-dangerously-skip-permissions` (fora do plano) | `never` + `dangerFullAccess` + `user` |
+| `plan` (interação) | `plan` | `collaborationMode: plan` (API experimental) |
+
+- **Precedência.** Com `mode`, as opções de permissão do adaptador (`permissionMode` no Claude; `sandbox` e `approvalPolicy` no Codex) são ignoradas. Sem `mode`, elas decidem como antes, e o status não diz modo nenhum. Um adaptador que não declara modos (`capabilities.modes` ausente) não recebe modo e segue as suas opções.
+- **Erro de configuração.** Com `mode`, ou com `interaction: "plan"` (o plano conta como modo dado), uma opção que mexe em permissões (inclusive nos argumentos dados ao construtor do adaptador: `baseArgs` do Claude; no Codex, `-c`/`--config` em todas as formas, `-ck=v` inclusive, e as opções globais `-s`/`--sandbox`, `-a`/`--ask-for-approval`, `-p`/`--profile`, `--dangerously-bypass-approvals-and-sandbox`, `--dangerously-bypass-hook-trust`, `--approve-for-me`, `--full-auto` e `--add-dir`) é recusada por `addAgent`, `updateAgent`, `agent.add`, `agent.update` e pelo config da CLI, com uma mensagem que nomeia o argumento. No Claude, em `extraArgs` (nas formas `--x valor` e `--x=valor`): `--permission-mode`, `--permission-prompt-tool`, `--permission-prompts`, `--dangerously-skip-permissions`, `--allow-dangerously-skip-permissions`, `--allowedTools`/`--allowed-tools`, `--disallowedTools`/`--disallowed-tools`, `--add-dir`, `--settings`, `--setting-sources`, `--agent`, `--agents`, `--plugin-dir` e `--plugin-url`. No Codex, em `config` (com as chaves lidas como o Codex as lê: `"approval_policy"` e `approval_policy` são a mesma): `approval_policy`, `approvals_reviewer`, `sandbox_mode`, `sandbox_workspace_write`, `permissions`, `default_permissions`, `profile`, `profiles` e toda chave com "approval" no caminho (como `mcp_servers.<nome>.default_tools_approval_mode`), na forma com pontos ou aninhada. Sem `mode`, nada disso é conferido. Com ou sem `mode`, o servidor MCP do motor (`relay`) é reservado: no Codex, `mcp_servers` dado inteiro na raiz (tabela, escalar, `null` ou lista) e qualquer chave sob `mcp_servers.relay` são recusados (outros servidores vão por caminho, `mcp_servers.<nome>.<campo>`), e o `config` vai ao Codex como foi escrito; no Claude, `--mcp-config` em `extraArgs` é recusado (outra configuração poderia redefinir esse servidor, cujas ferramentas são pré-aprovadas). A opção `allowedTools` do Claude (ferramentas pré-aprovadas, além das do motor) continua valendo com `mode`.
+- **Modo não oferecido.** Cada adaptador declara em `capabilities.modes` os modos que o CLI garante. Um modo pedido e não oferecido roda como `approval-required`, que é o piso: vale também com a lista vazia, e nunca dá lugar às opções antigas. O motor nunca imita um modo respondendo aprovações por ele. O registro guarda o que foi pedido (`mode`, `interaction`); `status.mode` e `status.interaction` dizem o que está valendo. Se a sessão descobre que o CLI instalado não oferece um modo, ela o tira de `capabilities` do agente; uma correção só tira, nunca devolve um modo. No Claude (o CLI começa em outro modo que o pedido), o processo já roda no modo em que o CLI ficou e o próximo, em `approval-required`. No Codex, um revisor automático recusado faz a mesma sessão passar a `approval-required` e repetir o pedido (também na abertura da thread, sem tomar a recusa por conversa perdida); um modo de plano recusado põe `planMode: false` no agente.
+- **Plano sem modo de plano.** Um agente com `interaction: "plan"` nunca executa nada por conta própria. Se o CLI recusa o modo de plano, ou se o adaptador não tem modo de plano, todo turno desse agente falha sem rodar, com falha `permission` (`sessionReusable: true`) e uma explicação: o CLI não tem (ou não está em) modo de plano; troque `interaction` para `default` com `agent.update`. Até lá `status.interaction` continua `plan` (o agente pede plano e não roda), e o sandbox mandado ao Codex é `readOnly`.
+  - No Codex, a recusa vem do `initialize` (sem API experimental) ou do `turn/start` (sem `collaborationMode`). Um agente em `default` não falha por isso: o pedido é repetido sem o que o Codex recusou.
+  - No Claude, um agente em plano sobe com `--permission-mode plan` e nunca com `--allow-dangerously-skip-permissions` nem `--dangerously-skip-permissions`, qualquer que seja o `mode`; o prompt é escrito na hora. O adaptador acompanha cada anúncio de modo do CLI (resposta ao `initialize`, linha `init`, linhas de status) da conversa corrente, a que só muda por uma linha do turno em andamento: a `init`, o `conversation_reset` do `/clear` ou o `result` dele (uma linha de status nunca a troca, nem uma que chega entre turnos; um anúncio com outro `session_id`, conhecido ou não, é ignorado): se, durante um turno e sem um `ExitPlanMode` aceito, ele diz outro modo que não `plan`, o turno termina na hora com aquela falha e o processo é fechado (a árvore inteira, como num `close()`); nada mais dele é lido nem respondido, então nenhum pedido de permissão dele chega ao host e nenhum `allow` sai. A conversa continua retomável. Um anúncio fora de um turno só atualiza o status. Os pedidos de um turno que o adaptador encerrou (resultado, falha, saída do plano, processo morto) são retirados na hora: expiram, e `resolveApproval`/`answerQuestion` deles devolvem `false`. Nos dois adaptadores, uma resposta só vai ao CLI se, no instante de escrever, a sessão está aberta e o turno do pedido ainda é o que está rodando (no Codex, senão, vai a recusa do tipo do pedido); e um pedido que chega sem turno em andamento (antes do primeiro, depois do fim, entre turnos) é recusado pelo adaptador sem chegar ao host. Entre o prompt e esse anúncio, a defesa é a do próprio CLI: fora do plano e sem os argumentos de acesso total, ele pergunta antes de escrever.
+  - As correções de capacidade valem por execução do motor: um agente recriado depois de um reinício volta a declarar o que o adaptador declara (o CLI pode ter sido atualizado) e a recusa é redescoberta na primeira tentativa. Com o registro em `plan`, o Codex continua com sandbox `readOnly` e o Claude sobe em `plan`.
+- **Quem pergunta.** Os modos que perguntam dependem de o host responder pedidos (`approvals: true`). Sem isso, o que seria perguntado é negado, e o modo não muda por baixo. As ferramentas do motor (`ask`, `send`, `list_agents`) não perguntam em modo nenhum.
+- **Troca.** `agent.update { mode, interaction }` (ou `engine.updateAgent`) vale a partir do próximo turno: o processo do agente é reaberto e continua a conversa. No meio de um turno a troca é recusada.
+- **`auto`.** No Claude, quem decide é o classificador do CLI; no Codex, um revisor dele (`approvalsReviewer: "auto_review"`) responde às escaladas no lugar do usuário. O que cada um barra não foi levantado.
+- **Configurações do usuário.** Os arquivos de settings do próprio Claude Code (do usuário, do projeto, gerenciados) podem pré-aprovar ferramentas (`permissions.allow`) ou responder pedidos por ganchos. O motor não os vê nem os limita: um modo nunca é mais restrito do que essas configurações deixam. O mesmo vale para o `config.toml` do Codex naquilo que os parâmetros de cada turno não substituem.
+- **`full-access`.** No Claude, as configurações do próprio usuário ainda podem exigir aprovação (ou desligar o `bypassPermissions`; o CLI começa então em `default`, e o agente roda `approval-required`).
+
+**Plano no Claude.** O CLI sobe em `--permission-mode plan`. O plano sai como item `plan` e o `ExitPlanMode` chega como aprovação comum, com o plano em `input.plan`. Aceitar faz o Claude executar no mesmo turno, no `mode` do agente (o adaptador pede ao CLI esse modo junto com a aceitação), menos em `full-access`: um processo aberto em plano não tem acesso total, então depois do plano ele pergunta o que precisar; o acesso total volta quando o processo é reaberto fora do plano. O registro do agente passa a `interaction: "default"` quando o adaptador escreve o `allow` do `ExitPlanMode` no CLI, não pela linha de status que vem depois; se o `allow` não chega a ser escrito (o turno já tinha acabado), o registro continua em `plan`. Recusar com texto faz ele revisar, e o agente continua em plano.
+
+**Plano no Codex.** Com `interaction` dado (`plan` ou `default`), o adaptador liga a API experimental no `initialize` e manda `collaborationMode` em cada `turn/start`, com `plan` ou `default` (o modo fica na thread até outro turno dizer o contrário). Em plano o sandbox é sempre `readOnly`, qualquer que seja o `mode` (a política de aprovação continua a do modo): as instruções de plano do Codex pedem que ele não execute, e o sandbox garante. De volta a `default`, vale o sandbox do modo. O turno não executa nada: o plano chega em pedaços (`delta` de `kind: "plan"`) e fecha com o item `plan`, que é também a resposta do turno. Não há aprovação: para executar, troque `interaction` para `default` e mande uma mensagem.
 
 ## Interrupção
 
@@ -259,7 +314,8 @@ O `ask` rejeita com um `AgentFailure` que carrega os mesmos campos, e o texto di
 |---|---|
 | `model` | Modelo em uso, no nome que o agente dá. |
 | `effort` | Esforço de raciocínio em uso. |
-| `permissionMode` | Modo de permissão, nos termos do CLI (no Codex, sandbox e política de aprovação). |
+| `permissionMode` | Modo de permissão, nos termos do CLI (no Codex, sandbox e política de aprovação, e `auto_review` quando o revisor é o do Codex). |
+| `mode`, `interaction` | Os [modos](#modos) que estão valendo, quando o agente tem `mode` ou `interaction`. |
 | `context` | `usedTokens` e `maxTokens`: quanto da janela de contexto a conversa ocupa. |
 | `limits` | Uma entrada por franquia (`5h`, `7d`): `usedPercent` e `resetsAt`. |
 
@@ -267,7 +323,7 @@ O custo de cada turno continua em `costUsd` no registro do turno (só o Claude i
 
 A lista de comandos chega quando o processo do agente abre, isto é, no primeiro turno, e fica guardada no estado. Um agente novo começa com a lista de outro agente do mesmo CLI, se houver.
 
-**Trocar modelo e opções.** `engine.updateAgent(nome, { model, role, options })` muda como o agente roda a partir do próximo turno e mantém a conversa. Só muda o que for passado; `null` limpa o campo; `options` é mesclado chave a chave. O processo do agente é reaberto com a configuração nova. No meio de um turno a troca é recusada.
+**Trocar modelo e opções.** `engine.updateAgent(nome, { model, role, options, mode, interaction })` muda como o agente roda a partir do próximo turno e mantém a conversa. Só muda o que for passado; `null` limpa o campo; `options` é mesclado chave a chave. O processo do agente é reaberto com a configuração nova. No meio de um turno a troca é recusada.
 
 ## Estado e eventos
 
@@ -299,7 +355,7 @@ A decisão vale pela versão lida dentro da transação que grava: se outro moto
 
 Uma migração que muda a forma dos registros apaga o log de eventos, que guarda a forma antiga. A numeração continua de onde estava, e um cliente com qualquer cursor de antes da migração, mesmo o mais recente, recebe uma fotografia, como depois de uma poda.
 
-Não é persistido: o que foi aceito "na sessão" (volta a perguntar depois de um reinício) e a contagem de turnos.
+Não é persistido: o que foi aceito "sempre nesta sessão" (volta a perguntar quando o processo do agente é reaberto) e a contagem de turnos.
 
 ## Itens e texto parcial
 
@@ -309,6 +365,7 @@ O `event` de um registro `item` é um destes, na ordem em que o agente os produz
 |---|---|---|
 | `text` | `text`, `id?` | Um bloco da resposta, inteiro. |
 | `reasoning` | `text`, `id?` | Um bloco do raciocínio do agente, inteiro. |
+| `plan` | `text`, `id?` | O plano que o agente propõe, em markdown (veja [Modos](#modos)). |
 | `tool_use` | `id`, `name`, `input`, `detail?` | Uma chamada de ferramenta, com a entrada crua do CLI. |
 | `tool_result` | `id`, `isError`, `text`, `exitCode?` | O resultado da chamada de mesmo `id`. `exitCode` vem de um comando executado. |
 | `notice` | `level` (`info`, `warning`, `error`), `code?`, `text` | Algo que o CLI avisa fora da resposta. Códigos: `compaction` (a conversa foi compactada) e `model_rerouted` (o provedor trocou o modelo). |
@@ -327,7 +384,7 @@ O `event` de um registro `item` é um destes, na ordem em que o agente os produz
 
 O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que entram); o do Codex é o que ele manda. Um `Write` do Claude é `add` se o arquivo ainda não existe, na pasta do agente, quando a chamada chega, senão `update` (sem `diff`). É uma estimativa: a chamada chega antes de a ferramenta rodar e antes da aprovação, e o arquivo pode ser criado nesse meio-tempo.
 
-**Texto parcial.** Enquanto escreve um bloco de texto ou de raciocínio, o adaptador emite pedaços (`delta`) com o mesmo `id` que o bloco inteiro terá. Pedaço não é estado: não é gravado, não tem `seq` e não aparece em `engine.on`. Quem quer os pedaços usa `engine.onDelta(ouvinte)` (ou `subscribe { deltas: true }` no servidor) e recebe `{ agent, turn, kind, id, text }`, em que `text` é o que veio desde o pedaço anterior do mesmo bloco. O motor junta os pedaços e os entrega no máximo a cada 50 ms, e sempre antes do item que fecha o bloco; o cliente então troca o rascunho pelo item. O item de um bloco tira antes dele só os pedaços daquele bloco; os de outros blocos abertos seguem a cadência. Pedaços que chegam depois do item, depois do fim do turno ou depois de `stop()` são descartados (os já entregues ao motor quando a parada começa saem, em ordem; só os que ainda esperavam os 50 ms se perdem), como qualquer evento de um turno encerrado (também os que um adaptador emite enquanto o motor fecha o processo de um turno abandonado). Um bloco que o turno não terminou (interrompido, por exemplo) nunca vira item: ao ver o fim do turno, o cliente descarta os rascunhos que sobraram.
+**Texto parcial.** Enquanto escreve um bloco de texto, de raciocínio ou de plano (`kind`: `text`, `reasoning` ou `plan`), o adaptador emite pedaços (`delta`) com o mesmo `id` que o bloco inteiro terá. Pedaço não é estado: não é gravado, não tem `seq` e não aparece em `engine.on`. Quem quer os pedaços usa `engine.onDelta(ouvinte)` (ou `subscribe { deltas: true }` no servidor) e recebe `{ agent, turn, kind, id, text }`, em que `text` é o que veio desde o pedaço anterior do mesmo bloco. O motor junta os pedaços e os entrega no máximo a cada 50 ms, e sempre antes do item que fecha o bloco; o cliente então troca o rascunho pelo item. O item de um bloco tira antes dele só os pedaços daquele bloco; os de outros blocos abertos seguem a cadência. Pedaços que chegam depois do item, depois do fim do turno ou depois de `stop()` são descartados (os já entregues ao motor quando a parada começa saem, em ordem; só os que ainda esperavam os 50 ms se perdem), como qualquer evento de um turno encerrado (também os que um adaptador emite enquanto o motor fecha o processo de um turno abandonado). Um bloco que o turno não terminou (interrompido, por exemplo) nunca vira item: ao ver o fim do turno, o cliente descarta os rascunhos que sobraram.
 
 **Tokens.** O registro do turno leva `usage { inputTokens, outputTokens, cachedInputTokens?, cacheCreationTokens?, reasoningTokens? }`: o gasto do turno, não o acumulado. `inputTokens` conta toda a entrada, inclusive o que foi lido do cache e gravado nele (`cachedInputTokens` e `cacheCreationTokens` dizem quanto); `reasoningTokens` é parte de `outputTokens`. Um turno que o CLI informa com zero tokens (a compactação, nos dois) fica sem `usage`: o modelo trabalhou, mas o CLI não diz quanto.
 
@@ -364,10 +421,10 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 | `request.answer { requestId, answers }` | Responde uma pergunta; `answers: null` quando não vai responder. |
 | `turn.interrupt { agent?, hold? }` | Interrompe o turno de um agente, ou todos. Com `hold`, a fila do agente fica retida. |
 | `agent.resume { name }` | Solta a fila retida de um agente. |
-| `agent.add { agent }` | Cria um agente. |
+| `agent.add { agent }` | Cria um agente; `agent` tem os campos do config, `mode` e `interaction` inclusive. |
 | `agent.remove { name }` | Remove um agente; a conversa fica guardada. |
 | `agent.setPeers { name, peers }` | Muda com quem ele fala; `null` para todos. |
-| `agent.update { name, model?, role?, options? }` | Muda como o agente roda a partir do próximo turno; a conversa fica. |
+| `agent.update { name, model?, role?, options?, mode?, interaction? }` | Muda como o agente roda a partir do próximo turno; a conversa fica. Um modo que não existe é recusado (`rejected`). |
 | `session.reset { agent }` | Esquece a conversa do agente. |
 
 **Erros:** `unauthorized`, `incompatible` (o cliente fala outra versão do protocolo; o texto traz as duas), `bad_request`, `rejected` (o motor recusou: agente desconhecido, nome em uso, limite de turnos) e `already_settled` (o pedido já foi respondido, por este ou por outro cliente, ou expirou; ou a mensagem não está mais na fila, ou está entrando num turno).
@@ -376,7 +433,7 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 
 - Vários clientes recebem os mesmos eventos, na mesma ordem. A primeira resposta a um pedido vale.
 - Um `ask` de um agente ao usuário vira um pedido de pergunta que qualquer cliente pode responder.
-- Os agentes criados pelos clientes voltam, com suas conversas, quando o servidor reinicia.
+- Os agentes criados pelos clientes voltam, com suas conversas, quando o servidor reinicia. Um agente gravado que não passa mais na conferência (uma combinação de opções que uma versão nova recusa, por exemplo) não é recriado: o servidor avisa no stderr com o nome e o motivo, sobe com os outros e marca o registro dele `removed` (a conversa fica guardada). Um agente do arquivo de config que não passa impede a subida: é entrada do usuário.
 - A lembrança dos `commandId` (os últimos 2000) fica em memória: depois de um reinício do servidor, repetir um comando antigo executa de novo.
 - **Conexão lenta.** O servidor olha quanto está esperando para sair em cada conexão. Acima de 8 MiB os pedaços de texto daquela conexão são descartados; os eventos continuam. Acima de 32 MiB a conexão é fechada com o código 4413, e o cliente assina de novo com o seu cursor. A fotografia ou a recuperação que o próprio `subscribe` manda não contam: o teto vale sobre o que ela acrescentou à fila (o que já esperava continua contando), até a conexão esvaziar abaixo dele uma vez. Sem isso, um cliente que perdeu mais que o teto nunca alcançaria. Um `subscribe` numa conexão que já passou do teto a fecha com 4413, em vez de ganhar outra exceção. No Windows o sistema aceita muito do que um cliente parado não lê, e a fila que o servidor vê só cresce em rajadas: o teto protege contra rajadas, não substitui o fechamento da conexão pelo sistema. Os dois limites são opções de `startServer` (`deltaBufferLimit` e `bufferLimit`).
 
@@ -384,9 +441,9 @@ Os tipos de tudo isso estão em `staticrelay/protocol`, com `PROTOCOL_VERSION`, 
 
 ## Adaptadores
 
-Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comuns (`text`, `reasoning`, `delta`, `tool_use`, `tool_result`, `notice`, `session`) e leva de volta as respostas do host.
+Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comuns (`text`, `reasoning`, `plan`, `delta`, `tool_use`, `tool_result`, `notice`, `session`) e leva de volta as respostas do host.
 
-**Capacidades.** Cada adaptador declara o que o seu CLI faz em `capabilities`, e o registro do agente leva uma cópia. Clientes e o motor leem isso, não o nome do adaptador. Campo ausente quer dizer que não há. A declaração é o que o adaptador sabe fazer; a sessão corrige o registro do agente quando descobre que o CLI instalado não oferece algo (hoje: `steer` num Claude sem os sinais exigidos). O `auth` mostra a declaração; o registro do agente, o que vale para ele.
+**Capacidades.** Cada adaptador declara o que o seu CLI faz em `capabilities`, e o registro do agente leva uma cópia. Clientes e o motor leem isso, não o nome do adaptador. Campo ausente quer dizer que não há. A declaração é o que o adaptador sabe fazer; a sessão corrige o registro do agente quando descobre que o CLI instalado não oferece algo (hoje: `steer` num Claude sem os sinais exigidos, e os [modos](#modos) que o CLI recusa). O `auth` mostra a declaração; o registro do agente, o que vale para ele.
 
 | Capacidade | O que quer dizer | Claude | Codex |
 |---|---|---|---|
@@ -394,7 +451,9 @@ Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comu
 | `approvals` | Pede aprovação ao host. | sim | sim |
 | `questions` | Faz perguntas ao usuário. | sim | sim |
 | `declineMessage` | O motivo de uma recusa chega ao agente. | sim | não (só no formato antigo de pedido) |
-| `planMode` | Tem modo de plano, com o plano chegando como aprovação. | sim | não |
+| `planMode` | Tem modo de plano (`interaction: "plan"`): o agente propõe um plano e não executa nada. | sim | sim (API experimental) |
+| `planApproval` | Sair do plano chega como pedido de aprovação (o agente pede para executar). Sem ela, quem sai do plano é o cliente (`interaction: "default"`). | sim (`ExitPlanMode`) | não |
+| `modes` | Os modos de execução que o CLI garante. | os quatro | os quatro |
 | `commands` | Roda e lista comandos do próprio CLI. | sim | sim (só `/compact`) |
 | `cost` | Informa o custo de cada turno. | sim | não |
 | `resume` | Um processo novo continua a conversa pelo id. | sim | sim |
@@ -407,7 +466,7 @@ Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comu
 
 **Codex.** Um processo `codex app-server` (JSON-RPC por stdio) com uma thread. Um processo novo continua com `thread/resume`. Particularidades:
 
-- Cada turno reenvia a política de aprovação e a de sandbox. A de sandbox vai só com o tipo, então o que estiver em `sandbox_workspace_write` no `config.toml` do usuário não vale para esses turnos.
+- Cada turno reenvia a política de aprovação e a de sandbox (e, com `mode`, o revisor; com `interaction`, o `collaborationMode`). A de sandbox vai só com o tipo, então o que estiver em `sandbox_workspace_write` no `config.toml` do usuário não vale para esses turnos.
 - Se o servidor do Codex não responder a um pedido (30 s para `initialize`, 2 min para os demais), o turno falha com essa explicação e o processo é trocado.
 - As ferramentas do motor são pré-aprovadas no Codex, mesmo sem ninguém para aprovar.
 - Tokens de um turno, por thread: o adaptador guarda o maior total que o Codex já informou. Uma contagem que não passa dele (repetida, atrasada, ou a que o Codex manda ao retomar a thread) não muda nada; uma que passa dá o que cresceu ao turno que ela nomeia. Assim nada é contado duas vezes, em qualquer ordem.
@@ -420,7 +479,8 @@ Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comu
 Implemente `AgentAdapter` (em `src/types.ts`):
 
 - `capabilities` diz o que o CLI faz (veja a tabela acima). Declare só o que o CLI garante; o que ficar de fora conta como não suportado.
-- `open(input)` recebe o `sessionId` a continuar, as instruções, a URL do servidor MCP e as opções, sobe o CLI e devolve uma `AgentSession`.
+- `open(input)` recebe o `sessionId` a continuar, as instruções, a URL do servidor MCP e as opções, sobe o CLI e devolve uma `AgentSession`. `input.mode` e `input.interaction` são os modos já resolvidos pelo motor (um modo não oferecido chega como `approval-required`; `interaction` só chega a quem declara `planMode`); quando vêm, mandam sobre as opções de permissão. Informe os modos que valem por `onStatus({ mode, interaction })`.
+- No modo de plano, emita o plano como `{ type: 'plan', text, id? }` (pedaços: `delta` de `kind: 'plan'`). Se o CLI sair do plano sozinho no meio do turno (um plano aprovado), emita `{ type: 'interaction', interaction: 'default' }`: o registro do agente acompanha.
 - `runTurn(prompt, onEvent)` emite eventos e resolve com um `TurnResult`. Nunca rejeita: falha do agente, inclusive morte do processo no meio, vira `isError: true`, de preferência com a classe em `failure`. Os tokens do turno vão em `usage`.
 - Os eventos estão em [Itens e texto parcial](#itens-e-texto-parcial). Um bloco que chega em pedaços leva um `id` nos `delta` e no `text` ou `reasoning` final; ponha `detail` nas ferramentas que reconhecer.
 - `interrupt()` pede ao turno que pare; `runTurn` então resolve com `interrupted: true`. O que foi entregue por `steer` e o agente ainda não leu é descartado.
@@ -441,6 +501,7 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 |---|---|
 | `start()` / `stop()` | Sobe o servidor MCP local / encerra turnos, processos e o estado. |
 | `addAgent(spec)` / `removeAgent(nome)` | Cria ou remove um agente. |
+| `retireAgent(nome)` | Marca como removido um agente que o estado conhece de uma execução anterior e que não está no motor (um que não pôde ser recriado). |
 | `setPeers(nome, pares)` | Muda com quem o agente fala. |
 | `ask(de, para, texto, modo?)` | Entrega e resolve com a resposta; rejeita com `AgentFailure`. `modo` vale para mensagens do usuário. |
 | `send(de, para, texto)` | Entrega sem esperar. |

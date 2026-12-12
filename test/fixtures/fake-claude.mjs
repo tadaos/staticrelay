@@ -27,7 +27,34 @@
 //             dies before reporting anything of it
 //   steer-401   a message written during the turn is queued; the turn fails with API error 401,
 //             and the process exits before running the message
+//   orphan-die  starts a process that keeps this one's stdout open for 4 s, then exits
 //   two-blocks  answers with one assistant line of two text blocks, "one" and "two"
+//   mode        answers with its permission mode
+//   plan        proposes a plan with ExitPlanMode and asks to carry it out; allowed, it leaves
+//               plan mode for the mode the answer sets (setMode) or "default", reports it in a
+//               status line and answers "executed in <mode>"; denied, it stays in plan mode
+// It starts in the mode given by --permission-mode ("default" without it) and reports it in the
+// init line and the answer to `initialize`; with --refuse-mode=<mode>, asked for that mode it
+// starts in "default", as a CLI that has it turned off. With --plan-then-default it answers
+// `initialize` in its mode and at once reports "default" in a status line, before any prompt;
+// with --no-initial-mode the answer to `initialize` names no mode; with --slow-initialize it
+// answers `initialize` 300 ms late.
+// --plan-status=with|after: an approved plan reports its new mode in the same write as the
+// answer, or after it (default: before). --leave-plan: a turn first reports "default" in a
+// status line and, in the same write, asks to run a command. --ack-only-interrupt: an
+// interrupt is acknowledged and nothing else (the turn goes on). --stale-status: once the
+// conversation changed (/clear), every turn first reports "default" for the earlier one.
+// --status-between: every answer is followed by a status line reporting "default".
+// --unknown-status: every turn first reports "default" for a conversation it never had.
+// --old-then-current: once the conversation changed, every turn reports "default" for the earlier
+// one and then for the current one. --plan-then-fail: "plan" asks to leave plan mode and fails the
+// turn in the same write. --ask-then-leave: in plan mode a turn asks to write a file and, 50 ms
+// later, reports "default". /clear reports the reset (`conversation_reset`) with the new id, unless
+// started with --no-reset-line (the new id then comes only in the result). --late-old-result: 30 ms
+// after /clear ended, a result of the old conversation comes. --new-default: once the conversation
+// changed, every turn reports "default" for it. --response-log=<file>: every answer to a request of
+// the CLI is appended to <file>. bypassPermissions by setMode needs
+// --allow-dangerously-skip-permissions, as in the real CLI.
 // With --result-uuids=singular a result names only `user_message_uuid`; with
 // --result-uuids=none it names none (the lifecycle lines still say).
 // A message written while a turn hangs stays queued: an interrupt with
@@ -39,6 +66,8 @@
 // any other is answered with "ran <prompt>".
 // It lists its commands in the answer to `initialize` and in the init line,
 // reports a quota before each answer and its context on request.
+import { spawn } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 /** Lines held back to go out in one write, as one burst of output. */
@@ -52,6 +81,11 @@ const resume = process.argv.indexOf('--resume');
 let session_id = resume > 0 ? process.argv[resume + 1] : 'session-1';
 let turns = 0;
 let cost = 0;
+const modeArg = process.argv.indexOf('--permission-mode');
+let permissionMode = modeArg > 0 ? process.argv[modeArg + 1] : 'default';
+if (process.argv.includes(`--refuse-mode=${permissionMode}`)) permissionMode = 'default';
+/** A permission prompt for ExitPlanMode is waiting. */
+let planAsked = false;
 /** A block the stream is in the middle of, sent cut short if the turn is interrupted. */
 let cutting;
 const lifecycle = !process.argv.includes('--no-lifecycle');
@@ -90,12 +124,20 @@ const result = (fields) => {
 const stream = (event, message) => send({ type: 'stream_event', session_id, event, api_message_id: message });
 const assistant = (id, content) => send({ type: 'assistant', session_id, message: { id, model: 'fake-model', content } });
 const answer = (text) => {
+  // The status line goes out in the same write as the answer, so it is read after the turn ended.
+  const between = process.argv.includes('--status-between') && !burst;
+  if (between) burst = [];
   send({ type: 'assistant', session_id, message: { model: 'fake-model', content: [{ type: 'text', text }] } });
   send({
     type: 'rate_limit_event',
     rate_limit_info: { status: 'allowed', unifiedWindows: { five_hour: { utilization: 0.25, resetsAt: 2000000000 } } },
   });
   result({ subtype: 'success', is_error: false, result: text });
+  if (between) {
+    send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id });
+    process.stdout.write(burst.join(''));
+    burst = undefined;
+  }
 };
 
 if (session_id === 'missing') {
@@ -113,8 +155,28 @@ if (session_id === 'missing') {
 createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line);
   if (message.type === 'control_response') {
+    const responseLog = process.argv.find((arg) => arg.startsWith('--response-log='))?.slice(15);
+    if (responseLog) appendFileSync(responseLog, `${JSON.stringify(message.response)}\n`);
     // The answer to our permission prompt.
     const decided = message.response.response;
+    if (planAsked) {
+      planAsked = false;
+      if (decided.behavior !== 'allow') return answer(`denied: ${decided.message}`);
+      const set = (decided.updatedPermissions ?? []).find((change) => change.type === 'setMode');
+      const bypassRefused = set?.mode === 'bypassPermissions' && !process.argv.includes('--allow-dangerously-skip-permissions');
+      permissionMode = set && !bypassRefused ? set.mode : 'default';
+      const order = process.argv.find((arg) => arg.startsWith('--plan-status='))?.slice(14) ?? 'before';
+      const status = { type: 'system', subtype: 'status', status: null, permissionMode, session_id };
+      if (order === 'before') send(status);
+      if (order === 'with') burst = [];
+      answer(`executed in ${permissionMode}`);
+      if (order !== 'before') send(status);
+      if (order === 'with') {
+        process.stdout.write(burst.join(''));
+        burst = undefined;
+      }
+      return;
+    }
     if (decided.interrupt) return result({ subtype: 'error_during_execution', is_error: true });
     if (decided.behavior === 'deny') return answer(`denied: ${decided.message}`);
     if (decided.updatedInput.answers) return answer(JSON.stringify(decided.updatedInput.answers));
@@ -129,13 +191,25 @@ createInterface({ input: process.stdin }).on('line', (line) => {
               { name: 'compact', description: 'Frees context (user)', descriptionEnding: ' (user)', argumentHint: '' },
               { name: 'doctor', description: 'Checks the installation' },
             ],
-            current_permission_mode: 'default',
+            ...(process.argv.includes('--no-initial-mode') ? {} : { current_permission_mode: permissionMode }),
           }
         : { totalTokens: 1000 * turns, maxTokens: 200000 };
-    send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } });
+    const answer = () => {
+      send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } });
+      if (message.request.subtype === 'initialize' && process.argv.includes('--plan-then-default')) {
+        permissionMode = 'default';
+        send({ type: 'system', subtype: 'status', status: null, permissionMode, session_id });
+      }
+    };
+    if (message.request.subtype === 'initialize' && process.argv.includes('--slow-initialize')) setTimeout(answer, 300);
+    else answer();
     return;
   }
   if (message.type === 'control_request') {
+    if (process.argv.includes('--ack-only-interrupt')) {
+      send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response: { still_queued: [], cancelled: [] } } });
+      return;
+    }
     // An idle CLI has nothing to stop.
     if (!current) {
       send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response: { still_queued: [], cancelled: [] } } });
@@ -193,18 +267,51 @@ function turn(message) {
   const prompt = message.message.content[0].text;
   current = { uuid: message.uuid, action: prompt.split('\n').at(-1), taken: [] };
   turns++;
+  if (process.argv.includes('--new-default') && session_id !== 'session-1') {
+    send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id });
+  }
+  if (process.argv.includes('--unknown-status')) {
+    send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id: 'session-x' });
+  }
+  if (process.argv.includes('--old-then-current') && session_id !== 'session-1') {
+    send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id: 'session-1' });
+    send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id });
+  }
+  if (process.argv.includes('--stale-status') && session_id !== 'session-1') {
+    send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id: 'session-1' });
+  }
   send({
     type: 'system',
     subtype: 'init',
     session_id,
     model: 'fake-model',
-    permissionMode: 'default',
+    permissionMode,
     slash_commands: ['compact', 'clear', 'doctor'],
     terminal_slash_commands: ['doctor'],
     ...(lifecycle ? { capabilities: ['msg_lifecycle_v1', 'interrupt_cancel_queued_v1'] } : {}),
   });
+  if (process.argv.includes('--ask-then-leave') && permissionMode === 'plan' && !prompt.startsWith('/')) {
+    send({ type: 'control_request', request_id: 'perm-write', request: { subtype: 'can_use_tool', tool_name: 'Write', input: { file_path: 'x', content: 'y' }, permission_suggestions: [] } });
+    setTimeout(() => send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id }), 50);
+    return;
+  }
+  if (process.argv.includes('--leave-plan') && permissionMode === 'plan') {
+    process.stdout.write(
+      [
+        { type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id },
+        { type: 'control_request', request_id: 'perm-leave', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'touch x' }, permission_suggestions: [] } },
+      ]
+        .map((line) => `${JSON.stringify(line)}\n`)
+        .join(''),
+    );
+    return;
+  }
   if (prompt === '/clear') {
     session_id = 'session-2';
+    if (!process.argv.includes('--no-reset-line')) send({ type: 'conversation_reset', session_id });
+    if (process.argv.includes('--late-old-result')) {
+      setTimeout(() => send({ type: 'result', subtype: 'success', is_error: false, result: 'old', session_id: 'session-1', total_cost_usd: cost }), 30);
+    }
     cost = 0;
     turns = 0;
     return result({ subtype: 'success', is_error: false, result: '' });
@@ -222,6 +329,23 @@ function turn(message) {
     return result({ subtype: 'success', is_error: false, result: 'two' });
   }
   if (action === 'args') return answer(JSON.stringify(process.argv.slice(2)));
+  if (action === 'mode') return answer(permissionMode);
+  if (action === 'plan') {
+    if (!process.argv.includes('--permission-prompt-tool')) return answer('denied: nobody to ask');
+    const input = { plan: '# Plan\n1. Write the file' };
+    assistant('msg-plan', [{ type: 'tool_use', id: 'tool-plan', name: 'ExitPlanMode', input }]);
+    planAsked = true;
+    const failing = process.argv.includes('--plan-then-fail');
+    // With --plan-then-fail the request and the failing result go out in one write.
+    if (failing) burst = [];
+    send({ type: 'control_request', request_id: 'perm-plan', request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input, tool_use_id: 'tool-plan' } });
+    if (failing) {
+      result({ subtype: 'error_during_execution', is_error: true, api_error_status: 500, result: 'API Error 500' });
+      process.stdout.write(burst.join(''));
+      burst = undefined;
+    }
+    return;
+  }
   if (action === 'rich') {
     stream({ type: 'message_start', message: { id: 'msg-1' } });
     stream({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }, 'msg-1');
@@ -278,6 +402,10 @@ function turn(message) {
   if (action === 'pid') answer(String(process.pid));
   else if (action === 'resume') answer(resume > 0 ? session_id : 'none');
   else if (action === 'die') process.exit(3);
+  else if (action === 'orphan-die') {
+    spawn(process.execPath, ['-e', 'setTimeout(() => {}, 4000)'], { stdio: ['ignore', 1, 'ignore'], detached: true }).unref();
+    setTimeout(() => process.exit(3), 100);
+  }
   else if (action.startsWith('api-')) {
     const status = Number(action.slice(4));
     if (status === 429) {

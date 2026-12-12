@@ -4,11 +4,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { afterEach, expect, test } from 'vitest';
+import { afterEach, describe, expect, test } from 'vitest';
 import { ClaudeAdapter } from '../src/adapters/claude.ts';
 import { Engine, StateFailure } from '../src/engine.ts';
 import { SCHEMA_VERSION, Store, type Migration } from '../src/store.ts';
-import { USER, type AdapterEvent, type AgentAdapter, type EngineEvent, type Snapshot, type TurnResult } from '../src/types.ts';
+import {
+  USER,
+  type AdapterEvent,
+  type AgentAdapter,
+  type AgentRecord,
+  type EngineEvent,
+  type Snapshot,
+  type TurnResult,
+} from '../src/types.ts';
 import { approvalAsked } from './helpers.ts';
 
 const fixture = (name: string) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
@@ -47,7 +55,11 @@ function replica() {
   return {
     apply(event: EngineEvent) {
       const id =
-        event.type === 'agent' ? event.record.name : event.type === 'commands' ? event.record.agent : event.record.id;
+        event.type === 'agent'
+          ? event.record.name
+          : event.type === 'commands'
+            ? event.record.agent
+            : event.record.id;
       records.set(`${event.type}:${id}`, event.record);
       seq = Math.max(seq, event.seq);
     },
@@ -588,4 +600,138 @@ test('a write that fails in the middle of a turn shuts the engine down; the aske
   healed();
   const reopened = open({ dbPath });
   expect(reopened.recovered.turns).toMatchObject([{ status: 'interrupted' }]);
+});
+
+/**
+ * Asks to use "Bash" with the input written as JSON on the prompt's last line,
+ * and answers with the decision. "new" instead starts another conversation, as `/clear` does.
+ */
+function keyed(): AgentAdapter {
+  return {
+    kind: 'fake',
+    open: (input) => {
+      let session = input.sessionId ?? 's-1';
+      return {
+        alive: true,
+        async runTurn(prompt, onEvent) {
+          const line = prompt.split('\n').at(-1)!;
+          if (line === 'new') session = `${session}+`;
+          onEvent({ type: 'session', sessionId: session });
+          if (line === 'new') return { text: 'new conversation', isError: false };
+          const decision = await input.requestApproval!('Bash', JSON.parse(line));
+          return { text: decision.type, isError: false };
+        },
+        interrupt() {},
+        close() {},
+      };
+    },
+  };
+}
+
+describe('what was accepted for the session', () => {
+  async function start(dbPath: string) {
+    const engine = open({ dbPath, approvals: true });
+    engine.addAgent({ name: 'a', adapter: keyed() });
+    const asked: string[] = [];
+    engine.on((event) => {
+      const request = approvalAsked(event);
+      if (!request) return;
+      asked.push(JSON.stringify(request.input));
+      engine.resolveApproval(request.id, { type: 'acceptForSession' });
+    });
+    return { engine, asked };
+  }
+
+  test('holds within the process, for the same input whatever the order of its keys, and is never stored', async () => {
+    const dbPath = join(tempDir(), 'state.db');
+    const first = await start(dbPath);
+    expect(await first.engine.ask(USER, 'a', '{"command":"ls","cwd":"/w"}')).toBe('acceptForSession');
+    expect(await first.engine.ask(USER, 'a', '{"cwd":"/w","command":"ls"}')).toBe('accept');
+    expect(first.asked).toHaveLength(1);
+    await first.engine.stop();
+    const store = new Store(dbPath);
+    expect(store.all('allowed' as 'agent')).toEqual([]);
+    store.close();
+
+    // A restart continues the conversation, and asks again.
+    const second = await start(dbPath);
+    expect(await second.engine.ask(USER, 'a', '{"command":"ls","cwd":"/w"}')).toBe('acceptForSession');
+    expect(second.asked).toHaveLength(1);
+  });
+
+  test('an allowed record left in the file by an earlier build of this branch is ignored', async () => {
+    const dbPath = join(tempDir(), 'state.db');
+    const first = await start(dbPath);
+    await first.engine.ask(USER, 'a', '{"command":"pwd"}');
+    await first.engine.stop();
+    const db = new DatabaseSync(dbPath);
+    db.prepare("INSERT INTO records (type, id, data) VALUES ('allowed', 'a', ?)").run(
+      JSON.stringify({ agent: 'a', sessionId: 's-1', allowed: [{ tool: 'Bash', input: { command: 'ls' } }] }),
+    );
+    db.close();
+    const second = await start(dbPath);
+    expect(second.engine.snapshot()).not.toHaveProperty('allowed');
+    await second.engine.ask(USER, 'a', '{"command":"ls"}');
+    expect(second.asked).toEqual(['{"command":"ls"}']);
+  });
+
+  test('is forgotten with the conversation: resetSession and a new conversation', async () => {
+    const { engine, asked } = await start(join(tempDir(), 'state.db'));
+    await engine.ask(USER, 'a', '{"command":"ls"}');
+    expect(engine.resetSession('a')).toBe(true);
+    await engine.ask(USER, 'a', '{"command":"ls"}');
+    expect(asked).toHaveLength(2);
+    // The CLI started another conversation (`/clear`) in the same process.
+    await engine.ask(USER, 'a', '{"command":"ls"}');
+    expect(asked).toHaveLength(2);
+    expect(await engine.ask(USER, 'a', 'new')).toBe('new conversation');
+    await engine.ask(USER, 'a', '{"command":"ls"}');
+    expect(asked).toHaveLength(3);
+  });
+});
+
+test('an agent added again with other modes forgets what its last session said of them', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const reporting: AgentAdapter = {
+    kind: 'fake',
+    capabilities: { modes: ['approval-required', 'full-access'] },
+    open: (input) => {
+      input.onStatus?.({ mode: input.mode, permissionMode: `cli-${input.mode}`, model: 'm' });
+      return { alive: true, runTurn: async () => ({ text: 'ok', isError: false }), interrupt() {}, close() {} };
+    },
+  };
+  const first = open({ dbPath });
+  first.addAgent({ name: 'a', adapter: reporting, mode: 'full-access' });
+  await first.ask(USER, 'a', 'hi');
+  expect(first.snapshot().agents[0]!.status).toEqual({ mode: 'full-access', permissionMode: 'cli-full-access', model: 'm' });
+  await first.stop();
+
+  const same = open({ dbPath });
+  same.addAgent({ name: 'a', adapter: reporting, mode: 'full-access' });
+  expect(same.snapshot().agents[0]).toMatchObject({ mode: 'full-access', status: { mode: 'full-access' } });
+  await same.stop();
+
+  const other = open({ dbPath });
+  other.addAgent({ name: 'a', adapter: reporting, mode: 'approval-required' });
+  expect(other.snapshot().agents[0]!.status).toEqual({ model: 'm' });
+  await other.ask(USER, 'a', 'hi');
+  expect(other.snapshot().agents[0]!.status).toMatchObject({ mode: 'approval-required' });
+});
+
+
+test('records and events of a type the contract does not know are left out of the snapshot and of the catch-up', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const first = open({ dbPath });
+  first.addAgent({ name: 'a', adapter: keyed() });
+  await first.stop();
+  // As a build of task 13 before its fourth review left them.
+  const db = new DatabaseSync(dbPath);
+  const data = JSON.stringify({ agent: 'a', sessionId: 's-1', allowed: [{ tool: 'Bash', input: { command: 'ls' } }] });
+  db.prepare("INSERT INTO records (type, id, data) VALUES ('allowed', 'a', ?)").run(data);
+  db.prepare("INSERT INTO events (ts, type, data) VALUES (0, 'allowed', ?)").run(data);
+  db.close();
+  const engine = open({ dbPath });
+  expect(engine.eventsAfter(0)!.map((event) => event.type)).not.toContain('allowed');
+  expect(engine.eventsAfter(0)!.length).toBeGreaterThan(0);
+  expect(Object.keys(engine.snapshot())).not.toContain('allowed');
 });

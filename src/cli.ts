@@ -15,6 +15,8 @@ import {
   type ApprovalDecision,
   type EngineEvent,
   type FailureKind,
+  type InteractionMode,
+  type RunMode,
   type TurnRecord,
   type UserAnswers,
   type UserQuestion,
@@ -30,6 +32,8 @@ interface Config {
     cwd?: string;
     model?: string;
     peers?: string[];
+    mode?: RunMode;
+    interaction?: InteractionMode;
     options?: Record<string, unknown>;
   }>;
 }
@@ -138,6 +142,7 @@ function render(event: EngineEvent): string | undefined {
       const { agent, event: inner } = event.record;
       if (inner.type === 'text') return `  [${agent}] ${short(inner.text)}`;
       if (inner.type === 'reasoning') return `  [${agent}] (raciocinio) ${short(inner.text)}`;
+      if (inner.type === 'plan') return `  [${agent}] (plano) ${short(inner.text, 2000)}`;
       if (inner.type === 'notice') return `  [${agent}] ${NOTICE_MARK[inner.level]} ${short(inner.text)}`;
       if (inner.type === 'tool_use') return `  [${agent}] ⚙ ${inner.name} ${short(inner.input)}`;
       if (inner.type === 'tool_result' && inner.isError) return `  [${agent}] ⚙ erro: ${short(inner.text)}`;
@@ -283,8 +288,8 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
       finish();
     },
     // An agent's question to the user becomes a request any client can answer.
-    onUserAsk: async (from, text) => {
-      const answers = await engine.requestUserInput(from, [{ id: 'answer', question: text, options: [] }]);
+    onUserAsk: async (_from, text, session) => {
+      const answers = await session?.askUser([{ id: 'answer', question: text, options: [] }]);
       const answer = answers?.answer?.join(', ');
       if (!answer) throw new Error('the user did not answer');
       return answer;
@@ -296,17 +301,37 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
   // Agents of the config first, then the ones clients created in earlier runs.
   const stored = engine.snapshot().agents.filter((agent) => !agent.removed);
   const definitions = [
-    ...config.agents,
-    ...stored.filter((agent) => !config.agents.some((given) => given.name === agent.name)),
+    ...config.agents.map((agent) => ({ agent, restored: false })),
+    ...stored
+      .filter((agent) => !config.agents.some((given) => given.name === agent.name))
+      .map((agent) => ({ agent, restored: true })),
   ];
-  for (const agent of definitions) {
+  for (const { agent, restored } of definitions) {
     const make = Object.hasOwn(adapters, agent.adapter) ? adapters[agent.adapter] : undefined;
     if (!make) {
       console.error(`  agente ${agent.name} ignorado: adaptador desconhecido "${agent.adapter}"`);
       continue;
     }
-    const { name, role, model, peers, options } = agent;
-    engine.addAgent({ name, role, model, peers, options, adapter: make(), cwd: resolve(baseDir, agent.cwd ?? '.') });
+    const { name, role, model, peers, mode, interaction, options } = agent;
+    try {
+      engine.addAgent({
+        name,
+        role,
+        model,
+        peers,
+        mode,
+        interaction,
+        options,
+        adapter: make(),
+        cwd: resolve(baseDir, agent.cwd ?? '.'),
+      });
+    } catch (error) {
+      // An agent of the config is the user's input: its error stops the start. One of an earlier
+      // run that no longer passes is left out, removed, and the others go on.
+      if (!restored) throw error;
+      console.error(`  agente ${name} nao recriado: ${error instanceof Error ? error.message : String(error)}`);
+      engine.retireAgent(name);
+    }
   }
   engine.on((event) => {
     const line = render(event);

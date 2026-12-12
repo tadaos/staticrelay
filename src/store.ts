@@ -1,6 +1,9 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { EngineEvent, RecordChange } from './types.ts';
 
+/** The record types of the contract; the snapshot and the catch-up hand out these only. */
+const RECORD_TYPES: readonly RecordChange['type'][] = ['agent', 'message', 'turn', 'request', 'item', 'commands'];
+
 const key = (change: RecordChange): string =>
   change.type === 'agent'
     ? change.record.name
@@ -205,8 +208,9 @@ export class Store {
     const kept = oldest === null || oldest === undefined ? this.lastSeq() + 1 : Number(oldest);
     if (seq < kept - 1 || (this.clearedThrough !== undefined && seq <= this.clearedThrough)) return undefined;
     return this.db
-      .prepare('SELECT seq, ts, type, data FROM events WHERE seq > ? ORDER BY seq')
-      .all(seq)
+      // Only the types the contract knows: a file may hold others, left by an earlier build.
+      .prepare(`SELECT seq, ts, type, data FROM events WHERE seq > ? AND type IN (${RECORD_TYPES.map(() => '?').join(', ')}) ORDER BY seq`)
+      .all(seq, ...RECORD_TYPES)
       .map(
         (row) =>
           ({

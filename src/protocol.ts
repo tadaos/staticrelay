@@ -15,7 +15,9 @@ import type {
   Delivery,
   DeliveryMode,
   EngineEvent,
+  InteractionMode,
   MessageKind,
+  RunMode,
   Snapshot,
   TextDelta,
   UserAnswers,
@@ -34,6 +36,8 @@ export type {
   AgentRecord,
   AgentStatus,
   CommandsRecord,
+  InteractionMode,
+  RunMode,
   FailureKind,
   MessageKind,
   DeliveryMode,
@@ -67,6 +71,10 @@ export interface AgentDefinition {
   model?: string;
   /** Agents it may contact; absent means everyone. */
   peers?: string[];
+  /** What it may do without asking; overrides the adapter's permission options. */
+  mode?: RunMode;
+  /** `plan`: it only proposes plans, when the adapter has a plan mode. */
+  interaction?: InteractionMode;
   options?: Record<string, unknown>;
 }
 
@@ -107,7 +115,15 @@ export type Command =
    * Only the fields given change; `null` clears one. `options` is merged key by
    * key, a `null` value removing the key. Refused in the middle of a turn.
    */
-  | { type: 'agent.update'; name: string; model?: string | null; role?: string | null; options?: Record<string, unknown> | null }
+  | {
+      type: 'agent.update';
+      name: string;
+      model?: string | null;
+      role?: string | null;
+      options?: Record<string, unknown> | null;
+      mode?: RunMode | null;
+      interaction?: InteractionMode | null;
+    }
   /** Forgets an agent's conversation, so its next turn starts a new one. */
   | { type: 'session.reset'; agent: string };
 

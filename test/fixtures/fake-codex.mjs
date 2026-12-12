@@ -1,6 +1,24 @@
 // Minimal stand-in for `codex app-server`. The last line of the prompt picks
 // what the turn does:
 //   go    asks to run a command and reports what was decided ("cancel" leaves the turn hanging)
+//   req-thread   asks to run a command for another thread
+//   req-old      asks to run a command for the previous turn
+//   req-legacy-thread  asks in the old form for another conversation
+//   req-early    sends turn/started, a command item and its approval request, and answers
+//                turn/start only once the request is answered
+//   legacy-early asks in the old form (no turnId) before it answers turn/start, which it
+//                answers only once the request is answered
+//   elicit-early asks a question of another MCP server (turnId null) the same way
+//   req-foreign  asks, before it answers turn/start, for a turn that is not this one; answers
+//                turn/start 100 ms later and ends this turn with "foreign: <decision>" once
+//                the request is answered
+//   patch-early-<file>  starts a change of <file> and asks to apply it before it answers
+//         turn/start, as Codex may
+//   patch-unknown  answers turn/start, then asks to apply a change of an item it never started
+//   done-then-legacy, done-then-elicit  answer "ok", end the turn and, in the same write, ask in
+//                the old form (no turnId) or ask a question of another MCP server (turnId null)
+//   net-<host>  asks for network access to <host>, as Codex does: no command and no cwd, the
+//         destination in `networkApprovalContext`, the same reason for every host
 //   question  asks the user a question and answers with what came back
 //   pid   answers with this process id
 //   hang  never ends by itself; `turn/interrupt` ends it as interrupted
@@ -8,7 +26,17 @@
 //   fail-<codexErrorInfo>  fails the turn with that error (after reporting a used-up quota)
 // Resuming the thread "missing" is refused.
 //   mute  never answers `turn/start`
-//   policy       answers with the policies and effort sent in `turn/start`
+//   policy       answers with the policies, reviewer, effort and collaboration mode sent in `turn/start`
+//   thread       answers with what `thread/start` (or `thread/resume`) set and whether `initialize`
+//                asked for the experimental API
+// A turn/start with `collaborationMode` sets the thread's mode until another says otherwise, as
+// Codex does; it is refused without the experimental API. In plan mode a turn (but "policy" and
+// "thread", which still answer) writes a plan in two
+// pieces, ends with the `plan` item and says nothing else; with "hang" it writes one piece and hangs.
+// With `--no-reviewer` a thread/start, thread/resume or turn/start with approvalsReviewer
+// "auto_review" is refused (with `--no-reviewer=turn`, only a turn/start), and with
+// `--no-plan` one with `collaborationMode`, as a Codex without them would. With `--no-experimental`
+// an `initialize` that asks for the experimental API is refused.
 //   usage        reports token usage and quotas, then answers "ok"
 // `thread/compact/start` runs a turn that says nothing.
 //   burst        answers and ends the turn in one write, before the client knows its id
@@ -55,11 +83,12 @@
 // leaves that out, as Codex does when it cannot tell which turn they belong to).
 // Token counts are thread-wide totals that grow across turns, as Codex's do.
 // Started with `--mute-initialize` it never answers `initialize`; with
-// `--slow-compact` a compaction only ends when interrupted.
+// `--slow-compact` a compaction only ends when interrupted; with `--compact-foreign` it first asks,
+// before its turn/started, for a turn that is not it, and ends once that request is answered.
 // A turn that follows an interrupted one first replays a late event of the old
 // turn, which the client must ignore. `turn/interrupt` for a turn other than the
 // running one is refused and changes nothing.
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -70,6 +99,13 @@ let running;
 /** The turn that has not completed yet, and what it does. */
 let active;
 let activeAction;
+/** What initialize, thread/start and the turns set. */
+let experimental = false;
+let threadSettings;
+/** turn/start held back until a request is answered (req-early), and what ends the turn then. */
+let heldStart;
+let onAnswer;
+let threadMode = 'default';
 
 const say = (turnId, text) =>
   send({ method: 'item/completed', params: { turnId, item: { type: 'agentMessage', id: `msg-${turnId}`, text } } });
@@ -93,6 +129,13 @@ const tokens = (turnId, spent) => {
   if (stateFile) writeFileSync(stateFile, JSON.stringify({ total, lastSpent }));
   usageUpdate(turnId);
 };
+/** Refuses Codex's own reviewer, as a Codex without it would; true if it did. */
+const refusesReviewer = (message, turn) => {
+  const flag = process.argv.find((arg) => arg.startsWith('--no-reviewer'));
+  if (message.params.approvalsReviewer !== 'auto_review' || !flag || (flag === '--no-reviewer=turn' && !turn)) return false;
+  send({ id: message.id, error: { code: -32600, message: 'Invalid request: unknown variant `auto_review`, expected `user` in approvalsReviewer' } });
+  return true;
+};
 const started = (turnId, item) => send({ method: 'item/started', params: { turnId, item } });
 const finished = (turnId, item) => send({ method: 'item/completed', params: { turnId, item } });
 
@@ -101,16 +144,33 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   switch (message.method) {
     case 'initialize':
       if (process.argv.includes('--mute-initialize')) break;
+      if (message.params?.capabilities?.experimentalApi && process.argv.includes('--no-experimental')) {
+        send({ id: message.id, error: { code: -32600, message: 'Invalid request: experimentalApi capability is not supported' } });
+        break;
+      }
+      experimental = message.params?.capabilities?.experimentalApi === true;
       send({ id: message.id, result: {} });
       break;
     case 'thread/start':
+      if (refusesReviewer(message, false)) break;
       threadId = message.params.config?.fake_thread ?? threadId;
+      threadSettings = { sandbox: message.params.sandbox, approvalPolicy: message.params.approvalPolicy, approvalsReviewer: message.params.approvalsReviewer, config: message.params.config };
       send({ id: message.id, result: { thread: { id: threadId }, model: message.params.model ?? 'fake-model', reasoningEffort: 'medium' } });
       break;
     case 'thread/compact/start': {
       const turnId = `turn-${++turns}`;
       running = turnId;
       send({ id: message.id, result: {} });
+      if (process.argv.includes('--compact-foreign')) {
+        send({ method: 'item/commandExecution/requestApproval', id: 900, params: { threadId, turnId: 'turn-foreign', itemId: 'cmd-f', command: 'rm x', cwd: '.', reason: null } });
+        setTimeout(() => send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } }), 50);
+        onAnswer = (decision) => {
+          send({ method: 'warning', params: { threadId, turnId, message: `foreign: ${decision}` } });
+          finished(turnId, { type: 'contextCompaction', id: 'compact-1' });
+          complete(turnId);
+        };
+        break;
+      }
       send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
       if (process.argv.includes('--slow-compact')) break;
       // The item and the deprecated notification both say it.
@@ -122,14 +182,16 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       break;
     }
     case 'thread/resume':
+      if (refusesReviewer(message, false)) break;
       if (message.params.threadId === 'missing') {
         send({ id: message.id, error: { code: -32600, message: 'no rollout found for thread id missing' } });
         break;
       }
       threadId = message.params.threadId;
+      threadSettings = { sandbox: message.params.sandbox, approvalPolicy: message.params.approvalPolicy, approvalsReviewer: message.params.approvalsReviewer, config: message.params.config };
       const restored = stateFile && existsSync(stateFile);
       if (restored) ({ total, lastSpent } = JSON.parse(readFileSync(stateFile, 'utf8')));
-      send({ id: message.id, result: { thread: { id: message.params.threadId } } });
+      send({ id: message.id, result: { thread: { id: message.params.threadId }, model: message.params.model ?? 'fake-model', reasoningEffort: 'medium' } });
       if (restored && !process.argv.includes('--no-replay')) usageUpdate('restored-turn');
       break;
     case 'turn/interrupt':
@@ -241,12 +303,89 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       break;
     }
     case 'turn/start': {
+      const refuse = (text) => send({ id: message.id, error: { code: -32600, message: text } });
+      const { collaborationMode, approvalsReviewer } = message.params;
+      if (refusesReviewer(message, true)) break;
+      if (collaborationMode && (!experimental || process.argv.includes('--no-plan'))) {
+        refuse('turn/start.collaborationMode requires experimentalApi capability');
+        break;
+      }
+      if (collaborationMode) threadMode = collaborationMode.mode;
       const turnId = `turn-${++turns}`;
       running = turnId;
       const action = message.params.input[0].text.split('\n').at(-1);
       active = turnId;
       activeAction = action;
       if (action === 'mute') break;
+      if (action === 'req-early') {
+        send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+        send({ method: 'item/started', params: { threadId, turnId, item: { type: 'commandExecution', id: 'cmd-early', command: 'touch x', cwd: '.' } } });
+        send({ method: 'item/commandExecution/requestApproval', id: 400 + turns, params: { threadId, turnId, itemId: 'cmd-early', command: 'touch x', cwd: '.', reason: null } });
+        heldStart = message.id;
+        break;
+      }
+      if (action === 'done-then-legacy' || action === 'done-then-elicit') {
+        const request =
+          action === 'done-then-legacy'
+            ? { method: 'execCommandApproval', id: 1000 + turns, params: { conversationId: threadId, callId: 'c', approvalId: null, command: ['touch', 'x'], cwd: '.', reason: null, parsedCmd: [] } }
+            : { method: 'mcpServer/elicitation/request', id: 1000 + turns, params: { threadId, turnId: null, serverName: 'docs', environmentId: null, mode: 'form', _meta: null, message: 'Allow?', requestedSchema: { type: 'object', properties: {} } } };
+        active = undefined;
+        process.stdout.write(
+          [
+            { id: message.id, result: { turn: { id: turnId } } },
+            { method: 'item/completed', params: { turnId, item: { type: 'agentMessage', id: `msg-${turnId}`, text: 'ok' } } },
+            { method: 'turn/completed', params: { turn: { id: turnId, status: 'completed', error: null } } },
+            request,
+          ]
+            .map((line) => `${JSON.stringify(line)}\n`)
+            .join(''),
+        );
+        break;
+      }
+      if (action === 'legacy-early' || action === 'elicit-early') {
+        send(
+          action === 'legacy-early'
+            ? { method: 'execCommandApproval', id: 800 + turns, params: { conversationId: threadId, callId: 'c', approvalId: null, command: ['touch', 'x'], cwd: '.', reason: null, parsedCmd: [] } }
+            : { method: 'mcpServer/elicitation/request', id: 800 + turns, params: { threadId, turnId: null, serverName: 'docs', environmentId: null, mode: 'form', _meta: null, message: 'Allow?', requestedSchema: { type: 'object', properties: {} } } },
+        );
+        heldStart = message.id;
+        break;
+      }
+      if (action === 'req-foreign') {
+        send({ method: 'item/commandExecution/requestApproval', id: 500 + turns, params: { threadId, turnId: 'turn-foreign', itemId: 'cmd-f', command: 'rm x', cwd: '.', reason: null } });
+        setTimeout(() => send({ id: message.id, result: { turn: { id: turnId } } }), 100);
+        onAnswer = (decision) => {
+          say(turnId, `foreign: ${decision}`);
+          complete(turnId);
+        };
+        break;
+      }
+      if (action.startsWith('patch-early-') || action === 'patch-unknown') {
+        const itemId = `patch-${turnId}`;
+        const file = action.slice(12);
+        if (action === 'patch-unknown') send({ id: message.id, result: { turn: { id: turnId } } });
+        else {
+          started(turnId, { type: 'fileChange', id: itemId, status: 'inProgress', changes: [{ path: file, kind: { type: 'add' }, diff: '+hi' }] });
+        }
+        send({
+          method: 'item/fileChange/requestApproval',
+          id: 200 + turns,
+          params: { threadId, turnId, itemId, startedAtMs: Date.now(), reason: null, grantRoot: null },
+        });
+        if (action !== 'patch-unknown') send({ id: message.id, result: { turn: { id: turnId } } });
+        break;
+      }
+      if (threadMode === 'plan' && action !== 'policy' && action !== 'thread') {
+        send({ id: message.id, result: { turn: { id: turnId } } });
+        const itemId = `plan-${turnId}`;
+        started(turnId, { type: 'plan', id: itemId, text: '' });
+        send({ method: 'item/plan/delta', params: { threadId, turnId, itemId, delta: '# Plan\n' } });
+        if (action === 'hang') break;
+        send({ method: 'item/plan/delta', params: { threadId, turnId, itemId, delta: `1. ${action}` } });
+        finished(turnId, { type: 'plan', id: itemId, text: `# Plan\n1. ${action}` });
+        complete(turnId);
+        break;
+      }
       if (action === 'burst') {
         process.stdout.write(
           [
@@ -405,7 +544,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         send({ method: 'turn/completed', params: { turn: { id: turnId, status: 'failed', error } } });
       } else if (action === 'policy') {
         const { approvalPolicy, sandboxPolicy, effort } = message.params;
-        say(turnId, JSON.stringify({ approvalPolicy, sandboxPolicy, effort }));
+        say(turnId, JSON.stringify({ approvalPolicy, sandboxPolicy, effort, approvalsReviewer, collaborationMode }));
+        complete(turnId);
+      } else if (action === 'thread') {
+        say(turnId, JSON.stringify({ ...threadSettings, experimental, threadMode }));
         complete(turnId);
       } else if (action === 'legacy-exec') {
         send({
@@ -448,18 +590,58 @@ createInterface({ input: process.stdin }).on('line', (line) => {
             ],
           },
         });
+      } else if (action === 'req-thread' || action === 'req-old') {
+        send({
+          method: 'item/commandExecution/requestApproval',
+          id: 600 + turns,
+          params: {
+            threadId: action === 'req-thread' ? 'thread-other' : threadId,
+            turnId: action === 'req-old' ? `turn-${turns - 1}` : turnId,
+            itemId: 'cmd-x',
+            command: 'touch x',
+            cwd: '.',
+            reason: null,
+          },
+        });
+      } else if (action === 'req-legacy-thread') {
+        send({
+          method: 'execCommandApproval',
+          id: 700 + turns,
+          params: { conversationId: 'thread-other', callId: 'c', approvalId: null, command: ['touch', 'x'], cwd: '.', reason: null, parsedCmd: [] },
+        });
+      } else if (action.startsWith('net-')) {
+        send({
+          method: 'item/commandExecution/requestApproval',
+          id: 104,
+          params: {
+            kind: 'command',
+            threadId,
+            turnId,
+            itemId: `net-${turns}`,
+            startedAtMs: Date.now(),
+            approvalId: `approval-${turns}`,
+            environmentId: null,
+            reason: 'needs network access',
+            networkApprovalContext: { host: action.slice(4), protocol: 'https' },
+          },
+        });
       } else if (action === 'go') {
         const item = { type: 'commandExecution', id: 'cmd-1', command: 'touch x', cwd: '.' };
         send({ method: 'item/started', params: { turnId, item } });
         send({
           method: 'item/commandExecution/requestApproval',
           id: 100,
-          params: { itemId: 'cmd-1', command: 'touch x', cwd: '.', reason: null },
+          params: { threadId, turnId, itemId: 'cmd-1', command: 'touch x', cwd: '.', reason: null },
         });
       }
       break;
     }
     case undefined: {
+      const answerLog = process.argv.find((arg) => arg.startsWith('--answer-log='))?.slice(13);
+      if (answerLog && message.id >= 1000) {
+        appendFileSync(answerLog, `${JSON.stringify(message.result ?? message.error)}\n`);
+        break;
+      }
       // The answer to our approval request.
       const turnId = `turn-${turns}`;
       if (message.result?.answers) {
@@ -467,7 +649,17 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         complete(turnId);
         break;
       }
-      const decision = message.error ? 'unsupported' : message.result?.decision;
+      const decision = message.error ? 'unsupported' : (message.result?.decision ?? message.result?.action);
+      if (onAnswer) {
+        const then = onAnswer;
+        onAnswer = undefined;
+        then(typeof decision === 'string' ? decision : JSON.stringify(decision));
+        break;
+      }
+      if (heldStart !== undefined) {
+        send({ id: heldStart, result: { turn: { id: turnId } } });
+        heldStart = undefined;
+      }
       if (decision === 'cancel') break; // The client interrupts the turn.
       say(turnId, decision === 'accept' || decision === 'approved' ? 'ran' : decision?.denied ? 'denied' : String(decision));
       complete(turnId);

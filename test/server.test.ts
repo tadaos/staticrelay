@@ -13,7 +13,17 @@ import {
 } from '../src/protocol.ts';
 import { startServer, type EngineServer } from '../src/server.ts';
 import { Store } from '../src/store.ts';
-import { USER, type AgentAdapter, type EngineEvent, type RequestRecord, type Snapshot, type TextDelta } from '../src/types.ts';
+import { ClaudeAdapter } from '../src/adapters/claude.ts';
+import { CodexAdapter } from '../src/adapters/codex.ts';
+import {
+  USER,
+  type AgentAdapter,
+  type EngineEvent,
+  type RequestRecord,
+  type SessionInput,
+  type Snapshot,
+  type TextDelta,
+} from '../src/types.ts';
 
 const TOKEN = 'test-token';
 
@@ -663,4 +673,65 @@ test('a subscribe while the engine is busy gets every event after its snapshot o
   expect(seqs.length).toBeGreaterThan(0);
   expect(seqs).toEqual(Array.from({ length: seqs.length }, (_, i) => seq + 1 + i));
   expect(seqs.at(-1)).toBe(engine.snapshot().seq);
+});
+
+test('agents are added and updated with their modes, and auth announces the modes of each adapter', async () => {
+  const opened: SessionInput[] = [];
+  const moded: AgentAdapter = {
+    kind: 'moded',
+    capabilities: { modes: ['approval-required', 'full-access'], planMode: true },
+    open: (input) => {
+      opened.push(input);
+      return {
+        alive: true,
+        runTurn: async () => ({ text: 'ok', isError: false }),
+        interrupt() {},
+        close() {},
+      };
+    },
+  };
+  const { engine, server } = await serve({
+    moded: () => moded,
+    claude: () => new ClaudeAdapter(),
+    codex: () => new CodexAdapter(),
+  });
+  const client = await connect(server, null);
+  const { adapters } = await client.call('auth', { token: TOKEN });
+  expect(adapters.moded!.modes).toEqual(['approval-required', 'full-access']);
+  expect(adapters.claude!.modes).toEqual(['approval-required', 'auto-accept-edits', 'auto', 'full-access']);
+  expect(adapters.codex).toMatchObject({ planMode: true, modes: ['approval-required', 'auto-accept-edits', 'auto', 'full-access'] });
+  await client.call('subscribe', {});
+
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'moded', mode: 'auto', interaction: 'plan' } });
+  expect(engine.snapshot().agents[0]).toMatchObject({ name: 'a', mode: 'auto', interaction: 'plan' });
+  await client.command({ type: 'message.send', to: 'a', text: 'hi' });
+  await client.waitFor(turnDone);
+  // Not offered: approval-required, and the status says so.
+  expect(opened[0]).toMatchObject({ mode: 'approval-required', interaction: 'plan' });
+  expect(engine.snapshot().agents[0]!.status).toMatchObject({ mode: 'approval-required', interaction: 'plan' });
+
+  await client.command({ type: 'agent.update', name: 'a', mode: 'full-access', interaction: null });
+  expect(engine.snapshot().agents[0]).toMatchObject({ mode: 'full-access' });
+  expect(engine.snapshot().agents[0]).not.toHaveProperty('interaction');
+  await engine.ask(USER, 'a', 'again');
+  expect(opened[1]).toMatchObject({ mode: 'full-access' });
+  expect(opened[1]!.interaction).toBeUndefined();
+
+  await expect(
+    client.command({ type: 'agent.update', name: 'a', mode: 'sideways' as 'auto' }),
+  ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('unknown mode') });
+  await expect(
+    client.command({ type: 'agent.add', agent: { name: 'b', adapter: 'moded', interaction: 'muse' as 'plan' } }),
+  ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('unknown interaction') });
+  await expect(
+    client.command({
+      type: 'agent.add',
+      agent: { name: 'c', adapter: 'claude', mode: 'approval-required', options: { extraArgs: ['--permission-mode=bypassPermissions'] } },
+    }),
+  ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('extraArgs has --permission-mode') });
+  await client.command({ type: 'agent.add', agent: { name: 'x', adapter: 'codex', options: { config: { sandbox_mode: 'danger-full-access' } } } });
+  await expect(client.command({ type: 'agent.update', name: 'x', mode: 'approval-required' })).rejects.toMatchObject({
+    code: 'rejected',
+    message: expect.stringContaining('config has sandbox_mode'),
+  });
 });

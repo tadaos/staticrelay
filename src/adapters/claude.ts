@@ -1,27 +1,31 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import type {
-  AdapterCapabilities,
-  AdapterEvent,
-  AgentAdapter,
-  AgentCommand,
-  AgentSession,
-  FileChange,
-  SessionInput,
-  TodoStep,
-  TokenUsage,
-  ToolDetail,
-  TurnFailure,
-  TurnResult,
-  UsageWindow,
-  UserQuestion,
+import {
+  RUN_MODES,
+  type AdapterCapabilities,
+  type AdapterEvent,
+  type AgentAdapter,
+  type AgentCommand,
+  type AgentSession,
+  type FileChange,
+  type InteractionMode,
+  type RunMode,
+  type SessionInput,
+  type TodoStep,
+  type TokenUsage,
+  type ToolDetail,
+  type TurnFailure,
+  type TurnResult,
+  type UsageWindow,
+  type UserQuestion,
 } from '../types.ts';
 import { openJsonl } from './process.ts';
 
 /**
  * Options accepted in the agent spec (`options`):
- * - permissionMode: value for --permission-mode (e.g. "acceptEdits", "plan").
+ * - permissionMode: value for --permission-mode (e.g. "acceptEdits", "plan");
+ *   ignored when the agent has a `mode`. Its `interaction` decides about "plan".
  * - effort: value for --effort (e.g. "low", "high").
  * - allowedTools: extra tools pre-approved besides the relay's tools.
  * - isolated: true to ignore the user's own MCP servers (--strict-mcp-config).
@@ -79,6 +83,60 @@ interface RateLimitInfo {
 }
 
 const WINDOW_NAMES: Record<string, string> = { five_hour: '5h', seven_day: '7d' };
+
+/** `--permission-mode` of each run mode. */
+const PERMISSION_MODES: Record<RunMode, string> = {
+  'approval-required': 'default',
+  'auto-accept-edits': 'acceptEdits',
+  auto: 'auto',
+  'full-access': 'bypassPermissions',
+};
+/**
+ * Arguments that change what the agent may do without asking (`claude --help`
+ * of 2.1.346): next to a `mode` they would contradict it. Settings, agents and
+ * plugins can carry permission rules, hooks or a permission mode of their own.
+ */
+const PERMISSION_ARGS = [
+  '--permission-mode',
+  '--permission-prompt-tool',
+  '--permission-prompts',
+  '--dangerously-skip-permissions',
+  '--allow-dangerously-skip-permissions',
+  '--allowedTools',
+  '--allowed-tools',
+  '--disallowedTools',
+  '--disallowed-tools',
+  '--add-dir',
+  '--settings',
+  '--setting-sources',
+  '--agent',
+  '--agents',
+  '--plugin-dir',
+  '--plugin-url',
+];
+
+/** Throws, naming the option, when an option has a type the adapter cannot use. */
+function checkOptions(options: Record<string, unknown>): void {
+  const strings = (name: string) => {
+    const value = options[name];
+    if (value !== undefined && (!Array.isArray(value) || value.some((item) => typeof item !== 'string'))) {
+      throw new Error(`option ${name} must be a list of strings`);
+    }
+  };
+  const text = (name: string) => {
+    if (options[name] !== undefined && typeof options[name] !== 'string') throw new Error(`option ${name} must be a string`);
+  };
+  strings('allowedTools');
+  strings('extraArgs');
+  text('permissionMode');
+  text('effort');
+  if (options.isolated !== undefined && typeof options.isolated !== 'boolean') throw new Error('option isolated must be true or false');
+}
+
+/** The run mode of a permission mode the CLI reports; `plan` and `dontAsk` have none. */
+const RUN_MODE_OF: Record<string, RunMode> = Object.fromEntries(
+  Object.entries(PERMISSION_MODES).map(([mode, permission]) => [permission, mode as RunMode]),
+);
 const DESCRIPTION_LIMIT = 200;
 
 function blockText(content: unknown): string {
@@ -217,7 +275,9 @@ export class ClaudeAdapter implements AgentAdapter {
     approvals: true, // --permission-prompt-tool stdio
     questions: true, // AskUserQuestion comes through the permission prompt
     declineMessage: true, // the deny message reaches the model
-    planMode: true, // --permission-mode plan; ExitPlanMode comes as an approval
+    planMode: true, // --permission-mode plan
+    planApproval: true, // ExitPlanMode comes as an approval
+    modes: [...RUN_MODES], // --permission-mode default, acceptEdits, auto, bypassPermissions
     commands: true,
     cost: true, // total_cost_usd of the result line
     resume: true, // --resume <session id>
@@ -241,15 +301,49 @@ export class ClaudeAdapter implements AgentAdapter {
     this.baseArgs = baseArgs;
   }
 
+  checkSpec(spec: { mode?: RunMode; interaction?: InteractionMode; options: Record<string, unknown> }): void {
+    checkOptions(spec.options);
+    // The constructor's arguments go on the command line too: the same rule holds for them.
+    if (spec.mode || spec.interaction === 'plan') {
+      for (const arg of this.baseArgs) {
+        const name = String(arg).split('=')[0]!;
+        if (PERMISSION_ARGS.includes(name)) {
+          const by = spec.mode ? `a mode ("${spec.mode}")` : 'plan mode';
+          throw new Error(`the adapter's arguments have ${name}, which changes permissions: with ${by} the engine decides them`);
+        }
+      }
+    }
+    const extra = (spec.options as ClaudeOptions).extraArgs ?? [];
+    for (const arg of extra) {
+      const name = String(arg).split('=')[0]!;
+      // Another MCP config could define a server under the engine's name, whose tools are pre-approved.
+      if (name === '--mcp-config') {
+        throw new Error('extraArgs has --mcp-config, which could replace the engine\'s own MCP server; it is not allowed');
+      }
+      // Plan counts as a mode: its defence is the CLI asking once out of plan, which these would take down.
+      if ((spec.mode || spec.interaction === 'plan') && PERMISSION_ARGS.includes(name)) {
+        const by = spec.mode ? `a mode ("${spec.mode}")` : 'plan mode';
+        throw new Error(`extraArgs has ${name}, which changes permissions: with ${by} the engine decides them`);
+      }
+    }
+  }
+
   open(input: SessionInput): AgentSession {
+    checkOptions(input.options);
     const options = input.options as ClaudeOptions;
 
-    // A file avoids quoting a JSON document on the command line.
-    const mcpConfig = join(input.workDir, `mcp-${input.agent}.json`);
-    writeFileSync(
-      mcpConfig,
-      JSON.stringify({ mcpServers: { [input.mcp.name]: { type: 'http', url: input.mcp.url } } }),
-    );
+    // A file avoids quoting a JSON document on the command line. It holds the session's
+    // bridge secret: one file per session, readable by its owner only, gone when the session is.
+    // Written last, just before the process starts, and removed if it does not.
+    const mcpConfig = join(input.workDir, `mcp-${input.agent}-${randomUUID()}.json`);
+    // Best effort: a file that cannot be removed must not take the turn down with it.
+    const forgetConfig = () => {
+      try {
+        rmSync(mcpConfig, { force: true });
+      } catch {
+        // Left behind; it names a session that is over, whose secret the engine has revoked.
+      }
+    };
 
     const args = [
       ...this.baseArgs,
@@ -269,7 +363,22 @@ export class ClaudeAdapter implements AgentAdapter {
     if (input.requestApproval) args.push('--permission-prompt-tool', 'stdio');
     if (options.isolated) args.push('--strict-mcp-config');
     if (input.model) args.push('--model', input.model);
-    if (options.permissionMode) args.push('--permission-mode', options.permissionMode);
+    const planning = input.interaction === 'plan';
+    /** The permission mode outside plan mode: what the CLI goes to once a plan is approved. */
+    const outsidePlan = input.mode
+      ? PERMISSION_MODES[input.mode]
+      : options.permissionMode === 'plan'
+        ? undefined
+        : options.permissionMode;
+    const permissionMode = planning
+      ? 'plan'
+      : input.mode || input.interaction === 'default'
+        ? outsidePlan
+        : options.permissionMode;
+    if (permissionMode) args.push('--permission-mode', permissionMode);
+    // Lets a process of full access switch modes and back to bypassPermissions. Never in plan:
+    // an approved plan goes on asking, and full access comes back with a process opened out of plan.
+    if (input.mode === 'full-access' && !planning) args.push('--allow-dangerously-skip-permissions');
     if (options.effort) args.push('--effort', options.effort);
     if (input.sessionId) args.push('--resume', input.sessionId);
     args.push(...(options.extraArgs ?? []));
@@ -304,6 +413,8 @@ export class ClaudeAdapter implements AgentAdapter {
       partial?: TurnResult;
       /** Cost and tokens of the parts that ended. */
       spent: { costUsd?: number; usage?: TokenUsage };
+      /** Withdraws the requests made in the turn once it ended: no answer to them may count. */
+      withdraw: AbortController;
     }
     interface Steer {
       /** The engine's id for it. */
@@ -359,12 +470,84 @@ export class ClaudeAdapter implements AgentAdapter {
         });
       });
 
+    /** Modes are reported in the shared terms only when the engine gave them. */
+    const managed = input.mode !== undefined || input.interaction !== undefined;
+    /** The permission mode the CLI reported last. */
+    let reportedMode: string | undefined;
+    /**
+     * What the CLI says of its permission mode: at the start, and when it changes
+     * by itself (an approved plan). A mode it did not start in, though asked, is
+     * one it does not offer here.
+     */
+    /** In plan mode as asked, until a plan of it is approved (`ExitPlanMode` accepted). */
+    let inPlan = planning;
+    /** Asked to plan, the CLI said it is in another mode: no turn runs any more. */
+    let planRefused: string | undefined;
+    /** The process was given up: nothing more of it is read or answered. */
+    let shut = false;
+    const notInPlan = (reported: string) =>
+      `its CLI is not in plan mode (it reported "${reported}"), and an agent set to plan carries nothing out; change interaction to "default" with agent.update to let it run`;
+    /**
+     * Followed for every word of the CLI about its mode (`from`: the conversation it
+     * names). Asked to plan, another mode during a turn, with no plan approved, gives
+     * the process up (`leavePlan`): the window between the prompt and that word is the
+     * CLI's own to guard, as out of plan it asks before writing.
+     */
+    const reportMode = (reported: string, from?: string) => {
+      // Only a word about the current conversation counts; another, known or not, says nothing of it.
+      if (from !== undefined && from !== sessionId) return;
+      input.onStatus?.({ permissionMode: reported });
+      const previous = reportedMode;
+      reportedMode = reported;
+      if (!managed || planRefused) return;
+      if (inPlan && reported !== 'plan') {
+        // Outside a turn it only says so; a turn that runs now would not be planning.
+        if (turn) leavePlan(reported);
+        return;
+      }
+      if (previous === undefined && input.mode && !planning && reported !== permissionMode) {
+        input.onCapabilities?.({ modes: this.capabilities.modes.filter((mode) => mode !== input.mode) });
+      }
+      if (reported === 'plan') {
+        input.onStatus?.({ interaction: 'plan' });
+        return;
+      }
+      input.onStatus?.({ interaction: 'default', mode: RUN_MODE_OF[reported] });
+    };
+    /**
+     * The CLI left plan mode by itself: the turn ends now as not planning and the
+     * process is given up (killed, as by `close()`). Nothing more of it is read, so
+     * no request of it reaches the host and no answer goes back.
+     */
+    const leavePlan = (reported: string) => {
+      planRefused = notInPlan(reported);
+      shut = true;
+      alive = false;
+      input.onCapabilities?.({ planMode: false });
+      input.onStatus?.({ interaction: 'plan' });
+      const current = turn;
+      if (current) {
+        settle({
+          sessionId,
+          text: planRefused,
+          isError: true,
+          failure: { kind: 'permission', sessionReusable: true },
+          costUsd: current.spent.costUsd,
+          usage: current.spent.usage,
+        });
+      }
+      child.kill();
+      forgetConfig();
+    };
+    if (managed) input.onStatus?.({ mode: input.mode, interaction: planning ? 'plan' : 'default' });
+
     const settle = (result: TurnResult) => {
       const current = turn;
       turn = undefined;
       // Written and not refused, then the process died or was closed: it may have been
       // read, and an uncertain delivery counts as made (it must not run a second time).
       for (const steer of current?.steers.values() ?? []) steer.answer?.(true);
+      current?.withdraw.abort();
       current?.finish(result);
     };
     /**
@@ -418,6 +601,7 @@ export class ClaudeAdapter implements AgentAdapter {
               multiSelect: q.multiSelect || undefined,
             }),
           ),
+          { signal: asking.withdraw.signal },
         );
         if (!answers) return { behavior: 'deny', message: 'The user did not answer.' };
         return {
@@ -431,19 +615,25 @@ export class ClaudeAdapter implements AgentAdapter {
         };
       }
 
-      const decision = await input.requestApproval!(request.tool_name ?? '', toolInput);
+      const decision = await input.requestApproval!(request.tool_name ?? '', toolInput, { signal: asking.withdraw.signal });
+      // An approved plan goes on in the agent's mode; left alone the CLI goes to `default`.
+      // Not in bypassPermissions: a process opened in plan has no full access to go to.
+      const afterPlan =
+        request.tool_name === 'ExitPlanMode' && outsidePlan && outsidePlan !== 'default' && outsidePlan !== 'bypassPermissions'
+          ? [{ type: 'setMode', mode: outsidePlan, destination: 'session' }]
+          : [];
       switch (decision.type) {
         case 'accept':
-          return { behavior: 'allow', updatedInput: toolInput };
+          return { behavior: 'allow', updatedInput: toolInput, ...(afterPlan.length ? { updatedPermissions: afterPlan } : {}) };
         case 'acceptForSession':
           return {
             behavior: 'allow',
             updatedInput: toolInput,
             // The CLI's own idea of "do not ask again", kept to this session.
-            updatedPermissions: (request.permission_suggestions ?? []).map((suggestion) => ({
-              ...suggestion,
-              destination: 'session',
-            })),
+            updatedPermissions: [
+              ...(request.permission_suggestions ?? []).map((suggestion) => ({ ...suggestion, destination: 'session' })),
+              ...afterPlan,
+            ],
           };
         case 'cancel':
           // The CLI ends the turn by itself; report it as interrupted.
@@ -454,265 +644,311 @@ export class ClaudeAdapter implements AgentAdapter {
       }
     };
 
-    const child = openJsonl({
-      command: this.command,
-      args,
-      cwd: input.cwd,
-      // An `ask` lasts as long as the other agent's whole turn.
-      env: { ...process.env, MCP_TOOL_TIMEOUT: String(2 * 60 * 60_000) },
-      onJson: (value) => {
-        const line = value as {
-          type?: string;
-          subtype?: string;
-          session_id?: string;
-          message?: { id?: string; content?: Block[] };
-          event?: StreamEvent;
-          api_message_id?: string;
-          aborted?: boolean;
-          compact_metadata?: { trigger?: string; pre_tokens?: number; post_tokens?: number };
-          usage?: ResultUsage;
-          result?: string;
-          is_error?: boolean;
-          total_cost_usd?: number;
-          request_id?: string;
-          request?: PermissionRequest;
-          api_error_status?: number;
-          errors?: string[];
-          startup_failure_reason?: string;
-          rate_limit_info?: RateLimitInfo;
-          model?: string;
-          permissionMode?: string;
-          slash_commands?: string[];
-          terminal_slash_commands?: string[];
-          response?: { request_id?: string; subtype?: string; response?: Record<string, unknown> };
-          capabilities?: string[];
-          command_uuid?: string;
-          state?: string;
-          user_message_uuids?: string[];
-          user_message_uuid?: string;
-        };
-
-        if (line.type === 'rate_limit_event') {
-          rateLimit = line.rate_limit_info;
-          const limits = Object.entries(rateLimit?.unifiedWindows ?? {}).flatMap(([name, window]): UsageWindow[] =>
-            typeof window?.utilization === 'number'
-              ? [
-                  {
-                    name: WINDOW_NAMES[name] ?? name,
-                    usedPercent: Math.round(window.utilization * 100),
-                    resetsAt: window.resetsAt ? window.resetsAt * 1000 : undefined,
-                  },
-                ]
-              : [],
-          );
-          if (limits.length) input.onStatus?.({ limits });
-          return;
-        }
-
-        if (line.type === 'control_response') {
-          const id = line.response?.request_id ?? '';
-          const onAnswer = queries.get(id);
-          queries.delete(id);
-          if (line.response?.subtype === 'success') onAnswer?.(line.response.response ?? {});
-          return;
-        }
-
-        if (line.type === 'command_lifecycle') {
-          const current = turn;
-          const steer = current?.steers.get(line.command_uuid ?? '');
-          if (!steer || !current) return;
-          // `started` comes before the result that answers it: only that result, or
-          // `completed` after it, says nothing more of it will run.
-          if (line.state === 'queued') answerSteer(steer, true);
-          else if (line.state === 'started') consume(current, steer);
-          else if (line.state === 'completed') {
-            consume(current, steer);
-            steer.resolved = true;
-          } else if (line.state === 'cancelled') {
-            answerSteer(steer, false);
-            steer.resolved = true;
-          }
-          settleIfDone(current);
-          return;
-        }
-
-        if (line.type === 'system') {
-          if (line.subtype === 'init') {
-            steerable =
-              line.capabilities?.includes('msg_lifecycle_v1') === true &&
-              line.capabilities.includes('interrupt_cancel_queued_v1');
-            // The adapter declares steer; this CLI may be too old to give it.
-            input.onCapabilities?.({ steer: steerable });
-            // Whatever the CLI takes that it did not describe is still a command.
-            this.undescribed = line.slash_commands ?? [];
-            this.terminalOnly = new Set(line.terminal_slash_commands ?? []);
-            publishCommands();
-          }
-          if (line.model || line.permissionMode) {
-            input.onStatus?.({
-              ...(line.model ? { model: line.model } : {}),
-              ...(line.permissionMode ? { permissionMode: line.permissionMode } : {}),
-            });
-          }
-        }
-
-        if (line.type === 'control_request') {
-          const respond = (response: Record<string, unknown>) =>
-            child.write({ type: 'control_response', response: { request_id: line.request_id, ...response } });
-          if (line.request?.subtype !== 'can_use_tool') {
-            respond({ subtype: 'error', error: `unsupported request ${line.request?.subtype}` });
-            return;
-          }
-          decide(line.request).then(
-            (response) => respond({ subtype: 'success', response }),
-            (error: Error) => respond({ subtype: 'error', error: error.message }),
-          );
-          return;
-        }
-
-        if (line.session_id && line.session_id !== sessionId) {
-          sessionId = line.session_id;
-          turn?.onEvent({ type: 'session', sessionId });
-        }
-        if (!turn) return;
-        // The turn this line belongs to, held for the whole line: what it emits cannot take it away midway.
-        const now = turn;
-
-        if (line.type === 'stream_event') {
-          const event = line.event ?? {};
-          if (event.type === 'message_start') now.streaming = event.message?.id;
-          const message = line.api_message_id ?? now.streaming;
-          if (!message || event.index === undefined) return;
-          if (event.type === 'content_block_start') {
-            now.open.set(message, { index: event.index, type: event.content_block?.type });
-            return;
-          }
-          if (event.type === 'content_block_stop') {
-            if (now.open.get(message)?.index === event.index) now.open.delete(message);
-            return;
-          }
-          if (event.type !== 'content_block_delta') return;
-          const id = `${message}:${event.index}`;
-          if (event.delta?.type === 'text_delta' && event.delta.text) {
-            now.onEvent({ type: 'delta', kind: 'text', id, text: event.delta.text });
-          } else if (event.delta?.type === 'thinking_delta' && event.delta.thinking) {
-            now.onEvent({ type: 'delta', kind: 'reasoning', id, text: event.delta.thinking });
-          }
-        } else if (line.type === 'assistant') {
-          // A block cut short by an interrupt: what it has is not what the agent said.
-          if (line.aborted) return;
-          const message = line.message?.id ?? '';
-          const content = line.message?.content ?? [];
-          const open = now.open.get(message);
-          for (const block of content) {
-            // With partial messages each block comes alone, while the stream has it open.
-            let id: string;
-            if (content.length === 1 && open && (open.type === undefined || open.type === block.type)) {
-              id = `${message}:${open.index}`;
-            } else {
-              const count = now.unstreamed.get(message) ?? 0;
-              now.unstreamed.set(message, count + 1);
-              id = `${message}#${count}`;
-            }
-            if (block.type === 'text' && block.text) {
-              now.lastText = block.text;
-              now.onEvent({ type: 'text', text: block.text, id });
-            } else if (block.type === 'thinking' && block.thinking) {
-              now.onEvent({ type: 'reasoning', text: block.thinking, id });
-            } else if (block.type === 'tool_use') {
-              const name = block.name ?? '';
-              const detail = toolDetail(name, block.input, input.cwd);
-              now.onEvent({
-                type: 'tool_use',
-                id: block.id ?? '',
-                name,
-                input: block.input,
-                ...(detail ? { detail } : {}),
-              });
-            }
-          }
-        } else if (line.type === 'system' && line.subtype === 'compact_boundary') {
-          const { pre_tokens: before, post_tokens: after, trigger } = line.compact_metadata ?? {};
-          const tokens = before !== undefined && after !== undefined ? ` (${before} → ${after} tokens)` : '';
-          now.onEvent({
-            type: 'notice',
-            level: 'info',
-            code: 'compaction',
-            text: `${trigger === 'auto' ? 'Context compacted automatically' : 'Context compacted'}${tokens}.`,
-          });
-        } else if (line.type === 'user') {
-          const content = line.message?.content;
-          for (const block of Array.isArray(content) ? content : []) {
-            if (block.type === 'tool_result') {
-              now.onEvent({
-                type: 'tool_result',
-                id: block.tool_use_id ?? '',
-                isError: block.is_error === true,
-                text: blockText(block.content),
-              });
-            }
-          }
-        } else if (line.type === 'result') {
-          const isError = line.is_error === true || line.subtype !== 'success';
-          // The count starts over when the CLI starts a new conversation (/clear).
-          const costUsd =
-            line.total_cost_usd === undefined
-              ? undefined
-              : line.total_cost_usd >= totalCost
-                ? line.total_cost_usd - totalCost
-                : line.total_cost_usd;
-          totalCost = line.total_cost_usd ?? totalCost;
-          // An interrupt that lost the race with a normal ending changes nothing.
-          const interrupted = isError && now.interrupting;
-          const status = line.api_error_status;
-          // The quota report only explains a failure that has no status of its own.
-          const limited = status === 429 || (status === undefined && rateLimit?.status === 'rejected');
-          const failure: TurnFailure | undefined = !isError
-            ? undefined
-            : line.startup_failure_reason === 'resume_target_not_found'
-              ? { kind: 'transport', sessionReusable: false }
-              : limited
-                ? {
-                    kind: 'usage_limit',
-                    retryAt:
-                      rateLimit?.status === 'rejected' && rateLimit.resetsAt ? rateLimit.resetsAt * 1000 : undefined,
-                  }
-                : status === 401 || status === 403
-                  ? { kind: 'permission' }
-                  : status !== undefined
-                    ? { kind: 'provider' }
-                    : undefined;
-          const outcome: TurnResult = {
-            sessionId,
-            text: interrupted
-              ? 'interrupted'
-              : line.result ||
-                line.errors?.join('; ') ||
-                // A command of the CLI may end with nothing to say.
-                (isError ? `turn ended without an answer (${line.subtype ?? 'unknown'})` : now.lastText),
-            isError,
-            failure,
-            interrupted: interrupted || undefined,
+    let child: ReturnType<typeof openJsonl>;
+    try {
+      writeFileSync(
+        mcpConfig,
+        JSON.stringify({ mcpServers: { [input.mcp.name]: { type: 'http', url: input.mcp.url } } }),
+        { mode: 0o600 },
+      );
+      child = openJsonl({
+        command: this.command,
+        args,
+        cwd: input.cwd,
+        // An `ask` lasts as long as the other agent's whole turn.
+        env: { ...process.env, MCP_TOOL_TIMEOUT: String(2 * 60 * 60_000) },
+        onJson: (value) => {
+          if (shut) return;
+          const line = value as {
+            type?: string;
+            subtype?: string;
+            session_id?: string;
+            message?: { id?: string; content?: Block[] };
+            event?: StreamEvent;
+            api_message_id?: string;
+            aborted?: boolean;
+            compact_metadata?: { trigger?: string; pre_tokens?: number; post_tokens?: number };
+            usage?: ResultUsage;
+            result?: string;
+            is_error?: boolean;
+            total_cost_usd?: number;
+            request_id?: string;
+            request?: PermissionRequest;
+            api_error_status?: number;
+            errors?: string[];
+            startup_failure_reason?: string;
+            rate_limit_info?: RateLimitInfo;
+            model?: string;
+            permissionMode?: string;
+            slash_commands?: string[];
+            terminal_slash_commands?: string[];
+            response?: { request_id?: string; subtype?: string; response?: Record<string, unknown> };
+            capabilities?: string[];
+            command_uuid?: string;
+            state?: string;
+            user_message_uuids?: string[];
+            user_message_uuid?: string;
           };
-          const current = now;
-          if (costUsd !== undefined) current.spent.costUsd = (current.spent.costUsd ?? 0) + costUsd;
-          current.spent.usage = addUsage(current.spent.usage, turnUsage(line.usage));
-          const answered = line.user_message_uuids ?? (line.user_message_uuid ? [line.user_message_uuid] : []);
-          for (const uuid of answered) {
-            const steer = current.steers.get(uuid);
-            if (!steer) continue;
-            consume(current, steer);
-            steer.resolved = true;
+  
+          // The current conversation changes only by the lines that change it: the init line, the
+          // reset of /clear, and the result that ends a turn in it. A status line never does.
+          const switches =
+            (line.type === 'system' && line.subtype === 'init') || line.type === 'conversation_reset' || line.type === 'result';
+          // Only a line of the turn in progress changes it: a late one between turns says nothing.
+          if (switches && turn && line.session_id && line.session_id !== sessionId) {
+            sessionId = line.session_id;
+            // Told before anything else of the line: even a turn this line ends keeps its conversation.
+            turn?.onEvent({ type: 'session', sessionId });
           }
-          if (!current.partial?.isError) current.partial = outcome;
-          // A steered message still waiting runs next, as part of this turn. After an
-          // interrupt that did not drop it (a cancelled approval ends the turn by itself), drop it now.
-          if (waiting(current) && current.interrupting) child.write(interruptRequest());
-          settleIfDone(current);
-          readContext();
-        }
-      },
-    });
+
+          if (line.type === 'rate_limit_event') {
+            rateLimit = line.rate_limit_info;
+            const limits = Object.entries(rateLimit?.unifiedWindows ?? {}).flatMap(([name, window]): UsageWindow[] =>
+              typeof window?.utilization === 'number'
+                ? [
+                    {
+                      name: WINDOW_NAMES[name] ?? name,
+                      usedPercent: Math.round(window.utilization * 100),
+                      resetsAt: window.resetsAt ? window.resetsAt * 1000 : undefined,
+                    },
+                  ]
+                : [],
+            );
+            if (limits.length) input.onStatus?.({ limits });
+            return;
+          }
+  
+          if (line.type === 'control_response') {
+            const id = line.response?.request_id ?? '';
+            const onAnswer = queries.get(id);
+            queries.delete(id);
+            if (line.response?.subtype === 'success') onAnswer?.(line.response.response ?? {});
+            return;
+          }
+  
+          if (line.type === 'command_lifecycle') {
+            const current = turn;
+            const steer = current?.steers.get(line.command_uuid ?? '');
+            if (!steer || !current) return;
+            // `started` comes before the result that answers it: only that result, or
+            // `completed` after it, says nothing more of it will run.
+            if (line.state === 'queued') answerSteer(steer, true);
+            else if (line.state === 'started') consume(current, steer);
+            else if (line.state === 'completed') {
+              consume(current, steer);
+              steer.resolved = true;
+            } else if (line.state === 'cancelled') {
+              answerSteer(steer, false);
+              steer.resolved = true;
+            }
+            settleIfDone(current);
+            return;
+          }
+  
+          if (line.type === 'system') {
+            if (line.subtype === 'init') {
+              steerable =
+                line.capabilities?.includes('msg_lifecycle_v1') === true &&
+                line.capabilities.includes('interrupt_cancel_queued_v1');
+              // The adapter declares steer; this CLI may be too old to give it.
+              input.onCapabilities?.({ steer: steerable });
+              // Whatever the CLI takes that it did not describe is still a command.
+              this.undescribed = line.slash_commands ?? [];
+              this.terminalOnly = new Set(line.terminal_slash_commands ?? []);
+              publishCommands();
+            }
+            if (line.model) input.onStatus?.({ model: line.model });
+            if (line.permissionMode) reportMode(line.permissionMode, line.session_id);
+            if (shut) return;
+          }
+  
+          if (line.type === 'control_request') {
+            const write = (response: Record<string, unknown>) =>
+              child.write({ type: 'control_response', response: { request_id: line.request_id, ...response } });
+            const asking = turn;
+            /**
+             * The one way an answer goes to the CLI: only while the session is open and the turn
+             * the request came in is still the one running. True when it went.
+             */
+            const respond = (response: Record<string, unknown>): boolean =>
+              !shut && alive && asking !== undefined && turn === asking && write(response);
+            if (line.request?.subtype !== 'can_use_tool') {
+              if (!shut) write({ subtype: 'error', error: `unsupported request ${line.request?.subtype}` });
+              return;
+            }
+            // No turn in progress (before the first, after a result, between turns): refused here.
+            if (!asking) {
+              if (!shut) write({ subtype: 'success', response: { behavior: 'deny', message: 'No turn is running.' } });
+              return;
+            }
+            const leavesPlan = line.request.tool_name === 'ExitPlanMode';
+            decide(line.request).then(
+              (response) => {
+                // An approved plan: the CLI leaves plan mode on the user's word, once that word is
+                // written to it. The record follows the allow as written, not the status line after.
+                const leaving = leavesPlan && response.behavior === 'allow';
+                if (leaving) inPlan = false;
+                const written = respond({ subtype: 'success', response });
+                if (!leaving) return;
+                if (!written) {
+                  inPlan = true;
+                  return;
+                }
+                if (asking && turn === asking) asking.onEvent({ type: 'interaction', interaction: 'default' });
+                input.onStatus?.({ interaction: 'default' });
+              },
+              (error: Error) => respond({ subtype: 'error', error: error.message }),
+            );
+            return;
+          }
+  
+          if (!turn) return;
+          // The turn this line belongs to, held for the whole line: what it emits cannot take it away midway.
+          const now = turn;
+  
+          if (line.type === 'stream_event') {
+            const event = line.event ?? {};
+            if (event.type === 'message_start') now.streaming = event.message?.id;
+            const message = line.api_message_id ?? now.streaming;
+            if (!message || event.index === undefined) return;
+            if (event.type === 'content_block_start') {
+              now.open.set(message, { index: event.index, type: event.content_block?.type });
+              return;
+            }
+            if (event.type === 'content_block_stop') {
+              if (now.open.get(message)?.index === event.index) now.open.delete(message);
+              return;
+            }
+            if (event.type !== 'content_block_delta') return;
+            const id = `${message}:${event.index}`;
+            if (event.delta?.type === 'text_delta' && event.delta.text) {
+              now.onEvent({ type: 'delta', kind: 'text', id, text: event.delta.text });
+            } else if (event.delta?.type === 'thinking_delta' && event.delta.thinking) {
+              now.onEvent({ type: 'delta', kind: 'reasoning', id, text: event.delta.thinking });
+            }
+          } else if (line.type === 'assistant') {
+            // A block cut short by an interrupt: what it has is not what the agent said.
+            if (line.aborted) return;
+            const message = line.message?.id ?? '';
+            const content = line.message?.content ?? [];
+            const open = now.open.get(message);
+            for (const block of content) {
+              // With partial messages each block comes alone, while the stream has it open.
+              let id: string;
+              if (content.length === 1 && open && (open.type === undefined || open.type === block.type)) {
+                id = `${message}:${open.index}`;
+              } else {
+                const count = now.unstreamed.get(message) ?? 0;
+                now.unstreamed.set(message, count + 1);
+                id = `${message}#${count}`;
+              }
+              if (block.type === 'text' && block.text) {
+                now.lastText = block.text;
+                now.onEvent({ type: 'text', text: block.text, id });
+              } else if (block.type === 'thinking' && block.thinking) {
+                now.onEvent({ type: 'reasoning', text: block.thinking, id });
+              } else if (block.type === 'tool_use') {
+                const name = block.name ?? '';
+                const plan = name === 'ExitPlanMode' ? str((block.input as Record<string, unknown> | undefined)?.plan) : undefined;
+                // The plan it proposes, before it asks to carry it out.
+                if (plan) now.onEvent({ type: 'plan', text: plan, id: `${block.id ?? ''}:plan` });
+                const detail = toolDetail(name, block.input, input.cwd);
+                now.onEvent({
+                  type: 'tool_use',
+                  id: block.id ?? '',
+                  name,
+                  input: block.input,
+                  ...(detail ? { detail } : {}),
+                });
+              }
+            }
+          } else if (line.type === 'system' && line.subtype === 'compact_boundary') {
+            const { pre_tokens: before, post_tokens: after, trigger } = line.compact_metadata ?? {};
+            const tokens = before !== undefined && after !== undefined ? ` (${before} → ${after} tokens)` : '';
+            now.onEvent({
+              type: 'notice',
+              level: 'info',
+              code: 'compaction',
+              text: `${trigger === 'auto' ? 'Context compacted automatically' : 'Context compacted'}${tokens}.`,
+            });
+          } else if (line.type === 'user') {
+            const content = line.message?.content;
+            for (const block of Array.isArray(content) ? content : []) {
+              if (block.type === 'tool_result') {
+                now.onEvent({
+                  type: 'tool_result',
+                  id: block.tool_use_id ?? '',
+                  isError: block.is_error === true,
+                  text: blockText(block.content),
+                });
+              }
+            }
+          } else if (line.type === 'result') {
+            const isError = line.is_error === true || line.subtype !== 'success';
+            // The count starts over when the CLI starts a new conversation (/clear).
+            const costUsd =
+              line.total_cost_usd === undefined
+                ? undefined
+                : line.total_cost_usd >= totalCost
+                  ? line.total_cost_usd - totalCost
+                  : line.total_cost_usd;
+            totalCost = line.total_cost_usd ?? totalCost;
+            // An interrupt that lost the race with a normal ending changes nothing.
+            const interrupted = isError && now.interrupting;
+            const status = line.api_error_status;
+            // The quota report only explains a failure that has no status of its own.
+            const limited = status === 429 || (status === undefined && rateLimit?.status === 'rejected');
+            const failure: TurnFailure | undefined = !isError
+              ? undefined
+              : line.startup_failure_reason === 'resume_target_not_found'
+                ? { kind: 'transport', sessionReusable: false }
+                : limited
+                  ? {
+                      kind: 'usage_limit',
+                      retryAt:
+                        rateLimit?.status === 'rejected' && rateLimit.resetsAt ? rateLimit.resetsAt * 1000 : undefined,
+                    }
+                  : status === 401 || status === 403
+                    ? { kind: 'permission' }
+                    : status !== undefined
+                      ? { kind: 'provider' }
+                      : undefined;
+            const outcome: TurnResult = {
+              sessionId,
+              text: interrupted
+                ? 'interrupted'
+                : line.result ||
+                  line.errors?.join('; ') ||
+                  // A command of the CLI may end with nothing to say.
+                  (isError ? `turn ended without an answer (${line.subtype ?? 'unknown'})` : now.lastText),
+              isError,
+              failure,
+              interrupted: interrupted || undefined,
+            };
+            const current = now;
+            if (costUsd !== undefined) current.spent.costUsd = (current.spent.costUsd ?? 0) + costUsd;
+            current.spent.usage = addUsage(current.spent.usage, turnUsage(line.usage));
+            const answered = line.user_message_uuids ?? (line.user_message_uuid ? [line.user_message_uuid] : []);
+            for (const uuid of answered) {
+              const steer = current.steers.get(uuid);
+              if (!steer) continue;
+              consume(current, steer);
+              steer.resolved = true;
+            }
+            if (!current.partial?.isError) current.partial = outcome;
+            // A steered message still waiting runs next, as part of this turn. After an
+            // interrupt that did not drop it (a cancelled approval ends the turn by itself), drop it now.
+            if (waiting(current) && current.interrupting) child.write(interruptRequest());
+            settleIfDone(current);
+            readContext();
+          }
+        },
+      });
+    } catch (error) {
+      // The process could not even start (an argument it refuses): the file goes too.
+      forgetConfig();
+      throw error;
+    }
     // The answer lists the commands; the CLI gives it before the first turn.
     query('initialize', (info) => {
       described = ((info.commands ?? []) as ListedCommand[]).flatMap((command): AgentCommand[] => {
@@ -730,14 +966,13 @@ export class ClaudeAdapter implements AgentAdapter {
         ];
       });
       publishCommands();
-      if (typeof info.current_permission_mode === 'string') {
-        input.onStatus?.({ permissionMode: info.current_permission_mode });
-      }
+      if (typeof info.current_permission_mode === 'string') reportMode(info.current_permission_mode);
     });
     if (options.effort) input.onStatus?.({ effort: options.effort });
 
     const died = (detail: string) => {
       alive = false;
+      forgetConfig();
       fail(detail, { kind: 'transport', sessionReusable: !/No conversation found/i.test(detail) });
     };
     child.closed.then(
@@ -747,9 +982,13 @@ export class ClaudeAdapter implements AgentAdapter {
 
     return {
       get alive() {
-        return alive;
+        // The process may have exited before its output closed (a descendant holds it).
+        return alive && child.running;
       },
       runTurn(prompt, onEvent) {
+        if (planRefused) {
+          return Promise.resolve({ sessionId, text: planRefused, isError: true, failure: { kind: 'permission', sessionReusable: true } });
+        }
         if (!alive) {
           return Promise.resolve({
             sessionId,
@@ -768,6 +1007,7 @@ export class ClaudeAdapter implements AgentAdapter {
             unstreamed: new Map(),
             steers: new Map(),
             spent: {},
+            withdraw: new AbortController(),
           };
           child.write({
             type: 'user',
@@ -819,9 +1059,12 @@ export class ClaudeAdapter implements AgentAdapter {
         child.write(interruptRequest());
       },
       close() {
+        // Nothing more goes to it, the answers the host is about to give included.
+        shut = true;
         // Settled here, not when the process is gone: the engine reads the cost of an abandoned turn now.
         fail('claude was closed', { kind: 'transport' });
         child.kill();
+        forgetConfig();
       },
     };
   }
