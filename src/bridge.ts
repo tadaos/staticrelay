@@ -107,6 +107,8 @@ function serverFor(caller: BridgeCaller): McpServer {
       description:
         'Hand the structured result of this turn, when the message you are answering asks for one: a JSON string that fits the JSON Schema the message shows. A refusal says what did not fit; fix it and call again. A later valid call replaces the earlier one.',
       inputSchema: { json: z.string().describe('The result, as JSON text') },
+      // It changes nothing outside the engine: a CLI in plan mode lets it through as it does a read.
+      annotations: { readOnlyHint: true },
     },
     async ({ json }) => {
       try {

@@ -260,3 +260,21 @@ test.each(['claude', 'codex'])('%s: the agent hands its output through the engin
   expect(await engine.ask(USER, 'a', 'output {"answer": 7}', 'queue', { outputSchema: SCHEMA })).toBe('accepted');
   expect(turnsEnded(events)[0]).toMatchObject({ status: 'completed', output: { answer: 7 } });
 }, 30_000);
+
+test('submit_output is declared read-only, so that a CLI in plan mode lets it through without asking', async () => {
+  const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+  const { StreamableHTTPClientTransport } = await import('@modelcontextprotocol/sdk/client/streamableHttp.js');
+  const { engine } = await open();
+  const tools: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }> = [];
+  const { adapter } = bridged(async ({ input }) => {
+    const client = new Client({ name: 'test', version: '0' });
+    await client.connect(new StreamableHTTPClientTransport(new URL(input.mcp.url)));
+    tools.push(...(await client.listTools()).tools);
+    await client.close();
+    return { text: 'ok', isError: false };
+  });
+  engine.addAgent({ name: 'a', adapter });
+  await engine.ask(USER, 'a', 'go');
+  expect(tools.find((tool) => tool.name === 'submit_output')?.annotations?.readOnlyHint).toBe(true);
+  expect(tools.map((tool) => tool.name).sort()).toEqual(['ask', 'list_agents', 'request_secret', 'send', 'submit_output']);
+});
