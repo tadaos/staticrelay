@@ -749,6 +749,8 @@ export class CodexAdapter implements AgentAdapter {
         }
 
         if (message.id !== undefined) {
+          // A closed session answers nothing, not even a refusal: the process is on its way out.
+          if (!alive) return;
           const { id } = message;
           const asking = message.params ?? {};
           // Only this session's thread, and only the running turn, reach the host.
@@ -762,19 +764,24 @@ export class CodexAdapter implements AgentAdapter {
           let unconfirmed: AbortController | undefined;
           if (!refused && current) {
             if (named !== undefined && stale.has(named)) refused = true;
+            // A turn ended while the answer to turn/start is still on its way (its turn/completed waits
+            // with the early events): a request that names it, or names no turn, comes after that end.
+            // Which turn ended is not known yet; if it was this one, the request cannot be this turn's,
+            // and if it was another, a request naming none may still be. Refused, never granted unseen.
+            else if (current.id === undefined && endedEarly(current, named)) refused = true;
             // The turn is not confirmed yet (no answer to turn/start, or no turn/started for a
             // compaction): whatever comes now, naming a turn or not, may not be this turn's.
             // Codex waits for the answer before it confirms, so it goes to the host at once, once.
-            else if (current && current.id === undefined) {
+            else if (current.id === undefined) {
               unconfirmed = new AbortController();
               current.unconfirmed.push({ turnId: named, withdraw: unconfirmed });
             } else if (named !== undefined) refused = current.id !== named;
           }
           const refusal = message.method && Object.hasOwn(REFUSALS, message.method) ? REFUSALS[message.method] : undefined;
           /**
-           * The one way an answer goes to Codex: only while the session is open and the turn the
-           * request came in is still the one running. Otherwise the server, which waits for an
-           * answer, gets the refusal of the request's kind.
+           * The one way an answer goes to Codex: only while the session is open (not closed, its
+           * server alive) and the turn the request came in is still the one running. Otherwise,
+           * with the session open, the server, which waits for an answer, gets the refusal of the request's kind.
            */
           const reply = (answer: { result: unknown } | { error: { code: number; message: string } }) => {
             if (!alive) return;
@@ -1162,6 +1169,22 @@ export class CodexAdapter implements AgentAdapter {
     thread.catch(() => child.kill());
     input.onCommands?.([COMPACT]);
 
+    /**
+     * A `turn/completed` waits among the early events of `current` for the turn the request
+     * names, or for any turn when it names none. Only one that may be the end of `current`
+     * counts: not one of another thread, nor of a turn already known here to be over.
+     */
+    const endedEarly = (current: Turn, named: string | undefined) =>
+      current.early.some((event) => {
+        if (event.method !== 'turn/completed') return false;
+        const params = event.params ?? {};
+        const thread = params.threadId ?? params.conversationId;
+        if (thread !== undefined && thread !== sessionId) return false;
+        const ended = (params.turn as { id?: string } | undefined)?.id;
+        if (ended !== undefined && stale.has(ended)) return false;
+        return named === undefined || ended === named;
+      });
+
     /** The turn's id is known: the requests that named another turn are withdrawn. */
     const confirmed = (current: Turn) => {
       for (const { turnId, withdraw } of current.unconfirmed.splice(0)) {
@@ -1336,6 +1359,8 @@ export class CodexAdapter implements AgentAdapter {
         followUp(turn);
       },
       close() {
+        // Nothing more goes to it, the answers the host is about to give included.
+        alive = false;
         child.kill();
       },
     };

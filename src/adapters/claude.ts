@@ -398,6 +398,8 @@ export class ClaudeAdapter implements AgentAdapter {
     interface Turn {
       onEvent: (event: AdapterEvent) => void;
       finish: (result: TurnResult) => void;
+      /** The uuid of the message that began it: a result that answers it names it. */
+      uuid: string;
       interrupting: boolean;
       /** Last thing the agent said, for a command that ends without a result text. */
       lastText: string;
@@ -702,7 +704,22 @@ export class ClaudeAdapter implements AgentAdapter {
             user_message_uuids?: string[];
             user_message_uuid?: string;
           };
-  
+
+          // A result says which messages it answers (Claude Code 2.1.346: every one, /clear's
+          // included). One that names messages, none of them this turn's, is a late one of an
+          // earlier turn: it neither ends this turn nor changes its conversation. Its cost is
+          // left in the CLI's running total, so the next result of the process counts it.
+          // A result that names none (an older CLI) cannot be told apart and counts as this turn's.
+          if (line.type === 'result' && turn) {
+            const named = line.user_message_uuids?.length
+              ? line.user_message_uuids
+              : line.user_message_uuid
+                ? [line.user_message_uuid]
+                : [];
+            const mine = turn;
+            if (named.length && !named.some((uuid) => uuid === mine.uuid || mine.steers.has(uuid))) return;
+          }
+
           // The current conversation changes only by the lines that change it: the init line, the
           // reset of /clear, and the result that ends a turn in it. A status line never does.
           const switches =
@@ -1017,10 +1034,12 @@ export class ClaudeAdapter implements AgentAdapter {
             failure: { kind: 'transport' },
           });
         }
+        const uuid = randomUUID();
         return new Promise<TurnResult>((finish) => {
           turn = {
             onEvent,
             finish,
+            uuid,
             interrupting: false,
             lastText: '',
             open: new Map(),
@@ -1032,7 +1051,7 @@ export class ClaudeAdapter implements AgentAdapter {
           child.write({
             type: 'user',
             message: { role: 'user', content: [{ type: 'text', text: prompt }] },
-            uuid: randomUUID(),
+            uuid,
           });
         });
       },
