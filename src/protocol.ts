@@ -36,6 +36,8 @@ export type {
   AgentRecord,
   AgentStatus,
   CommandsRecord,
+  ConversationRecord,
+  ConversationRef,
   InteractionMode,
   RunMode,
   FailureKind,
@@ -124,8 +126,39 @@ export type Command =
       mode?: RunMode | null;
       interaction?: InteractionMode | null;
     }
-  /** Forgets an agent's conversation, so its next turn starts a new one. */
-  | { type: 'session.reset'; agent: string };
+  /**
+   * Brings back an agent the engine has a record of and is not running (removed,
+   * or of an earlier run), with its adapter, options, peers, conversation and
+   * history. Refused if the name is in use or its adapter is not one the server knows.
+   */
+  | { type: 'agent.restore'; name: string }
+  /**
+   * Creates the agent `agent` describes (what it leaves out comes from `from`,
+   * the adapter included) with a conversation that starts as a copy of the
+   * current one of `from`. The copy is made on its first turn. Refused when
+   * `from` has no conversation or is in the middle of a turn, its adapter does
+   * not declare `fork`, the adapter asked for is of another kind, or the name is
+   * in use or belongs to an agent the engine knows.
+   */
+  | { type: 'agent.fork'; from: string; agent: Partial<Omit<AgentDefinition, 'name'>> & { name: string } }
+  /**
+   * Starts the agent's next turn in a new conversation. The one it leaves stays
+   * in its history.
+   */
+  | { type: 'session.reset'; agent: string }
+  /**
+   * Makes a conversation of the agent's history (`ConversationRecord`) the one
+   * its next turn continues. Refused in the middle of a turn.
+   */
+  | { type: 'session.switch'; agent: string; sessionId: string }
+  /**
+   * Takes a conversation out of the agent's history; the CLI keeps it. Not the
+   * current one. `adapter` is the kind of CLI it is of (a conversation is one
+   * per kind and id); by default, the agent's.
+   */
+  | { type: 'session.forget'; agent: string; sessionId: string; adapter?: string }
+  /** Gives a conversation of the agent's history a title (one line, at most 200 characters); `adapter` as in `session.forget`. */
+  | { type: 'session.rename'; agent: string; sessionId: string; title: string; adapter?: string };
 
 export interface Methods {
   /**

@@ -8,16 +8,14 @@ import { ClaudeAdapter } from './adapters/claude.ts';
 import { CodexAdapter } from './adapters/codex.ts';
 import { Engine } from './engine.ts';
 import { PROTOCOL_VERSION, type ConnectionFile } from './protocol.ts';
+import { createRenderer, short } from './render.ts';
 import { startServer } from './server.ts';
 import {
   USER,
   type AgentAdapter,
   type ApprovalDecision,
-  type EngineEvent,
-  type FailureKind,
   type InteractionMode,
   type RunMode,
-  type TurnRecord,
   type UserAnswers,
   type UserQuestion,
 } from './types.ts';
@@ -64,92 +62,6 @@ Ctrl+C interrompe os turnos em andamento; Ctrl+C de novo encerra.
   --token-stdin  le o token de acesso da primeira linha do stdin e encerra
                  quando o stdin fechar; sem isso, gera um token e o grava com
                  a porta em <pasta>/.relay/server.json`;
-
-function short(value: unknown, max = 300): string {
-  const text = typeof value === 'string' ? value : JSON.stringify(value);
-  const flat = text.replace(/\s+/g, ' ').trim();
-  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
-}
-
-const FAILURE_LABEL: Record<FailureKind, string> = {
-  usage_limit: 'limite de uso',
-  provider: 'provedor',
-  transport: 'transporte',
-  permission: 'permissao',
-  interrupted: 'interrompido',
-  unknown: 'desconhecido',
-};
-
-const DECISION_LABEL: Record<ApprovalDecision['type'], string> = {
-  accept: '✓ permitido',
-  acceptForSession: '✓ permitido nesta sessao',
-  decline: '✗ negado',
-  cancel: '✗ negado, turno cancelado',
-};
-
-const NOTICE_MARK = { info: 'i', warning: '!', error: '✗' } as const;
-
-function renderTurn(turn: TurnRecord): string {
-  if (turn.status === 'running') return `  [${turn.agent}] turno ${turn.id} iniciado`;
-  const cost = turn.costUsd === undefined ? '' : `, US$ ${turn.costUsd.toFixed(4)}`;
-  const usage = turn.usage;
-  const tokens = !usage
-    ? ''
-    : `, tokens: ${usage.inputTokens} entrada${usage.cachedInputTokens ? ` (${usage.cachedInputTokens} do cache)` : ''}, ${usage.outputTokens} saida${usage.reasoningTokens ? ` (${usage.reasoningTokens} de raciocinio)` : ''}`;
-  const failure = turn.failure;
-  const retry = failure?.retryAt ? `, libera em ${new Date(failure.retryAt).toLocaleString('pt-BR')}` : '';
-  const lost = failure?.sessionReusable === false ? ', conversa perdida' : '';
-  const status =
-    turn.status === 'completed'
-      ? 'ok'
-      : turn.status === 'interrupted'
-        ? 'interrompido'
-        : `ERRO [${FAILURE_LABEL[failure?.kind ?? 'unknown']}${retry}${lost}]`;
-  const seconds = (((turn.endedAt ?? turn.startedAt) - turn.startedAt) / 1000).toFixed(1);
-  return `  [${turn.agent}] turno ${turn.id} ${status} (${seconds}s${cost}${tokens}): ${short(turn.text ?? '', 600)}`;
-}
-
-function render(event: EngineEvent): string | undefined {
-  switch (event.type) {
-    case 'agent':
-      return event.record.held ? `  [${event.record.name}] fila retida ate uma nova mensagem` : undefined;
-    case 'message': {
-      const message = event.record;
-      if (message.status === 'rejected') {
-        return `  ✗ ${message.from} → ${message.to} recusado: ${message.reason}`;
-      }
-      if (message.status === 'dropped') {
-        return `  ✗ ${message.from} → ${message.to} descartada: ${message.reason}`;
-      }
-      if (message.status === 'cancelled') return `  ✗ ${message.from} → ${message.to} cancelada`;
-      if (message.steered) return `  [${message.to}] recebeu no meio do turno ${message.turn}`;
-      // "started" is the same message again, now taken by a turn.
-      if (message.status === 'started') return undefined;
-      return `\n${message.from} → ${message.to} (${message.kind}): ${short(message.text, 600)}`;
-    }
-    case 'turn':
-      return renderTurn(event.record);
-    case 'request': {
-      const request = event.record;
-      if (request.status === 'pending') return undefined; // Shown by the prompt itself.
-      if (request.status === 'expired') return `  [${request.agent}] pedido ${request.id} expirou sem resposta`;
-      if (request.kind === 'approval') {
-        return `  [${request.agent}] ${DECISION_LABEL[request.decision?.type ?? 'decline']}`;
-      }
-      return `  [${request.agent}] ${request.answers ? `respondido: ${short(request.answers)}` : 'pergunta sem resposta'}`;
-    }
-    case 'item': {
-      const { agent, event: inner } = event.record;
-      if (inner.type === 'text') return `  [${agent}] ${short(inner.text)}`;
-      if (inner.type === 'reasoning') return `  [${agent}] (raciocinio) ${short(inner.text)}`;
-      if (inner.type === 'plan') return `  [${agent}] (plano) ${short(inner.text, 2000)}`;
-      if (inner.type === 'notice') return `  [${agent}] ${NOTICE_MARK[inner.level]} ${short(inner.text)}`;
-      if (inner.type === 'tool_use') return `  [${agent}] ⚙ ${inner.name} ${short(inner.input)}`;
-      if (inner.type === 'tool_result' && inner.isError) return `  [${agent}] ⚙ erro: ${short(inner.text)}`;
-      return undefined;
-    }
-  }
-}
 
 const DECISIONS = '[s] sim  [t] sempre nesta sessao  [n] nao (pode dar o motivo: "n use outro arquivo")  [c] cancelar o turno';
 
@@ -333,6 +245,7 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
       engine.retireAgent(name);
     }
   }
+  const render = createRenderer();
   engine.on((event) => {
     const line = render(event);
     if (line) console.log(line);
@@ -413,6 +326,7 @@ async function main(): Promise<number> {
     if (!values.resume) engine.resetSession(agent.name);
   }
 
+  const render = createRenderer();
   engine.on((event) => {
     appendFileSync(logPath, `${JSON.stringify(event)}\n`);
     const line = render(event);

@@ -281,6 +281,7 @@ export class ClaudeAdapter implements AgentAdapter {
     commands: true,
     cost: true, // total_cost_usd of the result line
     resume: true, // --resume <session id>
+    fork: true, // --resume <session id> --fork-session
     reasoning: true, // thinking blocks, with showThinkingSummaries on
     streaming: true, // --include-partial-messages
     usage: true, // usage of the result line
@@ -293,8 +294,17 @@ export class ClaudeAdapter implements AgentAdapter {
    * the CLI takes without describing, and the ones that only work in its
    * terminal. Kept so that a new process lists the same commands from the start.
    */
-  private undescribed: string[] = [];
-  private terminalOnly = new Set<string>();
+  private readonly seen = new Map<string, { undescribed: string[]; terminalOnly: Set<string> }>();
+
+  /**
+   * What the init lines told of `agent`'s commands. Per agent: one adapter may
+   * serve several, and what one agent's CLI takes (a fork's, say) is not another's.
+   */
+  private seenBy(agent: string): { undescribed: string[]; terminalOnly: Set<string> } {
+    let entry = this.seen.get(agent);
+    if (!entry) this.seen.set(agent, (entry = { undescribed: [], terminalOnly: new Set() }));
+    return entry;
+  }
 
   constructor(command = 'claude', baseArgs: string[] = []) {
     this.command = command;
@@ -381,6 +391,8 @@ export class ClaudeAdapter implements AgentAdapter {
     if (input.mode === 'full-access' && !planning) args.push('--allow-dangerously-skip-permissions');
     if (options.effort) args.push('--effort', options.effort);
     if (input.sessionId) args.push('--resume', input.sessionId);
+    // A new conversation, a copy of that one; its id comes in the init line of the first turn.
+    else if (input.forkFrom) args.push('--resume', input.forkFrom, '--fork-session');
     args.push(...(options.extraArgs ?? []));
 
     interface Turn {
@@ -444,8 +456,9 @@ export class ClaudeAdapter implements AgentAdapter {
     const commands = (): AgentCommand[] | undefined => {
       if (!described) return undefined;
       const known = new Set(described.map((command) => command.name));
-      return [...described, ...this.undescribed.filter((name) => !known.has(name)).map((name) => ({ name }))].filter(
-        (command) => !this.terminalOnly.has(command.name),
+      const { undescribed, terminalOnly } = this.seenBy(input.agent);
+      return [...described, ...undescribed.filter((name) => !known.has(name)).map((name) => ({ name }))].filter(
+        (command) => !terminalOnly.has(command.name),
       );
     };
     const publishCommands = () => {
@@ -695,7 +708,8 @@ export class ClaudeAdapter implements AgentAdapter {
           const switches =
             (line.type === 'system' && line.subtype === 'init') || line.type === 'conversation_reset' || line.type === 'result';
           // Only a line of the turn in progress changes it: a late one between turns says nothing.
-          if (switches && turn && line.session_id && line.session_id !== sessionId) {
+          // A copy being made never reports the conversation it copies as its own.
+          if (switches && turn && line.session_id && line.session_id !== sessionId && line.session_id !== input.forkFrom) {
             sessionId = line.session_id;
             // Told before anything else of the line: even a turn this line ends keeps its conversation.
             turn?.onEvent({ type: 'session', sessionId });
@@ -753,8 +767,10 @@ export class ClaudeAdapter implements AgentAdapter {
               // The adapter declares steer; this CLI may be too old to give it.
               input.onCapabilities?.({ steer: steerable });
               // Whatever the CLI takes that it did not describe is still a command.
-              this.undescribed = line.slash_commands ?? [];
-              this.terminalOnly = new Set(line.terminal_slash_commands ?? []);
+              this.seen.set(input.agent, {
+                undescribed: line.slash_commands ?? [],
+                terminalOnly: new Set(line.terminal_slash_commands ?? []),
+              });
               publishCommands();
             }
             if (line.model) input.onStatus?.({ model: line.model });
@@ -973,7 +989,10 @@ export class ClaudeAdapter implements AgentAdapter {
     const died = (detail: string) => {
       alive = false;
       forgetConfig();
-      fail(detail, { kind: 'transport', sessionReusable: !/No conversation found/i.test(detail) });
+      // A CLI too old to fork: neither this copy nor any other can be made with it.
+      const cannotFork = input.forkFrom !== undefined && /unknown option.*fork-session/i.test(detail);
+      if (cannotFork) input.onCapabilities?.({ fork: false });
+      fail(detail, { kind: 'transport', sessionReusable: !cannotFork && !/No conversation found/i.test(detail) });
     };
     child.closed.then(
       ({ code, stderr }) => died(`claude exited with code ${code}. ${stderr.trim()}`.trim()),
@@ -985,6 +1004,7 @@ export class ClaudeAdapter implements AgentAdapter {
         // The process may have exited before its output closed (a descendant holds it).
         return alive && child.running;
       },
+      exited: child.exited,
       runTurn(prompt, onEvent) {
         if (planRefused) {
           return Promise.resolve({ sessionId, text: planRefused, isError: true, failure: { kind: 'permission', sessionReusable: true } });

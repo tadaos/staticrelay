@@ -96,8 +96,9 @@ O `node:sqlite` ainda emite um aviso de recurso experimental. A CLI o silencia; 
 - **`ask` e `send`:** as únicas formas de um agente falar com outro. O motor as entrega como ferramentas MCP (`ask`, `send`, `list_agents`) por um servidor local; quem chama é identificado pela URL, não pelo que o modelo diz.
 - **Usuário:** o pseudoagente `user`. Um `send` para ele vira uma mensagem entregue; um `ask` para ele só funciona se o host responder (`onUserAsk`, ou um pedido de pergunta no modo servidor).
 - **Pares:** `peers` limita com quem um agente pode falar. Sem `peers`, ele alcança todos.
-- **Sessão viva:** o processo de cada agente fica de pé entre os turnos, então só o primeiro turno paga o arranque. Ele é fechado depois de 10 minutos sem turno e reaberto na mensagem seguinte; se morrer, o motor abre outro. Em todos os casos a conversa continua pelo id de sessão.
+- **Sessão viva:** o processo de cada agente fica de pé entre os turnos, então só o primeiro turno paga o arranque. Ele é fechado depois de 10 minutos sem turno e reaberto na mensagem seguinte; se morrer, o motor abre outro. Em todos os casos a conversa continua pelo id de sessão. Um agente nunca tem dois processos ao mesmo tempo. Uma sessão nova com o mesmo nome (inclusive a de um agente restaurado ou adicionado de novo) só abre depois de confirmada a saída do processo da anterior, termine ela como terminar: fechada pelo motor (remoção, troca de conversa, `agent.update`), encerrada pelo próprio adaptador, ou com o processo morto sozinho. A mensagem espera na fila enquanto isso, e `idle()` conta essa espera. Passado o prazo de graça da interrupção (10 s), o motor mata a árvore do processo antigo e espera mais até 5 s; se nem assim ele sair, a mensagem não abre sessão: o turno falha como `transport`, dizendo que o processo anterior do agente não encerrou (a seguinte tenta de novo). `stop()` abandona na hora qualquer espera dessas (a mensagem que esperava é descartada, como o resto da fila), mata de uma vez todos os processos ainda vivos e espera a saída de todos juntos, com um teto só de 5 s contado do começo do `stop()`. Depois que `stop()` resolve, não sobra temporizador do motor segurando o Node. Se um processo não sair nem depois desse teto, `stop()` resolve mesmo assim e ele pode continuar vivo (e segurar o programa, se for filho dele): o motor já tentou matá-lo e não tem mais o que fazer.
 - **Comandos do agente:** uma mensagem do usuário que começa com `/nome` roda o comando do próprio CLI do agente (veja "Comandos e status do agente").
+- **Conversa:** o que o CLI do agente lembra, guardado pelo próprio CLI e achado pelo id de sessão. Um agente está numa conversa de cada vez e guarda as anteriores num histórico, ao qual pode voltar; outro agente pode começar com uma cópia dela (veja [Conversas](#conversas)).
 - **Proteções:**
   - pergunta em ciclo (A espera B, B pergunta a A) é recusada com explicação, em vez de travar;
   - `maxTurns` limita os turnos que se seguem a uma mensagem do usuário;
@@ -292,7 +293,7 @@ Um turno sem resposta termina com `status` `failed` ou `interrupted` e um campo 
 
 O `ask` rejeita com um `AgentFailure` que carrega os mesmos campos, e o texto diz ao agente que perguntou o que houve e se adianta perguntar de novo.
 
-`sessionReusable: false` avisa que a conversa em si não continua (a sessão a retomar não existe mais, ou o contexto do Codex estourou). O motor não descarta a conversa sozinho: `engine.resetSession(agente)` faz o próximo turno começar uma nova.
+`sessionReusable: false` avisa que a conversa em si não continua (a sessão a retomar não existe mais, ou o contexto do Codex estourou, ou a cópia de uma [bifurcação](#conversas) não pôde ser feita). O motor não descarta a conversa sozinho: `engine.resetSession(agente)` faz o próximo turno começar uma nova (a antiga fica no histórico).
 
 ## Comandos e status do agente
 
@@ -305,7 +306,7 @@ O `ask` rejeita com um `AgentFailure` que carrega os mesmos campos, e o texto di
 
 - Só o usuário roda comandos. O mesmo texto vindo de outro agente é uma mensagem comum.
 - Um `/nome` que o agente não lista é enviado como mensagem comum.
-- `/clear` no Claude começa uma conversa nova, como `session.reset`.
+- `/clear` no Claude começa uma conversa nova, como `session.reset`; a anterior fica no histórico.
 - `/model` e `/effort` no Claude valem só enquanto o processo do agente estiver de pé. Para uma troca que dure, use `agent.update` (ou `engine.updateAgent`).
 
 **Status.** O registro do agente tem `status`, com o que a linha de status do CLI dele mostraria. Cada campo só aparece depois que o agente o informa.
@@ -319,15 +320,41 @@ O `ask` rejeita com um `AgentFailure` que carrega os mesmos campos, e o texto di
 | `context` | `usedTokens` e `maxTokens`: quanto da janela de contexto a conversa ocupa. |
 | `limits` | Uma entrada por franquia (`5h`, `7d`): `usedPercent` e `resetsAt`. |
 
-O custo de cada turno continua em `costUsd` no registro do turno (só o Claude informa). O turno traz também `sessionId`, a conversa em que rodou, para somar o custo por conversa.
+O custo de cada turno continua em `costUsd` no registro do turno (só o Claude informa). O turno traz também `sessionId`, a conversa em que rodou, e `conversation`, o `id` do registro dessa conversa (veja [Conversas](#conversas)). **É por `conversation` que se agrupam turnos e custo por conversa:** dois tipos de CLI podem dar o mesmo `sessionId` a conversas do mesmo agente. Os dois são gravados assim que se sabe (desde o começo, num turno que retoma uma conversa; no momento em que o CLI diz o id, numa conversa nova), então um turno cortado por uma queda continua dizendo em que conversa rodava.
 
 A lista de comandos chega quando o processo do agente abre, isto é, no primeiro turno, e fica guardada no estado. Um agente novo começa com a lista de outro agente do mesmo CLI, se houver.
 
 **Trocar modelo e opções.** `engine.updateAgent(nome, { model, role, options, mode, interaction })` muda como o agente roda a partir do próximo turno e mantém a conversa. Só muda o que for passado; `null` limpa o campo; `options` é mesclado chave a chave. O processo do agente é reaberto com a configuração nova. No meio de um turno a troca é recusada.
 
+## Conversas
+
+Cada conversa de um agente tem um registro `conversation`: `{ id, agent, adapter, sessionId, title?, createdAt, lastUsedAt, used, forkedFrom?, forgotten? }`. Uma conversa é identificada pelo agente, pelo tipo de adaptador (`adapter`) e pelo `sessionId`: dois CLIs podem dar o mesmo id a conversas que nada têm em comum. O registro nasce quando o adaptador informa uma conversa nova (no primeiro turno, num `/clear`, numa bifurcação) e é marcado como usado (`lastUsedAt` e `used`) a cada turno em que o CLI mostra que trabalhou nela: um item emitido enquanto ela era a conversa corrente do turno (texto, raciocínio, plano, ferramenta, aviso, mensagem que entrou por `steer`), ou o fim do turno com resposta, que vale para a conversa em que o turno terminou. Um item de uma conversa não conta para a seguinte (um `/clear` no meio do turno, por exemplo). Um turno que termina sem nada disso (recusado, retomada que falhou, processo que não abriu, abandonado antes de qualquer saída) não muda uso nem título. Uma conversa criada sem uso (uma bifurcação cujo primeiro turno foi recusado, uma conversa dada a `agent.add`) tem `used: 0`. `used` é a ordem do último uso entre todas as conversas, um número que só cresce: o histórico segue por ele, não pelo relógio. `session.reset` e `/clear` não apagam nada: o agente começa outra conversa e a anterior fica no histórico.
+
+| Comando do servidor | Método do `Engine` | O que faz |
+|---|---|---|
+| `session.switch { agent, sessionId }` | `switchSession(nome, sessionId)` | O próximo turno continua essa conversa do histórico. O processo do agente é fechado, e com ele o que foi aceito "nesta sessão". Recusado no meio de um turno, para uma conversa que não está no histórico do agente e para uma de outro tipo de CLI. Mensagens na fila e um agente retido não impedem: elas rodam na conversa nova. |
+| `session.forget { agent, sessionId, adapter? }` | `forgetSession(nome, sessionId, adaptador?)` | Tira a conversa do histórico (`forgotten: true`). Nada é apagado do CLI. A conversa atual não pode ser esquecida. Vale também para um agente removido. `adapter` é o tipo de CLI da conversa; sem ele, o do agente. |
+| `session.rename { agent, sessionId, title, adapter? }` | `renameSession(nome, sessionId, título, adaptador?)` | Dá um título, numa linha só e cortado em 200 caracteres. `adapter` como em `session.forget`. |
+| `agent.restore { name }` | `restoreAgent(nome, adaptador)` | Traz de volta um agente que o estado conhece e o motor não tem (removido, ou de uma execução anterior), como ele era: adaptador, papel, pasta, modelo, modos, opções, pares, conversa e histórico. Recusado se o nome está em uso ou o servidor não tem o adaptador. |
+| `agent.fork { from, agent }` | `forkAgent(de, spec)` | Cria o agente de `agent` (mesmos campos de `agent.add`; o que faltar vem de `from`, o adaptador inclusive) com uma conversa que começa como cópia da atual de `from`. |
+
+**Título.** Sem título dado, vale o começo da primeira mensagem do usuário que o CLI recebeu na conversa, na ordem em que o CLI as recebeu (a que começou o turno, depois as que entraram por `steer` na ordem dos eventos `steered` do turno, não na das confirmações), numa linha e cortado em 80 caracteres. Ele é gravado no mesmo momento que o uso. Mensagem de outro agente, comando do CLI (`/compact`) e mensagem de um turno sem sinal de trabalho não dão título; a conversa fica sem até uma mensagem do usuário. Um título dado não é trocado pelo automático.
+
+**Limite.** O histórico de um agente guarda até 100 conversas. Quando entra mais uma, a de uso mais antigo pela ordem de `used` (nunca a atual) é esquecida, como por `session.forget`. Os registros esquecidos continuam no estado.
+
+**Identidade.** Um agente é conhecido pelo nome. `agent.add` com o nome de um agente removido traz aquele agente de volta, com a conversa e o histórico, se o adaptador for do mesmo tipo; com outro tipo, ele começa do zero (uma conversa de um CLI não continua noutro) e as conversas antigas ficam no histórico (com o tipo delas em `adapter`), mas `session.switch` as recusa. `agent.restore` faz o mesmo que o `agent.add` com a definição guardada. Por isso `agent.fork` não aceita o nome de um agente que o estado conhece.
+
+**Bifurcar.** A cópia é feita quando a primeira sessão do agente novo abre, isto é, no primeiro turno dele. Até lá o registro do agente leva `forkFrom { agent, sessionId }`, que sai quando o CLI diz o id da conversa nova; o registro dessa conversa leva `forkedFrom`. A conversa original continua como estava e não vê o que se diz na cópia.
+
+- Recusado quando: `from` não tem conversa (ou é ele mesmo uma bifurcação que ainda não rodou), está no meio de um turno, o adaptador dele não declara `fork`, o adaptador pedido é de outro tipo, ou o nome está em uso ou pertence a um agente que o estado conhece.
+- Se a cópia não puder ser feita (o CLI não tem mais a conversa, ou é uma versão que não bifurca), o turno falha com `sessionReusable: false` e o agente continua com `forkFrom`: o turno seguinte tenta de novo. `session.reset` desiste da cópia e começa uma conversa vazia; `session.switch` também tira o `forkFrom`. Um CLI que se revela sem bifurcação corrige `capabilities.fork` do agente para `false`, e os turnos seguintes falham sem começar uma conversa vazia no lugar da cópia.
+- Remover a origem antes do primeiro turno não impede a cópia: ela é feita a partir da conversa, que o CLI guarda.
+- Claude: `--resume <id> --fork-session`. O Claude guarda as conversas por pasta de trabalho; uma bifurcação com outra `cwd` que a da origem não acha a conversa e falha como acima.
+- Codex: `thread/fork`, com o modelo, as políticas e as instruções reenviados (a thread nova volta aos padrões do Codex). A thread nova vem com os totais de tokens da original, que não contam como gasto do primeiro turno: o Codex 0.175.0 não os manda antes dele, e o adaptador parte dos da original que ele mesmo viu. Por isso `agent.fork` sem `adapter` usa o mesmo adaptador da origem. O primeiro turno da cópia pode ficar sem `usage` (nunca com um valor errado) quando o adaptador não viu os totais da original: com um adaptador novo, depois de um reinício, ou quando a origem gasta mais um turno entre a bifurcação e a resposta a `thread/fork`.
+
 ## Estado e eventos
 
-Tudo o que o motor sabe são registros de seis tipos:
+Tudo o que o motor sabe são registros de sete tipos:
 
 | Tipo | O que é | Estados |
 |---|---|---|
@@ -337,12 +364,14 @@ Tudo o que o motor sabe são registros de seis tipos:
 | `request` | Uma aprovação ou pergunta. | `pending` → `resolved` ou `expired` |
 | `item` | Algo que o agente disse ou fez num turno: texto, raciocínio, ferramenta, resultado ou aviso (veja [Itens](#itens-e-texto-parcial)). | não muda |
 | `commands` | Os comandos que um agente aceita. | trocado quando a lista muda |
+| `conversation` | Uma conversa de um agente (veja [Conversas](#conversas)). | `forgotten` |
 
 - **Evento:** cada mudança gera `{ seq, ts, type, record }` com o registro inteiro depois da mudança, gravado na mesma transação. Aplicar o mesmo evento duas vezes não causa dano.
 - **Ordem:** `seq` cresce de um em um no motor inteiro, inclusive entre reinícios, e os ouvintes (`engine.on`) recebem nessa ordem.
 - **Quando chegam:** os eventos chegam aos ouvintes depois da operação que os causou, não de dentro dela (quando o trabalho síncrono em curso termina). Um ouvinte pode chamar o motor de volta (`stop`, `interrupt`, `removeAgent`, `submit`…) sem pegá-lo pela metade. `stop()` entrega o que ainda esperava antes de resolver; depois dele não chega mais nada. Os pedaços de texto (`onDelta`) seguem a mesma regra.
 - **Sincronização:** `engine.snapshot()` devolve o estado e o `seq` em que ele está; `engine.eventsAfter(seq)` devolve o que um cliente perdeu, ou `undefined` se o log já foi podado além desse ponto. `engine.pruneEvents(n)` mantém só os `n` últimos eventos, sem tocar nos registros.
 - **Recuperação:** ao abrir um arquivo que uma execução anterior deixou no meio, os turnos em andamento viram `interrupted`, os pedidos pendentes viram `expired` e as mensagens na fila viram `dropped` (e nenhum agente fica `held`). Os ids de sessão ficam, então um agente adicionado com o mesmo nome continua a conversa. `engine.recovered` lista o que foi fechado. O motor não reenvia nada sozinho.
+- **Histórico de um arquivo antigo:** um arquivo gravado antes da 0.7.0 não tem registros de conversa. Ao abrir, cada agente que está numa conversa e não tem o registro dela ganha um, com as datas e o título tirados dos turnos que rodaram nela. Não é uma migração (o formato não mudou, e o arquivo continua abrindo numa versão anterior); abrir de novo não acrescenta nada.
 
 **Versão do esquema.** O arquivo de estado guarda a versão do seu formato numa tabela `meta`. Ao abrir:
 
@@ -368,7 +397,7 @@ O `event` de um registro `item` é um destes, na ordem em que o agente os produz
 | `plan` | `text`, `id?` | O plano que o agente propõe, em markdown (veja [Modos](#modos)). |
 | `tool_use` | `id`, `name`, `input`, `detail?` | Uma chamada de ferramenta, com a entrada crua do CLI. |
 | `tool_result` | `id`, `isError`, `text`, `exitCode?` | O resultado da chamada de mesmo `id`. `exitCode` vem de um comando executado. |
-| `notice` | `level` (`info`, `warning`, `error`), `code?`, `text` | Algo que o CLI avisa fora da resposta. Códigos: `compaction` (a conversa foi compactada) e `model_rerouted` (o provedor trocou o modelo). |
+| `notice` | `level` (`info`, `warning`, `error`), `code?`, `text` | Algo que o CLI avisa fora da resposta. Códigos: `compaction` (a conversa foi compactada), `model_rerouted` (o provedor trocou o modelo) e `retrying` (o provedor falhou e o CLI está tentando de novo sozinho; o turno continua). |
 | `message` | `messageId`, `text` | Uma mensagem do usuário que entrou no turno em andamento, no ponto em que o agente a leu. O motor a grava quando o adaptador emite `steered`. |
 
 **`detail`.** O adaptador acrescenta a uma ferramenta que reconhece uma descrição comum aos CLIs, para um cliente mostrar um `Bash` do Claude e um comando do Codex do mesmo jeito. Ferramenta não reconhecida fica sem `detail`.
@@ -425,7 +454,12 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 | `agent.remove { name }` | Remove um agente; a conversa fica guardada. |
 | `agent.setPeers { name, peers }` | Muda com quem ele fala; `null` para todos. |
 | `agent.update { name, model?, role?, options?, mode?, interaction? }` | Muda como o agente roda a partir do próximo turno; a conversa fica. Um modo que não existe é recusado (`rejected`). |
-| `session.reset { agent }` | Esquece a conversa do agente. |
+| `session.reset { agent }` | O próximo turno começa uma conversa nova; a atual fica no histórico. |
+| `session.switch { agent, sessionId }` | Volta a uma conversa do histórico. |
+| `session.forget { agent, sessionId, adapter? }` | Tira uma conversa do histórico. |
+| `session.rename { agent, sessionId, title, adapter? }` | Dá título a uma conversa. |
+| `agent.restore { name }` | Traz de volta um agente removido, como era. |
+| `agent.fork { from, agent }` | Cria um agente com uma cópia da conversa de outro. Veja [Conversas](#conversas). |
 
 **Erros:** `unauthorized`, `incompatible` (o cliente fala outra versão do protocolo; o texto traz as duas), `bad_request`, `rejected` (o motor recusou: agente desconhecido, nome em uso, limite de turnos) e `already_settled` (o pedido já foi respondido, por este ou por outro cliente, ou expirou; ou a mensagem não está mais na fila, ou está entrando num turno).
 
@@ -433,7 +467,7 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 
 - Vários clientes recebem os mesmos eventos, na mesma ordem. A primeira resposta a um pedido vale.
 - Um `ask` de um agente ao usuário vira um pedido de pergunta que qualquer cliente pode responder.
-- Os agentes criados pelos clientes voltam, com suas conversas, quando o servidor reinicia. Um agente gravado que não passa mais na conferência (uma combinação de opções que uma versão nova recusa, por exemplo) não é recriado: o servidor avisa no stderr com o nome e o motivo, sobe com os outros e marca o registro dele `removed` (a conversa fica guardada). Um agente do arquivo de config que não passa impede a subida: é entrada do usuário.
+- Os agentes criados pelos clientes voltam, com suas conversas e históricos (e uma bifurcação ainda por fazer), quando o servidor reinicia. Um agente removido só volta com `agent.restore` (ou um `agent.add` com o nome dele). Um agente gravado que não passa mais na conferência (uma combinação de opções que uma versão nova recusa, por exemplo) não é recriado: o servidor avisa no stderr com o nome e o motivo, sobe com os outros e marca o registro dele `removed` (a conversa fica guardada). Um agente do arquivo de config que não passa impede a subida: é entrada do usuário.
 - A lembrança dos `commandId` (os últimos 2000) fica em memória: depois de um reinício do servidor, repetir um comando antigo executa de novo.
 - **Conexão lenta.** O servidor olha quanto está esperando para sair em cada conexão. Acima de 8 MiB os pedaços de texto daquela conexão são descartados; os eventos continuam. Acima de 32 MiB a conexão é fechada com o código 4413, e o cliente assina de novo com o seu cursor. A fotografia ou a recuperação que o próprio `subscribe` manda não contam: o teto vale sobre o que ela acrescentou à fila (o que já esperava continua contando), até a conexão esvaziar abaixo dele uma vez. Sem isso, um cliente que perdeu mais que o teto nunca alcançaria. Um `subscribe` numa conexão que já passou do teto a fecha com 4413, em vez de ganhar outra exceção. No Windows o sistema aceita muito do que um cliente parado não lê, e a fila que o servidor vê só cresce em rajadas: o teto protege contra rajadas, não substitui o fechamento da conexão pelo sistema. Os dois limites são opções de `startServer` (`deltaBufferLimit` e `bufferLimit`).
 
@@ -443,7 +477,7 @@ Os tipos de tudo isso estão em `staticrelay/protocol`, com `PROTOCOL_VERSION`, 
 
 Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comuns (`text`, `reasoning`, `plan`, `delta`, `tool_use`, `tool_result`, `notice`, `session`) e leva de volta as respostas do host.
 
-**Capacidades.** Cada adaptador declara o que o seu CLI faz em `capabilities`, e o registro do agente leva uma cópia. Clientes e o motor leem isso, não o nome do adaptador. Campo ausente quer dizer que não há. A declaração é o que o adaptador sabe fazer; a sessão corrige o registro do agente quando descobre que o CLI instalado não oferece algo (hoje: `steer` num Claude sem os sinais exigidos, e os [modos](#modos) que o CLI recusa). O `auth` mostra a declaração; o registro do agente, o que vale para ele.
+**Capacidades.** Cada adaptador declara o que o seu CLI faz em `capabilities`, e o registro do agente leva uma cópia. Clientes e o motor leem isso, não o nome do adaptador. Campo ausente quer dizer que não há. A declaração é o que o adaptador sabe fazer; a sessão corrige o registro do agente quando descobre que o CLI instalado não oferece algo (hoje: `steer` num Claude sem os sinais exigidos, os [modos](#modos) que o CLI recusa e `fork` num CLI que não bifurca). O `auth` mostra a declaração; o registro do agente, o que vale para ele.
 
 | Capacidade | O que quer dizer | Claude | Codex |
 |---|---|---|---|
@@ -457,6 +491,7 @@ Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comu
 | `commands` | Roda e lista comandos do próprio CLI. | sim | sim (só `/compact`) |
 | `cost` | Informa o custo de cada turno. | sim | não |
 | `resume` | Um processo novo continua a conversa pelo id. | sim | sim |
+| `fork` | Começa uma conversa que é cópia de outra (`SessionInput.forkFrom`). | sim (`--fork-session`) | sim (`thread/fork`) |
 | `reasoning` | Repassa o raciocínio, quando o modelo o dá. | sim | sim |
 | `streaming` | Manda o texto e o raciocínio em pedaços. | sim | sim |
 | `usage` | Informa os tokens de cada turno. | sim | sim |
@@ -469,6 +504,7 @@ Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comu
 - Cada turno reenvia a política de aprovação e a de sandbox (e, com `mode`, o revisor; com `interaction`, o `collaborationMode`). A de sandbox vai só com o tipo, então o que estiver em `sandbox_workspace_write` no `config.toml` do usuário não vale para esses turnos.
 - Se o servidor do Codex não responder a um pedido (30 s para `initialize`, 2 min para os demais), o turno falha com essa explicação e o processo é trocado.
 - As ferramentas do motor são pré-aprovadas no Codex, mesmo sem ninguém para aprovar.
+- Quando o provedor falha e o Codex tenta de novo sozinho (modelo sem capacidade: "Reconnecting... 1/5"), o turno fica parado até dar certo ou esgotar. Cada tentativa vira um item `notice` de nível `info` com o código `retrying` e o texto do Codex; a falha só conta se o turno terminar falhando.
 - Tokens de um turno, por thread: o adaptador guarda o maior total que o Codex já informou. Uma contagem que não passa dele (repetida, atrasada, ou a que o Codex manda ao retomar a thread) não muda nada; uma que passa dá o que cresceu ao turno que ela nomeia. Assim nada é contado duas vezes, em qualquer ordem.
 - Numa thread nova a conta parte de zero. Sem referência nenhuma (motor reiniciado e o Codex sem mandar a contagem restaurada), a primeira contagem só a define, e o turno pode ficar sem `usage` em vez de cobrar o que não gastou. O adaptador guarda as contagens das 64 threads mais recentes.
 - O raciocínio aparece quando o modelo o dá: o resumo, quando há (isso depende do modelo e de `model_reasoning_summary`), senão o texto bruto do raciocínio. Os pedaços seguem a mesma fonte que chegou primeiro.
@@ -478,15 +514,17 @@ Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comu
 
 Implemente `AgentAdapter` (em `src/types.ts`):
 
+- O adaptador não conhece o motor e não o chama de volta: nem `open` nem os métodos da `AgentSession` (`runTurn`, `runCommand`, `steer`, `interrupt`, `close`) chamam o `Engine` (um `close()` que chama `stop()`, por exemplo, não é suportado). O que ele tem a dizer ao motor vai pelos callbacks de `SessionInput` e pelos eventos do turno.
 - `capabilities` diz o que o CLI faz (veja a tabela acima). Declare só o que o CLI garante; o que ficar de fora conta como não suportado.
-- `open(input)` recebe o `sessionId` a continuar, as instruções, a URL do servidor MCP e as opções, sobe o CLI e devolve uma `AgentSession`. `input.mode` e `input.interaction` são os modos já resolvidos pelo motor (um modo não oferecido chega como `approval-required`; `interaction` só chega a quem declara `planMode`); quando vêm, mandam sobre as opções de permissão. Informe os modos que valem por `onStatus({ mode, interaction })`.
+- `open(input)` recebe o `sessionId` a continuar (ou, sem ele, `forkFrom`: a conversa a copiar, para quem declara `fork`; o id da cópia sai num evento `session`, e nunca o da original), as instruções, a URL do servidor MCP e as opções, sobe o CLI e devolve uma `AgentSession`. `input.mode` e `input.interaction` são os modos já resolvidos pelo motor (um modo não oferecido chega como `approval-required`; `interaction` só chega a quem declara `planMode`); quando vêm, mandam sobre as opções de permissão. Informe os modos que valem por `onStatus({ mode, interaction })`.
 - No modo de plano, emita o plano como `{ type: 'plan', text, id? }` (pedaços: `delta` de `kind: 'plan'`). Se o CLI sair do plano sozinho no meio do turno (um plano aprovado), emita `{ type: 'interaction', interaction: 'default' }`: o registro do agente acompanha.
 - `runTurn(prompt, onEvent)` emite eventos e resolve com um `TurnResult`. Nunca rejeita: falha do agente, inclusive morte do processo no meio, vira `isError: true`, de preferência com a classe em `failure`. Os tokens do turno vão em `usage`.
 - Os eventos estão em [Itens e texto parcial](#itens-e-texto-parcial). Um bloco que chega em pedaços leva um `id` nos `delta` e no `text` ou `reasoning` final; ponha `detail` nas ferramentas que reconhecer.
 - `interrupt()` pede ao turno que pare; `runTurn` então resolve com `interrupted: true`. O que foi entregue por `steer` e o agente ainda não leu é descartado.
 - `steer(texto, id)` é opcional (capacidade `steer`): entrega o texto ao turno em andamento e resolve com `true` quando o CLI o aceitou, `false` só quando o texto não foi escrito ou o CLI o recusou. Se o processo morre ou a sessão fecha depois de escrito, sem resposta, resolve `true`: entrega incerta conta como feita. Nunca rejeita. Onde o agente lê o texto, emita `{ type: 'steered', id }` com o mesmo `id`; o motor grava ali o item `message`. Um texto aceito é respondido pelo resultado daquele turno: `runTurn` não resolve antes de o CLI terminar com ele (se o CLI o rodar depois do fim, o turno continua até ele). O motor espera a resposta de cada `steer` antes de fechar o turno.
 - `input.onCapabilities(parcial)` corrige, para este agente, o que o adaptador declarou, quando a sessão descobre que o CLI não oferece algo (ou oferece).
-- `close()` encerra o processo. `alive` vira `false` quando ele morre, e o motor abre outra sessão.
+- Um mesmo objeto adaptador pode servir vários agentes (`agent.fork` sem `adapter` usa o da origem, e uma biblioteca pode passar o mesmo a vários `addAgent`). O que ele guarda entre processos é por agente (`input.agent`) ou por conversa, nunca do adaptador inteiro: o Claude guarda por agente o que a linha `init` disse dos comandos; o Codex, por thread, os totais de tokens.
+- `close()` encerra o processo. `alive` vira `false` quando ele morre, e o motor abre outra sessão. `exited` (opcional) resolve quando o processo saiu, por qualquer caminho: o motor não abre outra sessão do mesmo agente antes disso (passado o prazo de graça, chama `close()` de novo para matar a árvore e espera mais um pouco; sem saída, o turno falha). `openJsonl` dá esse sinal em `exited`. Um adaptador sem `exited` não tem o que esperar: o motor abre a sessão seguinte na hora, como antes, e a garantia de um processo por agente não vale para ele.
 - `runCommand(texto, onEvent)` é opcional: roda um comando do próprio CLI no lugar de um turno, ou devolve `undefined` se o CLI não tem esse comando.
 - `input.onStatus(parcial)` e `input.onCommands(lista)` informam ao motor o status e os comandos do agente, a qualquer momento enquanto a sessão está aberta.
 - Para aprovações e perguntas, chame `input.requestApproval(ferramenta, entrada)` e `input.requestUserInput(perguntas)` quando o CLI pedir, e traduza a resposta para o protocolo dele. Os dois só existem quando o host responde pedidos.
@@ -511,7 +549,10 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 | `interrupt(nome?, { hold? })` | Interrompe turnos; devolve quantos. Com `hold`, retém a fila. |
 | `resume(nome)` | Solta a fila retida. |
 | `resolveApproval(id, decisão)` / `answerQuestion(id, respostas)` | Respondem pedidos; `false` se já estavam resolvidos. |
-| `resetSession(nome)` | Esquece a conversa do agente. |
+| `resetSession(nome)` | O próximo turno começa uma conversa nova; a atual fica no histórico. |
+| `switchSession(nome, sessionId)` / `forgetSession(nome, sessionId)` / `renameSession(nome, sessionId, título)` | Voltam a uma conversa do histórico, a tiram dele e lhe dão título (veja [Conversas](#conversas)); lançam erro com o motivo quando recusam. |
+| `restoreAgent(nome, adaptador)` / `forkAgent(de, spec)` | Trazem de volta um agente removido e criam um com a cópia da conversa de outro; lançam erro com o motivo quando recusam. |
+| `agentRecord(nome)` | O registro de um agente, no motor, removido ou de uma execução anterior. |
 | `on(ouvinte)` | Recebe os eventos, em ordem, depois da operação que os causou; devolve a função que cancela. |
 | `onDelta(ouvinte)` | Recebe os pedaços de texto; devolve a função que cancela. |
 | `snapshot()` / `eventsAfter(seq)` / `pruneEvents(n)` | Estado, eventos perdidos e poda do log. |

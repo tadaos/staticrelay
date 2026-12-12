@@ -73,6 +73,7 @@ function replica() {
         requests: of('request'),
         items: of('item'),
         commands: of('commands'),
+        conversations: of('conversation'),
       } as Snapshot;
     },
   };
@@ -261,15 +262,17 @@ test('a state file of 0.2.0 opens, is stamped with its version and keeps its rec
   const engine = open({ dbPath });
   expect(schemaOf(dbPath)).toBe(String(SCHEMA_VERSION));
   const snapshot = engine.snapshot();
-  expect(snapshot.seq).toBe(3);
+  // The conversation the agent was in goes into its history, as the engine opens.
+  expect(snapshot.seq).toBe(4);
   expect(snapshot.agents).toEqual([{ name: 'a', adapter: 'fake', role: 'old', sessionId: 's-old', busy: false }]);
   expect(snapshot.turns).toMatchObject([{ id: 1, status: 'completed', text: 'ok' }]);
-  expect(engine.eventsAfter(0)).toHaveLength(3);
+  expect(snapshot.conversations).toMatchObject([{ id: 1, agent: 'a', adapter: 'fake', sessionId: 's-old' }]);
+  expect(engine.eventsAfter(0)).toHaveLength(4);
 
   // The agent comes back with its conversation, and now with its adapter's capabilities.
   engine.addAgent({ name: 'a', adapter: { ...asker, capabilities: { approvals: true } } });
   expect(engine.snapshot().agents[0]).toMatchObject({ sessionId: 's-old', capabilities: { approvals: true } });
-  expect(engine.snapshot().seq).toBe(4);
+  expect(engine.snapshot().seq).toBe(5);
 });
 
 test('a state file of a newer engine is refused without changing what it holds', async () => {
@@ -719,6 +722,125 @@ test('an agent added again with other modes forgets what its last session said o
 });
 
 
+/** Starts a new conversation at every turn whose last line is "new"; reports it at once. */
+function conversing(): AgentAdapter {
+  let next = 0;
+  return {
+    kind: 'fake',
+    capabilities: { resume: true, fork: true },
+    open: (input) => {
+      let session = input.sessionId;
+      return {
+        alive: true,
+        async runTurn(prompt, onEvent) {
+          const line = prompt.split('\n').at(-1)!;
+          if (!session || line === 'new') {
+            session = input.forkFrom && !session ? `${input.forkFrom}+fork` : `s-${++next}`;
+            onEvent({ type: 'session', sessionId: session });
+          }
+          return { sessionId: session, text: session, isError: false };
+        },
+        interrupt() {},
+        close() {},
+      };
+    },
+  };
+}
+
+test('the history of conversations, titles and a fork waiting to be made survive a restart', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const first = open({ dbPath });
+  first.addAgent({ name: 'a', adapter: conversing() });
+  await first.ask(USER, 'a', 'hello there');
+  first.resetSession('a');
+  await first.ask(USER, 'a', 'second talk');
+  first.renameSession('a', 's-1', 'Named');
+  first.forkAgent('a', { name: 'b' });
+  const before = first.snapshot().conversations;
+  await first.stop();
+
+  const second = open({ dbPath });
+  expect(second.snapshot().conversations).toEqual(before);
+  expect(before).toMatchObject([
+    { agent: 'a', sessionId: 's-1', title: 'Named' },
+    { agent: 'a', sessionId: 's-2', title: 'second talk' },
+  ]);
+  // Added again (as `strelay serve` does on its way up), each agent goes on where it was.
+  second.addAgent({ name: 'a', adapter: conversing() });
+  second.addAgent({ name: 'b', adapter: conversing() });
+  expect(second.agentRecord('b')).toMatchObject({ forkFrom: { agent: 'a', sessionId: 's-2' } });
+  second.switchSession('a', 's-1');
+  expect(await second.ask(USER, 'a', 'go on')).toBe('s-1');
+  expect(await second.ask(USER, 'b', 'go on')).toBe('s-2+fork');
+  expect(second.snapshot().conversations.find((conversation) => conversation.agent === 'b')).toMatchObject({
+    sessionId: 's-2+fork',
+    forkedFrom: { agent: 'a', sessionId: 's-2' },
+  });
+});
+
+test('a state file of 0.6.0 gets a conversation record for each agent in one, from the turns that ran in it', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  // As 0.6.0 left it: an agent in a conversation, no conversation records.
+  const store = new Store(dbPath);
+  store.put([
+    { type: 'agent', record: { name: 'a', adapter: 'fake', sessionId: 's-old', busy: false } },
+    { type: 'agent', record: { name: 'b', adapter: 'fake', busy: false, removed: true, sessionId: 's-b' } },
+    { type: 'agent', record: { name: 'c', adapter: 'fake', busy: false } },
+    { type: 'message', record: { id: 1, ts: 1, from: 'b', to: 'a', kind: 'ask', text: 'from b', status: 'started', turn: 1 } },
+    { type: 'message', record: { id: 2, ts: 2, from: USER, to: 'a', kind: 'ask', text: '/compact', status: 'started', turn: 2 } },
+    { type: 'message', record: { id: 3, ts: 3, from: USER, to: 'a', kind: 'ask', text: 'the  first\nwords', status: 'started', turn: 3 } },
+    { type: 'turn', record: { id: 1, agent: 'a', messageId: 1, sessionId: 's-old', status: 'completed', startedAt: 1000, endedAt: 1100 } },
+    { type: 'turn', record: { id: 2, agent: 'a', messageId: 2, sessionId: 's-old', status: 'completed', startedAt: 2000, endedAt: 2100 } },
+    { type: 'turn', record: { id: 3, agent: 'a', messageId: 3, sessionId: 's-old', status: 'completed', startedAt: 3000, endedAt: 3100 } },
+  ]);
+  store.close();
+
+  const engine = open({ dbPath });
+  expect(engine.snapshot().conversations).toEqual([
+    { id: 1, agent: 'a', adapter: 'fake', sessionId: 's-old', title: 'the first words', createdAt: 1000, lastUsedAt: 3100, used: 1 },
+    { id: 2, agent: 'b', adapter: 'fake', sessionId: 's-b', createdAt: expect.any(Number), lastUsedAt: expect.any(Number), used: 2 },
+  ]);
+  // Not a migration: the version stays, and opening again adds nothing.
+  expect(schemaOf(dbPath)).toBe(String(SCHEMA_VERSION));
+  const seq = engine.snapshot().seq;
+  await engine.stop();
+  const again = open({ dbPath });
+  expect(again.snapshot().seq).toBe(seq);
+  expect(again.snapshot().conversations).toHaveLength(2);
+});
+
+test('a write of the conversation that fails leaves the agent where it was: both go in one write', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const failures: unknown[] = [];
+  const engine = open({ dbPath, onFailure: (failure) => failures.push(failure) });
+  engine.addAgent({ name: 'a', adapter: conversing() });
+  await engine.ask(USER, 'a', 'one');
+  const healed = failWrites(dbPath, `NEW.type = 'conversation' AND json_extract(NEW.data, '$.sessionId') = 's-2'`);
+  await expect(engine.ask(USER, 'a', 'new')).rejects.toBeInstanceOf(StateFailure);
+  await engine.stop();
+  expect(failures).toHaveLength(1);
+  healed();
+  const reopened = open({ dbPath });
+  expect(reopened.agentRecord('a')!.sessionId).toBe('s-1');
+  expect(reopened.snapshot().conversations.map((conversation) => conversation.sessionId)).toEqual(['s-1']);
+});
+
+test('a fork that fails to be written leaves no agent behind, and the origin as it was', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const engine = open({ dbPath, onFailure: () => {} });
+  engine.addAgent({ name: 'a', adapter: conversing() });
+  await engine.ask(USER, 'a', 'one');
+  engine.resetSession('a');
+  await engine.ask(USER, 'a', 'two');
+  const healed = failWrites(dbPath, `NEW.type = 'agent' AND json_extract(NEW.data, '$.name') = 'b'`);
+  engine.forkAgent('a', { name: 'b' });
+  await engine.stop();
+  healed();
+  const reopened = open({ dbPath });
+  expect(reopened.agentRecord('b')).toBeUndefined();
+  expect(reopened.agentRecord('a')!.sessionId).toBe('s-2');
+});
+
 test('records and events of a type the contract does not know are left out of the snapshot and of the catch-up', async () => {
   const dbPath = join(tempDir(), 'state.db');
   const first = open({ dbPath });
@@ -734,4 +856,69 @@ test('records and events of a type the contract does not know are left out of th
   expect(engine.eventsAfter(0)!.map((event) => event.type)).not.toContain('allowed');
   expect(engine.eventsAfter(0)!.length).toBeGreaterThan(0);
   expect(Object.keys(engine.snapshot())).not.toContain('allowed');
+});
+
+test('a turn cut by a crash keeps the conversation it ran in', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const engine = open({ dbPath });
+  let hold: ((result: TurnResult) => void) | undefined;
+  engine.addAgent({
+    name: 'a',
+    adapter: {
+      kind: 'fake',
+      open: () => ({
+        alive: true,
+        runTurn(_prompt, onEvent) {
+          onEvent({ type: 'session', sessionId: 's-crash' });
+          onEvent({ type: 'text', text: 'working' });
+          return new Promise<TurnResult>((res) => (hold = res));
+        },
+        interrupt() {},
+        close() {
+          hold?.({ text: 'closed', isError: true });
+        },
+      }),
+    },
+  });
+  void engine.ask(USER, 'a', 'go').catch(() => {});
+  while (!hold) await new Promise((res) => setTimeout(res, 5));
+  // Another engine opens the file as it is now, as the next run after a crash would.
+  const after = new Engine({ dbPath });
+  try {
+    expect(after.recovered.turns).toMatchObject([{ status: 'interrupted', sessionId: 's-crash' }]);
+  } finally {
+    await after.stop();
+  }
+});
+
+test('a queue waiting for an old process gives up when a failed write stops the engine, without closing it again', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const engine = new Engine({ dbPath, exitCapMs: 50, onFailure: () => {} });
+  engines.push(engine);
+  let closes = 0;
+  const adapter: AgentAdapter = {
+    kind: 'never-exits',
+    open: () => ({
+      alive: true,
+      exited: new Promise<void>(() => {}),
+      runTurn: () => Promise.resolve({ text: 'ok', isError: false }),
+      interrupt() {},
+      close() {
+        closes++;
+      },
+    }),
+  };
+  engine.addAgent({ name: 'a', adapter });
+  await engine.ask(USER, 'a', 'one');
+  engine.removeAgent('a');
+  engine.restoreAgent('a', adapter);
+  const waiting = engine.ask(USER, 'a', 'two').catch((error: Error) => error.message);
+  await new Promise((res) => setTimeout(res, 20));
+  const healed = failWrites(dbPath, `NEW.type = 'agent'`);
+  engine.setPeers('a', []);
+  await engine.stop();
+  healed();
+  expect(engine.failure).toBeInstanceOf(StateFailure);
+  expect(await waiting).toMatch(/state could not be saved/);
+  expect(closes).toBe(1);
 });

@@ -81,7 +81,7 @@ export type AdapterEvent =
   | { type: 'delta'; kind: 'text' | 'reasoning' | 'plan'; id: string; text: string }
   | { type: 'tool_use'; id: string; name: string; input: unknown; detail?: ToolDetail }
   | { type: 'tool_result'; id: string; isError: boolean; text: string; exitCode?: number }
-  /** Something the CLI reports outside the answer. Codes so far: `compaction`, `model_rerouted`. */
+  /** Something the CLI reports outside the answer. Codes so far: `compaction`, `model_rerouted`, `retrying`. */
   | { type: 'notice'; level: 'info' | 'warning' | 'error'; code?: string; text: string }
   /**
    * The agent took in the text handed to `steer` with this `id`, at this point
@@ -121,6 +121,13 @@ export interface SessionInput {
   agent: string;
   /** Conversation to continue; undefined when the agent has none yet. */
   sessionId?: string;
+  /**
+   * Given only without `sessionId`: the session starts a new conversation that
+   * is a copy of this one (of the same CLI), which stays as it was. The new
+   * conversation's id comes, as any other, in a `session` event. Given only to
+   * an adapter that declares `fork`.
+   */
+  forkFrom?: string;
   cwd: string;
   model?: string;
   /**
@@ -212,6 +219,13 @@ export interface TurnResult {
 export interface AgentSession {
   /** False once the process is gone; the engine then opens a new session. */
   readonly alive: boolean;
+  /**
+   * Resolves once the session's process is gone, after `close()` or by itself.
+   * The engine opens no other session of the same agent before then (two
+   * processes of a CLI in one conversation could corrupt it), or before
+   * `interruptGraceMs` passed. Absent: nothing to wait for.
+   */
+  readonly exited?: Promise<void>;
   /** One prompt in, one final answer out. Resolves, never rejects, on agent failure. */
   runTurn(prompt: string, onEvent: (event: AdapterEvent) => void): Promise<TurnResult>;
   /**
@@ -272,6 +286,8 @@ export interface AdapterCapabilities {
   cost?: boolean;
   /** A new process continues an earlier conversation by its `sessionId`. */
   resume?: boolean;
+  /** Starts a conversation that is a copy of another, which stays as it was (`SessionInput.forkFrom`). */
+  fork?: boolean;
   /** Passes on the agent's reasoning (`reasoning` events) when the model gives it. */
   reasoning?: boolean;
   /** Sends the answer and the reasoning in pieces as they are written (`delta` events). */
@@ -420,6 +436,12 @@ export interface AgentRecord {
   peers?: string[];
   /** Conversation the next turn continues. */
   sessionId?: string;
+  /**
+   * Set while an agent made by a fork has no conversation of its own yet: its
+   * next session starts as a copy of this one. Cleared once that session says
+   * its conversation's id (or by `session.reset` or `session.switch`).
+   */
+  forkFrom?: ConversationRef;
   /** A turn is running. */
   busy: boolean;
   /** What the agent last reported about itself. */
@@ -463,8 +485,17 @@ export interface TurnRecord {
   id: number;
   agent: string;
   messageId: number;
-  /** Conversation the turn ran in; known once it ends. */
+  /**
+   * Conversation the turn ran in: the one it resumes from the start, a new one as
+   * soon as the CLI says it (stored with that), and the one it ended in.
+   */
   sessionId?: string;
+  /**
+   * `id` of the record of that conversation (`ConversationRecord`), set with
+   * `sessionId`. Group turns and their cost by this: two kinds of CLI may give
+   * the same `sessionId` to conversations of one agent.
+   */
+  conversation?: number;
   status: 'running' | 'completed' | 'failed' | 'interrupted';
   startedAt: number;
   endedAt?: number;
@@ -527,6 +558,41 @@ export interface TextDelta {
   text: string;
 }
 
+/** A conversation of a given agent. */
+export interface ConversationRef {
+  agent: string;
+  sessionId: string;
+}
+
+/**
+ * One conversation of an agent, in the history it can go back to. Clients key
+ * it by `id`; there is one per agent, kind of adapter and `sessionId` (two CLIs
+ * may give the same id to conversations that have nothing in common). Agents are known by name: an
+ * agent added again under the name of a removed one (or restored) is that
+ * agent, and has its history.
+ */
+export interface ConversationRecord {
+  id: number;
+  agent: string;
+  /** Kind of the adapter whose CLI holds it: only an agent of the same kind can continue it. */
+  adapter: string;
+  sessionId: string;
+  /** Given by the user, or the start of the first message of the user that ran in it. */
+  title?: string;
+  createdAt: number;
+  /** When a message last reached it. */
+  lastUsedAt: number;
+  /**
+   * Order of its last use among all conversations: higher was used later. The
+   * history goes by it, not by the clock.
+   */
+  used: number;
+  /** The conversation it began as a copy of. */
+  forkedFrom?: ConversationRef;
+  /** Taken out of the history (`session.forget`); the CLI may still have it. */
+  forgotten?: boolean;
+}
+
 /** The commands an agent takes, as it last listed them. Keyed by `agent`. */
 export interface CommandsRecord {
   agent: string;
@@ -540,7 +606,8 @@ export type RecordChange =
   | { type: 'turn'; record: TurnRecord }
   | { type: 'request'; record: RequestRecord }
   | { type: 'item'; record: ItemRecord }
-  | { type: 'commands'; record: CommandsRecord };
+  | { type: 'commands'; record: CommandsRecord }
+  | { type: 'conversation'; record: ConversationRecord };
 
 /**
  * Every event carries the full record after the change, so applying one twice,
@@ -558,6 +625,7 @@ export interface Snapshot {
   requests: RequestRecord[];
   items: ItemRecord[];
   commands: CommandsRecord[];
+  conversations: ConversationRecord[];
 }
 
 /** What an `ask` rejects with when the other agent's turn gave no answer. */

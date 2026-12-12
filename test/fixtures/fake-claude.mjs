@@ -6,6 +6,10 @@
 //   die     exits in the middle of the turn
 //   api-<status>  fails with that API error status (429 also reports the quota as used up)
 // Started with `--resume missing` it fails at once, as the CLI does for an unknown session.
+// With `--resume <id> --fork-session` it is in a new conversation, "<id>-fork", whose id it first
+// says in the init line of the first turn, as the CLI does; with `--leak-origin` a status line
+// naming <id> comes before that. With `--old-cli` it does not know `--fork-session` and exits.
+// A copy lists one command more in its init line, /child-only.
 //   go        asks permission to run a command and reports what was decided
 //   question  asks the user a question and answers with what came back
 //   args      answers with the command line it was started with
@@ -67,8 +71,12 @@
 // It lists its commands in the answer to `initialize` and in the init line,
 // reports a quota before each answer and its context on request.
 import { spawn } from 'node:child_process';
-import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { appendFileSync } from 'node:fs';
+
+// With `--pid-file <file>` it adds its process id to that file as it starts.
+const pidFile = process.argv.indexOf('--pid-file');
+if (pidFile > 0) appendFileSync(process.argv[pidFile + 1], `${process.pid}\n`);
 
 /** Lines held back to go out in one write, as one burst of output. */
 let burst;
@@ -140,6 +148,10 @@ const answer = (text) => {
   }
 };
 
+if (process.argv.includes('--fork-session') && process.argv.includes('--old-cli')) {
+  process.stderr.write("error: unknown option '--fork-session'\n");
+  process.exit(1);
+}
 if (session_id === 'missing') {
   send({
     type: 'result',
@@ -151,6 +163,8 @@ if (session_id === 'missing') {
   });
   process.exit(1);
 }
+const origin = session_id;
+if (process.argv.includes('--fork-session')) session_id = `${session_id}-fork`;
 
 createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line);
@@ -267,6 +281,7 @@ function turn(message) {
   const prompt = message.message.content[0].text;
   current = { uuid: message.uuid, action: prompt.split('\n').at(-1), taken: [] };
   turns++;
+  if (process.argv.includes('--leak-origin')) send({ type: 'system', subtype: 'status', status: null, session_id: origin });
   if (process.argv.includes('--new-default') && session_id !== 'session-1') {
     send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id });
   }
@@ -286,7 +301,8 @@ function turn(message) {
     session_id,
     model: 'fake-model',
     permissionMode,
-    slash_commands: ['compact', 'clear', 'doctor'],
+    // A copy takes one command more, so that what one agent's CLI takes can be told from another's.
+    slash_commands: ['compact', 'clear', 'doctor', ...(process.argv.includes('--fork-session') ? ['child-only'] : [])],
     terminal_slash_commands: ['doctor'],
     ...(lifecycle ? { capabilities: ['msg_lifecycle_v1', 'interrupt_cancel_queued_v1'] } : {}),
   });

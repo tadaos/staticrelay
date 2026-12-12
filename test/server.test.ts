@@ -735,3 +735,120 @@ test('agents are added and updated with their modes, and auth announces the mode
     message: expect.stringContaining('config has sandbox_mode'),
   });
 });
+
+/** Starts a new conversation every turn whose last line is "new"; can fork; answers with the conversation it is in. */
+function talker(): AgentAdapter {
+  let next = 0;
+  return {
+    kind: 'talker',
+    capabilities: { resume: true, fork: true },
+    open: (input) => {
+      let session = input.sessionId;
+      return {
+        alive: true,
+        async runTurn(prompt, onEvent) {
+          if (!session || prompt.endsWith('\nnew')) {
+            session = input.forkFrom && !session ? `${input.forkFrom}+fork` : `t-${++next}`;
+            onEvent({ type: 'session', sessionId: session });
+          }
+          return { sessionId: session, text: session, isError: false };
+        },
+        interrupt() {},
+        close() {},
+      };
+    },
+  };
+}
+
+test('clients go back to, name and forget conversations, restore agents and fork them', async () => {
+  const { engine, server } = await serve({ talker, asker: () => asker });
+  const client = await connect(server);
+  await client.call('subscribe', {});
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'talker', role: 'first', options: { x: 1 } } });
+  await engine.ask(USER, 'a', 'hello');
+  await client.command({ type: 'session.reset', agent: 'a' });
+  await engine.ask(USER, 'a', 'again');
+  const conversation = await client.waitFor((event) => event.type === 'conversation' && event.record.sessionId === 't-2' && event.record.title !== undefined && event.record);
+  expect(conversation).toMatchObject({ agent: 'a', adapter: 'talker', title: 'again' });
+
+  await client.command({ type: 'session.switch', agent: 'a', sessionId: 't-1' });
+  expect(await engine.ask(USER, 'a', 'go on')).toBe('t-1');
+  await client.command({ type: 'session.rename', agent: 'a', sessionId: 't-1', title: 'First talk' });
+  await expect(
+    client.command({ type: 'session.forget', agent: 'a', sessionId: 't-2', adapter: 'asker' }),
+  ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('not in the history') });
+  await client.command({ type: 'session.forget', agent: 'a', sessionId: 't-2', adapter: 'talker' });
+  expect(engine.snapshot().conversations).toMatchObject([
+    { sessionId: 't-1', title: 'First talk' },
+    { sessionId: 't-2', forgotten: true },
+  ]);
+  await expect(client.command({ type: 'session.forget', agent: 'a', sessionId: 't-1' })).rejects.toMatchObject({
+    code: 'rejected',
+    message: expect.stringContaining('current one'),
+  });
+  await expect(client.command({ type: 'session.switch', agent: 'a', sessionId: 't-2' })).rejects.toMatchObject({
+    code: 'rejected',
+  });
+  for (const bad of [
+    { type: 'session.switch', agent: 'a', sessionId: 7 },
+    { type: 'session.rename', agent: 'a', sessionId: 't-1', title: null },
+    { type: 'session.forget', agent: ['a'], sessionId: 't-1' },
+    { type: 'agent.restore', name: {} },
+    { type: 'agent.fork', from: 'a' },
+    { type: 'agent.fork', from: 'a', agent: { name: 3 } },
+    { type: 'session.forget', agent: 'a', sessionId: 't-1', adapter: 5 },
+  ]) {
+    await expect(client.command(bad as unknown as Command)).rejects.toMatchObject({ code: 'bad_request' });
+  }
+
+  // Forked: what is left out comes from the origin, the adapter included.
+  await client.command({ type: 'agent.fork', from: 'a', agent: { name: 'b', role: 'copy' } });
+  expect(engine.agentRecord('b')).toMatchObject({
+    adapter: 'talker',
+    role: 'copy',
+    options: { x: 1 },
+    forkFrom: { agent: 'a', sessionId: 't-1' },
+  });
+  expect(await engine.ask(USER, 'b', 'hi')).toBe('t-1+fork');
+  await expect(
+    client.command({ type: 'agent.fork', from: 'a', agent: { name: 'c', adapter: 'asker' } }),
+  ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('cannot be forked into "asker"') });
+  await expect(
+    client.command({ type: 'agent.fork', from: 'a', agent: { name: 'c', adapter: 'nope' } }),
+  ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('unknown adapter') });
+  await expect(client.command({ type: 'agent.fork', from: 'a', agent: { name: 'b' } })).rejects.toMatchObject({
+    code: 'rejected',
+    message: expect.stringContaining('already exists'),
+  });
+
+  // Removed and restored, as it was.
+  await client.command({ type: 'agent.remove', name: 'a' });
+  await expect(client.command({ type: 'agent.fork', from: 'b', agent: { name: 'a' } })).rejects.toMatchObject({
+    code: 'rejected',
+    message: expect.stringContaining('restore it'),
+  });
+  await client.command({ type: 'agent.restore', name: 'a' });
+  expect(engine.agentRecord('a')).toMatchObject({ role: 'first', options: { x: 1 }, sessionId: 't-1' });
+  expect(engine.agentRecord('a')).not.toHaveProperty('removed');
+  expect(await engine.ask(USER, 'a', 'back')).toBe('t-1');
+  await expect(client.command({ type: 'agent.restore', name: 'a' })).rejects.toMatchObject({
+    code: 'rejected',
+    message: expect.stringContaining('already exists'),
+  });
+  await expect(client.command({ type: 'agent.restore', name: 'nobody' })).rejects.toMatchObject({
+    code: 'rejected',
+    message: expect.stringContaining('unknown agent'),
+  });
+});
+
+test('an agent whose adapter the server does not have cannot be restored', async () => {
+  const engine = new Engine({ approvals: true });
+  engine.addAgent({ name: 'a', adapter: talker() });
+  engine.removeAgent('a');
+  const { server } = await serve({ asker: () => asker }, engine);
+  const client = await connect(server);
+  await expect(client.command({ type: 'agent.restore', name: 'a' })).rejects.toMatchObject({
+    code: 'rejected',
+    message: expect.stringContaining('"talker", which this server does not have'),
+  });
+});

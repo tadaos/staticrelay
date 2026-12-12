@@ -1,0 +1,103 @@
+/** How `strelay` shows the engine's events on the terminal. */
+import type { ApprovalDecision, EngineEvent, FailureKind, TurnRecord } from './types.ts';
+
+export function short(value: unknown, max = 300): string {
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+const FAILURE_LABEL: Record<FailureKind, string> = {
+  usage_limit: 'limite de uso',
+  provider: 'provedor',
+  transport: 'transporte',
+  permission: 'permissao',
+  interrupted: 'interrompido',
+  unknown: 'desconhecido',
+};
+
+const DECISION_LABEL: Record<ApprovalDecision['type'], string> = {
+  accept: '✓ permitido',
+  acceptForSession: '✓ permitido nesta sessao',
+  decline: '✗ negado',
+  cancel: '✗ negado, turno cancelado',
+};
+
+const NOTICE_MARK = { info: 'i', warning: '!', error: '✗' } as const;
+
+function renderTurn(turn: TurnRecord): string {
+  if (turn.status === 'running') return `  [${turn.agent}] turno ${turn.id} iniciado`;
+  const cost = turn.costUsd === undefined ? '' : `, US$ ${turn.costUsd.toFixed(4)}`;
+  const usage = turn.usage;
+  const tokens = !usage
+    ? ''
+    : `, tokens: ${usage.inputTokens} entrada${usage.cachedInputTokens ? ` (${usage.cachedInputTokens} do cache)` : ''}, ${usage.outputTokens} saida${usage.reasoningTokens ? ` (${usage.reasoningTokens} de raciocinio)` : ''}`;
+  const failure = turn.failure;
+  const retry = failure?.retryAt ? `, libera em ${new Date(failure.retryAt).toLocaleString('pt-BR')}` : '';
+  const lost = failure?.sessionReusable === false ? ', conversa perdida' : '';
+  const status =
+    turn.status === 'completed'
+      ? 'ok'
+      : turn.status === 'interrupted'
+        ? 'interrompido'
+        : `ERRO [${FAILURE_LABEL[failure?.kind ?? 'unknown']}${retry}${lost}]`;
+  const seconds = (((turn.endedAt ?? turn.startedAt) - turn.startedAt) / 1000).toFixed(1);
+  return `  [${turn.agent}] turno ${turn.id} ${status} (${seconds}s${cost}${tokens}): ${short(turn.text ?? '', 600)}`;
+}
+
+/**
+ * What the terminal shows of each event, as one line or nothing. Keeps what it
+ * already announced: a running turn may come again (once it knows its conversation).
+ */
+export function createRenderer(): (event: EngineEvent) => string | undefined {
+  const announced = new Set<number>();
+  return (event) => {
+    if (event.type === 'turn' && event.record.status === 'running') {
+      if (announced.has(event.record.id)) return undefined;
+      announced.add(event.record.id);
+    } else if (event.type === 'turn') announced.delete(event.record.id);
+    return render(event);
+  };
+}
+
+function render(event: EngineEvent): string | undefined {
+  switch (event.type) {
+    case 'agent':
+      return event.record.held ? `  [${event.record.name}] fila retida ate uma nova mensagem` : undefined;
+    case 'message': {
+      const message = event.record;
+      if (message.status === 'rejected') {
+        return `  ✗ ${message.from} → ${message.to} recusado: ${message.reason}`;
+      }
+      if (message.status === 'dropped') {
+        return `  ✗ ${message.from} → ${message.to} descartada: ${message.reason}`;
+      }
+      if (message.status === 'cancelled') return `  ✗ ${message.from} → ${message.to} cancelada`;
+      if (message.steered) return `  [${message.to}] recebeu no meio do turno ${message.turn}`;
+      // "started" is the same message again, now taken by a turn.
+      if (message.status === 'started') return undefined;
+      return `\n${message.from} → ${message.to} (${message.kind}): ${short(message.text, 600)}`;
+    }
+    case 'turn':
+      return renderTurn(event.record);
+    case 'request': {
+      const request = event.record;
+      if (request.status === 'pending') return undefined; // Shown by the prompt itself.
+      if (request.status === 'expired') return `  [${request.agent}] pedido ${request.id} expirou sem resposta`;
+      if (request.kind === 'approval') {
+        return `  [${request.agent}] ${DECISION_LABEL[request.decision?.type ?? 'decline']}`;
+      }
+      return `  [${request.agent}] ${request.answers ? `respondido: ${short(request.answers)}` : 'pergunta sem resposta'}`;
+    }
+    case 'item': {
+      const { agent, event: inner } = event.record;
+      if (inner.type === 'text') return `  [${agent}] ${short(inner.text)}`;
+      if (inner.type === 'reasoning') return `  [${agent}] (raciocinio) ${short(inner.text)}`;
+      if (inner.type === 'plan') return `  [${agent}] (plano) ${short(inner.text, 2000)}`;
+      if (inner.type === 'notice') return `  [${agent}] ${NOTICE_MARK[inner.level]} ${short(inner.text)}`;
+      if (inner.type === 'tool_use') return `  [${agent}] ⚙ ${inner.name} ${short(inner.input)}`;
+      if (inner.type === 'tool_result' && inner.isError) return `  [${agent}] ⚙ erro: ${short(inner.text)}`;
+      return undefined;
+    }
+  }
+}

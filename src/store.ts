@@ -2,14 +2,20 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { EngineEvent, RecordChange } from './types.ts';
 
 /** The record types of the contract; the snapshot and the catch-up hand out these only. */
-const RECORD_TYPES: readonly RecordChange['type'][] = ['agent', 'message', 'turn', 'request', 'item', 'commands'];
+const RECORD_TYPES = ['agent', 'message', 'turn', 'request', 'item', 'commands', 'conversation'] as const satisfies readonly RecordChange['type'][];
+// A type of record the contract gains and this list lacks would never reach a client: caught here.
+const everyType: [Exclude<RecordChange['type'], (typeof RECORD_TYPES)[number]>] extends [never] ? true : never = true;
+void everyType;
 
 const key = (change: RecordChange): string =>
   change.type === 'agent'
     ? change.record.name
     : change.type === 'commands'
       ? change.record.agent
-      : String(change.record.id);
+      : change.type === 'conversation'
+        ? // What makes it one conversation: the same id in another kind of CLI is another.
+          JSON.stringify([change.record.agent, change.record.adapter, change.record.sessionId])
+        : String(change.record.id);
 
 /**
  * Brings a state file one schema version up, inside the transaction that opens

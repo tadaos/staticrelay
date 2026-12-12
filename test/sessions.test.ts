@@ -170,6 +170,7 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     commands: true,
     cost: true,
     resume: true,
+    fork: true,
     reasoning: true,
     streaming: true,
     usage: true,
@@ -186,6 +187,7 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     commands: true,
     cost: false,
     resume: true,
+    fork: true,
     reasoning: true,
     streaming: true,
     usage: true,
@@ -1037,4 +1039,229 @@ test('codex: a steer the server accepted but the turn never took in goes to the 
   expect(await steered).toMatch(/^\d+$/);
   expect(ends()).toHaveLength(2);
   expect(itemTexts(events)).not.toContain('message: pid');
+});
+
+/** An engine with agent `a` of `kind` on the fake CLI started with `flags`. */
+async function forking(
+  kind: string,
+  flags: string[] = [],
+  spec: { sessionId?: string; model?: string; options?: Record<string, unknown> } = {},
+  options: { interruptGraceMs?: number } = {},
+) {
+  const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')), ...options });
+  engines.push(engine);
+  await engine.start();
+  const adapter =
+    kind === 'claude'
+      ? new ClaudeAdapter(process.execPath, [fixture('fake-claude.mjs'), ...flags])
+      : new CodexAdapter(process.execPath, [fixture('fake-codex.mjs'), ...flags], false);
+  engine.addAgent({ name: 'a', adapter, ...spec });
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+  return { engine, events };
+}
+
+const conversationsOf = (engine: Engine, agent: string) =>
+  engine.snapshot().conversations.filter((conversation) => conversation.agent === agent);
+
+test('claude: a fork resumes the original with --fork-session, and its own id comes in the first turn', async () => {
+  const { engine, events } = await forking('claude');
+  await engine.ask(USER, 'a', 'pid');
+  engine.forkAgent('a', { name: 'b' });
+  const before = events.length;
+  const args = JSON.parse(await engine.ask(USER, 'b', 'args')) as string[];
+  const resume = args.indexOf('--resume');
+  expect(args.slice(resume, resume + 3)).toEqual(['--resume', 'session-1', '--fork-session']);
+  // The copy's id was stored as the turn ran, with the record that says where it came from.
+  const during = events.slice(before).filter((event) => event.type === 'conversation' || (event.type === 'agent' && event.record.name === 'b'));
+  expect(during.find((event) => event.type === 'conversation')?.record).toMatchObject({
+    agent: 'b',
+    sessionId: 'session-1-fork',
+    forkedFrom: { agent: 'a', sessionId: 'session-1' },
+  });
+  expect(engine.agentRecord('b')).toMatchObject({ sessionId: 'session-1-fork' });
+  expect(engine.agentRecord('b')).not.toHaveProperty('forkFrom');
+  expect(engine.agentRecord('a')!.sessionId).toBe('session-1');
+  // Its next process continues the copy, not the original.
+  engine.updateAgent('b', { role: 'again' });
+  const again = JSON.parse(await engine.ask(USER, 'b', 'args')) as string[];
+  expect(again).not.toContain('--fork-session');
+  expect(again[again.indexOf('--resume') + 1]).toBe('session-1-fork');
+});
+
+test('claude: a line that names the conversation being copied is not taken as the copy\'s', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  const adapter = new ClaudeAdapter(process.execPath, [fixture('fake-claude.mjs'), '--leak-origin']);
+  const session = adapter.open({
+    agent: 'b',
+    forkFrom: 'session-1',
+    cwd: workDir,
+    instructions: '',
+    mcp: { name: 'relay', url: 'http://127.0.0.1:1/mcp/x' },
+    workDir,
+    options: {},
+  });
+  const reported: string[] = [];
+  const result = await session.runTurn('pid', (event) => {
+    if (event.type === 'session') reported.push(event.sessionId);
+  });
+  session.close();
+  expect(reported).toEqual(['session-1-fork']);
+  expect(result.sessionId).toBe('session-1-fork');
+});
+
+test.each(['claude', 'codex'])('%s: a fork of a conversation the CLI no longer has fails as lost, and the agent still waits to fork', async (kind) => {
+  const { engine } = await forking(kind, [], { sessionId: 'missing' });
+  engine.forkAgent('a', { name: 'b' });
+  const failure = await engine.ask(USER, 'b', 'pid').catch((error: AgentFailure) => error);
+  expect(failure).toBeInstanceOf(AgentFailure);
+  expect(failure).toMatchObject({ kind: 'transport', sessionReusable: false });
+  expect(engine.agentRecord('b')).toMatchObject({ forkFrom: { agent: 'a', sessionId: 'missing' } });
+  expect(engine.agentRecord('b')!.sessionId).toBeUndefined();
+  expect(conversationsOf(engine, 'b')).toEqual([]);
+  // A reset gives the copy up and starts anew.
+  engine.resetSession('b');
+  expect(Number(await engine.ask(USER, 'b', 'pid'))).toBeGreaterThan(0);
+});
+
+test.each([
+  ['claude', '--old-cli'],
+  ['codex', '--no-fork'],
+])('%s: a CLI that cannot fork corrects the agent record and fails for good', async (kind, flag) => {
+  const { engine } = await forking(kind, [flag]);
+  await engine.ask(USER, 'a', 'pid');
+  engine.forkAgent('a', { name: 'b' });
+  await expect(engine.ask(USER, 'b', 'pid')).rejects.toMatchObject({ kind: 'transport', sessionReusable: false });
+  expect(engine.agentRecord('b')!.capabilities?.fork).toBe(false);
+  // The next turn does not try to start anew in its place.
+  await expect(engine.ask(USER, 'b', 'pid')).rejects.toMatchObject({ sessionReusable: false });
+});
+
+test.each([[[]], [['--fork-late']]])('codex: a fork is a thread of its own, with the model and policies given again (%j)', async (flags) => {
+  const { engine } = await forking('codex', flags, { model: 'm1', options: { sandbox: 'workspace-write', effort: 'low' } });
+  await engine.ask(USER, 'a', 'pid');
+  engine.forkAgent('a', { name: 'b' });
+  const thread = JSON.parse(await engine.ask(USER, 'b', 'thread')) as Record<string, unknown>;
+  expect(thread).toMatchObject({ forkedFrom: 'thread-1', model: 'm1', sandbox: 'workspace-write', approvalPolicy: 'never' });
+  expect(engine.agentRecord('b')!.sessionId).toBe('thread-1-fork');
+  expect(engine.agentRecord('a')!.sessionId).toBe('thread-1');
+  expect(conversationsOf(engine, 'b')).toMatchObject([{ sessionId: 'thread-1-fork', forkedFrom: { agent: 'a', sessionId: 'thread-1' } }]);
+  // The totals the copy came with, before or after the answer, are not what its first turn spent.
+  await engine.ask(USER, 'b', 'spend');
+  expect(engine.snapshot().turns.at(-1)!.usage).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+});
+
+test('codex: a fork with no count before its first turn, as from Codex 0.175.0, takes the copied thread\'s totals as its mark', async () => {
+  const state = join(mkdtempSync(join(tmpdir(), 'strelay-')), 'counts.json');
+  const { engine } = await forking('codex', ['--state', state, '--fork-silent']);
+  await engine.ask(USER, 'a', 'spend');
+  engine.forkAgent('a', { name: 'b' });
+  await engine.ask(USER, 'b', 'spend');
+  expect(engine.snapshot().turns.at(-1)!.usage).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+});
+
+test('codex: a turn quiet while Codex retries says so, and still ends with its answer', async () => {
+  const { engine, events } = await forking('codex');
+  expect(await engine.ask(USER, 'a', 'retry')).toBe('ok');
+  expect(items(events).map(({ event }) => event)).toContainEqual({
+    type: 'notice',
+    level: 'info',
+    code: 'retrying',
+    text: 'Reconnecting... 1/5 Selected model is at capacity.',
+  });
+  expect(engine.snapshot().turns.at(-1)).toMatchObject({ status: 'completed' });
+});
+
+test('claude: what one agent\'s CLI takes as a command is its own, also when the adapter serves a copy of it', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  const adapter = new ClaudeAdapter(process.execPath, [fixture('fake-claude.mjs')]);
+  const base = { cwd: workDir, instructions: '', mcp: { name: 'relay', url: 'http://127.0.0.1:1/mcp/x' }, workDir, options: {} };
+  const original = adapter.open({ ...base, agent: 'a' });
+  const listed: Record<string, string[]> = {};
+  await original.runTurn('pid', () => {});
+  const copy = adapter.open({ ...base, agent: 'b', forkFrom: 'session-1', onCommands: (list) => (listed.b = list.map((c) => c.name)) });
+  await copy.runTurn('pid', () => {});
+  try {
+    expect(listed.b).toContain('child-only');
+    // The copy's init line did not teach the original's session its command.
+    expect(original.runCommand!('/child-only', () => {})).toBeUndefined();
+    const own = copy.runCommand!('/child-only', () => {});
+    expect(own).toBeDefined();
+    await own;
+  } finally {
+    original.close();
+    copy.close();
+  }
+});
+
+test.each(['claude', 'codex'])('%s: a conversation the CLI refuses to resume is neither titled nor used by the message', async (kind) => {
+  const { engine } = await forking(kind, [], { sessionId: 'missing' });
+  const before = engine.snapshot().conversations;
+  expect(before).toMatchObject([{ sessionId: 'missing', used: 0 }]);
+  await expect(engine.ask(USER, 'a', 'pid')).rejects.toMatchObject({ sessionReusable: false });
+  expect(engine.snapshot().conversations).toEqual(before);
+});
+
+test('codex: a fork whose first turn in plan mode is refused leaves its new conversation untitled and unused', async () => {
+  const { engine } = await forking('codex', ['--no-plan']);
+  await engine.ask(USER, 'a', 'pid');
+  engine.forkAgent('a', { name: 'b', interaction: 'plan' });
+  await expect(engine.ask(USER, 'b', 'plan this')).rejects.toThrow();
+  const copy = conversationsOf(engine, 'b');
+  expect(copy).toMatchObject([{ sessionId: 'thread-1-fork', used: 0 }]);
+  expect(copy[0]).not.toHaveProperty('title');
+});
+
+test.each(
+  ['claude', 'codex'].flatMap((kind) => [10_000, 0].map((grace) => [kind, grace] as const)),
+)('%s: a restored agent\'s process starts only once the removed one\'s is gone (grace %i ms)', async (kind, grace) => {
+  const { engine, events } = await forking(kind, [], {}, { interruptGraceMs: grace });
+  const old = Number(await engine.ask(USER, 'a', 'pid'));
+  const hanging = engine.ask(USER, 'a', 'hang').catch(() => 'removed');
+  await waitFor(() => turnsStarted(events).length === 2);
+  engine.removeAgent('a');
+  engine.restoreAgent('a', adapters[kind]!());
+  let oldGoneAtOpen: boolean | undefined;
+  const opened = engine.ask(USER, 'a', 'pid');
+  engine.on((event) => {
+    if (event.type === 'turn' && event.record.status === 'running' && oldGoneAtOpen === undefined) oldGoneAtOpen = gone(old);
+  });
+  expect(await hanging).toBe('removed');
+  const now = Number(await opened);
+  expect(now).not.toBe(old);
+  expect(oldGoneAtOpen).toBe(true);
+});
+
+test.each(['claude', 'codex'])('%s: a stop while a restored agent waits resolves only once the old process is gone', async (kind) => {
+  const { engine, events } = await forking(kind, [], {}, { interruptGraceMs: 0 });
+  const old = Number(await engine.ask(USER, 'a', 'pid'));
+  const hanging = engine.ask(USER, 'a', 'hang').catch(() => 'removed');
+  await waitFor(() => turnsStarted(events).length === 2);
+  engine.removeAgent('a');
+  engine.restoreAgent('a', adapters[kind]!());
+  const waiting = engine.ask(USER, 'a', 'pid').catch(() => 'dropped');
+  await engine.stop();
+  expect(gone(old)).toBe(true);
+  expect(await hanging).toBe('removed');
+  expect(await waiting).toBe('dropped');
+});
+
+test('claude: after the adapter kills its own process (plan mode left without leave), the next session opens only once it is gone', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  const pids = join(dir, 'pids.txt');
+  const engine = new Engine({ workDir: dir, approvals: true, interruptGraceMs: 0 });
+  engines.push(engine);
+  await engine.start();
+  const adapter = new ClaudeAdapter(process.execPath, [fixture('fake-claude.mjs'), '--leave-plan', '--ack-only-interrupt', '--pid-file', pids]);
+  engine.addAgent({ name: 'a', adapter, interaction: 'plan' });
+  await expect(engine.ask(USER, 'a', 'go')).rejects.toThrow(/not in plan mode/);
+  const [killed] = readFileSync(pids, 'utf8').trim().split('\n').map(Number);
+  let killedGoneAtStart: boolean | undefined;
+  engine.on((event) => {
+    if (event.type === 'turn' && event.record.status === 'running' && killedGoneAtStart === undefined) killedGoneAtStart = gone(killed!);
+  });
+  expect(engine.updateAgent('a', { interaction: 'default' })).toBe(true);
+  const now = Number(await engine.ask(USER, 'a', 'pid'));
+  expect(now).not.toBe(killed);
+  expect(killedGoneAtStart).toBe(true);
 });
