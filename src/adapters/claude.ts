@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
-  PLANLESS,
   RUN_MODES,
   type AdapterCapabilities,
   type AdapterEvent,
@@ -114,6 +113,24 @@ const PERMISSION_ARGS = [
   '--plugin-dir',
   '--plugin-url',
 ];
+
+/** Throws, naming the option, when an option has a type the adapter cannot use. */
+function checkOptions(options: Record<string, unknown>): void {
+  const strings = (name: string) => {
+    const value = options[name];
+    if (value !== undefined && (!Array.isArray(value) || value.some((item) => typeof item !== 'string'))) {
+      throw new Error(`option ${name} must be a list of strings`);
+    }
+  };
+  const text = (name: string) => {
+    if (options[name] !== undefined && typeof options[name] !== 'string') throw new Error(`option ${name} must be a string`);
+  };
+  strings('allowedTools');
+  strings('extraArgs');
+  text('permissionMode');
+  text('effort');
+  if (options.isolated !== undefined && typeof options.isolated !== 'boolean') throw new Error('option isolated must be true or false');
+}
 
 /** The run mode of a permission mode the CLI reports; `plan` and `dontAsk` have none. */
 const RUN_MODE_OF: Record<string, RunMode> = Object.fromEntries(
@@ -294,6 +311,7 @@ export class ClaudeAdapter implements AgentAdapter {
   }
 
   checkSpec(spec: { mode?: RunMode; options: Record<string, unknown> }): void {
+    checkOptions(spec.options);
     const extra = (spec.options as ClaudeOptions).extraArgs ?? [];
     for (const arg of extra) {
       const name = String(arg).split('=')[0]!;
@@ -308,16 +326,13 @@ export class ClaudeAdapter implements AgentAdapter {
   }
 
   open(input: SessionInput): AgentSession {
+    checkOptions(input.options);
     const options = input.options as ClaudeOptions;
 
     // A file avoids quoting a JSON document on the command line. It holds the session's
     // bridge secret: one file per session, readable by its owner only, gone when the session is.
+    // Written last, just before the process starts, and removed if it does not.
     const mcpConfig = join(input.workDir, `mcp-${input.agent}-${randomUUID()}.json`);
-    writeFileSync(
-      mcpConfig,
-      JSON.stringify({ mcpServers: { [input.mcp.name]: { type: 'http', url: input.mcp.url } } }),
-      { mode: 0o600 },
-    );
     // Best effort: a file that cannot be removed must not take the turn down with it.
     const forgetConfig = () => {
       try {
@@ -396,6 +411,8 @@ export class ClaudeAdapter implements AgentAdapter {
       partial?: TurnResult;
       /** Cost and tokens of the parts that ended. */
       spent: { costUsd?: number; usage?: TokenUsage };
+      /** Stopped by the adapter because the CLI is not in plan mode: why. */
+      refused?: string;
     }
     interface Steer {
       /** The engine's id for it. */
@@ -461,22 +478,35 @@ export class ClaudeAdapter implements AgentAdapter {
      * by itself (an approved plan). A mode it did not start in, though asked, is
      * one it does not offer here.
      */
-    /** Asked to plan, the CLI started out of plan mode: it has none, and runs nothing. */
-    let planRefused = false;
-    /** Settles once the CLI said its mode (or died): a turn in plan mode waits for it. */
-    let modeKnown!: () => void;
-    const knownMode = new Promise<void>((resolve) => (modeKnown = resolve));
+    /** In plan mode as asked, until a plan of it is approved (`ExitPlanMode` accepted). */
+    let inPlan = planning;
+    /** Asked to plan, the CLI said it is in another mode: no turn runs any more. */
+    let planRefused: string | undefined;
+    const notInPlan = (reported: string) =>
+      `its CLI is not in plan mode (it reported "${reported}"), and an agent set to plan carries nothing out; change interaction to "default" with agent.update to let it run`;
+    /**
+     * Followed for every word of the CLI about its mode. Asked to plan, any other
+     * mode (with no plan approved) stops the turn at once: the window between the
+     * prompt and that word is the CLI's own to guard (it asks before writing).
+     */
     const reportMode = (reported: string) => {
       input.onStatus?.({ permissionMode: reported });
       const previous = reportedMode;
       reportedMode = reported;
-      modeKnown();
       if (!managed || planRefused) return;
-      if (previous === undefined && planning && reported !== 'plan') {
+      if (inPlan && reported !== 'plan') {
         // It still asks for a plan, and does not run.
-        planRefused = true;
+        planRefused = notInPlan(reported);
         input.onCapabilities?.({ planMode: false });
         input.onStatus?.({ interaction: 'plan' });
+        const current = turn;
+        if (current) {
+          current.refused = planRefused;
+          if (!current.interrupting) {
+            current.interrupting = true;
+            child.write(interruptRequest());
+          }
+        }
         return;
       }
       if (previous === undefined && input.mode && !planning && reported !== permissionMode) {
@@ -497,7 +527,19 @@ export class ClaudeAdapter implements AgentAdapter {
       // Written and not refused, then the process died or was closed: it may have been
       // read, and an uncertain delivery counts as made (it must not run a second time).
       for (const steer of current?.steers.values() ?? []) steer.answer?.(true);
-      current?.finish(result);
+      // Stopped because the CLI is not in plan mode: that is how it ends, whatever came of it.
+      current?.finish(
+        current.refused
+          ? {
+              sessionId,
+              text: current.refused,
+              isError: true,
+              failure: { kind: 'permission', sessionReusable: true },
+              costUsd: result.costUsd,
+              usage: result.usage,
+            }
+          : result,
+      );
     };
     /**
      * The turn ends without an answer; what its parts already spent still counts,
@@ -569,6 +611,10 @@ export class ClaudeAdapter implements AgentAdapter {
         request.tool_name === 'ExitPlanMode' && outsidePlan && outsidePlan !== 'default'
           ? [{ type: 'setMode', mode: outsidePlan, destination: 'session' }]
           : [];
+      // An approved plan: the CLI leaves plan mode on the user's word, not by itself.
+      if (request.tool_name === 'ExitPlanMode' && (decision.type === 'accept' || decision.type === 'acceptForSession')) {
+        inPlan = false;
+      }
       switch (decision.type) {
         case 'accept':
           return { behavior: 'allow', updatedInput: toolInput, ...(afterPlan.length ? { updatedPermissions: afterPlan } : {}) };
@@ -593,6 +639,11 @@ export class ClaudeAdapter implements AgentAdapter {
 
     let child: ReturnType<typeof openJsonl>;
     try {
+      writeFileSync(
+        mcpConfig,
+        JSON.stringify({ mcpServers: { [input.mcp.name]: { type: 'http', url: input.mcp.url } } }),
+        { mode: 0o600 },
+      );
       child = openJsonl({
         command: this.command,
         args,
@@ -882,7 +933,6 @@ export class ClaudeAdapter implements AgentAdapter {
 
     const died = (detail: string) => {
       alive = false;
-      modeKnown();
       forgetConfig();
       // A CLI too old to fork: neither this copy nor any other can be made with it.
       const cannotFork = input.forkFrom !== undefined && /unknown option.*fork-session/i.test(detail);
@@ -900,10 +950,8 @@ export class ClaudeAdapter implements AgentAdapter {
         return alive && child.running;
       },
       runTurn(prompt, onEvent) {
-        // In plan mode nothing is written before the CLI says it is in plan mode.
-        if (planning && reportedMode === undefined && alive) return knownMode.then(() => this.runTurn(prompt, onEvent));
         if (planRefused) {
-          return Promise.resolve({ sessionId, text: PLANLESS, isError: true, failure: { kind: 'permission', sessionReusable: true } });
+          return Promise.resolve({ sessionId, text: planRefused, isError: true, failure: { kind: 'permission', sessionReusable: true } });
         }
         if (!alive) {
           return Promise.resolve({
