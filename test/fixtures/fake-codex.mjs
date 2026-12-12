@@ -16,15 +16,41 @@
 //                `turn/start` 300 ms later and then never ends by itself
 //   legacy-exec  asks to run a command in the old request form
 //   legacy-patch asks to apply a patch in the old request form
+//   rich         streams a reasoning summary in two parts and a message in pieces,
+//                runs one item of each tool kind, updates the plan, reports a model
+//                reroute and two token counts
+//   late-usage   reports the tokens of the previous turn after it ended, then answers "ok"
+//   spend        spends 100 tokens in and 10 out, then answers "ok"
+//   resend       sends the thread's counts again with nothing spent, as a quota update
+//                does, then spends 20 in and 2 out and answers "ok"
+//   spend-hang   spends 7 in and 1 out, then never ends by itself
+//   spend-20     spends 20 in and 2 out, then answers "ok"
+//   early-count  sends turn/started and a count of 100 in, 10 out before answering
+//                turn/start, as the server may; then spends 20 in, 2 out and answers "ok"
+//   goal-before, goal-after  a turn Codex runs on its own (as for /goal) spends 40 in, 4 out
+//                and ends in the same burst of output as the answer to turn/start, before
+//                or after it; then this turn spends 20 in, 2 out and answers "ok"
+//   interleave   spends 30 in, 3 out; a count of the previous turn (10 in, 1 out, spent
+//                meanwhile) comes in between; then 20 in, 2 out more, and answers "ok"
+//   old-repeat   an old count of the previous turn comes again (20 in, 2 out under the
+//                total), then this turn spends 20 in, 2 out and answers "ok"
+//   other-threads  reports counts of 70 other threads, then spends 100 in, 10 out and answers "ok"
+// `thread/start` names the thread after `config.fake_thread` when given.
+// With `--state <file>` the counts are kept in that file. A resumed thread starts
+// from them, as Codex restores them from the thread's record, and sends them again
+// right after the answer to `thread/resume`, as Codex 0.175.0 does (`--no-replay`
+// leaves that out, as Codex does when it cannot tell which turn they belong to).
+// Token counts are thread-wide totals that grow across turns, as Codex's do.
 // Started with `--mute-initialize` it never answers `initialize`; with
 // `--slow-compact` a compaction only ends when interrupted.
 // A turn that follows an interrupted one first replays a late event of the old
 // turn, which the client must ignore. `turn/interrupt` for a turn other than the
 // running one is refused and changes nothing.
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
-const threadId = 'thread-1';
+let threadId = 'thread-1';
 let turns = 0;
 let interrupted;
 let running;
@@ -33,6 +59,24 @@ const say = (turnId, text) =>
   send({ method: 'item/completed', params: { turnId, item: { type: 'agentMessage', id: `msg-${turnId}`, text } } });
 const complete = (turnId, status = 'completed') =>
   send({ method: 'turn/completed', params: { turn: { id: turnId, status, error: null } } });
+const COUNTS = ['totalTokens', 'inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens', 'outputTokens', 'reasoningOutputTokens'];
+const stateFile = process.argv.includes('--state') ? process.argv[process.argv.indexOf('--state') + 1] : undefined;
+let total = Object.fromEntries(COUNTS.map((key) => [key, 0]));
+let lastSpent = { ...total };
+const usageUpdate = (turnId) =>
+  send({
+    method: 'thread/tokenUsage/updated',
+    params: { threadId, turnId, tokenUsage: { last: { ...lastSpent }, total: { ...total }, modelContextWindow: 100000 } },
+  });
+/** Reports `spent` as the newest response of `turnId`, on top of the thread's total. */
+const tokens = (turnId, spent) => {
+  lastSpent = Object.fromEntries(COUNTS.map((key) => [key, spent[key] ?? 0]));
+  for (const key of COUNTS) total[key] += lastSpent[key];
+  if (stateFile) writeFileSync(stateFile, JSON.stringify({ total, lastSpent }));
+  usageUpdate(turnId);
+};
+const started = (turnId, item) => send({ method: 'item/started', params: { turnId, item } });
+const finished = (turnId, item) => send({ method: 'item/completed', params: { turnId, item } });
 
 createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line);
@@ -42,6 +86,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       send({ id: message.id, result: {} });
       break;
     case 'thread/start':
+      threadId = message.params.config?.fake_thread ?? threadId;
       send({ id: message.id, result: { thread: { id: threadId }, model: message.params.model ?? 'fake-model', reasoningEffort: 'medium' } });
       break;
     case 'thread/compact/start': {
@@ -49,7 +94,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       running = turnId;
       send({ id: message.id, result: {} });
       send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
-      if (!process.argv.includes('--slow-compact')) complete(turnId);
+      if (process.argv.includes('--slow-compact')) break;
+      // The item and the deprecated notification both say it.
+      finished(turnId, { type: 'contextCompaction', id: 'compact-1' });
+      // As Codex 0.175.0 does: the new size of the context, and no tokens spent.
+      tokens(turnId, { totalTokens: 900 });
+      send({ method: 'thread/compacted', params: { threadId, turnId } });
+      complete(turnId);
       break;
     }
     case 'thread/resume':
@@ -57,7 +108,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         send({ id: message.id, error: { code: -32600, message: 'no rollout found for thread id missing' } });
         break;
       }
+      threadId = message.params.threadId;
+      const restored = stateFile && existsSync(stateFile);
+      if (restored) ({ total, lastSpent } = JSON.parse(readFileSync(stateFile, 'utf8')));
       send({ id: message.id, result: { thread: { id: message.params.threadId } } });
+      if (restored && !process.argv.includes('--no-replay')) usageUpdate('restored-turn');
       break;
     case 'turn/interrupt':
       if (message.params.turnId !== running) {
@@ -85,6 +140,31 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         );
         break;
       }
+      if (action === 'goal-before' || action === 'goal-after') {
+        const goal = 'turn-goal';
+        tokens(goal, { totalTokens: 44, inputTokens: 40, outputTokens: 4 });
+        const answer = { id: message.id, result: { turn: { id: turnId } } };
+        const leftovers = [
+          { method: 'item/agentMessage/delta', params: { threadId, turnId: goal, itemId: 'msg-goal', delta: 'goal ' } },
+          { method: 'item/completed', params: { turnId: goal, item: { type: 'agentMessage', id: 'msg-goal', text: 'goal done' } } },
+          { method: 'turn/completed', params: { turn: { id: goal, status: 'completed', error: null } } },
+        ];
+        const burst = action === 'goal-before' ? [...leftovers, answer] : [answer, ...leftovers];
+        process.stdout.write(burst.map((line) => `${JSON.stringify(line)}\n`).join(''));
+        tokens(turnId, { totalTokens: 22, inputTokens: 20, outputTokens: 2 });
+        say(turnId, 'ok');
+        complete(turnId);
+        break;
+      }
+      if (action === 'early-count') {
+        send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+        tokens(turnId, { totalTokens: 110, inputTokens: 100, outputTokens: 10 });
+        send({ id: message.id, result: { turn: { id: turnId } } });
+        tokens(turnId, { totalTokens: 22, inputTokens: 20, outputTokens: 2 });
+        say(turnId, 'ok');
+        complete(turnId);
+        break;
+      }
       if (action === 'late-start') {
         send({ method: 'turn/started', params: { threadId, turn: { id: `turn-${turns - 1}` } } });
         setTimeout(() => send({ id: message.id, result: { turn: { id: turnId } } }), 300);
@@ -96,11 +176,89 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         complete(interrupted, 'interrupted');
         interrupted = undefined;
       }
-      if (action === 'usage') {
+      if (action === 'rich') {
+        started(turnId, { type: 'reasoning', id: 'rs-1', summary: [], content: [] });
+        const delta = (method, extra, text) => send({ method, params: { threadId, turnId, itemId: 'rs-1', delta: text, ...extra } });
+        delta('item/reasoning/summaryTextDelta', { summaryIndex: 0 }, 'Plan ');
+        delta('item/reasoning/summaryTextDelta', { summaryIndex: 0 }, 'it.');
+        delta('item/reasoning/summaryTextDelta', { summaryIndex: 1 }, 'Act.');
+        // The raw text, when both come, is not what the item ends with.
+        delta('item/reasoning/textDelta', { contentIndex: 0 }, 'raw');
+        finished(turnId, { type: 'reasoning', id: 'rs-1', summary: ['Plan it.', 'Act.'], content: ['raw'] });
+        tokens(turnId, { totalTokens: 130, inputTokens: 100, cachedInputTokens: 60, outputTokens: 30, reasoningOutputTokens: 10 });
+
+        const command = { type: 'commandExecution', id: 'cmd-1', command: 'false', cwd: '/w', status: 'inProgress', aggregatedOutput: null, exitCode: null };
+        started(turnId, command);
+        finished(turnId, { ...command, status: 'failed', aggregatedOutput: 'nope', exitCode: 2 });
+        const patch = {
+          type: 'fileChange',
+          id: 'patch-1',
+          status: 'inProgress',
+          changes: [
+            { path: 'a.txt', kind: { type: 'add' }, diff: '+hi' },
+            { path: 'b.txt', kind: { type: 'update', move_path: null }, diff: '-x\n+y' },
+            { path: 'c.txt', kind: { type: 'delete' }, diff: '' },
+          ],
+        };
+        started(turnId, patch);
+        finished(turnId, { ...patch, status: 'completed' });
+        started(turnId, { type: 'webSearch', id: 'ws-1', query: '', action: null });
+        finished(turnId, { type: 'webSearch', id: 'ws-1', query: 'node sqlite', action: { type: 'search', query: 'node sqlite' } });
+        const mcp = { type: 'mcpToolCall', id: 'mcp-1', server: 'relay', tool: 'ask', arguments: { agent: 'b' }, status: 'inProgress', result: null, error: null };
+        started(turnId, mcp);
+        finished(turnId, { ...mcp, status: 'completed', result: { content: [{ type: 'text', text: 'pong' }] } });
         send({
-          method: 'thread/tokenUsage/updated',
-          params: { threadId, turnId, tokenUsage: { last: { totalTokens: 1234 }, total: { totalTokens: 9999 }, modelContextWindow: 100000 } },
+          method: 'turn/plan/updated',
+          params: { threadId, turnId, explanation: null, plan: [{ step: 'one', status: 'completed' }, { step: 'two', status: 'inProgress' }, { step: 'three', status: 'pending' }] },
         });
+        send({ method: 'model/rerouted', params: { threadId, turnId, fromModel: 'big', toModel: 'small', reason: 'highRiskCyberActivity' } });
+
+        send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: `msg-${turnId}`, delta: 'Hel' } });
+        send({ method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: `msg-${turnId}`, delta: 'lo' } });
+        say(turnId, 'Hello');
+        tokens(turnId, { totalTokens: 55, inputTokens: 50, cachedInputTokens: 40, cacheWriteInputTokens: 5, outputTokens: 5 });
+        complete(turnId);
+      } else if (action === 'spend') {
+        tokens(turnId, { totalTokens: 110, inputTokens: 100, outputTokens: 10 });
+        say(turnId, 'ok');
+        complete(turnId);
+      } else if (action === 'interleave') {
+        tokens(turnId, { totalTokens: 33, inputTokens: 30, outputTokens: 3 });
+        tokens(`turn-${turns - 1}`, { totalTokens: 11, inputTokens: 10, outputTokens: 1 });
+        tokens(turnId, { totalTokens: 22, inputTokens: 20, outputTokens: 2 });
+        say(turnId, 'ok');
+        complete(turnId);
+      } else if (action === 'old-repeat') {
+        const old = { ...total, totalTokens: total.totalTokens - 22, inputTokens: total.inputTokens - 20, outputTokens: total.outputTokens - 2 };
+        send({ method: 'thread/tokenUsage/updated', params: { threadId, turnId: `turn-${turns - 1}`, tokenUsage: { last: { ...lastSpent }, total: old } } });
+        tokens(turnId, { totalTokens: 22, inputTokens: 20, outputTokens: 2 });
+        say(turnId, 'ok');
+        complete(turnId);
+      } else if (action === 'other-threads') {
+        for (let i = 0; i < 70; i++) {
+          const counts = { totalTokens: i, inputTokens: i, outputTokens: 0 };
+          send({ method: 'thread/tokenUsage/updated', params: { threadId: `other-${i}`, turnId: 'x', tokenUsage: { last: counts, total: counts } } });
+        }
+        tokens(turnId, { totalTokens: 110, inputTokens: 100, outputTokens: 10 });
+        say(turnId, 'ok');
+        complete(turnId);
+      } else if (action === 'spend-20') {
+        tokens(turnId, { totalTokens: 22, inputTokens: 20, outputTokens: 2 });
+        say(turnId, 'ok');
+        complete(turnId);
+      } else if (action === 'resend') {
+        usageUpdate(turnId);
+        tokens(turnId, { totalTokens: 22, inputTokens: 20, outputTokens: 2 });
+        say(turnId, 'ok');
+        complete(turnId);
+      } else if (action === 'spend-hang') {
+        tokens(turnId, { totalTokens: 8, inputTokens: 7, outputTokens: 1 });
+      } else if (action === 'late-usage') {
+        tokens(`turn-${turns - 1}`, { totalTokens: 1000, inputTokens: 900, outputTokens: 100 });
+        say(turnId, 'ok');
+        complete(turnId);
+      } else if (action === 'usage') {
+        tokens(turnId, { totalTokens: 1234, inputTokens: 1200, outputTokens: 34 });
         send({
           method: 'account/rateLimits/updated',
           params: {

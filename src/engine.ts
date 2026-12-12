@@ -21,6 +21,7 @@ import {
   type AdapterEvent,
   type TurnRecord,
   type TurnFailure,
+  type TextDelta,
   type TurnResult,
   type UserAnswers,
   type UserQuestion,
@@ -88,6 +89,10 @@ interface AgentState {
 }
 
 type Listener = (event: EngineEvent) => void;
+type DeltaListener = (delta: TextDelta) => void;
+
+/** Pieces of text are gathered and handed on at most this often. */
+const DELTA_INTERVAL_MS = 50;
 
 /**
  * Actor-style core: every agent has an inbox and runs one turn at a time.
@@ -97,6 +102,7 @@ type Listener = (event: EngineEvent) => void;
 export class Engine {
   private readonly agents = new Map<string, AgentState>();
   private readonly listeners = new Set<Listener>();
+  private readonly deltaListeners = new Set<DeltaListener>();
   /** asker -> agents it is currently blocked on. */
   private readonly waiting = new Map<string, Map<string, number>>();
   private readonly options: Required<Omit<EngineOptions, 'onUserAsk' | 'dbPath' | 'migrations'>> &
@@ -228,6 +234,16 @@ export class Engine {
   on(listener: Listener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /**
+   * Receives the pieces of text the agents are still writing: gathered per
+   * block, handed on at most every 50 ms, and always before the item that ends
+   * the block. Pieces are not state: they have no `seq` and are not stored.
+   */
+  onDelta(listener: DeltaListener): () => void {
+    this.deltaListeners.add(listener);
+    return () => this.deltaListeners.delete(listener);
   }
 
   addAgent(spec: AgentSpec): void {
@@ -636,10 +652,61 @@ export class Engine {
     );
     clearTimeout(agent.idleTimer);
 
+    let grace: NodeJS.Timeout | undefined;
+    let over = false;
+
+    // Pieces of open blocks, gathered by id in arrival order until the next hand-on.
+    const gathered = new Map<string, Omit<TextDelta, 'agent' | 'turn' | 'id'>>();
+    // Blocks already stored whole: a piece that comes after them is late and dropped.
+    const ended = new Set<string>();
+    let deltaTimer: NodeJS.Timeout | undefined;
+    /**
+     * Hands a block's pieces to each listener, checking before each call that they
+     * still count: a listener may end the turn, stop the engine, or make the
+     * adapter finish the block, whose item is then already out. `ending` is for
+     * the pieces the block's own item takes out just before it.
+     */
+    const handOn = (id: string, kind: TextDelta['kind'], text: string, ending = false) => {
+      const delta: TextDelta = { agent: spec.name, turn, kind, id, text };
+      for (const listener of this.deltaListeners) {
+        if (over || this.stopped || (!ending && ended.has(id))) return;
+        try {
+          listener(delta);
+        } catch {
+          // A broken listener must not take a turn down with it.
+        }
+      }
+    };
+    const flushDeltas = () => {
+      deltaTimer = undefined;
+      // One block at a time: an item that comes in the middle (a listener made the
+      // adapter finish its block) takes its own pieces out before it is stored.
+      for (const id of [...gathered.keys()]) {
+        const open = gathered.get(id);
+        if (!open) continue;
+        gathered.delete(id);
+        handOn(id, open.kind, open.text);
+      }
+    };
+    /** From here on nothing the adapter emits for this turn counts. */
+    const end = () => {
+      over = true;
+      // A block the turn did not finish never gets its item; its last pieces are dropped too.
+      clearTimeout(deltaTimer);
+      deltaTimer = undefined;
+      gathered.clear();
+    };
+
     // Settles the turn from our side when the agent process cannot be trusted to.
     let abandon!: (result: TurnResult) => void;
+    /** Once set, the turn ends with it, whatever `runTurn` resolves with afterwards. */
+    let abandonedWith: TurnResult | undefined;
     const abandoned = new Promise<TurnResult>((res) => {
       abandon = (result) => {
+        if (abandonedWith) return;
+        abandonedWith = result;
+        // Before closing: an adapter may still emit while it shuts down, or settle the turn.
+        end();
         this.closeSession(agent);
         res(result);
       };
@@ -653,8 +720,6 @@ export class Engine {
         }),
       this.options.turnTimeoutMs,
     );
-    let grace: NodeJS.Timeout | undefined;
-    let over = false;
 
     let result: TurnResult;
     try {
@@ -682,7 +747,28 @@ export class Engine {
           if (event.sessionId === agent.record.sessionId) return;
           agent.record = { ...agent.record, sessionId: event.sessionId };
           this.commit({ type: 'agent', record: agent.record });
+        } else if (event.type === 'delta') {
+          if (!event.text || ended.has(event.id) || this.deltaListeners.size === 0) return;
+          const open = gathered.get(event.id);
+          if (open) open.text += event.text;
+          else gathered.set(event.id, { kind: event.kind, text: event.text });
+          deltaTimer ??= setTimeout(flushDeltas, DELTA_INTERVAL_MS);
         } else {
+          if ((event.type === 'text' || event.type === 'reasoning') && event.id !== undefined) {
+            ended.add(event.id);
+            // The pieces of this block go out before its item; those of other blocks keep their pace.
+            const open = gathered.get(event.id);
+            if (open) {
+              gathered.delete(event.id);
+              if (gathered.size === 0) {
+                clearTimeout(deltaTimer);
+                deltaTimer = undefined;
+              }
+              handOn(event.id, open.kind, open.text, true);
+            }
+            // A listener that stopped the engine or the turn ends it here.
+            if (over) return;
+          }
           this.commit({ type: 'item', record: { id: this.nextItemId++, ts: Date.now(), agent: spec.name, turn, event } });
         }
       };
@@ -693,7 +779,8 @@ export class Engine {
     } catch (error) {
       result = { text: error instanceof Error ? error.message : String(error), isError: true };
     } finally {
-      over = true;
+      if (abandonedWith) result = abandonedWith;
+      end();
       clearTimeout(timer);
       clearTimeout(grace);
       agent.current = undefined;
@@ -731,6 +818,7 @@ export class Engine {
           text: result.text,
           failure,
           costUsd: result.costUsd,
+          usage: result.usage,
         },
       },
       { type: 'agent', record: agent.record },

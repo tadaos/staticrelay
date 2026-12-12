@@ -15,6 +15,7 @@ import type {
   EngineEvent,
   MessageKind,
   Snapshot,
+  TextDelta,
   UserAnswers,
 } from './types.ts';
 
@@ -43,6 +44,11 @@ export type {
   TurnRecord,
   UserAnswers,
   UserQuestion,
+  TextDelta,
+  TokenUsage,
+  ToolDetail,
+  FileChange,
+  TodoStep,
 } from './types.ts';
 
 /** An agent a client asks the server to create. */
@@ -105,9 +111,16 @@ export interface Methods {
   /**
    * Starts the event stream. Without `afterSequence` (or when the log no longer
    * reaches it) the first frame is a snapshot; otherwise only the events the
-   * client missed. Either way live events follow, in `seq` order.
+   * client missed. Either way live events follow, in `seq` order. With
+   * `deltas: true`, `DeltaFrame`s come too: pieces of the text the agents are
+   * writing, dropped for a connection that has more than 8 MiB waiting to go out.
+   * A connection with more than 32 MiB waiting is closed with code 4413; the
+   * client subscribes again from its cursor.
    */
-  subscribe: { params: { afterSequence?: number }; result: { mode: 'snapshot' | 'events'; seq: number } };
+  subscribe: {
+    params: { afterSequence?: number; deltas?: boolean };
+    result: { mode: 'snapshot' | 'events'; seq: number };
+  };
   /**
    * Runs a command. `commandId` is chosen by the client: sending the same id
    * again returns the first outcome without running the command twice.
@@ -147,7 +160,13 @@ export interface StreamFrame {
   item: StreamItem;
 }
 
-export type ServerFrame = Response | StreamFrame;
+/** A piece of text, for a client that subscribed with `deltas: true`. Not an event: no `seq`. */
+export interface DeltaFrame {
+  stream: 'deltas';
+  item: TextDelta;
+}
+
+export type ServerFrame = Response | StreamFrame | DeltaFrame;
 
 /** What the server writes for whoever starts it to find and reach it. */
 export interface ConnectionFile {

@@ -125,7 +125,7 @@ Não confie na memória: os protocolos mudam de versão para versão.
 
 ## Clientes
 
-- **staticCore** (`..\staticCore`): o card "Agente" é cliente do servidor. Ele mantém uma cópia manual de parte do contrato em `src/renderer/engine/protocol.ts` e empacota o motor no build (`scripts/build.mjs`). O que foi combinado lá está em `progress/v5/contratos/6.7-agente.md`. Uma mudança de contrato aqui só chega ao app depois de atualizar a cópia e empacotar de novo.
+- **staticCore** (`..\staticCore`): o card "Agente" é cliente do servidor. Ele tem este pacote como dependência de desenvolvimento, por tag do git (`staticrelay: github:tadaos/staticrelay#vX.Y.Z` no `package.json`): `src/renderer/engine/protocol.ts` reexporta os tipos de `staticrelay/protocol`, e o build (`scripts/build.mjs`) empacota o motor a partir de `node_modules/staticrelay/dist/cli.js`. O que foi combinado lá está em `progress/v5/contratos/6.7-agente.md`. Uma mudança aqui só chega ao app quando ele sobe a tag e empacota de novo; uma mudança de contrato aparece lá como erro de tipo. Antes de mudar o contrato, leia `src/renderer/engine/client.ts` e `model.ts` de lá para dizer em "Pendências do staticCore" o que quebra.
 
 ## O que não fazer
 

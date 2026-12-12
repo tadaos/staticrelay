@@ -28,7 +28,20 @@ export interface ServerOptions {
   baseDir?: string;
   /** How long a connection may stay open without authenticating. Default 10 s. */
   authTimeoutMs?: number;
+  /**
+   * Bytes waiting to go out on a connection above which the pieces of text
+   * (`deltas`) for it are dropped; events still go. Default 8 MiB.
+   */
+  deltaBufferLimit?: number;
+  /**
+   * Bytes waiting to go out above which the connection is closed with
+   * `CLOSE_TOO_SLOW`; the client resumes from its cursor. Default 32 MiB.
+   */
+  bufferLimit?: number;
 }
+
+/** Close code of a connection that fell too far behind on what it was sent. */
+const CLOSE_TOO_SLOW = 4413;
 
 export interface EngineServer {
   readonly port: number;
@@ -141,17 +154,49 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   const http = createServer((_req, res) => res.writeHead(426).end());
   const wss = new WebSocketServer({ server: http, maxPayload: 16 * 1024 * 1024 });
 
+  const deltaBufferLimit = options.deltaBufferLimit ?? 8 * 1024 * 1024;
+  const bufferLimit = options.bufferLimit ?? 32 * 1024 * 1024;
+
   wss.on('connection', (socket) => {
     clients.add(socket);
     let authed = false;
     let unsubscribe: (() => void) | undefined;
-    const send = (frame: ServerFrame) => socket.send(JSON.stringify(frame));
+    let unsubscribeDeltas: (() => void) | undefined;
+    const stopStreams = () => {
+      unsubscribe?.();
+      unsubscribeDeltas?.();
+      unsubscribe = unsubscribeDeltas = undefined;
+    };
+    /** Set once the connection is being closed for falling behind: nothing more goes out. */
+    let dropped = false;
+    /**
+     * Bytes that may wait before the connection is closed. The frames of the
+     * snapshot or catch-up a `subscribe` sends do not count: the limit applies
+     * on top of them, until the connection drains below the limit once.
+     * Otherwise a client that missed more than the limit could never catch up.
+     * Only a connection within the limit earns that: see `subscribe`.
+     */
+    let allowance = bufferLimit;
+    let catchingUp = false;
+    const tooSlow = () => {
+      dropped = true;
+      stopStreams();
+      socket.close(CLOSE_TOO_SLOW, 'too far behind: subscribe again from your cursor');
+    };
+    const send = (frame: ServerFrame) => {
+      if (dropped || socket.readyState !== socket.OPEN) return;
+      // Checked before sending, so that one large frame alone does not close the connection.
+      const waiting = socket.bufferedAmount;
+      if (waiting <= bufferLimit) allowance = bufferLimit;
+      if (!catchingUp && waiting > allowance) return tooSlow();
+      socket.send(JSON.stringify(frame));
+    };
     const push = (item: StreamItem) => send({ stream: 'events', item });
 
     const authTimer = setTimeout(() => socket.close(4401, 'authentication timed out'), options.authTimeoutMs ?? 10_000);
     socket.on('close', () => {
       clearTimeout(authTimer);
-      unsubscribe?.();
+      stopStreams();
       clients.delete(socket);
     });
 
@@ -175,7 +220,14 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
       if (!authed) throw new Refusal('unauthorized', 'the first request must be auth');
 
       if (request.method === 'subscribe') {
-        unsubscribe?.();
+        stopStreams();
+        // What still waits from before (an earlier catch-up included) counts as
+        // anything else: a client over the limit cannot earn a new exception.
+        const before = socket.bufferedAmount;
+        if (before > bufferLimit) {
+          tooSlow();
+          return undefined;
+        }
         // Listen first, then read what is stored: nothing can fall in between.
         // Whatever the live stream repeats is dropped by its sequence number.
         let sent = Number.POSITIVE_INFINITY;
@@ -188,21 +240,33 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         const missed = typeof after === 'number' ? engine.eventsAfter(after) : undefined;
         let mode: 'snapshot' | 'events';
         let seq: number;
-        if (missed) {
-          mode = 'events';
-          seq = missed.at(-1)?.seq ?? (after as number);
-          // The answer goes first, so that the client knows what the frames after it are.
-          send({ id: request.id, result: { mode, seq } });
-          for (const event of missed) push({ kind: 'event', event });
-        } else {
-          const snapshot = engine.snapshot();
-          mode = 'snapshot';
-          seq = snapshot.seq;
-          send({ id: request.id, result: { mode, seq } });
-          push({ kind: 'snapshot', snapshot });
+        catchingUp = true;
+        try {
+          if (missed) {
+            mode = 'events';
+            seq = missed.at(-1)?.seq ?? (after as number);
+            // The answer goes first, so that the client knows what the frames after it are.
+            send({ id: request.id, result: { mode, seq } });
+            for (const event of missed) push({ kind: 'event', event });
+          } else {
+            const snapshot = engine.snapshot();
+            mode = 'snapshot';
+            seq = snapshot.seq;
+            send({ id: request.id, result: { mode, seq } });
+            push({ kind: 'snapshot', snapshot });
+          }
+          sent = seq;
+          for (const event of early) if (event.seq > sent) push({ kind: 'event', event });
+        } finally {
+          catchingUp = false;
         }
-        sent = seq;
-        for (const event of early) if (event.seq > sent) push({ kind: 'event', event });
+        allowance = bufferLimit + Math.max(0, socket.bufferedAmount - before);
+        if (request.params?.deltas === true) {
+          unsubscribeDeltas = engine.onDelta((delta) => {
+            // Pieces are a nicety: a connection that is behind skips them and gets the items.
+            if (socket.bufferedAmount <= deltaBufferLimit) send({ stream: 'deltas', item: delta });
+          });
+        }
         return undefined; // Already answered.
       }
 

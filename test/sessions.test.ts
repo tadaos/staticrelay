@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -6,7 +6,14 @@ import { afterEach, describe, expect, test } from 'vitest';
 import { ClaudeAdapter } from '../src/adapters/claude.ts';
 import { CodexAdapter } from '../src/adapters/codex.ts';
 import { Engine } from '../src/engine.ts';
-import { AgentFailure, USER, type AgentAdapter, type ApprovalDecision, type EngineEvent } from '../src/types.ts';
+import {
+  AgentFailure,
+  USER,
+  type AgentAdapter,
+  type ApprovalDecision,
+  type EngineEvent,
+  type TextDelta,
+} from '../src/types.ts';
 
 import { approvalAsked, approvalsAsked, items, questionAsked, questionsAsked, turnsEnded, turnsStarted } from './helpers.ts';
 
@@ -161,6 +168,9 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     commands: true,
     cost: true,
     resume: true,
+    reasoning: true,
+    streaming: true,
+    usage: true,
   });
   expect(adapters.codex!().capabilities).toEqual({
     interrupt: true,
@@ -171,6 +181,9 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     commands: true,
     cost: false,
     resume: true,
+    reasoning: true,
+    streaming: true,
+    usage: true,
   });
   for (const kind of ['claude', 'codex']) {
     const { engine } = await setup(kind);
@@ -328,4 +341,400 @@ test('codex: /compact runs a compaction, and usage and quotas are published', as
 
   expect(engine.updateAgent('a', { options: { effort: 'low' } })).toBe(true);
   expect(JSON.parse(await engine.ask(USER, 'a', 'policy'))).toMatchObject({ effort: 'low' });
+});
+
+/**
+ * Pieces of text, joined per block, and the order in which the engine handed
+ * on pieces and items: every block's pieces must come before its item.
+ */
+function watchText(engine: Engine) {
+  const joined = new Map<string, Pick<TextDelta, 'kind' | 'text'>>();
+  const order: string[] = [];
+  engine.onDelta((delta) => {
+    const open = joined.get(delta.id);
+    joined.set(delta.id, { kind: delta.kind, text: (open?.text ?? '') + delta.text });
+    order.push(`delta ${delta.id}`);
+  });
+  engine.on((event) => {
+    if (event.type === 'item' && 'id' in event.record.event) order.push(`item ${event.record.event.id}`);
+  });
+  return {
+    joined: () => Object.fromEntries(joined),
+    /** True if no piece of a block came after its item. */
+    inOrder: () => order.every((entry, i) => !entry.startsWith('delta') || !order.slice(0, i).includes(entry.replace('delta', 'item'))),
+  };
+}
+
+const itemEvents = (events: EngineEvent[]) => items(events).map((item) => item.event);
+
+test('claude: reasoning and text come in pieces, then whole with the same id, and the turn reports its tokens', async () => {
+  const { engine, events, ends } = await setup('claude');
+  const text = watchText(engine);
+  expect(await engine.ask(USER, 'a', 'rich')).toBe('Hello');
+  // The thinking block with no text gives nothing.
+  expect(itemEvents(events)).toEqual([
+    { type: 'reasoning', text: 'Let me think.', id: 'msg-1:0' },
+    { type: 'text', text: 'Hello', id: 'msg-1:2' },
+  ]);
+  expect(text.joined()).toEqual({
+    'msg-1:0': { kind: 'reasoning', text: 'Let me think.' },
+    'msg-1:2': { kind: 'text', text: 'Hello' },
+  });
+  expect(text.inOrder()).toBe(true);
+  // The CLI's usage is that of the turn; the cache reads and writes count as input.
+  expect(ends().at(-1)!.usage).toEqual({
+    inputTokens: 113,
+    outputTokens: 20,
+    cachedInputTokens: 100,
+    cacheCreationTokens: 10,
+    reasoningTokens: 5,
+  });
+});
+
+test('claude: the tools it recognizes get a detail in shared terms', async () => {
+  const { engine, events } = await setup('claude');
+  expect(await engine.ask(USER, 'a', 'tools')).toBe('used');
+  const uses = itemEvents(events).flatMap((event) => (event.type === 'tool_use' ? [[event.name, event.detail]] : []));
+  expect(uses).toEqual([
+    ['Bash', { kind: 'command', command: 'ls -la' }],
+    ['Edit', { kind: 'file_change', changes: [{ path: 'a.txt', operation: 'update', diff: '-one\n+two\n+three' }] }],
+    ['MultiEdit', { kind: 'file_change', changes: [{ path: 'b.txt', operation: 'update', diff: '-x\n+y\n-p\n+q' }] }],
+    // Whether Write adds or replaces a file depends on the file being there.
+    ['Write', { kind: 'file_change', changes: [{ path: 'new-file.txt', operation: 'add', diff: '+hi\n+there' }] }],
+    ['Write', { kind: 'file_change', changes: [{ path: 'package.json', operation: 'update' }] }],
+    ['NotebookEdit', { kind: 'file_change', changes: [{ path: 'n.ipynb', operation: 'update' }] }],
+    ['WebSearch', { kind: 'web_search', query: 'node sqlite' }],
+    [
+      'TodoWrite',
+      {
+        kind: 'todo',
+        steps: [
+          { text: 'one', status: 'completed' },
+          { text: 'two', status: 'running' },
+          { text: 'three', status: 'pending' },
+        ],
+      },
+    ],
+    ['Agent', { kind: 'subagent', prompt: 'Find the tests', description: 'Look around' }],
+    ['mcp__relay__ask', { kind: 'mcp', server: 'relay', tool: 'ask' }],
+    ['Read', undefined],
+  ]);
+  expect(itemEvents(events).find((event) => event.type === 'tool_use' && event.name === 'Read')).not.toHaveProperty('detail');
+});
+
+test('claude: a compaction becomes a notice, and a command that reports no tokens has no usage', async () => {
+  const { engine, events, ends } = await setup('claude');
+  await engine.ask(USER, 'a', 'pid');
+  await engine.ask(USER, 'a', '/compact');
+  expect(itemEvents(events).at(-1)).toEqual({
+    type: 'notice',
+    level: 'info',
+    code: 'compaction',
+    text: 'Context compacted (5000 → 900 tokens).',
+  });
+  expect(ends().at(-1)).not.toHaveProperty('usage');
+});
+
+test('codex: reasoning and the message come in pieces, then whole with the same id', async () => {
+  const { engine, events } = await setup('codex');
+  const text = watchText(engine);
+  expect(await engine.ask(USER, 'a', 'rich')).toBe('Hello');
+  const whole = itemEvents(events).filter((event) => event.type === 'text' || event.type === 'reasoning');
+  // The summary wins over the raw text, which also streamed, and its parts are joined by a blank line.
+  expect(whole).toEqual([
+    { type: 'reasoning', text: 'Plan it.\n\nAct.', id: 'rs-1' },
+    { type: 'text', text: 'Hello', id: 'msg-turn-1' },
+  ]);
+  expect(text.joined()).toEqual({
+    'rs-1': { kind: 'reasoning', text: 'Plan it.\n\nAct.' },
+    'msg-turn-1': { kind: 'text', text: 'Hello' },
+  });
+  expect(text.inOrder()).toBe(true);
+});
+
+test('codex: tool items get a detail, commands their exit code, and the plan and a reroute are reported', async () => {
+  const { engine, events } = await setup('codex');
+  await engine.ask(USER, 'a', 'rich');
+  const tools = itemEvents(events).filter((event) => event.type !== 'text' && event.type !== 'reasoning');
+  expect(tools).toEqual([
+    { type: 'tool_use', id: 'cmd-1', name: 'shell', input: { command: 'false', cwd: '/w' }, detail: { kind: 'command', command: 'false', cwd: '/w' } },
+    { type: 'tool_result', id: 'cmd-1', isError: true, text: 'nope', exitCode: 2 },
+    {
+      type: 'tool_use',
+      id: 'patch-1',
+      name: 'apply_patch',
+      input: { files: ['a.txt', 'b.txt', 'c.txt'] },
+      detail: {
+        kind: 'file_change',
+        changes: [
+          { path: 'a.txt', operation: 'add', diff: '+hi' },
+          { path: 'b.txt', operation: 'update', diff: '-x\n+y' },
+          { path: 'c.txt', operation: 'delete' },
+        ],
+      },
+    },
+    { type: 'tool_result', id: 'patch-1', isError: false, text: 'completed' },
+    // A search that starts without its query is announced when it ends.
+    { type: 'tool_use', id: 'ws-1', name: 'web_search', input: { query: 'node sqlite' }, detail: { kind: 'web_search', query: 'node sqlite' } },
+    { type: 'tool_result', id: 'ws-1', isError: false, text: '' },
+    { type: 'tool_use', id: 'mcp-1', name: 'mcp__relay__ask', input: { agent: 'b' }, detail: { kind: 'mcp', server: 'relay', tool: 'ask' } },
+    { type: 'tool_result', id: 'mcp-1', isError: false, text: 'pong' },
+    {
+      type: 'tool_use',
+      id: 'plan-turn-1-1',
+      name: 'update_plan',
+      input: expect.objectContaining({ plan: expect.any(Array) }),
+      detail: {
+        kind: 'todo',
+        steps: [
+          { text: 'one', status: 'completed' },
+          { text: 'two', status: 'running' },
+          { text: 'three', status: 'pending' },
+        ],
+      },
+    },
+    { type: 'notice', level: 'warning', code: 'model_rerouted', text: 'Model changed from big to small (highRiskCyberActivity).' },
+  ]);
+});
+
+test("codex: a turn reports the tokens it spent, out of the thread's growing totals", async () => {
+  const { engine, ends } = await setup('codex');
+  const spent = {
+    inputTokens: 150,
+    outputTokens: 35,
+    cachedInputTokens: 100,
+    cacheCreationTokens: 5,
+    reasoningTokens: 10,
+  };
+  await engine.ask(USER, 'a', 'rich');
+  expect(ends().at(-1)!.usage).toEqual(spent);
+  await engine.ask(USER, 'a', 'rich');
+  expect(ends().at(-1)!.usage).toEqual(spent);
+  // A late count of the turn before does not go to this one, nor to the next.
+  await engine.ask(USER, 'a', 'late-usage');
+  expect(ends().at(-1)).not.toHaveProperty('usage');
+  await engine.ask(USER, 'a', 'rich');
+  expect(ends().at(-1)!.usage).toEqual(spent);
+});
+
+test('codex: a compaction becomes one notice, and its count of zero tokens no usage', async () => {
+  const { engine, events, ends } = await setup('codex');
+  await engine.ask(USER, 'a', '/compact');
+  expect(ends().at(-1)).not.toHaveProperty('usage');
+  expect(itemEvents(events).filter((event) => event.type === 'notice')).toEqual([
+    { type: 'notice', level: 'info', code: 'compaction', text: 'Context compacted.' },
+  ]);
+});
+
+test('claude: a block takes the index its stream gave it, also after a block that got no line of its own', async () => {
+  const { engine, events } = await setup('claude');
+  const text = watchText(engine);
+  expect(await engine.ask(USER, 'a', 'gap')).toBe('Hi');
+  expect(itemEvents(events)).toEqual([{ type: 'text', text: 'Hi', id: 'msg-3:1' }]);
+  expect(text.joined()).toEqual({ 'msg-3:1': { kind: 'text', text: 'Hi' } });
+});
+
+test.each(['cut', 'cut-thinking'])('claude: a block an interrupt cut short is not stored (%s)', async (action) => {
+  const { engine, events, ends } = await setup('claude');
+  const pieces: TextDelta[] = [];
+  engine.onDelta((delta) => pieces.push(delta));
+  const asked = expect(engine.ask(USER, 'a', action)).rejects.toThrow(/interrupted/);
+  await waitFor(() => pieces.length > 0);
+  engine.interrupt('a');
+  await asked;
+  expect(ends().at(-1)).toMatchObject({ status: 'interrupted' });
+  expect(itemEvents(events)).toEqual([]);
+  expect(engine.snapshot().items).toEqual([]);
+});
+
+describe('codex: tokens of a turn', () => {
+  /** A Codex whose counts survive its process, kept in a file, as the real one restores them on resume. */
+  const counted = (state: string, ...flags: string[]) =>
+    new CodexAdapter(process.execPath, [fixture('fake-codex.mjs'), '--state', state, ...flags], false);
+  const stateFile = () => join(mkdtempSync(join(tmpdir(), 'strelay-')), 'counts.json');
+
+  async function withAgent(adapter: AgentAdapter, sessionId?: string) {
+    const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')), interruptGraceMs: 60_000 });
+    engines.push(engine);
+    await engine.start();
+    engine.addAgent({ name: 'a', adapter, sessionId });
+    const events: EngineEvent[] = [];
+    engine.on((event) => events.push(event));
+    return { engine, usage: () => turnsEnded(events).at(-1)?.usage };
+  }
+
+  test('the first turn of a new thread counts everything it spent', async () => {
+    const { engine, usage } = await withAgent(counted(stateFile()));
+    await engine.ask(USER, 'a', 'spend');
+    expect(usage()).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+  });
+
+  test('a reopened process that sends the restored counts again does not charge them to the next turn', async () => {
+    const adapter = counted(stateFile());
+    const { engine, usage } = await withAgent(adapter);
+    await engine.ask(USER, 'a', 'spend');
+    // Closes the process; the next turn resumes the thread in a new one.
+    expect(engine.updateAgent('a', { options: { effort: 'low' } })).toBe(true);
+    await engine.ask(USER, 'a', 'resend');
+    expect(usage()).toMatchObject({ inputTokens: 20, outputTokens: 2 });
+  });
+
+  test('after a restart of the engine the restored counts set the mark and are not charged', async () => {
+    const state = stateFile();
+    const first = await withAgent(counted(state));
+    await first.engine.ask(USER, 'a', 'spend');
+    await first.engine.stop();
+
+    const again = await withAgent(counted(state), 'thread-1');
+    await again.engine.ask(USER, 'a', 'resend');
+    expect(again.usage()).toMatchObject({ inputTokens: 20, outputTokens: 2 });
+  });
+
+  test('the counts restored on resume are not charged, even when the thread grew elsewhere in between', async () => {
+    const state = stateFile();
+    const adapter = counted(state);
+    const { engine, usage } = await withAgent(adapter);
+    await engine.ask(USER, 'a', 'spend'); // The mark is now 100 in, 10 out.
+    // Another client spent 30 on the thread: Codex restores 130 and sends it right after thread/resume.
+    const saved = JSON.parse(readFileSync(state, 'utf8')) as { total: Record<string, number> };
+    saved.total.inputTokens! += 30;
+    saved.total.totalTokens! += 30;
+    writeFileSync(state, JSON.stringify(saved));
+    expect(engine.updateAgent('a', { options: { effort: 'low' } })).toBe(true);
+    await engine.ask(USER, 'a', 'spend-20');
+    expect(usage()).toMatchObject({ inputTokens: 20, outputTokens: 2 });
+  });
+
+  test('after a restart, the counts Codex sends on resume set the mark, and the first turn is charged exactly', async () => {
+    const state = stateFile();
+    const first = await withAgent(counted(state));
+    await first.engine.ask(USER, 'a', 'spend');
+    await first.engine.stop();
+
+    const again = await withAgent(counted(state), 'thread-1');
+    await again.engine.ask(USER, 'a', 'spend-20');
+    expect(again.usage()).toMatchObject({ inputTokens: 20, outputTokens: 2 });
+  });
+
+  test('after a restart with no counts sent on resume, a first count with no mark is not charged rather than charged wrongly', async () => {
+    const state = stateFile();
+    const first = await withAgent(counted(state));
+    await first.engine.ask(USER, 'a', 'spend');
+    await first.engine.stop();
+
+    const again = await withAgent(counted(state, '--no-replay'), 'thread-1');
+    await again.engine.ask(USER, 'a', 'spend');
+    expect(again.usage()).toBeUndefined();
+    await again.engine.ask(USER, 'a', 'spend');
+    expect(again.usage()).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+  });
+
+  test('an interrupted turn keeps what it spent before the interrupt', async () => {
+    const { engine, usage } = await withAgent(counted(stateFile()));
+    await engine.ask(USER, 'a', 'spend');
+    const stopped = expect(engine.ask(USER, 'a', 'spend-hang')).rejects.toThrow(/interrupted/);
+    // The count also updates the context in the status: wait for that, not for a time.
+    await waitFor(() => engine.snapshot().agents[0]!.status?.context?.usedTokens === 8);
+    engine.interrupt('a');
+    await stopped;
+    expect(usage()).toMatchObject({ inputTokens: 7, outputTokens: 1 });
+  });
+
+  test('a count that comes before the answer to turn/start is the turn\'s too', async () => {
+    const { engine, usage } = await withAgent(counted(stateFile()));
+    await engine.ask(USER, 'a', 'early-count');
+    expect(usage()).toMatchObject({ inputTokens: 120, outputTokens: 12 });
+  });
+
+  test('two engines that share an adapter keep their threads\' counts apart', async () => {
+    const adapter = counted(stateFile());
+    const one = await withAgent(adapter);
+    const two = await withAgent(adapter);
+    expect(one.engine.updateAgent('a', { options: { config: { fake_thread: 'thread-x' } } })).toBe(true);
+    expect(two.engine.updateAgent('a', { options: { config: { fake_thread: 'thread-y' } } })).toBe(true);
+    for (const { engine, usage } of [one, two, one, two]) {
+      await engine.ask(USER, 'a', 'spend');
+      expect(usage()).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+    }
+  });
+
+  test.each(['goal-before', 'goal-after'])(
+    'a turn Codex ran on its own, ending in the same burst as the answer to turn/start, is not this turn (%s)',
+    async (action) => {
+      const { engine, usage } = await withAgent(counted(stateFile()));
+      const pieces: TextDelta[] = [];
+      engine.onDelta((delta) => pieces.push(delta));
+      expect(await engine.ask(USER, 'a', action)).toBe('ok');
+      expect(usage()).toMatchObject({ inputTokens: 20, outputTokens: 2 });
+      expect(engine.snapshot().items.map((item) => item.event)).toEqual([{ type: 'text', text: 'ok', id: 'msg-turn-1' }]);
+      expect(pieces.filter((piece) => piece.id === 'msg-goal')).toEqual([]);
+    },
+  );
+
+  test('a count of another turn in between two of this one is not charged twice', async () => {
+    const { engine, usage } = await withAgent(counted(stateFile()));
+    await engine.ask(USER, 'a', 'spend');
+    await engine.ask(USER, 'a', 'interleave');
+    expect(usage()).toMatchObject({ inputTokens: 50, outputTokens: 5 });
+  });
+
+  test('an old count sent again does not lower the mark', async () => {
+    const { engine, usage } = await withAgent(counted(stateFile()));
+    await engine.ask(USER, 'a', 'spend');
+    await engine.ask(USER, 'a', 'old-repeat');
+    expect(usage()).toMatchObject({ inputTokens: 20, outputTokens: 2 });
+  });
+
+  test('in any order, what the turns are charged adds up to how much the total grew', () => {
+    type Counts = Record<string, number>;
+    const adapter = new CodexAdapter(process.execPath, [fixture('fake-codex.mjs')], false) as unknown as {
+      countsOf(thread: string): { lastTotal?: Counts };
+      count(thread: string, turn: string, total: Counts): void;
+      spentBy(thread: string, turn: string): { inputTokens: number; outputTokens: number } | undefined;
+    };
+    // A small seeded generator, so that a failure can be replayed.
+    let seed = 42;
+    const random = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+    const turns = ['A', 'B', 'C'];
+    for (let trial = 0; trial < 200; trial++) {
+      const thread = `t${trial}`;
+      adapter.countsOf(thread).lastTotal = { inputTokens: 0, outputTokens: 0 }; // A new thread.
+      // What the server sends, in its order: counts as the total grows, and some repeated.
+      const total = { inputTokens: 0, outputTokens: 0 };
+      const sent: Array<[string, Counts]> = [];
+      for (let i = 0; i < 12; i++) {
+        const turn = turns[Math.floor(random() * 3)]!;
+        if (sent.length && random() < 0.3) {
+          sent.push([turn, { ...sent[Math.floor(random() * sent.length)]![1] }]);
+          continue;
+        }
+        total.inputTokens += 1 + Math.floor(random() * 50);
+        total.outputTokens += Math.floor(random() * 5);
+        sent.push([turn, { ...total }]);
+      }
+      // What arrives: the same, shuffled.
+      for (let i = sent.length - 1; i > 0; i--) {
+        const j = Math.floor(random() * (i + 1));
+        [sent[i], sent[j]] = [sent[j]!, sent[i]!];
+      }
+      for (const [turn, counts] of sent) adapter.count(thread, turn, counts);
+      const charged = turns.map((turn) => adapter.spentBy(thread, turn));
+      const sum = (key: 'inputTokens' | 'outputTokens') => charged.reduce((all, usage) => all + (usage?.[key] ?? 0), 0);
+      expect([sum('inputTokens'), sum('outputTokens')]).toEqual([total.inputTokens, total.outputTokens]);
+    }
+  });
+
+  test('counts are kept for the 64 most recent threads only', async () => {
+    const adapter = counted(stateFile());
+    const counts = (adapter as unknown as { counts: Map<string, unknown> }).counts;
+    const { engine, usage } = await withAgent(adapter);
+    await engine.ask(USER, 'a', 'other-threads');
+    expect(counts.size).toBe(64);
+    // The 70 others pushed the agent's own thread out; it came back with its count,
+    // but with no mark to compare to: that turn is not charged rather than charged wrongly.
+    expect(counts.has('thread-1')).toBe(true);
+    expect(usage()).toBeUndefined();
+    await engine.ask(USER, 'a', 'spend');
+    expect(usage()).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+  });
 });

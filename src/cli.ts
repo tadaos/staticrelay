@@ -83,9 +83,15 @@ const DECISION_LABEL: Record<ApprovalDecision['type'], string> = {
   cancel: '✗ negado, turno cancelado',
 };
 
+const NOTICE_MARK = { info: 'i', warning: '!', error: '✗' } as const;
+
 function renderTurn(turn: TurnRecord): string {
   if (turn.status === 'running') return `  [${turn.agent}] turno ${turn.id} iniciado`;
   const cost = turn.costUsd === undefined ? '' : `, US$ ${turn.costUsd.toFixed(4)}`;
+  const usage = turn.usage;
+  const tokens = !usage
+    ? ''
+    : `, tokens: ${usage.inputTokens} entrada${usage.cachedInputTokens ? ` (${usage.cachedInputTokens} do cache)` : ''}, ${usage.outputTokens} saida${usage.reasoningTokens ? ` (${usage.reasoningTokens} de raciocinio)` : ''}`;
   const failure = turn.failure;
   const retry = failure?.retryAt ? `, libera em ${new Date(failure.retryAt).toLocaleString('pt-BR')}` : '';
   const lost = failure?.sessionReusable === false ? ', conversa perdida' : '';
@@ -96,7 +102,7 @@ function renderTurn(turn: TurnRecord): string {
         ? 'interrompido'
         : `ERRO [${FAILURE_LABEL[failure?.kind ?? 'unknown']}${retry}${lost}]`;
   const seconds = (((turn.endedAt ?? turn.startedAt) - turn.startedAt) / 1000).toFixed(1);
-  return `  [${turn.agent}] turno ${turn.id} ${status} (${seconds}s${cost}): ${short(turn.text ?? '', 600)}`;
+  return `  [${turn.agent}] turno ${turn.id} ${status} (${seconds}s${cost}${tokens}): ${short(turn.text ?? '', 600)}`;
 }
 
 function render(event: EngineEvent): string | undefined {
@@ -129,6 +135,8 @@ function render(event: EngineEvent): string | undefined {
     case 'item': {
       const { agent, event: inner } = event.record;
       if (inner.type === 'text') return `  [${agent}] ${short(inner.text)}`;
+      if (inner.type === 'reasoning') return `  [${agent}] (raciocinio) ${short(inner.text)}`;
+      if (inner.type === 'notice') return `  [${agent}] ${NOTICE_MARK[inner.level]} ${short(inner.text)}`;
       if (inner.type === 'tool_use') return `  [${agent}] ⚙ ${inner.name} ${short(inner.input)}`;
       if (inner.type === 'tool_result' && inner.isError) return `  [${agent}] ⚙ erro: ${short(inner.text)}`;
       return undefined;

@@ -9,6 +9,12 @@
 //   go        asks permission to run a command and reports what was decided
 //   question  asks the user a question and answers with what came back
 //   args      answers with the command line it was started with
+//   rich      streams a thinking block and a text block in pieces, then each block whole
+//   tools     calls one tool of each kind the adapter recognizes, and one it does not
+//   gap       streams an empty block at index 0, which gets no assistant line, then text at index 1
+//   cut, cut-thinking  streams part of a text (or thinking) block and waits; an interrupt
+//             then sends the block cut short, marked "aborted", as the CLI does
+// Every result reports the usage of its turn. /compact reports the compaction.
 // A prompt that starts with "/" is a command: /clear starts a new conversation,
 // any other is answered with "ran <prompt>".
 // It lists its commands in the answer to `initialize` and in the init line,
@@ -20,11 +26,22 @@ const resume = process.argv.indexOf('--resume');
 let session_id = resume > 0 ? process.argv[resume + 1] : 'session-1';
 let turns = 0;
 let cost = 0;
+/** A block the stream is in the middle of, sent cut short if the turn is interrupted. */
+let cutting;
 
+const usage = {
+  input_tokens: 3,
+  cache_creation_input_tokens: 10,
+  cache_read_input_tokens: 100,
+  output_tokens: 20,
+  output_tokens_details: { thinking_tokens: 5 },
+};
 const result = (fields) => {
   cost += 0.01;
-  send({ type: 'result', session_id, total_cost_usd: cost, ...fields });
+  send({ type: 'result', session_id, total_cost_usd: cost, usage, ...fields });
 };
+const stream = (event, message) => send({ type: 'stream_event', session_id, event, api_message_id: message });
+const assistant = (id, content) => send({ type: 'assistant', session_id, message: { id, model: 'fake-model', content } });
 const answer = (text) => {
   send({ type: 'assistant', session_id, message: { model: 'fake-model', content: [{ type: 'text', text }] } });
   send({
@@ -73,6 +90,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   }
   if (message.type === 'control_request') {
     send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id } });
+    if (cutting) {
+      send({ type: 'assistant', session_id, message: { id: 'msg-cut', model: 'fake-model', content: [cutting] }, aborted: true });
+      stream({ type: 'content_block_stop', index: 0 }, 'msg-cut');
+      cutting = undefined;
+    }
     result({ subtype: 'error_during_execution', is_error: true });
     return;
   }
@@ -93,9 +115,67 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     turns = 0;
     return result({ subtype: 'success', is_error: false, result: '' });
   }
+  if (prompt === '/compact') {
+    send({ type: 'system', subtype: 'status', status: 'compacting', session_id });
+    send({ type: 'system', subtype: 'compact_boundary', session_id, compact_metadata: { trigger: 'manual', pre_tokens: 5000, post_tokens: 900 } });
+    return result({ subtype: 'success', is_error: false, result: '', usage: { input_tokens: 0, output_tokens: 0 } });
+  }
   if (prompt.startsWith('/')) return answer(`ran ${prompt}`);
   const action = prompt.split('\n').at(-1);
   if (action === 'args') return answer(JSON.stringify(process.argv.slice(2)));
+  if (action === 'rich') {
+    stream({ type: 'message_start', message: { id: 'msg-1' } });
+    stream({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } }, 'msg-1');
+    stream({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Let me ' } }, 'msg-1');
+    stream({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'think.' } }, 'msg-1');
+    stream({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'x' } }, 'msg-1');
+    assistant('msg-1', [{ type: 'thinking', thinking: 'Let me think.', signature: 'x' }]);
+    stream({ type: 'content_block_stop', index: 0 }, 'msg-1');
+    // A thinking block the model keeps to itself comes with no text.
+    assistant('msg-1', [{ type: 'thinking', thinking: '', signature: 'y' }]);
+    stream({ type: 'content_block_start', index: 2, content_block: { type: 'text', text: '' } }, 'msg-1');
+    stream({ type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: 'Hel' } }, 'msg-1');
+    stream({ type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text: 'lo' } }, 'msg-1');
+    assistant('msg-1', [{ type: 'text', text: 'Hello' }]);
+    stream({ type: 'content_block_stop', index: 2 }, 'msg-1');
+    return result({ subtype: 'success', is_error: false, result: 'Hello' });
+  }
+  if (action === 'gap') {
+    stream({ type: 'message_start', message: { id: 'msg-3' } });
+    stream({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, 'msg-3');
+    stream({ type: 'content_block_stop', index: 0 }, 'msg-3');
+    stream({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } }, 'msg-3');
+    stream({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'Hi' } }, 'msg-3');
+    assistant('msg-3', [{ type: 'text', text: 'Hi' }]);
+    stream({ type: 'content_block_stop', index: 1 }, 'msg-3');
+    return result({ subtype: 'success', is_error: false, result: 'Hi' });
+  }
+  if (action === 'cut' || action === 'cut-thinking') {
+    const thinking = action === 'cut-thinking';
+    stream({ type: 'message_start', message: { id: 'msg-cut' } });
+    stream({ type: 'content_block_start', index: 0, content_block: thinking ? { type: 'thinking', thinking: '' } : { type: 'text', text: '' } }, 'msg-cut');
+    stream({ type: 'content_block_delta', index: 0, delta: thinking ? { type: 'thinking_delta', thinking: 'Half a' } : { type: 'text_delta', text: 'Half a' } }, 'msg-cut');
+    cutting = thinking ? { type: 'thinking', thinking: 'Half a', signature: '' } : { type: 'text', text: 'Half a' };
+    return;
+  }
+  if (action === 'tools') {
+    const calls = [
+      ['Bash', { command: 'ls -la', description: 'List' }],
+      ['Edit', { file_path: 'a.txt', old_string: 'one', new_string: 'two\nthree' }],
+      ['MultiEdit', { file_path: 'b.txt', edits: [{ old_string: 'x', new_string: 'y' }, { old_string: 'p', new_string: 'q' }] }],
+      ['Write', { file_path: 'new-file.txt', content: 'hi\nthere' }],
+      ['Write', { file_path: 'package.json', content: '{}' }],
+      ['NotebookEdit', { notebook_path: 'n.ipynb', new_source: 'print(1)' }],
+      ['WebSearch', { query: 'node sqlite' }],
+      ['TodoWrite', { todos: [{ content: 'one', status: 'completed', activeForm: 'One' }, { content: 'two', status: 'in_progress' }, { content: 'three', status: 'pending' }] }],
+      ['Agent', { description: 'Look around', prompt: 'Find the tests', subagent_type: 'general-purpose' }],
+      ['mcp__relay__ask', { agent: 'b', message: 'hi' }],
+      ['Read', { file_path: 'a.txt' }],
+    ];
+    calls.forEach(([name, input], i) => assistant('msg-2', [{ type: 'tool_use', id: `tool-${i}`, name, input }]));
+    send({ type: 'user', session_id, message: { role: 'user', content: calls.map((_, i) => ({ type: 'tool_result', tool_use_id: `tool-${i}`, content: 'done', is_error: false })) } });
+    return answer('used');
+  }
   if (action === 'pid') answer(String(process.pid));
   else if (action === 'resume') answer(resume > 0 ? session_id : 'none');
   else if (action === 'die') process.exit(3);
