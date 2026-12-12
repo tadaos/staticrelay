@@ -261,8 +261,10 @@ export class CodexAdapter implements AgentAdapter {
     interface Turn {
       onEvent: (event: AdapterEvent) => void;
       finish: (result: TurnResult) => void;
-      /** Known once `turn/start` is answered or `turn/started` arrives. */
+      /** Known once `turn/start` is answered, or `turn/started` arrives when `idFromStarted`. */
       id?: string;
+      /** The request that began it answers without the turn (`thread/compact/start`). */
+      idFromStarted: boolean;
       interrupting: boolean;
       /** `turn/interrupt` went out; it is sent once. */
       interruptSent?: boolean;
@@ -458,9 +460,10 @@ export class CodexAdapter implements AgentAdapter {
           }
           const event = toolResult(item);
           if (event) turn.onEvent(event);
-        } else if (message.method === 'turn/started' && completed?.id) {
-          // `thread/compact/start` answers without the turn: only this tells its id.
-          turn.id ??= completed.id;
+        } else if (message.method === 'turn/started' && completed?.id && turn.idFromStarted && !turn.id) {
+          // Only for a turn with no other source: a late one of an earlier turn
+          // must not replace an id the answer to `turn/start` gave.
+          turn.id = completed.id;
           followUp(turn);
         } else if (message.method === 'error') {
           // One the server will retry by itself is not the turn's failure yet.
@@ -594,9 +597,10 @@ export class CodexAdapter implements AgentAdapter {
       /** Answer of a turn in which the agent says nothing. */
       silentText: string,
       begin: (threadId: string) => Promise<Record<string, unknown>>,
+      idFromStarted = false,
     ): Promise<TurnResult> => {
       const finished = new Promise<TurnResult>((finish) => {
-        turn = { onEvent, finish, interrupting: false, lastMessage: silentText };
+        turn = { onEvent, finish, interrupting: false, lastMessage: silentText, idFromStarted };
       });
       const mine = turn!;
       try {
@@ -606,7 +610,9 @@ export class CodexAdapter implements AgentAdapter {
           onEvent({ type: 'session', sessionId });
         }
         const started = await begin(threadId);
-        mine.id = (started.turn as { id?: string } | undefined)?.id ?? mine.id;
+        if (!idFromStarted) mine.id = (started.turn as { id?: string } | undefined)?.id;
+        // It may have ended in the same burst of output as the answer, before its id was known.
+        if (turn !== mine && mine.id) stale.add(mine.id);
         followUp(mine);
       } catch (error) {
         if (turn === mine) {
@@ -640,7 +646,7 @@ export class CodexAdapter implements AgentAdapter {
       runCommand(text, onEvent) {
         if (text !== `/${COMPACT.name}`) return undefined;
         // The server runs the compaction as a turn of its own.
-        return run(onEvent, 'Context compacted.', (threadId) => request('thread/compact/start', { threadId }));
+        return run(onEvent, 'Context compacted.', (threadId) => request('thread/compact/start', { threadId }), true);
       },
       interrupt() {
         if (!turn || turn.interrupting) return;

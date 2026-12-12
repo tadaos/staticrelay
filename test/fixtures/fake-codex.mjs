@@ -11,18 +11,23 @@
 //   policy       answers with the policies and effort sent in `turn/start`
 //   usage        reports token usage and quotas, then answers "ok"
 // `thread/compact/start` runs a turn that says nothing.
+//   burst        answers and ends the turn in one write, before the client knows its id
+//   late-start   first sends a late `turn/started` of the previous turn, answers
+//                `turn/start` 300 ms later and then never ends by itself
 //   legacy-exec  asks to run a command in the old request form
 //   legacy-patch asks to apply a patch in the old request form
 // Started with `--mute-initialize` it never answers `initialize`; with
 // `--slow-compact` a compaction only ends when interrupted.
 // A turn that follows an interrupted one first replays a late event of the old
-// turn, which the client must ignore.
+// turn, which the client must ignore. `turn/interrupt` for a turn other than the
+// running one is refused and changes nothing.
 import { createInterface } from 'node:readline';
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 const threadId = 'thread-1';
 let turns = 0;
 let interrupted;
+let running;
 
 const say = (turnId, text) =>
   send({ method: 'item/completed', params: { turnId, item: { type: 'agentMessage', id: `msg-${turnId}`, text } } });
@@ -41,6 +46,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       break;
     case 'thread/compact/start': {
       const turnId = `turn-${++turns}`;
+      running = turnId;
       send({ id: message.id, result: {} });
       send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
       if (!process.argv.includes('--slow-compact')) complete(turnId);
@@ -54,20 +60,42 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       send({ id: message.id, result: { thread: { id: message.params.threadId } } });
       break;
     case 'turn/interrupt':
+      if (message.params.turnId !== running) {
+        send({ id: message.id, error: { code: -32600, message: `turn ${message.params.turnId} is not running` } });
+        break;
+      }
       send({ id: message.id, result: {} });
       interrupted = message.params.turnId;
       complete(interrupted, 'interrupted');
       break;
     case 'turn/start': {
       const turnId = `turn-${++turns}`;
-      if (message.params.input[0].text.split('\n').at(-1) === 'mute') break;
+      running = turnId;
+      const action = message.params.input[0].text.split('\n').at(-1);
+      if (action === 'mute') break;
+      if (action === 'burst') {
+        process.stdout.write(
+          [
+            { id: message.id, result: { turn: { id: turnId } } },
+            { method: 'item/completed', params: { turnId, item: { type: 'agentMessage', id: `msg-${turnId}`, text: 'burst' } } },
+            { method: 'turn/completed', params: { turn: { id: turnId, status: 'completed', error: null } } },
+          ]
+            .map((line) => `${JSON.stringify(line)}\n`)
+            .join(''),
+        );
+        break;
+      }
+      if (action === 'late-start') {
+        send({ method: 'turn/started', params: { threadId, turn: { id: `turn-${turns - 1}` } } });
+        setTimeout(() => send({ id: message.id, result: { turn: { id: turnId } } }), 300);
+        break;
+      }
       send({ id: message.id, result: { turn: { id: turnId } } });
       if (interrupted) {
         say(interrupted, 'late');
         complete(interrupted, 'interrupted');
         interrupted = undefined;
       }
-      const action = message.params.input[0].text.split('\n').at(-1);
       if (action === 'usage') {
         send({
           method: 'thread/tokenUsage/updated',
