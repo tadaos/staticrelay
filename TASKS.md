@@ -271,7 +271,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 | 10 | Itens ricos: raciocínio, texto parcial, tipos de item e uso de tokens | 9 | **feita** (2026-12-12) |
 | 11 | Anexos e imagens nas mensagens | 10 | pendente |
 | 12 | Fila editável e mensagem no meio do turno | 9 | **feita** (2026-12-12) |
-| 13 | Modos de execução e de interação unificados | 9 | pendente |
+| 13 | Modos de execução e de interação unificados | 9 | em andamento |
 | 14 | Conversas: histórico por agente, título, arquivo e bifurcação | 9 | pendente |
 | 15 | Delegação pelo agente: criar agentes, tarefas com resultado, cancelar e acordar | 12, 14 | pendente |
 | 16 | Catálogo de modelos e opções; troca de provedor com a conversa | 14, 17 | pendente |
@@ -609,6 +609,59 @@ Verificado de novo com agentes reais depois da revisão (mesmos scripts, `engine
 - **B7. Claude: a morte da continuação apagava a primeira falha.** A morte do processo e o `close()` encerram o turno com a primeira parte que falhou ou foi interrompida (inclusive a classe), somando custo e tokens. CLI falsa: `steer-401`.
 
 Não verificado depois da segunda revisão: nada com agentes reais (a mudança de A não toca os protocolos dos CLIs).
+
+---
+
+## 13. Modos de execução e de interação unificados
+
+**Problema.** O que um agente pode fazer sem perguntar é configurado nos termos de cada CLI: `permissionMode` no Claude, `sandbox` e `approvalPolicy` no Codex. Um cliente que quer oferecer "pedir aprovação" ou "acesso total" precisa conhecer os dois. O modo de plano só existe no Claude. E o que o usuário aceitou "nesta sessão" se perde quando o motor reinicia.
+
+**No T3** (commit c7c6075; levantamento em `notes/levantamento-t3.md`, seção 6). Dois eixos independentes por thread: `runtimeMode` (`approval-required` < `auto-accept-edits` < `auto` < `full-access`, em `packages/contracts/src/providerPolicy.ts`) e `interactionMode` (`default` ou `plan`). Cada adaptador traduz para o seu CLI (`ClaudeAdapterV2.ts` ~4181-4300, `CodexAdapterV2.ts` ~888-1110) e declara os modos que garante; a regra de `docs/internals/03_providers.md` é nunca imitar um modo que o CLI não tem respondendo aprovações por ele: o modo pedido e não oferecido cai para o mais restrito. A troca vale a partir do turno seguinte. Não copiamos: teto administrativo, limite de modo de quem envia, decisão `acceptAlways`, `responseCapability`.
+
+**Levantado nos CLIs** (Claude Code 2.1.346 e Codex 0.175.0; `sondas/achados.md`, itens 3 a 5).
+- Claude: `--permission-mode` aceita `default` (igual a `manual`), `acceptEdits`, `auto`, `bypassPermissions`, `dontAsk` e `plan`. Com um `Write` e um `mkdir`: `manual` perguntou os dois; `plan` perguntou `ExitPlanMode` e depois os dois; `acceptEdits`, `auto` e `bypassPermissions` não perguntaram nada; `dontAsk` nega sozinho. `set_permission_mode` aceita os mesmos valores com a sessão aberta, mas `bypassPermissions` só se o processo subiu com `--allow-dangerously-skip-permissions`. O que o `auto` barra não foi levantado.
+- Codex: `approvalPolicy` aceita `untrusted`, `on-request` e `never` (`granular` só com `experimentalApi`); `sandboxPolicy` em `turn/start` aceita os tipos `readOnly`, `workspaceWrite`, `dangerFullAccess` e `externalSandbox`. Trocar a política a cada `turn/start` vale no turno seguinte. Modo de plano: `turn/start` com `collaborationMode.mode: "plan"`, só com `capabilities.experimentalApi: true` no `initialize`; o turno não executa nada, emite `item/plan/delta` e fecha com um item `plan` em markdown; o modo fica até um `turn/start` com `mode: "default"`.
+
+**O que fazer.**
+
+*Os dois eixos*
+- `RunMode = 'approval-required' | 'auto-accept-edits' | 'auto' | 'full-access'` e `InteractionMode = 'default' | 'plan'` em `src/types.ts`. O agente ganha `mode?` e `interaction?` na criação (`AgentSpec`, `AgentDefinition`, config da CLI), no registro e em `agent.update` / `engine.updateAgent`.
+- Sem `mode`, vale o de hoje: as opções do adaptador (`permissionMode`, `sandbox`, `approvalPolicy`) decidem. Com `mode`, ele decide e essas opções são ignoradas; documente a precedência.
+- Capacidade nova `modes: RunMode[]`: os modos que o adaptador garante. Modo pedido e não oferecido cai para `approval-required`. O registro guarda o que foi pedido; `status.mode` diz o que está valendo (e `status.interaction`), ao lado do `status.permissionMode` que já existe nos termos do CLI.
+- A troca vale a partir do próximo turno, pelo mesmo caminho de `updateAgent` de hoje (fecha o processo e o seguinte retoma a conversa); no meio de um turno continua recusada.
+
+*Tradução.* Confira cada linha nos CLIs antes de implementar e corrija a tabela aqui se algo não bater.
+
+| Modo | Claude | Codex |
+|---|---|---|
+| `approval-required` | `default` | `untrusted` + `readOnly` |
+| `auto-accept-edits` | `acceptEdits` | `on-request` + `workspaceWrite` |
+| `auto` | `auto` | `on-request` + `workspaceWrite` com o revisor automático, se a versão tiver (`approvalsReviewer`); senão não é oferecido |
+| `full-access` | `bypassPermissions` (com `--allow-dangerously-skip-permissions`) | `never` + `dangerFullAccess` |
+| `plan` (interação) | `plan` | `collaborationMode: plan` |
+
+- Os modos que perguntam (`approval-required`, `auto-accept-edits`, `plan`) dependem de o host responder pedidos (`approvals: true`). Sem isso, o que seria perguntado é negado, como hoje; não mude o modo por baixo.
+- As ferramentas do próprio motor (`ask`, `send`, `list_agents`) continuam pré-aprovadas em todos os modos.
+
+*Modo de plano*
+- Evento novo do adaptador, `plan { id?, text }`, que vira item: o plano proposto, em markdown. Pedaços parciais do plano saem como `delta` com `kind: 'plan'`.
+- Claude: continua como hoje (o `ExitPlanMode` chega como aprovação, aceitar executa no mesmo turno), e o plano passa a sair também como item `plan`.
+- Codex: com `interaction: 'plan'` o adaptador liga `experimentalApi` no `initialize` e manda `collaborationMode` em cada `turn/start` (os dois valores, para sair do plano de verdade). O item `plan` do Codex vira o evento `plan`. Não há pedido de aprovação: para executar, o cliente troca `interaction` para `default` e manda uma mensagem. A capacidade `planMode` do Codex passa a `true` se isso funcionar com o CLI real.
+- Sair do plano no Claude por aprovação não muda o `interaction` gravado sozinho? Decida: ou o motor passa o agente para `default` ao aceitar o `ExitPlanMode`, ou o cliente troca. Escolha o que deixa o registro dizendo a verdade e anote.
+
+*"Aceito na sessão" persistido*
+- O que foi aceito com `acceptForSession` passa a ser estado: um registro por agente (como `commands`), gravado por `commit`, lido na subida. `resetSession` e `/clear` o apagam, como já apagam a lembrança em memória.
+
+*CLI e documentação.* `mode` e `interaction` no config de `strelay run` e `strelay serve`. `README.md`: uma seção "Modos" com a tabela, a precedência sobre as opções do adaptador e o que cada CLI garante. Versão 0.6.0. `PROTOCOL_VERSION` não sobe. Uma linha em "Pendências do staticCore".
+
+**Fora do escopo.** Trocar de modo sem reabrir o processo (`set_permission_mode` ao vivo); teto de modo por servidor; decisão "aceitar sempre" que sobrevive à conversa; modo por mensagem.
+
+**Pronto quando.**
+- Testes com as CLIs falsas: cada modo vira os argumentos ou parâmetros certos nos dois adaptadores; modo não oferecido cai para `approval-required` e `status.mode` diz isso; `agent.update` troca o modo mantendo a conversa; `mode` tem precedência sobre as opções do adaptador; plano no Codex emite pedaços e o item `plan`, e sai do plano ao voltar para `default`.
+- `test/engine.test.ts` e `test/state.test.ts`: o aceito na sessão sobrevive a um reinício e some com `resetSession`.
+- `test/server.test.ts`: `agent.add` e `agent.update` com `mode` e `interaction`; `auth` anuncia `modes`.
+- Verificação com agentes reais (tarefas pequenas, `haiku`): nos dois CLIs, `approval-required` pergunta antes de escrever um arquivo e `auto-accept-edits` não; `full-access` não pergunta; plano no Codex produz o item e não escreve nada. Diga o que foi e o que não foi conferido, em especial o `auto`.
+- `npm run typecheck`, `npm test` e `npm run build` passam.
 
 ---
 
