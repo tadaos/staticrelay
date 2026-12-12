@@ -1023,3 +1023,14 @@ test('codex: a refusal that came before the stop wins over the stop', async () =
   expect(message).toMatchObject({ status: 'dropped' });
   expect(message?.steered).toBeUndefined();
 });
+
+test('codex: a steer the server accepted but the turn never took in goes to the queue and runs next', async () => {
+  const { engine, events, ends } = await setup('codex');
+  const first = engine.ask(USER, 'a', 'steer-ack');
+  await waitFor(saidWaiting(events));
+  const steered = engine.ask(USER, 'a', 'pid', 'steer');
+  expect(await first).toBe('first');
+  expect(await steered).toMatch(/^\d+$/);
+  expect(ends()).toHaveLength(2);
+  expect(itemTexts(events)).not.toContain('message: pid');
+});

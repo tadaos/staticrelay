@@ -43,6 +43,7 @@
 //   steer-late   takes in a `turn/steer` and ends the turn before answering the request, all
 //                in one burst ("got: <its last line>")
 //   steer-die    exits as a `turn/steer` comes, answering nothing
+//   steer-ack    answers `turn/steer` with success, then ends the turn ("first") without taking it in
 //   steer-silent takes in a `turn/steer` and ends the turn, but never answers the request
 //   steer-refuse-note  refuses `turn/steer` (-32600) and says "note" in the same burst
 //   steer-refuse refuses `turn/steer` as for another turn, then answers "refused"
@@ -182,6 +183,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
             .map((line) => `${JSON.stringify(line)}\n`)
             .join(''),
         );
+        break;
+      }
+      if (activeAction === 'steer-ack') {
+        active = undefined;
+        send({ id: message.id, result: { turnId } });
+        say(turnId, 'first');
+        complete(turnId);
         break;
       }
       if (activeAction === 'steer-silent') {

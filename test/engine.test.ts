@@ -699,7 +699,7 @@ test('reasoning and notices are items, and the turn record carries the usage', a
   await engine.stop();
 });
 
-test('a piece is checked again just before it goes: a listener of an earlier one may end its block or the turn', async () => {
+test('pieces already handed on go out in order, before their item, even when a listener of an earlier one ends the turn or stops the engine', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   try {
     for (const how of ['interrupt', 'stop'] as const) {
@@ -726,8 +726,8 @@ test('a piece is checked again just before it goes: a listener of an earlier one
       turn.emit(piece('b', 'B'));
       vi.advanceTimersByTime(50);
       expect(await asked).toBe('failed');
-      // The pieces of "b" go before its item, or not at all once the engine stops.
-      expect(seen).toEqual(how === 'interrupt' ? ['piece a', 'piece b', 'item b'] : ['piece a']);
+      // Both pieces were out before the stop began; those of "b" go before its item.
+      expect(seen).toEqual(how === 'interrupt' ? ['piece a', 'piece b', 'item b'] : ['piece a', 'piece b']);
       await engine.stop();
     }
   } finally {
@@ -758,7 +758,7 @@ test.each(['stop', 'removal', 'timeout', 'interrupt grace'])(
   },
 );
 
-test('with two listeners, a piece is checked again before each of them: the first may end its block or the turn', async () => {
+test('with two listeners, each gets a piece before the item of its block, even when the first ends the turn or stops the engine', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   try {
     for (const how of ['interrupt', 'stop'] as const) {
@@ -784,8 +784,10 @@ test('with two listeners, a piece is checked again before each of them: the firs
       turn.emit(piece('a', 'A'));
       vi.advanceTimersByTime(50);
       expect(await asked).toBe('failed');
-      // The second listener never sees the piece after the item of its block, nor after the stop.
-      expect(seen).toEqual(how === 'interrupt' ? ['first: piece a', 'item a'] : ['first: piece a']);
+      // The item the interrupt brings comes after the piece, for both listeners.
+      expect(seen).toEqual(
+        how === 'interrupt' ? ['first: piece a', 'second: piece a', 'item a'] : ['first: piece a', 'second: piece a'],
+      );
       await engine.stop();
     }
   } finally {
@@ -1493,21 +1495,25 @@ test('the item of a steered message is kept when a listener stops the engine on 
   expect(items(events).map(({ event }) => event.type)).toEqual(['message']);
 });
 
-test('a turn whose start cannot be stored is undone and its asker told why', async () => {
+
+test('a piece and the item of its block, emitted together, both reach the listeners when a listener of an earlier event stops the engine', async () => {
   const engine = new Engine();
-  const { adapter, turns } = steerable();
+  const seen: string[] = [];
+  const { adapter, turn } = driven();
   engine.addAgent({ name: 'a', adapter });
-  const store = (engine as unknown as { store: { put: (changes: Array<{ type: string; record: { status?: string } }>) => unknown } }).store;
-  const put = store.put.bind(store);
-  store.put = (changes) => {
-    if (changes.some((change) => change.type === 'turn' && change.record.status === 'running')) throw new Error('disk full');
-    return put(changes);
-  };
-  await expect(engine.ask(USER, 'a', 'go')).rejects.toThrow(/disk full/);
-  expect(engine.interrupt('a', { hold: true })).toBe(0);
-  expect(turns).toHaveLength(0);
-  store.put = put;
-  void engine.ask(USER, 'a', 'again').catch(() => {});
-  await until(() => turns.length === 1);
-  await engine.stop();
+  engine.onDelta((delta) => seen.push(`piece ${delta.id}`));
+  let stopping: Promise<void> | undefined;
+  engine.on((event) => {
+    if (event.type === 'item' && event.record.event.type === 'notice') stopping ??= engine.stop();
+    if (event.type === 'item' && 'id' in event.record.event) seen.push(`item ${event.record.event.id}`);
+  });
+  void engine.ask(USER, 'a', 'go').catch(() => {});
+  while (!turn.emit) await tick();
+  // One stack: the notice's listener stops the engine only after all three are out.
+  turn.emit(notice);
+  turn.emit(piece('t', 'Hi'));
+  turn.emit({ type: 'text', text: 'Hi', id: 't' });
+  await until(() => stopping !== undefined);
+  await stopping;
+  expect(seen).toEqual(['piece t', 'item t']);
 });

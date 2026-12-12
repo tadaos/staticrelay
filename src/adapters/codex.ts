@@ -988,7 +988,9 @@ export class CodexAdapter implements AgentAdapter {
               input: [{ type: 'text', text, text_elements: [] }],
             },
             undefined,
-            () => steer.answer(true),
+            // Accepted is not delivered: only the `userMessage` item says that, and a turn that
+            // ends without it did not get it.
+            undefined,
             (sent) => (requestId = sent),
           ).catch((error: unknown) =>
             // Not written, or refused (-32600: no such turn running): surely not delivered.
