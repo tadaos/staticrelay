@@ -68,6 +68,7 @@
 // Messages with a uuid get command_lifecycle lines and the result lists the uuids
 // it answers, unless started with --no-lifecycle (as an older CLI).
 // Every result reports the usage of its turn. /compact reports the compaction.
+// --input-log=<file>: see logInput below.
 // A prompt that starts with "/" is a command: /clear starts a new conversation,
 // any other is answered with "ran <prompt>".
 // It lists its commands in the answer to `initialize` and in the init line,
@@ -175,8 +176,21 @@ if (session_id === 'missing') {
 const origin = session_id;
 if (process.argv.includes('--fork-session')) session_id = `${session_id}-fork`;
 
+// With --input-log=<file> every user message is appended to <file>: its uuid and its blocks, the
+// content of an image or document block as its media type, its size and its first bytes.
+const inputLog = process.argv.find((arg) => arg.startsWith('--input-log='))?.slice(12);
+const logInput = (message) => {
+  const blocks = message.message.content.map((block) => {
+    if (block.type === 'text') return { type: 'text', text: block.text };
+    const data = Buffer.from(block.source.data, 'base64');
+    return { type: block.type, media_type: block.source.media_type, bytes: data.length, head: data.subarray(0, 8).toString('hex') };
+  });
+  appendFileSync(inputLog, `${JSON.stringify({ uuid: message.uuid, during: current !== undefined, blocks })}\n`);
+};
+
 createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line);
+  if (inputLog && message.type === 'user') logInput(message);
   if (message.type === 'control_response') {
     const responseLog = process.argv.find((arg) => arg.startsWith('--response-log='))?.slice(15);
     if (responseLog) appendFileSync(responseLog, `${JSON.stringify(message.response)}\n`);
