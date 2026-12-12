@@ -15,6 +15,7 @@ import {
   type AgentAdapter,
   type ApprovalDecision,
   type InteractionMode,
+  type JsonSchema,
   type RunMode,
   type UserAnswers,
   type UserQuestion,
@@ -41,10 +42,12 @@ const adapters: Record<string, () => AgentAdapter> = {
   codex: () => new CodexAdapter(),
 };
 
-const USAGE = `uso: strelay run <config.json> [--to <agente>] [--resume] "<mensagem>"
+const USAGE = `uso: strelay run <config.json> [--to <agente>] [--resume] [--output-schema <arquivo>] "<mensagem>"
 
-  --to      agente que recebe a mensagem (padrao: o primeiro do config)
-  --resume  continua as conversas da execucao anterior deste config
+  --to             agente que recebe a mensagem (padrao: o primeiro do config)
+  --resume         continua as conversas da execucao anterior deste config
+  --output-schema  JSON Schema (num arquivo) do resultado que o agente entrega
+                   por submit_output; o JSON entregue e impresso no fim
 
 O estado fica em .relay/state.db, ao lado do config.
 
@@ -107,6 +110,32 @@ function terminalHost(engine: Engine): { close(): void } {
     });
   };
 
+  /**
+   * A line typed without showing it. On a terminal the echo is turned off (raw
+   * mode) and backspace is applied here; piped, nothing is echoed anyway.
+   */
+  const hiddenLine = async (): Promise<string | undefined> => {
+    const tty = process.stdin.isTTY === true;
+    if (tty) process.stdin.setRawMode(true);
+    try {
+      const line = await nextLine();
+      if (line === undefined || !tty) return line;
+      // Ctrl+C in raw mode comes as a character: it means no.
+      if (line.includes('\u0003')) return undefined;
+      let typed = '';
+      for (const char of line) {
+        if (char === '\u007f' || char === '\b') typed = typed.slice(0, -1);
+        else typed += char;
+      }
+      return typed;
+    } finally {
+      if (tty) {
+        process.stdin.setRawMode(false);
+        process.stdout.write('\n');
+      }
+    }
+  };
+
   // A request may expire (turn ended, cancelled) while it waits for its turn at the terminal.
   const open = new Set<number>();
   let queue = Promise.resolve();
@@ -131,6 +160,22 @@ function terminalHost(engine: Engine): { close(): void } {
           return;
         }
         engine.resolveApproval(request.id, parseDecision(answer));
+      });
+    } else if (request.kind === 'secret') {
+      queue = queue.then(async () => {
+        if (!open.has(request.id)) return;
+        process.stdout.write(
+          `\n  [${request.agent}] pede o segredo "${request.label}": ${request.reason}\n  digite o valor (nao aparece; vazio = recusar) > `,
+        );
+        const value = await hiddenLine();
+        try {
+          if (value) engine.provideSecret(request.id, value);
+          else engine.answerQuestion(request.id, undefined);
+        } catch (error) {
+          // Never the value: only why it was not taken.
+          console.log(`  segredo nao entregue: ${error instanceof Error ? error.message : String(error)}`);
+          engine.answerQuestion(request.id, undefined);
+        }
       });
     } else {
       queue = queue.then(async () => {
@@ -283,6 +328,7 @@ async function main(): Promise<number> {
     options: {
       to: { type: 'string' },
       resume: { type: 'boolean' },
+      'output-schema': { type: 'string' },
       dir: { type: 'string' },
       port: { type: 'string' },
       'token-stdin': { type: 'boolean' },
@@ -334,6 +380,18 @@ async function main(): Promise<number> {
   });
 
   const to = values.to ?? config.agents[0]!.name;
+  const outputSchema = values['output-schema']
+    ? (JSON.parse(readFileSync(resolve(values['output-schema']), 'utf8')) as JsonSchema)
+    : undefined;
+  // The turn the message starts says where its structured output is.
+  let asked: number | undefined;
+  let output: { value: unknown } | undefined;
+  engine.on((event) => {
+    if (event.type === 'message' && event.record.from === USER && event.record.outputSchema) asked ??= event.record.id;
+    if (event.type === 'turn' && event.record.messageId === asked && 'output' in event.record) {
+      output = { value: event.record.output };
+    }
+  });
   await engine.start();
   // First Ctrl+C stops the running turns; a second one, or one with nothing running, quits.
   let interrupting = false;
@@ -348,9 +406,10 @@ async function main(): Promise<number> {
 
   let exit = 0;
   try {
-    const answer = await engine.ask(USER, to, prompt);
+    const answer = await engine.ask(USER, to, prompt, 'queue', { outputSchema });
     await engine.idle(); // Let any `send` still in flight finish.
     console.log(`\n=== resposta de ${to} ===\n${answer}`);
+    if (outputSchema) console.log(`\n=== saida estruturada ===\n${JSON.stringify(output?.value, null, 2)}`);
   } catch (error) {
     // A state that could not be saved stops the engine; its cause is in the message.
     console.error(`\nfalhou: ${error instanceof Error ? error.message : String(error)}`);

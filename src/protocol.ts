@@ -16,6 +16,7 @@ import type {
   DeliveryMode,
   EngineEvent,
   InteractionMode,
+  JsonSchema,
   MessageKind,
   RunMode,
   Snapshot,
@@ -39,6 +40,7 @@ export type {
   ConversationRecord,
   ConversationRef,
   InteractionMode,
+  JsonSchema,
   RunMode,
   FailureKind,
   MessageKind,
@@ -87,9 +89,20 @@ export type Command =
    * `/name`, `name` being one of the agent's commands, runs that command of
    * the agent's CLI instead (e.g. "/compact"). `mode` (default `queue`) says
    * what to do when the agent is busy; see `DeliveryMode`. A message of the
-   * user also lets a held agent go on.
+   * user also lets a held agent go on. With `outputSchema` (a JSON Schema of
+   * the supported subset) the agent must hand a value that fits it to
+   * `submit_output`; it lands in `TurnRecord.output`, and the turn fails as
+   * `output` without one. Such a message always waits in the queue and cannot
+   * be a command; an unsupported schema is `rejected`.
    */
-  | { type: 'message.send'; to: string; text: string; kind?: MessageKind; mode?: DeliveryMode }
+  | {
+      type: 'message.send';
+      to: string;
+      text: string;
+      kind?: MessageKind;
+      mode?: DeliveryMode;
+      outputSchema?: JsonSchema;
+    }
   /** Changes the text of a queued message of the user. */
   | { type: 'message.edit'; messageId: number; text: string }
   /** Takes a queued message out of the queue; an agent that asked it is told so. */
@@ -98,8 +111,16 @@ export type Command =
   | { type: 'message.move'; messageId: number; before: number | null }
   /** Decides a pending approval request. */
   | { type: 'request.resolve'; requestId: number; decision: ApprovalDecision }
-  /** Answers a pending question request; `answers: null` when the user will not answer. */
+  /**
+   * Answers a pending question request; `answers: null` when the user will not
+   * answer. `answers: null` also refuses a secret request.
+   */
   | { type: 'request.answer'; requestId: number; answers: UserAnswers | null }
+  /**
+   * Gives the value a pending secret request asks for (at most 64 KiB). The
+   * value is never stored nor sent back: the agent gets a file that holds it.
+   */
+  | { type: 'request.secret'; requestId: number; value: string }
   /**
    * Stops the turn of `agent`, or every running turn when omitted. With `hold`,
    * the agent keeps its queue waiting (`held`) until `agent.resume` or a new

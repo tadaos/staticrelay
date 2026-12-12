@@ -29,6 +29,7 @@
 //         destination in `networkApprovalContext`, the same reason for every host
 //   question  asks the user a question and answers with what came back
 //   pid   answers with this process id
+//   secret, output <json>  call the engine's MCP tools (see relay-tools.mjs)
 //   hang  never ends by itself; `turn/interrupt` ends it as interrupted
 //   die   exits in the middle of the turn
 //   fail-<codexErrorInfo>  fails the turn with that error (after reporting a used-up quota)
@@ -104,6 +105,7 @@
 // running one is refused and changes nothing.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { actionOf, isRelayAction, relayAction } from './relay-tools.mjs';
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 let threadId = 'thread-1';
@@ -353,7 +355,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       if (collaborationMode) threadMode = collaborationMode.mode;
       const turnId = `turn-${++turns}`;
       running = turnId;
-      const action = message.params.input[0].text.split('\n').at(-1);
+      const action = actionOf(message.params.input[0].text);
       active = turnId;
       activeAction = action;
       if (action === 'mute') break;
@@ -496,6 +498,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         say(interrupted, 'late');
         complete(interrupted, 'interrupted');
         interrupted = undefined;
+      }
+      if (isRelayAction(action)) {
+        void relayAction(threadSettings.config['mcp_servers.relay.url'], action).then((text) => {
+          say(turnId, text);
+          complete(turnId);
+        });
+        break;
       }
       if (action.startsWith('steer-')) finished(turnId, { type: 'agentMessage', id: `wait-${turnId}`, text: 'waiting' });
       if (action === 'rich') {

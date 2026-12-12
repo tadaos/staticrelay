@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { startBridge, type Bridge, type BridgeCaller } from './bridge.ts';
+import { checkSchema, MAX_OUTPUT_BYTES, validate, type JsonSchema } from './schema.ts';
 import { Store, type Migration } from './store.ts';
 import {
   AgentFailure,
@@ -144,6 +145,8 @@ type PendingRequest = {
 } & (
   | { kind: 'approval'; key: string; settle: (decision: ApprovalDecision) => void }
   | { kind: 'question'; settle: (answers: UserAnswers | undefined) => void }
+  /** `turn` is the one the request was made in: the file of the value is that turn's. */
+  | { kind: 'secret'; turn: CurrentTurn; settle: (path: string | undefined) => void }
 );
 
 interface Message {
@@ -180,6 +183,12 @@ interface CurrentTurn {
   noted: Set<Message>;
   /** The session the turn runs in, once open. */
   context?: SessionContext;
+  /** What the message that started the turn asked its output to fit, if it did. */
+  schema?: JsonSchema;
+  /** Files of the secrets given in this turn: removed when it ends. */
+  secrets: Set<string>;
+  /** Stores the turn's structured output; false once the turn is over. */
+  setOutput(value: unknown): boolean;
   /** Stores an item of the turn; false once the turn is over. */
   note(event: ItemEvent): boolean;
   interrupt(): void;
@@ -293,6 +302,33 @@ function checkText(value: unknown, what: string): string {
   return value;
 }
 
+/** The most bytes a secret may take, and the most secrets a turn may hold (given or asked). */
+const MAX_SECRET_BYTES = 64 * 1024;
+const MAX_SECRETS = 8;
+
+/**
+ * A line of text an agent gives (a label, a reason): trimmed, not empty, at most
+ * `max` characters, and without control characters (`newlines` lets line breaks through).
+ */
+function agentLine(value: unknown, what: string, max: number, newlines = false): string {
+  if (typeof value !== 'string' || !value.trim()) throw new Error(`${what} must be a non-empty string`);
+  const text = value.trim();
+  if (Array.from(text).length > max) throw new Error(`${what} must have at most ${max} characters`);
+  const control = newlines ? /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/ : /[\u0000-\u001f\u007f-\u009f]/;
+  if (control.test(text)) throw new Error(`${what} must not have control characters`);
+  return text;
+}
+
+/** Whether a process with this id is running. */
+function pidRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
 /** Pieces of text are gathered and handed on at most this often. */
 const DELTA_INTERVAL_MS = 50;
 
@@ -377,6 +413,13 @@ export class Engine {
   private readonly unexited = new Set<ProcessEntry>();
   /** Sessions `close()` was called on by the engine: it kills once. */
   private readonly closed = new WeakSet<AgentSession>();
+  /**
+   * This engine's own folder of secret files, under `<workDir>/secrets`, named
+   * after the process so that a later start knows which ones a crash left behind.
+   */
+  private secretDir?: string;
+  /** Every secret file written and not removed yet. */
+  private readonly secretFiles = new Set<string>();
   private nextRequestId: number;
 
   constructor(options: EngineOptions = {}) {
@@ -576,7 +619,57 @@ export class Engine {
   /** Starts the local MCP bridge. Required before real agents can talk. */
   async start(): Promise<void> {
     mkdirSync(this.options.workDir, { recursive: true });
+    this.sweepSecrets();
     this.bridge ??= await startBridge((secret) => this.callerFor(secret));
+  }
+
+  /**
+   * Removes the secret folders a crashed run left behind: those named after a
+   * process that is not running anymore. Those of a live engine stay. Best effort.
+   */
+  private sweepSecrets(): void {
+    const root = join(this.options.workDir, 'secrets');
+    let names: string[];
+    try {
+      names = readdirSync(root);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      const pid = Number(/^(\d+)-[0-9a-f]+$/.exec(name)?.[1]);
+      if (!pid || pidRunning(pid)) continue;
+      try {
+        rmSync(join(root, name), { recursive: true, force: true });
+      } catch {
+        // Left for the next start.
+      }
+    }
+  }
+
+  /** Writes a secret to a file of its own, readable by its owner only; returns its path. */
+  private writeSecret(value: string): string {
+    this.secretDir ??= join(this.options.workDir, 'secrets', `${process.pid}-${randomBytes(8).toString('hex')}`);
+    mkdirSync(this.secretDir, { recursive: true, mode: 0o700 });
+    const path = join(this.secretDir, randomBytes(16).toString('hex'));
+    writeFileSync(path, value, { mode: 0o600, flag: 'wx' });
+    this.secretFiles.add(path);
+    return path;
+  }
+
+  /** Removes a secret file. Best effort: never throws into the flow of a turn. */
+  private removeSecret(path: string): void {
+    this.secretFiles.delete(path);
+    try {
+      rmSync(path, { force: true });
+    } catch {
+      // Held open by a command of the agent, say: `stop()` and the next start try again.
+    }
+  }
+
+  /** Removes the files of the secrets given in a turn. */
+  private dropSecrets(turn: CurrentTurn): void {
+    for (const path of turn.secrets) this.removeSecret(path);
+    turn.secrets.clear();
   }
 
   /** Ends running turns, closes every agent process, the bridge and the state file. */
@@ -612,6 +705,15 @@ export class Engine {
     const running = [...this.unexited];
     for (const entry of running) this.closeOnce(entry.session);
     await Promise.all(running.map((entry) => this.exitWithin(entry, Math.max(0, deadline - Date.now()), false)));
+    // The turns removed theirs as they ended; what is left goes now, with the folder.
+    for (const path of [...this.secretFiles]) this.removeSecret(path);
+    if (this.secretDir) {
+      try {
+        rmSync(this.secretDir, { recursive: true, force: true });
+      } catch {
+        // The next start removes it.
+      }
+    }
     try {
       await this.bridge?.close();
     } catch {
@@ -1008,6 +1110,12 @@ export class Engine {
         if (!serving()) throw gone();
         this.send(name, to, text);
       },
+      requestSecret: (label, reason) =>
+        serving() ? this.askSecret(context!, label, reason) : Promise.reject(gone()),
+      submitOutput: (json) => {
+        if (!serving()) throw gone();
+        return this.submitOutput(context!, json);
+      },
     };
   }
 
@@ -1055,22 +1163,39 @@ export class Engine {
     return peers;
   }
 
-  /** Delivers `text` to `to` and resolves with the final answer of its turn. */
   /**
    * Delivers `text` to `to` and resolves with the final answer of its turn.
    * `mode` applies to a message of the user only (see `DeliveryMode`); one
-   * that goes into a running turn gets that turn's answer.
+   * that goes into a running turn gets that turn's answer. So does
+   * `outputSchema`: the turn's structured output lands in `TurnRecord.output`,
+   * and the turn fails as `output` without one.
    */
-  ask(from: string, to: string, text: string, mode: DeliveryMode = 'queue'): Promise<string> {
-    return this.askAs(from, to, text, mode);
+  ask(
+    from: string,
+    to: string,
+    text: string,
+    mode: DeliveryMode = 'queue',
+    options: { outputSchema?: JsonSchema } = {},
+  ): Promise<string> {
+    if (options.outputSchema !== undefined && from !== USER) {
+      return Promise.reject(new Error('only a message of the user can ask for structured output'));
+    }
+    return this.askAs(from, to, text, mode, undefined, options.outputSchema);
   }
 
   /** `ask`; from the bridge, `context` is the session that asked. */
-  private askAs(from: string, to: string, text: string, mode: DeliveryMode, context?: SessionContext): Promise<string> {
+  private askAs(
+    from: string,
+    to: string,
+    text: string,
+    mode: DeliveryMode,
+    context?: SessionContext,
+    outputSchema?: JsonSchema,
+  ): Promise<string> {
     if (from === USER && to !== USER) {
       return new Promise<string>((resolve, reject) => {
         try {
-          this.deliver(to, text, 'ask', mode, { resolve, reject });
+          this.deliver(to, text, 'ask', mode, { resolve, reject }, outputSchema);
         } catch (error) {
           reject(error);
         }
@@ -1103,17 +1228,23 @@ export class Engine {
    * still be on its way into the running turn: `dispatch` waits for that.
    * Throws if it cannot be delivered.
    */
-  submit(to: string, text: string, kind: MessageKind = 'ask', mode: DeliveryMode = 'queue'): MessageRecord {
-    return this.deliver(to, text, kind, mode).record;
+  submit(
+    to: string,
+    text: string,
+    kind: MessageKind = 'ask',
+    mode: DeliveryMode = 'queue',
+    options: { outputSchema?: JsonSchema } = {},
+  ): MessageRecord {
+    return this.deliver(to, text, kind, mode, {}, options.outputSchema).record;
   }
 
   /** `submit`, resolving once it is known how the message was handed over. Rejects if it cannot be delivered. */
   async dispatch(
     to: string,
     text: string,
-    options: { kind?: MessageKind; mode?: DeliveryMode } = {},
+    options: { kind?: MessageKind; mode?: DeliveryMode; outputSchema?: JsonSchema } = {},
   ): Promise<Dispatched> {
-    const { message, delivery } = this.deliver(to, text, options.kind ?? 'ask', options.mode ?? 'queue');
+    const { message, delivery } = this.deliver(to, text, options.kind ?? 'ask', options.mode ?? 'queue', {}, options.outputSchema);
     return { delivery: await delivery, message: message.record };
   }
 
@@ -1123,15 +1254,23 @@ export class Engine {
     kind: MessageKind,
     mode: DeliveryMode,
     waiter: Pick<Message, 'resolve' | 'reject'> = {},
+    outputSchema?: JsonSchema,
   ): { record: MessageRecord; message: Message; delivery: Promise<Delivery> } {
+    // Checked before anything is stored: an unsupported schema is the sender's mistake.
+    if (outputSchema !== undefined) {
+      checkSchema(outputSchema);
+      if (/^\/\S/.test(text)) throw new Error('a command of the agent cannot ask for structured output');
+    }
     this.turns = 0;
     const refusal = to === USER ? 'the user cannot message themselves' : this.refusal(USER, to, kind);
     if (refusal) throw this.reject(USER, to, kind, refusal);
     const agent = this.agents.get(to)!;
     this.release(agent);
-    const message: Message = { record: this.message(USER, to, kind, text, 'queued'), ...waiter };
+    const record = this.message(USER, to, kind, text, 'queued');
+    const message: Message = { record: outputSchema ? { ...record, outputSchema } : record, ...waiter };
     const current = agent.current;
-    if ((mode === 'steer' || mode === 'auto') && current && this.canSteer(agent, text)) {
+    // A message that asks for structured output needs a turn of its own: it never steers.
+    if ((mode === 'steer' || mode === 'auto') && !outputSchema && current && this.canSteer(agent, text)) {
       const delivery = this.steer(agent, current, message);
       return { record: message.record, message, delivery };
     }
@@ -1140,9 +1279,9 @@ export class Engine {
     if (interrupting) agent.current!.interrupting = true;
     this.enqueue(message, interrupting);
     // Taken before the interrupt: a listener may already have changed it.
-    const record = message.record;
+    const queued = message.record;
     if (interrupting && agent.current) this.interrupt(to);
-    return { record, message, delivery: Promise.resolve(record.status === 'started' ? 'started' : 'queued') };
+    return { record: queued, message, delivery: Promise.resolve(queued.status === 'started' ? 'started' : 'queued') };
   }
 
   /** Why `agent` can take no message anymore, if it cannot. */
@@ -1308,6 +1447,9 @@ export class Engine {
     if (!found) return false;
     const { message } = found;
     if (message.record.from !== USER) throw new Error(`message ${id} is not the user's`);
+    if (message.record.outputSchema && /^\/\S/.test(text)) {
+      throw new Error(`message ${id} asks for structured output; a command of the agent cannot`);
+    }
     message.record = { ...message.record, text };
     this.commit({ type: 'message', record: message.record });
     return true;
@@ -1470,6 +1612,10 @@ export class Engine {
    */
   answerQuestion(id: number, answers: UserAnswers | undefined): boolean {
     const pending = this.requests.get(id);
+    if (pending?.kind === 'secret') {
+      if (answers !== undefined) throw new Error(`request ${id} asks for a secret: give it with provideSecret, or refuse with no answers`);
+      return this.settleSecret(id, undefined);
+    }
     if (pending?.kind !== 'question' || pending.record.kind !== 'question') return false;
     if (this.agents.get(pending.record.agent) !== pending.context.agent) {
       this.expireRequests(pending.context.agent);
@@ -1479,6 +1625,132 @@ export class Engine {
     this.commit({ type: 'request', record: { ...pending.record, status: 'resolved', answers } });
     pending.settle(answers);
     return true;
+  }
+
+  /**
+   * Opens a secret request for the session that called `request_secret`, in the
+   * turn it is running. Resolves with what the agent is told (where the file of
+   * the value is); rejects with why not.
+   */
+  private askSecret(context: SessionContext, label: unknown, reason: unknown): Promise<string> {
+    let record: RequestRecord;
+    let turn: CurrentTurn;
+    let name: string;
+    try {
+      const checkedLabel = (name = agentLine(label, 'label', 100));
+      const checkedReason = agentLine(reason, 'reason', 1000, true);
+      if (!this.options.approvals) {
+        throw new Error('nobody answers requests in this session, so no secret can be given; tell the user what you need instead');
+      }
+      const current = context.agent.current;
+      if (!this.live(context) || !current) throw new Error('no turn is running');
+      if (current.interrupting) throw new Error('the turn is being stopped');
+      let held = current.secrets.size;
+      for (const pending of this.requests.values()) if (pending.kind === 'secret' && pending.turn === current) held++;
+      if (held >= MAX_SECRETS) throw new Error(`a turn may hold at most ${MAX_SECRETS} secrets`);
+      turn = current;
+      record = {
+        id: this.nextRequestId++,
+        ts: Date.now(),
+        agent: context.agent.spec.name,
+        turn: current.turn,
+        status: 'pending',
+        kind: 'secret',
+        label: checkedLabel,
+        reason: checkedReason,
+      };
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return new Promise((resolve, reject) => {
+      const settle = (path: string | undefined) => {
+        if (path === undefined) reject(new Error(`no value of "${name}" was given: the user refused, or the turn ended first`));
+        else {
+          resolve(
+            `The value of "${name}" is in the file ${path}. Use it only inside a command that reads the file (for example --password-file ${path}, or "$(cat ${path})" in a POSIX shell, or (Get-Content -Raw ${path}) in PowerShell), and never print, echo or copy its content. The file is deleted when this turn ends.`,
+          );
+        }
+      };
+      this.requests.set(record.id, { record, context, epoch: context.epoch, kind: 'secret', turn, settle });
+      this.commit({ type: 'request', record });
+    });
+  }
+
+  /**
+   * The value a pending secret request asks for: written to a file of its own,
+   * whose path is all the agent gets. The value is never stored. False if the
+   * request was already settled (or its session is not the live one anymore);
+   * throws on a value that is not a non-empty string of at most 64 KiB, and
+   * with the `StateFailure` if the answer could not be saved.
+   */
+  provideSecret(id: number, value: string): boolean {
+    if (this.failed) throw this.failed;
+    const pending = this.requests.get(id);
+    if (pending?.kind !== 'secret') return false;
+    if (typeof value !== 'string' || value.length === 0) throw new Error('the secret must be a non-empty string');
+    if (Buffer.byteLength(value, 'utf8') > MAX_SECRET_BYTES) {
+      throw new Error(`the secret takes more than ${MAX_SECRET_BYTES} bytes`);
+    }
+    return this.settleSecret(id, value);
+  }
+
+  /** Answers a secret request with `value`, or refuses it with undefined. */
+  private settleSecret(id: number, value: string | undefined): boolean {
+    if (this.failed) throw this.failed;
+    const pending = this.requests.get(id);
+    if (pending?.kind !== 'secret' || pending.record.kind !== 'secret') return false;
+    // Asked by a session that is over (or an agent that is gone): it expires with it.
+    if (this.stopped || !this.live(pending.context)) {
+      this.expireRequest(id);
+      return false;
+    }
+    let path: string | undefined;
+    if (value !== undefined) {
+      try {
+        path = this.writeSecret(value);
+      } catch (error) {
+        // The request stays pending: the host may try again until the turn ends.
+        throw new Error(`the secret could not be written to its file (${(error as NodeJS.ErrnoException).code ?? 'error'})`);
+      }
+      pending.turn.secrets.add(path);
+    }
+    this.requests.delete(id);
+    this.commit({ type: 'request', record: { ...pending.record, status: 'resolved', provided: value !== undefined } });
+    if (this.failed) {
+      if (path) this.removeSecret(path);
+      pending.settle(undefined);
+      throw this.failed;
+    }
+    pending.settle(path);
+    return true;
+  }
+
+  /**
+   * The structured output the session's running turn hands through
+   * `submit_output`: stored on the turn if it fits the schema of its message.
+   * Returns what the agent is told; throws with what is wrong.
+   */
+  private submitOutput(context: SessionContext, json: unknown): string {
+    const current = context.agent.current;
+    if (!current || current.context !== context || !current.schema) {
+      throw new Error('submit_output is only for a turn whose message asks for structured output, and this one does not');
+    }
+    if (typeof json !== 'string') throw new Error('json must be a string of JSON text');
+    const bytes = Buffer.byteLength(json, 'utf8');
+    if (bytes > MAX_OUTPUT_BYTES) throw new Error(`the output takes ${bytes} bytes; the most is ${MAX_OUTPUT_BYTES}`);
+    let value: unknown;
+    try {
+      value = JSON.parse(json);
+    } catch (error) {
+      throw new Error(`json is not valid JSON (${error instanceof Error ? error.message : String(error)}); fix it and call submit_output again`);
+    }
+    const problems = validate(value, current.schema);
+    if (problems.length > 0) {
+      throw new Error(`the output does not fit the schema:\n${problems.map((problem) => `- ${problem}`).join('\n')}\nFix it and call submit_output again.`);
+    }
+    if (!current.setOutput(value)) throw new Error('the turn is over');
+    if (this.failed) throw this.failed;
+    return 'output accepted; a later valid call would replace it';
   }
 
   /** Closes the requests a turn of `agent` left unanswered. */
@@ -1753,6 +2025,14 @@ export class Engine {
       steered: [],
       steers: new Map(),
       noted: new Set(),
+      ...(message.record.outputSchema ? { schema: message.record.outputSchema } : {}),
+      secrets: new Set(),
+      setOutput: (value) => {
+        if (over) return false;
+        record.output = value;
+        this.commit({ type: 'turn', record: { ...record } });
+        return true;
+      },
       note: (event) => {
         if (over) return false;
         if (agent.record.sessionId) workedIn = agent.record.sessionId;
@@ -1914,6 +2194,17 @@ export class Engine {
       for (const { message: steering, fallBack } of current.steers.values()) if (steering.steering) fallBack();
       // The turn is over (ended, interrupted, or its process died): nothing is left to answer.
       this.expireRequests(agent);
+      this.dropSecrets(current);
+    }
+
+    // Asked for structured output and answered without it: the answer is not what was asked.
+    if (current.schema && !result.isError && !('output' in record)) {
+      result = {
+        ...result,
+        isError: true,
+        text: `the turn ended without the structured output its message asked for: no valid value was handed to submit_output. Its last message: ${result.text}`,
+        failure: { kind: 'output', sessionReusable: true },
+      };
     }
 
     // However the turn stopped after an interrupt was requested (the agent may
@@ -2005,6 +2296,8 @@ export class Engine {
         return `${agent} failed: its model provider returned an error (${text}). Asking again later may work.`;
       case 'permission':
         return `${agent} failed: it is not allowed to proceed (${text}). Asking again will not help until the user fixes its access.`;
+      case 'output':
+        return `${agent} failed: ${text}. Asking again may work.`;
       case 'transport':
         return failure.sessionReusable === false
           ? `${agent} failed: its conversation could not be continued (${text}). It cannot answer until the user resets its session.`
@@ -2176,6 +2469,8 @@ export class Engine {
     agent.session = undefined;
     // What the closed session calls back on from now on is refused, the bridge included.
     if (agent.context) this.secrets.delete(agent.context.secret);
+    // The files of the secrets its turn was given go with the session, not only once the turn records its end.
+    if (agent.current) this.dropSecrets(agent.current);
     agent.context = undefined;
     if (session) this.closeOnce(session);
   }
@@ -2295,8 +2590,10 @@ export class Engine {
   }
 
   private frame(message: Message): string {
-    const { from, kind, text } = message.record;
-    return `[relay from=${from} kind=${kind}]\n${text}`;
+    const { from, kind, text, outputSchema } = message.record;
+    const framed = `[relay from=${from} kind=${kind}]\n${text}`;
+    if (!outputSchema) return framed;
+    return `${framed}\n\n[structured output] This message asks for a structured result. Deliver it by calling the submit_output tool of the "relay" MCP server with a JSON string that fits the JSON Schema below; if it is refused, fix what it says and call again. Without a valid submit_output the turn fails. Your final message still goes back as usual.\nSchema: ${JSON.stringify(outputSchema)}`;
   }
 
   private instructions(spec: AgentSpec): string {
@@ -2311,6 +2608,8 @@ export class Engine {
       '- ask(agent, message): delivers the message and blocks until that agent finishes its turn; the tool result is its answer.',
       '- send(agent, message): delivers the message and returns immediately; no answer comes back through the tool.',
       '- list_agents(): who is reachable right now.',
+      '- request_secret(label, reason): asks the user for a value only they have (a token, a password); you get the path of a file that holds it, to read only inside a command, never to print.',
+      '- submit_output(json): hands the structured result a message asks for; only when the message says so.',
       'Every turn you receive starts with a header line "[relay from=<sender> kind=<ask|send>]".',
       'kind=ask: the sender is blocked waiting. Your final message of the turn is returned to it verbatim, so make it the complete answer and do not call ask/send just to reply.',
       'kind=send: nobody is waiting. If the sender needs to hear back, use send.',

@@ -9,6 +9,13 @@ export interface BridgeCaller {
   peers(): Array<{ name: string; role: string; busy: boolean }>;
   ask(agent: string, message: string): Promise<string>;
   send(agent: string, message: string): void;
+  /**
+   * Asks the user for a value only they have. Resolves with what the agent is
+   * told (where the file that holds it is); rejects with why not.
+   */
+  requestSecret(label: string, reason: string): Promise<string>;
+  /** Hands the structured output of the turn; returns what the agent is told, throws with what does not fit. */
+  submitOutput(json: string): string;
 }
 
 export interface Bridge {
@@ -69,6 +76,41 @@ function serverFor(caller: BridgeCaller): McpServer {
       try {
         caller.send(agent, message);
         return text(`queued for ${agent}`);
+      } catch (error) {
+        return text(error instanceof Error ? error.message : String(error), true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'request_secret',
+    {
+      description:
+        'Ask the user for a value only they have (a token, a password). You never see the value: the result is the path of a file that holds it, readable only inside a command (for example --password-file <path> or "$(cat <path>)"). Never print, echo or copy its content. The file is deleted when your turn ends. The user may refuse.',
+      inputSchema: {
+        label: z.string().describe('Short name of the value, e.g. "GitHub token"'),
+        reason: z.string().describe('Why you need it and what you will do with it'),
+      },
+    },
+    async ({ label, reason }) => {
+      try {
+        return text(await caller.requestSecret(label, reason));
+      } catch (error) {
+        return text(error instanceof Error ? error.message : String(error), true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'submit_output',
+    {
+      description:
+        'Hand the structured result of this turn, when the message you are answering asks for one: a JSON string that fits the JSON Schema the message shows. A refusal says what did not fit; fix it and call again. A later valid call replaces the earlier one.',
+      inputSchema: { json: z.string().describe('The result, as JSON text') },
+    },
+    async ({ json }) => {
+      try {
+        return text(caller.submitOutput(json));
       } catch (error) {
         return text(error instanceof Error ? error.message : String(error), true);
       }

@@ -97,9 +97,9 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   const run = (command: Command): CommandResult | Promise<CommandResult> => {
     switch (command.type) {
       case 'message.send': {
-        const { to, text, kind, mode } = command;
+        const { to, text, kind, mode, outputSchema } = command;
         return engine
-          .dispatch(to, text, { kind: kind ?? 'ask', mode: mode ?? 'queue' })
+          .dispatch(to, text, { kind: kind ?? 'ask', mode: mode ?? 'queue', ...(outputSchema !== undefined ? { outputSchema } : {}) })
           .then(({ message, delivery }) => ({ type: command.type, messageId: message.id, delivery }));
       }
       case 'message.edit':
@@ -124,6 +124,14 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
           throw new Refusal('already_settled', `request ${command.requestId} was already answered or has expired`);
         }
         return { type: command.type };
+      case 'request.secret': {
+        // The value goes to the engine and nowhere else: not into a message, an error or the remembered outcome.
+        if (typeof command.value !== 'string' || !command.value) throw new Refusal('bad_request', 'value must be a non-empty string');
+        if (!engine.provideSecret(command.requestId, command.value)) {
+          throw new Refusal('already_settled', `request ${command.requestId} was already answered or has expired`);
+        }
+        return { type: command.type };
+      }
       case 'turn.interrupt':
         return { type: command.type, interrupted: engine.interrupt(command.agent, { hold: command.hold === true }) };
       case 'agent.add': {
