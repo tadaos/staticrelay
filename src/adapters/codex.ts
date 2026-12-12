@@ -167,6 +167,49 @@ const REFUSALS: Record<string, unknown> = {
   applyPatchApproval: { decision: { denied: { rejection: 'Not a request of this session.' } } },
 };
 
+/** Throws when a config path touches the engine's own server, or loosens what a mode or plan holds back. */
+function checkConfig(
+  paths: string[][],
+  where: string,
+  spec: { mode?: RunMode; interaction?: string; mcpName: string },
+): void {
+  for (const segments of paths) {
+    const path = segments.join('.');
+    // A whole `mcp_servers`, whatever its value, would replace the table the engine's own server is in.
+    if (segments.length === 1 && segments[0] === 'mcp_servers') {
+      throw new Error(
+        `${where} mcp_servers as a whole, which would replace the engine's own MCP server; set other servers by path (mcp_servers.<name>.<field>)`,
+      );
+    }
+    // The engine's own server is the engine's: its address and its pre-approval are not to be replaced.
+    if (segments[0] === 'mcp_servers' && segments[1] === spec.mcpName) {
+      throw new Error(`${where} ${path}, which belongs to the engine's own MCP server "${spec.mcpName}"`);
+    }
+    // Plan counts as a mode: nothing may loosen what it holds back.
+    if (!spec.mode && spec.interaction !== 'plan') continue;
+    if (PERMISSION_KEYS.has(segments[0]!) || segments.some((segment) => /approv/i.test(segment))) {
+      const by = spec.mode ? `a mode ("${spec.mode}")` : 'plan mode';
+      throw new Error(`${where} ${path}, which changes approvals or the sandbox: with ${by} the engine decides them`);
+    }
+  }
+}
+
+/**
+ * Options of the Codex command line (`codex --help`, 0.175.0) that set approvals, the sandbox,
+ * a profile (which may set both) or what may be written, besides `-c`. Their short forms are
+ * `-s`, `-a` and `-p`.
+ */
+const PERMISSION_FLAGS = [
+  '--sandbox',
+  '--ask-for-approval',
+  '--profile',
+  '--dangerously-bypass-approvals-and-sandbox',
+  '--dangerously-bypass-hook-trust',
+  '--approve-for-me',
+  '--full-auto',
+  '--add-dir',
+];
+
 /** Config keys that change approvals or the sandbox; next to a `mode` they would contradict it. */
 const PERMISSION_KEYS = new Set([
   'approval_policy',
@@ -467,22 +510,29 @@ export class CodexAdapter implements AgentAdapter {
     return turnUsage(spent);
   }
 
-  checkSpec(spec: { mode?: RunMode; options: Record<string, unknown>; mcpName: string }): void {
-    for (const segments of configPaths((spec.options as CodexOptions).config ?? {})) {
-      const path = segments.join('.');
-      // A whole `mcp_servers`, whatever its value, would replace the table the engine's own server is in.
-      if (segments.length === 1 && segments[0] === 'mcp_servers') {
-        throw new Error('config has mcp_servers as a whole, which would replace the engine\'s own MCP server; set other servers by path (mcp_servers.<name>.<field>)');
+  checkSpec(spec: { mode?: RunMode; interaction?: string; options: Record<string, unknown>; mcpName: string }): void {
+    checkConfig(configPaths((spec.options as CodexOptions).config ?? {}), 'config has', spec);
+    // The constructor's `-c key=value` overrides reach Codex too: the same rule holds for them.
+    const overrides: string[][] = [];
+    const args = this.args;
+    args.forEach((arg, index) => {
+      // `-c k=v`, `-ck=v`, `-c=k=v`, `--config k=v`, `--config=k=v`: Codex takes them all.
+      const value =
+        arg === '-c' || arg === '--config'
+          ? args[index + 1]
+          : /^--config=(.*)$/.exec(arg)?.[1] ?? /^-c=?(.+)$/.exec(arg)?.[1];
+      if (value !== undefined) overrides.push(keySegments(value.split('=')[0]!));
+      // Options of the command line that set approvals or the sandbox themselves.
+      if (!spec.mode && spec.interaction !== 'plan') return;
+      const long = arg.split('=')[0]!;
+      const short = /^-([sap])/.exec(arg)?.[0];
+      const flag = PERMISSION_FLAGS.includes(long) ? long : short;
+      if (flag) {
+        const by = spec.mode ? `a mode ("${spec.mode}")` : 'plan mode';
+        throw new Error(`the adapter's arguments have ${flag}, which changes approvals or the sandbox: with ${by} the engine decides them`);
       }
-      // The engine's own server is the engine's: its address and its pre-approval are not to be replaced.
-      if (segments[0] === 'mcp_servers' && segments[1] === spec.mcpName) {
-        throw new Error(`config has ${path}, which belongs to the engine's own MCP server "${spec.mcpName}"`);
-      }
-      if (!spec.mode) continue;
-      if (PERMISSION_KEYS.has(segments[0]!) || segments.some((segment) => /approv/i.test(segment))) {
-        throw new Error(`config has ${path}, which changes approvals or the sandbox: with a mode ("${spec.mode}") the mode decides them`);
-      }
-    }
+    });
+    checkConfig(overrides, "the adapter's arguments have", spec);
   }
 
   constructor(command = 'codex', args = ['app-server'], shell?: boolean) {
@@ -544,6 +594,8 @@ export class CodexAdapter implements AgentAdapter {
        * their turn is another.
        */
       unconfirmed: Array<{ turnId?: string; withdraw: AbortController }>;
+      /** Withdraws the requests made in the turn once it ended here. */
+      withdraw: AbortController;
     }
     /** Latest quota report of the server. */
     let rateLimits: RateLimits | undefined;
@@ -563,6 +615,7 @@ export class CodexAdapter implements AgentAdapter {
     const settle = (result: TurnResult, died = false) => {
       const current = turn;
       turn = undefined;
+      current?.withdraw.abort();
       if (current?.id) stale.add(current.id);
       // Nothing of a steer outlives its turn: no request left waiting, no record.
       for (const [clientId, steer] of steers) {
@@ -578,15 +631,20 @@ export class CodexAdapter implements AgentAdapter {
      * Answers a request Codex sent us. `unconfirmed`: its turn is not known yet to
      * be this one; it is told apart from every other request and counts once.
      */
-    const answerRequest = async (message: Incoming, unconfirmed?: AbortSignal): Promise<unknown> => {
+    const answerRequest = async (
+      message: Incoming,
+      unconfirmed: boolean,
+      /** Withdraws it: its turn ended, or it turned out to be another turn's. */
+      signal?: AbortSignal,
+    ): Promise<unknown> => {
       const params = message.params ?? {};
       const ask = async (tool: string, detail: Record<string, unknown>): Promise<ApprovalDecision> => {
         if (!input.requestApproval) return { type: 'decline' };
-        if (!unconfirmed) return input.requestApproval(tool, detail);
+        if (!unconfirmed) return input.requestApproval(tool, detail, { signal });
         const decision = await input.requestApproval(
           tool,
           { ...detail, turnUnconfirmed: randomUUID() },
-          { once: true, signal: unconfirmed },
+          { once: true, signal },
         );
         return decision.type === 'acceptForSession' ? { type: 'accept' } : decision;
       };
@@ -658,7 +716,7 @@ export class CodexAdapter implements AgentAdapter {
               question,
               options: options ?? [],
             })),
-            { signal: unconfirmed },
+            { signal },
           );
           return {
             answers: Object.fromEntries(
@@ -697,25 +755,43 @@ export class CodexAdapter implements AgentAdapter {
           const thread = asking.threadId ?? asking.conversationId;
           const named = typeof asking.turnId === 'string' ? asking.turnId : undefined;
           const current = turn;
-          let refused = sessionId === undefined || thread !== sessionId;
+          // No turn in progress (before the first, after turn/completed, between turns): refused
+          // here, named turn or not. Lines are handled in order, so one that comes after the end
+          // of the turn in the same write finds it ended.
+          let refused = sessionId === undefined || thread !== sessionId || !current;
           let unconfirmed: AbortController | undefined;
-          if (!refused) {
-            if (named !== undefined && (!current || stale.has(named))) refused = true;
+          if (!refused && current) {
+            if (named !== undefined && stale.has(named)) refused = true;
             // The turn is not confirmed yet (no answer to turn/start, or no turn/started for a
             // compaction): whatever comes now, naming a turn or not, may not be this turn's.
             // Codex waits for the answer before it confirms, so it goes to the host at once, once.
             else if (current && current.id === undefined) {
               unconfirmed = new AbortController();
               current.unconfirmed.push({ turnId: named, withdraw: unconfirmed });
-            } else if (named !== undefined) refused = current!.id !== named;
+            } else if (named !== undefined) refused = current.id !== named;
           }
-          if (refused && message.method && Object.hasOwn(REFUSALS, message.method)) {
-            child.write({ id, result: REFUSALS[message.method] });
+          const refusal = message.method && Object.hasOwn(REFUSALS, message.method) ? REFUSALS[message.method] : undefined;
+          /**
+           * The one way an answer goes to Codex: only while the session is open and the turn the
+           * request came in is still the one running. Otherwise the server, which waits for an
+           * answer, gets the refusal of the request's kind.
+           */
+          const reply = (answer: { result: unknown } | { error: { code: number; message: string } }) => {
+            if (!alive) return;
+            if (turn === current && current !== undefined) child.write({ id, ...answer });
+            else if (refusal !== undefined) child.write({ id, result: refusal });
+            else child.write({ id, error: { code: -32601, message: 'the turn of this request is over' } });
+          };
+          if (refused && refusal !== undefined) {
+            child.write({ id, result: refusal });
             return;
           }
-          answerRequest(message, unconfirmed?.signal).then(
-            (result) => child.write({ id, result }),
-            (error: Error) => child.write({ id, error: { code: -32601, message: error.message } }),
+          // A request of a turn is withdrawn when the turn ends here: no answer to it may count then.
+          const signals = [current?.withdraw.signal, unconfirmed?.signal].filter((one): one is AbortSignal => one !== undefined);
+          const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+          answerRequest(message, unconfirmed !== undefined, signal).then(
+            (result) => reply({ result }),
+            (error: Error) => reply({ error: { code: -32601, message: error.message } }),
           );
           return;
         }
@@ -1120,6 +1196,7 @@ export class CodexAdapter implements AgentAdapter {
           plans: 0,
           early: [],
           unconfirmed: [],
+          withdraw: new AbortController(),
         };
       });
       const mine = turn!;

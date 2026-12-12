@@ -9,6 +9,7 @@ import {
   type AgentCommand,
   type AgentSession,
   type FileChange,
+  type InteractionMode,
   type RunMode,
   type SessionInput,
   type TodoStep,
@@ -310,8 +311,18 @@ export class ClaudeAdapter implements AgentAdapter {
     this.baseArgs = baseArgs;
   }
 
-  checkSpec(spec: { mode?: RunMode; options: Record<string, unknown> }): void {
+  checkSpec(spec: { mode?: RunMode; interaction?: InteractionMode; options: Record<string, unknown> }): void {
     checkOptions(spec.options);
+    // The constructor's arguments go on the command line too: the same rule holds for them.
+    if (spec.mode || spec.interaction === 'plan') {
+      for (const arg of this.baseArgs) {
+        const name = String(arg).split('=')[0]!;
+        if (PERMISSION_ARGS.includes(name)) {
+          const by = spec.mode ? `a mode ("${spec.mode}")` : 'plan mode';
+          throw new Error(`the adapter's arguments have ${name}, which changes permissions: with ${by} the engine decides them`);
+        }
+      }
+    }
     const extra = (spec.options as ClaudeOptions).extraArgs ?? [];
     for (const arg of extra) {
       const name = String(arg).split('=')[0]!;
@@ -319,8 +330,10 @@ export class ClaudeAdapter implements AgentAdapter {
       if (name === '--mcp-config') {
         throw new Error('extraArgs has --mcp-config, which could replace the engine\'s own MCP server; it is not allowed');
       }
-      if (spec.mode && PERMISSION_ARGS.includes(name)) {
-        throw new Error(`extraArgs has ${name}, which changes permissions: with a mode ("${spec.mode}") the mode decides them`);
+      // Plan counts as a mode: its defence is the CLI asking once out of plan, which these would take down.
+      if ((spec.mode || spec.interaction === 'plan') && PERMISSION_ARGS.includes(name)) {
+        const by = spec.mode ? `a mode ("${spec.mode}")` : 'plan mode';
+        throw new Error(`extraArgs has ${name}, which changes permissions: with ${by} the engine decides them`);
       }
     }
   }
@@ -373,8 +386,9 @@ export class ClaudeAdapter implements AgentAdapter {
         ? outsidePlan
         : options.permissionMode;
     if (permissionMode) args.push('--permission-mode', permissionMode);
-    // Lets an approved plan go on in bypassPermissions: without it the CLI refuses to switch to it.
-    if (input.mode === 'full-access') args.push('--allow-dangerously-skip-permissions');
+    // Lets a process of full access switch modes and back to bypassPermissions. Never in plan:
+    // an approved plan goes on asking, and full access comes back with a process opened out of plan.
+    if (input.mode === 'full-access' && !planning) args.push('--allow-dangerously-skip-permissions');
     if (options.effort) args.push('--effort', options.effort);
     if (input.sessionId) args.push('--resume', input.sessionId);
     // A new conversation, a copy of that one; its id comes in the init line of the first turn.
@@ -411,8 +425,8 @@ export class ClaudeAdapter implements AgentAdapter {
       partial?: TurnResult;
       /** Cost and tokens of the parts that ended. */
       spent: { costUsd?: number; usage?: TokenUsage };
-      /** Stopped by the adapter because the CLI is not in plan mode: why. */
-      refused?: string;
+      /** Withdraws the requests made in the turn once it ended: no answer to them may count. */
+      withdraw: AbortController;
     }
     interface Steer {
       /** The engine's id for it. */
@@ -482,31 +496,26 @@ export class ClaudeAdapter implements AgentAdapter {
     let inPlan = planning;
     /** Asked to plan, the CLI said it is in another mode: no turn runs any more. */
     let planRefused: string | undefined;
+    /** The process was given up: nothing more of it is read or answered. */
+    let shut = false;
     const notInPlan = (reported: string) =>
       `its CLI is not in plan mode (it reported "${reported}"), and an agent set to plan carries nothing out; change interaction to "default" with agent.update to let it run`;
     /**
-     * Followed for every word of the CLI about its mode. Asked to plan, any other
-     * mode (with no plan approved) stops the turn at once: the window between the
-     * prompt and that word is the CLI's own to guard (it asks before writing).
+     * Followed for every word of the CLI about its mode (`from`: the conversation it
+     * names). Asked to plan, another mode during a turn, with no plan approved, gives
+     * the process up (`leavePlan`): the window between the prompt and that word is the
+     * CLI's own to guard, as out of plan it asks before writing.
      */
-    const reportMode = (reported: string) => {
+    const reportMode = (reported: string, from?: string) => {
+      // Only a word about the current conversation counts; another, known or not, says nothing of it.
+      if (from !== undefined && from !== sessionId) return;
       input.onStatus?.({ permissionMode: reported });
       const previous = reportedMode;
       reportedMode = reported;
       if (!managed || planRefused) return;
       if (inPlan && reported !== 'plan') {
-        // It still asks for a plan, and does not run.
-        planRefused = notInPlan(reported);
-        input.onCapabilities?.({ planMode: false });
-        input.onStatus?.({ interaction: 'plan' });
-        const current = turn;
-        if (current) {
-          current.refused = planRefused;
-          if (!current.interrupting) {
-            current.interrupting = true;
-            child.write(interruptRequest());
-          }
-        }
+        // Outside a turn it only says so; a turn that runs now would not be planning.
+        if (turn) leavePlan(reported);
         return;
       }
       if (previous === undefined && input.mode && !planning && reported !== permissionMode) {
@@ -517,7 +526,31 @@ export class ClaudeAdapter implements AgentAdapter {
         return;
       }
       input.onStatus?.({ interaction: 'default', mode: RUN_MODE_OF[reported] });
-      if (previous === 'plan') turn?.onEvent({ type: 'interaction', interaction: 'default' });
+    };
+    /**
+     * The CLI left plan mode by itself: the turn ends now as not planning and the
+     * process is given up (killed, as by `close()`). Nothing more of it is read, so
+     * no request of it reaches the host and no answer goes back.
+     */
+    const leavePlan = (reported: string) => {
+      planRefused = notInPlan(reported);
+      shut = true;
+      alive = false;
+      input.onCapabilities?.({ planMode: false });
+      input.onStatus?.({ interaction: 'plan' });
+      const current = turn;
+      if (current) {
+        settle({
+          sessionId,
+          text: planRefused,
+          isError: true,
+          failure: { kind: 'permission', sessionReusable: true },
+          costUsd: current.spent.costUsd,
+          usage: current.spent.usage,
+        });
+      }
+      child.kill();
+      forgetConfig();
     };
     if (managed) input.onStatus?.({ mode: input.mode, interaction: planning ? 'plan' : 'default' });
 
@@ -527,19 +560,8 @@ export class ClaudeAdapter implements AgentAdapter {
       // Written and not refused, then the process died or was closed: it may have been
       // read, and an uncertain delivery counts as made (it must not run a second time).
       for (const steer of current?.steers.values() ?? []) steer.answer?.(true);
-      // Stopped because the CLI is not in plan mode: that is how it ends, whatever came of it.
-      current?.finish(
-        current.refused
-          ? {
-              sessionId,
-              text: current.refused,
-              isError: true,
-              failure: { kind: 'permission', sessionReusable: true },
-              costUsd: result.costUsd,
-              usage: result.usage,
-            }
-          : result,
-      );
+      current?.withdraw.abort();
+      current?.finish(result);
     };
     /**
      * The turn ends without an answer; what its parts already spent still counts,
@@ -592,6 +614,7 @@ export class ClaudeAdapter implements AgentAdapter {
               multiSelect: q.multiSelect || undefined,
             }),
           ),
+          { signal: asking.withdraw.signal },
         );
         if (!answers) return { behavior: 'deny', message: 'The user did not answer.' };
         return {
@@ -605,16 +628,13 @@ export class ClaudeAdapter implements AgentAdapter {
         };
       }
 
-      const decision = await input.requestApproval!(request.tool_name ?? '', toolInput);
+      const decision = await input.requestApproval!(request.tool_name ?? '', toolInput, { signal: asking.withdraw.signal });
       // An approved plan goes on in the agent's mode; left alone the CLI goes to `default`.
+      // Not in bypassPermissions: a process opened in plan has no full access to go to.
       const afterPlan =
-        request.tool_name === 'ExitPlanMode' && outsidePlan && outsidePlan !== 'default'
+        request.tool_name === 'ExitPlanMode' && outsidePlan && outsidePlan !== 'default' && outsidePlan !== 'bypassPermissions'
           ? [{ type: 'setMode', mode: outsidePlan, destination: 'session' }]
           : [];
-      // An approved plan: the CLI leaves plan mode on the user's word, not by itself.
-      if (request.tool_name === 'ExitPlanMode' && (decision.type === 'accept' || decision.type === 'acceptForSession')) {
-        inPlan = false;
-      }
       switch (decision.type) {
         case 'accept':
           return { behavior: 'allow', updatedInput: toolInput, ...(afterPlan.length ? { updatedPermissions: afterPlan } : {}) };
@@ -651,6 +671,7 @@ export class ClaudeAdapter implements AgentAdapter {
         // An `ask` lasts as long as the other agent's whole turn.
         env: { ...process.env, MCP_TOOL_TIMEOUT: String(2 * 60 * 60_000) },
         onJson: (value) => {
+          if (shut) return;
           const line = value as {
             type?: string;
             subtype?: string;
@@ -682,6 +703,18 @@ export class ClaudeAdapter implements AgentAdapter {
             user_message_uuid?: string;
           };
   
+          // The current conversation changes only by the lines that change it: the init line, the
+          // reset of /clear, and the result that ends a turn in it. A status line never does.
+          const switches =
+            (line.type === 'system' && line.subtype === 'init') || line.type === 'conversation_reset' || line.type === 'result';
+          // Only a line of the turn in progress changes it: a late one between turns says nothing.
+          // A copy being made never reports the conversation it copies as its own.
+          if (switches && turn && line.session_id && line.session_id !== sessionId && line.session_id !== input.forkFrom) {
+            sessionId = line.session_id;
+            // Told before anything else of the line: even a turn this line ends keeps its conversation.
+            turn?.onEvent({ type: 'session', sessionId });
+          }
+
           if (line.type === 'rate_limit_event') {
             rateLimit = line.rate_limit_info;
             const limits = Object.entries(rateLimit?.unifiedWindows ?? {}).flatMap(([name, window]): UsageWindow[] =>
@@ -741,28 +774,50 @@ export class ClaudeAdapter implements AgentAdapter {
               publishCommands();
             }
             if (line.model) input.onStatus?.({ model: line.model });
-            if (line.permissionMode) reportMode(line.permissionMode);
+            if (line.permissionMode) reportMode(line.permissionMode, line.session_id);
+            if (shut) return;
           }
   
           if (line.type === 'control_request') {
-            const respond = (response: Record<string, unknown>) =>
+            const write = (response: Record<string, unknown>) =>
               child.write({ type: 'control_response', response: { request_id: line.request_id, ...response } });
+            const asking = turn;
+            /**
+             * The one way an answer goes to the CLI: only while the session is open and the turn
+             * the request came in is still the one running. True when it went.
+             */
+            const respond = (response: Record<string, unknown>): boolean =>
+              !shut && alive && asking !== undefined && turn === asking && write(response);
             if (line.request?.subtype !== 'can_use_tool') {
-              respond({ subtype: 'error', error: `unsupported request ${line.request?.subtype}` });
+              if (!shut) write({ subtype: 'error', error: `unsupported request ${line.request?.subtype}` });
               return;
             }
+            // No turn in progress (before the first, after a result, between turns): refused here.
+            if (!asking) {
+              if (!shut) write({ subtype: 'success', response: { behavior: 'deny', message: 'No turn is running.' } });
+              return;
+            }
+            const leavesPlan = line.request.tool_name === 'ExitPlanMode';
             decide(line.request).then(
-              (response) => respond({ subtype: 'success', response }),
+              (response) => {
+                // An approved plan: the CLI leaves plan mode on the user's word, once that word is
+                // written to it. The record follows the allow as written, not the status line after.
+                const leaving = leavesPlan && response.behavior === 'allow';
+                if (leaving) inPlan = false;
+                const written = respond({ subtype: 'success', response });
+                if (!leaving) return;
+                if (!written) {
+                  inPlan = true;
+                  return;
+                }
+                if (asking && turn === asking) asking.onEvent({ type: 'interaction', interaction: 'default' });
+                input.onStatus?.({ interaction: 'default' });
+              },
               (error: Error) => respond({ subtype: 'error', error: error.message }),
             );
             return;
           }
   
-          // A copy being made never reports the conversation it copies as its own.
-          if (line.session_id && line.session_id !== sessionId && line.session_id !== input.forkFrom) {
-            sessionId = line.session_id;
-            turn?.onEvent({ type: 'session', sessionId });
-          }
           if (!turn) return;
           // The turn this line belongs to, held for the whole line: what it emits cannot take it away midway.
           const now = turn;
@@ -972,6 +1027,7 @@ export class ClaudeAdapter implements AgentAdapter {
             unstreamed: new Map(),
             steers: new Map(),
             spent: {},
+            withdraw: new AbortController(),
           };
           child.write({
             type: 'user',
@@ -1023,6 +1079,8 @@ export class ClaudeAdapter implements AgentAdapter {
         child.write(interruptRequest());
       },
       close() {
+        // Nothing more goes to it, the answers the host is about to give included.
+        shut = true;
         // Settled here, not when the process is gone: the engine reads the cost of an abandoned turn now.
         fail('claude was closed', { kind: 'transport' });
         child.kill();

@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -100,9 +100,9 @@ describe('claude: modes', () => {
   test('plan mode starts the CLI in plan, whatever the run mode', async () => {
     const { engine } = await setup({ adapter: claude(), mode: 'full-access', interaction: 'plan' });
     const args = await argsOf(engine);
-    // Plan and nothing else: bypassPermissions is only allowed to come after an approved plan.
+    // Plan and nothing else: nothing that lets the CLI skip its questions, even later.
     expect(flag(args, '--permission-mode')).toEqual(['plan']);
-    expect(count(args, '--allow-dangerously-skip-permissions')).toBe(1);
+    expect(count(args, '--allow-dangerously-skip-permissions')).toBe(0);
     expect(count(args, '--dangerously-skip-permissions')).toBe(0);
     expect(await engine.ask(USER, 'a', 'mode')).toBe('plan');
     expect(record(engine).status).toMatchObject({ mode: 'full-access', interaction: 'plan', permissionMode: 'plan' });
@@ -112,10 +112,11 @@ describe('claude: modes', () => {
   });
 
   test('an approved plan goes on in the run mode, and the record leaves plan mode', async () => {
-    for (const [mode, after] of [
-      ['auto-accept-edits', 'acceptEdits'],
-      ['full-access', 'bypassPermissions'],
-      ['approval-required', 'default'],
+    // full-access goes on asking (default) after a plan: bypassPermissions only with a process opened out of plan.
+    for (const [mode, after, reopened] of [
+      ['auto-accept-edits', 'acceptEdits', 'acceptEdits'],
+      ['full-access', 'default', 'bypassPermissions'],
+      ['approval-required', 'default', 'default'],
     ] as const) {
       const { engine, events } = await setup({ adapter: claude(), mode, interaction: 'plan' }, true);
       engine.on((event) => {
@@ -128,11 +129,11 @@ describe('claude: modes', () => {
       const plan = items(events).find((item) => item.event.type === 'plan')!;
       expect(plan.event).toEqual({ type: 'plan', text: '# Plan\n1. Write the file', id: 'tool-plan:plan' });
       expect(plan.id).toBeLessThan(items(events).find((item) => item.event.type === 'tool_use')!.id);
-      expect(record(engine)).toMatchObject({ mode, interaction: 'default', status: { mode, interaction: 'default' } });
+      expect(record(engine)).toMatchObject({ mode, interaction: 'default', status: { interaction: 'default' } });
       // The same process, and a new one, carry on outside plan mode.
       expect(await engine.ask(USER, 'a', 'mode')).toBe(after);
       expect(engine.updateAgent('a', { role: 'reopened' })).toBe(true);
-      expect(flag(await argsOf(engine), '--permission-mode')).toEqual([after]);
+      expect(flag(await argsOf(engine), '--permission-mode')).toEqual([reopened]);
     }
   });
 
@@ -626,4 +627,219 @@ test('codex: a refused plan mode fails only an agent that asks to plan, wherever
     expect(record(engine)).toMatchObject({ interaction: 'default', capabilities: { planMode: false }, status: { interaction: 'default' } });
     expect(await engine.ask(USER, 'a', 'pid')).toMatch(/^\d+$/);
   }
+});
+
+describe('claude: leaving plan mode', () => {
+  /** A Claude adapter that counts the processes it opens. */
+  const counted = (...extra: string[]) => {
+    const adapter = claude(...extra);
+    const open = adapter.open.bind(adapter);
+    const opened = { count: 0 };
+    adapter.open = (input) => {
+      opened.count++;
+      return open(input);
+    };
+    return { adapter, opened };
+  };
+
+  test('plan counts as a mode: permission arguments are refused next to it, in both CLIs', async () => {
+    const { engine } = await setup({ adapter: claude() });
+    expect(() =>
+      engine.addAgent({ name: 'b', adapter: claude(), interaction: 'plan', options: { extraArgs: ['--dangerously-skip-permissions'] } }),
+    ).toThrow(/extraArgs has --dangerously-skip-permissions/);
+    expect(() => engine.addAgent({ name: 'c', adapter: codex(), interaction: 'plan', options: { config: { approval_policy: 'never' } } })).toThrow(
+      /config has approval_policy/,
+    );
+    // Out of plan and with no mode, the options decide as before.
+    engine.addAgent({ name: 'd', adapter: claude(), interaction: 'default', options: { extraArgs: ['--settings', '{}'] } });
+  });
+
+  test('the CLI leaving plan mode by itself ends the turn at once and closes the process, answering nothing more', async () => {
+    const { adapter, opened } = counted('--leave-plan', '--ack-only-interrupt');
+    const { engine, events } = await setup({ adapter, mode: 'full-access', interaction: 'plan' }, true);
+    const started = Date.now();
+    await expect(engine.ask(USER, 'a', 'go')).rejects.toThrow(/not in plan mode \(it reported "default"\)/);
+    expect(Date.now() - started).toBeLessThan(3000);
+    expect(turnsEnded(events).at(-1)!.failure).toEqual({ kind: 'permission', sessionReusable: true });
+    // The request that came with it never reached the host.
+    expect(approvalsAsked(events)).toEqual([]);
+    expect(record(engine)).toMatchObject({ interaction: 'plan', capabilities: { planMode: false } });
+    // The next turn is refused without a process.
+    await expect(engine.ask(USER, 'a', 'go')).rejects.toThrow(/no plan mode/);
+    expect(opened.count).toBe(1);
+    // Out of plan, the conversation goes on in a new process.
+    expect(engine.updateAgent('a', { interaction: 'default' })).toBe(true);
+    expect(await engine.ask(USER, 'a', 'resume')).toBe('session-1');
+    expect(opened.count).toBe(2);
+  });
+
+  test("a word about the mode of another conversation, or outside a turn, takes nothing down", async () => {
+    for (const extra of ['--stale-status', '--status-between']) {
+      const { engine } = await setup({ adapter: claude(extra), interaction: 'plan' });
+      if (extra === '--stale-status') expect(await engine.ask(USER, 'a', '/clear')).toBe('Ran /clear.');
+      expect(await engine.ask(USER, 'a', 'mode')).toBe('plan');
+      expect(await engine.ask(USER, 'a', 'mode')).toBe('plan');
+      expect(record(engine)).toMatchObject({ interaction: 'plan', capabilities: { planMode: true } });
+    }
+  });
+
+  test('an approved plan takes the record out of plan mode, wherever the CLI reports its new mode', async () => {
+    for (const order of ['before', 'with', 'after']) {
+      const { engine } = await setup({ adapter: claude(`--plan-status=${order}`), mode: 'auto-accept-edits', interaction: 'plan' }, true);
+      engine.on((event) => {
+        const asked = approvalAsked(event);
+        if (asked) engine.resolveApproval(asked.id, { type: 'accept' });
+      });
+      expect(await engine.ask(USER, 'a', 'plan')).toBe('executed in acceptEdits');
+      await waitFor(() => record(engine).status?.permissionMode === 'acceptEdits');
+      expect(record(engine)).toMatchObject({ interaction: 'default', capabilities: { planMode: true }, status: { interaction: 'default' } });
+    }
+  });
+});
+
+describe('claude: plan mode, eighth review', () => {
+  test("only the current conversation's word about the mode counts, and status lines change no conversation", async () => {
+    // A status of a conversation never seen takes nothing down.
+    const unknown = await setup({ adapter: claude('--unknown-status'), interaction: 'plan' });
+    expect(await unknown.engine.ask(USER, 'a', 'mode')).toBe('plan');
+    expect(record(unknown.engine).capabilities?.planMode).toBe(true);
+    // After /clear, a status of the old conversation does not hide the new one leaving plan mode.
+    const { engine, events } = await setup({ adapter: claude('--old-then-current'), interaction: 'plan' });
+    expect(await engine.ask(USER, 'a', '/clear')).toBe('Ran /clear.');
+    expect(engine.sessions()).toEqual({ a: 'session-2' });
+    await expect(engine.ask(USER, 'a', 'mode')).rejects.toThrow(/not in plan mode/);
+    expect(turnsEnded(events).at(-1)!.failure).toEqual({ kind: 'permission', sessionReusable: true });
+    expect(engine.sessions()).toEqual({ a: 'session-2' });
+  });
+
+  test("the constructor's arguments are held to the same rule as extraArgs, in both adapters", async () => {
+    const { engine } = await setup({ adapter: claude() });
+    expect(() => engine.addAgent({ name: 'b', adapter: claude('--dangerously-skip-permissions'), interaction: 'plan' })).toThrow(
+      /adapter's arguments have --dangerously-skip-permissions/,
+    );
+    expect(() => engine.addAgent({ name: 'c', adapter: codex('-c', 'approval_policy=never'), mode: 'auto' })).toThrow(
+      /adapter's arguments have approval_policy/,
+    );
+    expect(() => engine.addAgent({ name: 'd', adapter: codex('--config=mcp_servers.relay.url=http://x') })).toThrow(
+      /adapter's arguments have mcp_servers\.relay\.url/,
+    );
+    // Without a mode or plan, the constructor's own permission arguments are the host's business.
+    engine.addAgent({ name: 'e', adapter: claude('--dangerously-skip-permissions') });
+  });
+
+  test('a first init that leaves plan mode still hands over the conversation id', async () => {
+    const { engine } = await setup({ adapter: claude('--no-initial-mode', '--refuse-mode=plan'), interaction: 'plan' });
+    await expect(engine.ask(USER, 'a', 'mode')).rejects.toThrow(/not in plan mode/);
+    expect(engine.sessions()).toEqual({ a: 'session-1' });
+    expect(engine.updateAgent('a', { interaction: 'default' })).toBe(true);
+    expect(await engine.ask(USER, 'a', 'resume')).toBe('session-1');
+  });
+
+  test('requests of a turn the adapter ended are withdrawn, and an ExitPlanMode not answered keeps plan', async () => {
+    const results: boolean[] = [];
+    const ended = await setup({ adapter: claude('--plan-then-fail'), mode: 'auto-accept-edits', interaction: 'plan' }, true);
+    ended.engine.on((event) => {
+      const asked = approvalAsked(event);
+      // Answered as soon as the host hears of it, which is after the adapter read the failing result.
+      if (asked) results.push(ended.engine.resolveApproval(asked.id, { type: 'acceptForSession' }));
+    });
+    await expect(ended.engine.ask(USER, 'a', 'plan')).rejects.toThrow(/API Error 500/);
+    expect(results).toEqual([false]);
+    expect(ended.engine.snapshot().requests[0]).toMatchObject({ status: 'expired' });
+    expect(record(ended.engine)).toMatchObject({ interaction: 'plan', status: { interaction: 'plan' } });
+
+    // A request pending when the CLI leaves plan mode cannot be answered afterwards.
+    const left = await setup({ adapter: claude('--ask-then-leave'), interaction: 'plan' }, true);
+    const pending: number[] = [];
+    const late: boolean[] = [];
+    left.engine.on((event) => {
+      const asked = approvalAsked(event);
+      if (asked) pending.push(asked.id);
+      // Answered as soon as the host hears the CLI left plan mode.
+      if (event.type === 'agent' && event.record.capabilities?.planMode === false && pending.length && !late.length) {
+        late.push(left.engine.resolveApproval(pending[0]!, { type: 'accept' }));
+      }
+    });
+    await expect(left.engine.ask(USER, 'a', 'mode')).rejects.toThrow(/not in plan mode/);
+    expect(late).toEqual([false]);
+    expect(left.engine.snapshot().requests[0]).toMatchObject({ status: 'expired' });
+  });
+});
+
+describe('ninth review: nothing goes out for an ended turn, and the conversation changes only within one', () => {
+  const log = () => join(mkdtempSync(join(tmpdir(), 'strelay-')), 'responses.jsonl');
+  const lines = (file: string) => (existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean) : []);
+
+  test('claude: an answer the host gave as the session closed never reaches the CLI', async () => {
+    for (const [action, interaction] of [['plan', 'plan'], ['question', 'default']] as const) {
+      const file = log();
+      const { engine } = await setup({ adapter: claude(`--response-log=${file}`), mode: 'auto-accept-edits', interaction }, true);
+      engine.on((event) => {
+        if (event.type !== 'request' || event.record.status !== 'pending') return;
+        if (event.record.kind === 'approval') engine.resolveApproval(event.record.id, { type: 'accept' });
+        else engine.answerQuestion(event.record.id, { 'Which color?': ['Red'] });
+        void engine.stop();
+      });
+      await engine.ask(USER, 'a', action).catch(() => {});
+      await engine.stop();
+      await new Promise((res) => setTimeout(res, 200));
+      expect(lines(file)).toEqual([]);
+    }
+  });
+
+  test('codex: a request that comes after the turn ended is refused there, without reaching the host', async () => {
+    for (const action of ['done-then-legacy', 'done-then-elicit']) {
+      const file = log();
+      const { engine, events } = await setup({ adapter: codex(`--answer-log=${file}`) }, true);
+      engine.on((event) => {
+        const asked = approvalAsked(event);
+        if (asked) engine.resolveApproval(asked.id, { type: 'acceptForSession' });
+      });
+      expect(await engine.ask(USER, 'a', action)).toBe('ok');
+      await waitFor(() => lines(file).length === 1);
+      expect(approvalsAsked(events)).toEqual([]);
+      expect(JSON.parse(lines(file)[0]!)).toEqual(
+        action === 'done-then-legacy'
+          ? { decision: { denied: { rejection: 'Not a request of this session.' } } }
+          : { action: 'decline', content: null, _meta: null },
+      );
+    }
+  });
+
+  test('claude: a late result of the old conversation, between turns, does not take the conversation back', async () => {
+    const { engine } = await setup({ adapter: claude('--late-old-result', '--new-default'), interaction: 'plan' });
+    expect(await engine.ask(USER, 'a', '/clear')).toBe('Ran /clear.');
+    await new Promise((res) => setTimeout(res, 150));
+    await expect(engine.ask(USER, 'a', 'mode')).rejects.toThrow(/not in plan mode/);
+    expect(engine.sessions()).toEqual({ a: 'session-2' });
+    // A /clear whose new id comes only in its result changes the conversation all the same.
+    const bare = await setup({ adapter: claude('--no-reset-line') });
+    await bare.engine.ask(USER, 'a', 'pid');
+    expect(await bare.engine.ask(USER, 'a', '/clear')).toBe('Ran /clear.');
+    expect(bare.engine.sessions()).toEqual({ a: 'session-2' });
+  });
+
+  test("codex: the constructor's overrides are checked in every form, global options included", async () => {
+    const { engine } = await setup({ adapter: codex() });
+    const refused: Array<[string[], 'plan' | 'mode' | 'always', RegExp]> = [
+      [['-capproval_policy=never'], 'plan', /approval_policy/],
+      [['-c=approval_policy=never'], 'mode', /approval_policy/],
+      [['-cmcp_servers.relay.enabled=false'], 'always', /mcp_servers\.relay\.enabled/],
+      [['--sandbox', 'danger-full-access'], 'plan', /--sandbox/],
+      [['-sdanger-full-access'], 'mode', /-s/],
+      [['--ask-for-approval=never'], 'mode', /--ask-for-approval/],
+      [['-a', 'never'], 'plan', /-a/],
+      [['--dangerously-bypass-approvals-and-sandbox'], 'plan', /--dangerously-bypass-approvals-and-sandbox/],
+      [['--approve-for-me'], 'mode', /--approve-for-me/],
+      [['--profile', 'yolo'], 'mode', /--profile/],
+      [['-p', 'yolo'], 'plan', /-p/],
+      [['--add-dir', '/'], 'mode', /--add-dir/],
+    ];
+    for (const [i, [args, when, error]] of refused.entries()) {
+      const adapter = codex(...args, 'app-server');
+      const spec = when === 'plan' ? { interaction: 'plan' as const } : when === 'mode' ? { mode: 'auto' as const } : {};
+      expect(() => engine.addAgent({ name: `b${i}`, adapter, ...spec })).toThrow(error);
+      if (when !== 'always') engine.addAgent({ name: `free${i}`, adapter });
+    }
+  });
 });
