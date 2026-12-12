@@ -16,6 +16,10 @@ export type ToolDetail =
 
 export interface FileChange {
   path: string;
+  /**
+   * May be an estimate made before the tool runs: Claude's `Write` is `add` when
+   * the file did not exist, in the agent's directory, as the call came in.
+   */
   operation: 'add' | 'update' | 'delete';
   /** Lines removed start with "-", lines added with "+"; absent when the adapter cannot tell. */
   diff?: string;
