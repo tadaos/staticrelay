@@ -125,7 +125,17 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         }
         return { type: command.type };
       case 'turn.interrupt':
-        return { type: command.type, interrupted: engine.interrupt(command.agent, { hold: command.hold === true }) };
+        return {
+          type: command.type,
+          interrupted: engine.interrupt(command.agent, { hold: command.hold === true, tasks: command.tasks === true }),
+        };
+      case 'task.start': {
+        const task = engine.delegate(text(command.to, 'to'), text(command.text, 'text'));
+        return { type: command.type, taskId: task.id, messageId: task.messageId };
+      }
+      case 'task.cancel':
+        if (typeof command.taskId !== 'number') throw new Refusal('bad_request', 'taskId must be a number');
+        return engine.cancelTask(command.taskId).then((task) => ({ type: command.type, task }));
       case 'agent.add': {
         const { adapter, cwd, ...spec } = command.agent;
         const make = Object.hasOwn(options.adapters, adapter) ? options.adapters[adapter] : undefined;
@@ -218,7 +228,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     }
   };
 
-  /** Runs a command once per id; one that settles later (`message.send`) is remembered as it runs. */
+  /** Runs a command once per id; one that settles later (`message.send`, `task.cancel`) is remembered as it runs. */
   const runOnce = (commandId: string, command: Command): CommandResult | Promise<CommandResult> => {
     const known = outcomes.get(commandId);
     if (known) return unwrap(known);

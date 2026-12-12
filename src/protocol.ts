@@ -19,6 +19,7 @@ import type {
   MessageKind,
   RunMode,
   Snapshot,
+  TaskRecord,
   TextDelta,
   UserAnswers,
 } from './types.ts';
@@ -52,6 +53,7 @@ export type {
   MessageRecord,
   RequestRecord,
   Snapshot,
+  TaskRecord,
   TurnRecord,
   UserAnswers,
   UserQuestion,
@@ -103,9 +105,21 @@ export type Command =
   /**
    * Stops the turn of `agent`, or every running turn when omitted. With `hold`,
    * the agent keeps its queue waiting (`held`) until `agent.resume` or a new
-   * message of the user.
+   * message of the user. With `tasks`, the tasks each turn delegated are
+   * cancelled too, and theirs in turn.
    */
-  | { type: 'turn.interrupt'; agent?: string; hold?: boolean }
+  | { type: 'turn.interrupt'; agent?: string; hold?: boolean; tasks?: boolean }
+  /**
+   * The user hands `text` to agent `to` as a task (`TaskRecord`): a turn of it
+   * whose answer is the task's result. Also lets a held agent go on.
+   */
+  | { type: 'task.start'; to: string; text: string }
+  /**
+   * Stops a task: taken out of the queue, or its turn interrupted along with
+   * what that turn delegated. The answer comes once it ended, with the task as
+   * it ended (maybe otherwise first). An agent that delegated it is woken with the outcome.
+   */
+  | { type: 'task.cancel'; taskId: number }
   /** Lets a held agent go on with its queue. */
   | { type: 'agent.resume'; name: string }
   | { type: 'agent.add'; agent: AgentDefinition }
@@ -200,7 +214,9 @@ export interface Methods {
 export type CommandResult =
   | { type: 'message.send'; messageId: number; delivery: Delivery }
   | { type: 'turn.interrupt'; interrupted: number }
-  | { type: Exclude<Command['type'], 'message.send' | 'turn.interrupt'> };
+  | { type: 'task.start'; taskId: number; messageId: number }
+  | { type: 'task.cancel'; task: TaskRecord }
+  | { type: Exclude<Command['type'], 'message.send' | 'turn.interrupt' | 'task.start' | 'task.cancel'> };
 
 export type Request = {
   [M in keyof Methods]: { id: number | string; method: M; params: Methods[M]['params'] };
