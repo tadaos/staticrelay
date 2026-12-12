@@ -694,7 +694,8 @@ export class ClaudeAdapter implements AgentAdapter {
           // reset of /clear, and the result that ends a turn in it. A status line never does.
           const switches =
             (line.type === 'system' && line.subtype === 'init') || line.type === 'conversation_reset' || line.type === 'result';
-          if (switches && line.session_id && line.session_id !== sessionId) {
+          // Only a line of the turn in progress changes it: a late one between turns says nothing.
+          if (switches && turn && line.session_id && line.session_id !== sessionId) {
             sessionId = line.session_id;
             // Told before anything else of the line: even a turn this line ends keeps its conversation.
             turn?.onEvent({ type: 'session', sessionId });
@@ -762,12 +763,22 @@ export class ClaudeAdapter implements AgentAdapter {
           }
   
           if (line.type === 'control_request') {
-            /** True when the answer went to the CLI. A process given up gets none, an allow least of all. */
-            const respond = (response: Record<string, unknown>): boolean =>
-              !shut && child.write({ type: 'control_response', response: { request_id: line.request_id, ...response } });
+            const write = (response: Record<string, unknown>) =>
+              child.write({ type: 'control_response', response: { request_id: line.request_id, ...response } });
             const asking = turn;
+            /**
+             * The one way an answer goes to the CLI: only while the session is open and the turn
+             * the request came in is still the one running. True when it went.
+             */
+            const respond = (response: Record<string, unknown>): boolean =>
+              !shut && alive && asking !== undefined && turn === asking && write(response);
             if (line.request?.subtype !== 'can_use_tool') {
-              respond({ subtype: 'error', error: `unsupported request ${line.request?.subtype}` });
+              if (!shut) write({ subtype: 'error', error: `unsupported request ${line.request?.subtype}` });
+              return;
+            }
+            // No turn in progress (before the first, after a result, between turns): refused here.
+            if (!asking) {
+              if (!shut) write({ subtype: 'success', response: { behavior: 'deny', message: 'No turn is running.' } });
               return;
             }
             const leavesPlan = line.request.tool_name === 'ExitPlanMode';
@@ -1048,6 +1059,8 @@ export class ClaudeAdapter implements AgentAdapter {
         child.write(interruptRequest());
       },
       close() {
+        // Nothing more goes to it, the answers the host is about to give included.
+        shut = true;
         // Settled here, not when the process is gone: the engine reads the cost of an abandoned turn now.
         fail('claude was closed', { kind: 'transport' });
         child.kill();

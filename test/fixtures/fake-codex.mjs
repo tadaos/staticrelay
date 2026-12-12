@@ -15,6 +15,8 @@
 //   patch-early-<file>  starts a change of <file> and asks to apply it before it answers
 //         turn/start, as Codex may
 //   patch-unknown  answers turn/start, then asks to apply a change of an item it never started
+//   done-then-legacy, done-then-elicit  answer "ok", end the turn and, in the same write, ask in
+//                the old form (no turnId) or ask a question of another MCP server (turnId null)
 //   net-<host>  asks for network access to <host>, as Codex does: no command and no cwd, the
 //         destination in `networkApprovalContext`, the same reason for every host
 //   question  asks the user a question and answers with what came back
@@ -86,7 +88,7 @@
 // A turn that follows an interrupted one first replays a late event of the old
 // turn, which the client must ignore. `turn/interrupt` for a turn other than the
 // running one is refused and changes nothing.
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -320,6 +322,24 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         send({ method: 'item/started', params: { threadId, turnId, item: { type: 'commandExecution', id: 'cmd-early', command: 'touch x', cwd: '.' } } });
         send({ method: 'item/commandExecution/requestApproval', id: 400 + turns, params: { threadId, turnId, itemId: 'cmd-early', command: 'touch x', cwd: '.', reason: null } });
         heldStart = message.id;
+        break;
+      }
+      if (action === 'done-then-legacy' || action === 'done-then-elicit') {
+        const request =
+          action === 'done-then-legacy'
+            ? { method: 'execCommandApproval', id: 1000 + turns, params: { conversationId: threadId, callId: 'c', approvalId: null, command: ['touch', 'x'], cwd: '.', reason: null, parsedCmd: [] } }
+            : { method: 'mcpServer/elicitation/request', id: 1000 + turns, params: { threadId, turnId: null, serverName: 'docs', environmentId: null, mode: 'form', _meta: null, message: 'Allow?', requestedSchema: { type: 'object', properties: {} } } };
+        active = undefined;
+        process.stdout.write(
+          [
+            { id: message.id, result: { turn: { id: turnId } } },
+            { method: 'item/completed', params: { turnId, item: { type: 'agentMessage', id: `msg-${turnId}`, text: 'ok' } } },
+            { method: 'turn/completed', params: { turn: { id: turnId, status: 'completed', error: null } } },
+            request,
+          ]
+            .map((line) => `${JSON.stringify(line)}\n`)
+            .join(''),
+        );
         break;
       }
       if (action === 'legacy-early' || action === 'elicit-early') {
@@ -617,6 +637,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       break;
     }
     case undefined: {
+      const answerLog = process.argv.find((arg) => arg.startsWith('--answer-log='))?.slice(13);
+      if (answerLog && message.id >= 1000) {
+        appendFileSync(answerLog, `${JSON.stringify(message.result ?? message.error)}\n`);
+        break;
+      }
       // The answer to our approval request.
       const turnId = `turn-${turns}`;
       if (message.result?.answers) {

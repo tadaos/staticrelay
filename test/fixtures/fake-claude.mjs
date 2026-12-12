@@ -49,7 +49,11 @@
 // --old-then-current: once the conversation changed, every turn reports "default" for the earlier
 // one and then for the current one. --plan-then-fail: "plan" asks to leave plan mode and fails the
 // turn in the same write. --ask-then-leave: in plan mode a turn asks to write a file and, 50 ms
-// later, reports "default". /clear reports the reset (`conversation_reset`) with the new id. bypassPermissions by setMode needs
+// later, reports "default". /clear reports the reset (`conversation_reset`) with the new id, unless
+// started with --no-reset-line (the new id then comes only in the result). --late-old-result: 30 ms
+// after /clear ended, a result of the old conversation comes. --new-default: once the conversation
+// changed, every turn reports "default" for it. --response-log=<file>: every answer to a request of
+// the CLI is appended to <file>. bypassPermissions by setMode needs
 // --allow-dangerously-skip-permissions, as in the real CLI.
 // With --result-uuids=singular a result names only `user_message_uuid`; with
 // --result-uuids=none it names none (the lifecycle lines still say).
@@ -63,6 +67,7 @@
 // It lists its commands in the answer to `initialize` and in the init line,
 // reports a quota before each answer and its context on request.
 import { spawn } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 /** Lines held back to go out in one write, as one burst of output. */
@@ -150,6 +155,8 @@ if (session_id === 'missing') {
 createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line);
   if (message.type === 'control_response') {
+    const responseLog = process.argv.find((arg) => arg.startsWith('--response-log='))?.slice(15);
+    if (responseLog) appendFileSync(responseLog, `${JSON.stringify(message.response)}\n`);
     // The answer to our permission prompt.
     const decided = message.response.response;
     if (planAsked) {
@@ -260,6 +267,9 @@ function turn(message) {
   const prompt = message.message.content[0].text;
   current = { uuid: message.uuid, action: prompt.split('\n').at(-1), taken: [] };
   turns++;
+  if (process.argv.includes('--new-default') && session_id !== 'session-1') {
+    send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id });
+  }
   if (process.argv.includes('--unknown-status')) {
     send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id: 'session-x' });
   }
@@ -298,7 +308,10 @@ function turn(message) {
   }
   if (prompt === '/clear') {
     session_id = 'session-2';
-    send({ type: 'conversation_reset', session_id });
+    if (!process.argv.includes('--no-reset-line')) send({ type: 'conversation_reset', session_id });
+    if (process.argv.includes('--late-old-result')) {
+      setTimeout(() => send({ type: 'result', subtype: 'success', is_error: false, result: 'old', session_id: 'session-1', total_cost_usd: cost }), 30);
+    }
     cost = 0;
     turns = 0;
     return result({ subtype: 'success', is_error: false, result: '' });

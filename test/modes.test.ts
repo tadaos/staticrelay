@@ -1,4 +1,4 @@
-import { mkdtempSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -763,5 +763,83 @@ describe('claude: plan mode, eighth review', () => {
     await expect(left.engine.ask(USER, 'a', 'mode')).rejects.toThrow(/not in plan mode/);
     expect(late).toEqual([false]);
     expect(left.engine.snapshot().requests[0]).toMatchObject({ status: 'expired' });
+  });
+});
+
+describe('ninth review: nothing goes out for an ended turn, and the conversation changes only within one', () => {
+  const log = () => join(mkdtempSync(join(tmpdir(), 'strelay-')), 'responses.jsonl');
+  const lines = (file: string) => (existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean) : []);
+
+  test('claude: an answer the host gave as the session closed never reaches the CLI', async () => {
+    for (const [action, interaction] of [['plan', 'plan'], ['question', 'default']] as const) {
+      const file = log();
+      const { engine } = await setup({ adapter: claude(`--response-log=${file}`), mode: 'auto-accept-edits', interaction }, true);
+      engine.on((event) => {
+        if (event.type !== 'request' || event.record.status !== 'pending') return;
+        if (event.record.kind === 'approval') engine.resolveApproval(event.record.id, { type: 'accept' });
+        else engine.answerQuestion(event.record.id, { 'Which color?': ['Red'] });
+        void engine.stop();
+      });
+      await engine.ask(USER, 'a', action).catch(() => {});
+      await engine.stop();
+      await new Promise((res) => setTimeout(res, 200));
+      expect(lines(file)).toEqual([]);
+    }
+  });
+
+  test('codex: a request that comes after the turn ended is refused there, without reaching the host', async () => {
+    for (const action of ['done-then-legacy', 'done-then-elicit']) {
+      const file = log();
+      const { engine, events } = await setup({ adapter: codex(`--answer-log=${file}`) }, true);
+      engine.on((event) => {
+        const asked = approvalAsked(event);
+        if (asked) engine.resolveApproval(asked.id, { type: 'acceptForSession' });
+      });
+      expect(await engine.ask(USER, 'a', action)).toBe('ok');
+      await waitFor(() => lines(file).length === 1);
+      expect(approvalsAsked(events)).toEqual([]);
+      expect(JSON.parse(lines(file)[0]!)).toEqual(
+        action === 'done-then-legacy'
+          ? { decision: { denied: { rejection: 'Not a request of this session.' } } }
+          : { action: 'decline', content: null, _meta: null },
+      );
+    }
+  });
+
+  test('claude: a late result of the old conversation, between turns, does not take the conversation back', async () => {
+    const { engine } = await setup({ adapter: claude('--late-old-result', '--new-default'), interaction: 'plan' });
+    expect(await engine.ask(USER, 'a', '/clear')).toBe('Ran /clear.');
+    await new Promise((res) => setTimeout(res, 150));
+    await expect(engine.ask(USER, 'a', 'mode')).rejects.toThrow(/not in plan mode/);
+    expect(engine.sessions()).toEqual({ a: 'session-2' });
+    // A /clear whose new id comes only in its result changes the conversation all the same.
+    const bare = await setup({ adapter: claude('--no-reset-line') });
+    await bare.engine.ask(USER, 'a', 'pid');
+    expect(await bare.engine.ask(USER, 'a', '/clear')).toBe('Ran /clear.');
+    expect(bare.engine.sessions()).toEqual({ a: 'session-2' });
+  });
+
+  test("codex: the constructor's overrides are checked in every form, global options included", async () => {
+    const { engine } = await setup({ adapter: codex() });
+    const refused: Array<[string[], 'plan' | 'mode' | 'always', RegExp]> = [
+      [['-capproval_policy=never'], 'plan', /approval_policy/],
+      [['-c=approval_policy=never'], 'mode', /approval_policy/],
+      [['-cmcp_servers.relay.enabled=false'], 'always', /mcp_servers\.relay\.enabled/],
+      [['--sandbox', 'danger-full-access'], 'plan', /--sandbox/],
+      [['-sdanger-full-access'], 'mode', /-s/],
+      [['--ask-for-approval=never'], 'mode', /--ask-for-approval/],
+      [['-a', 'never'], 'plan', /-a/],
+      [['--dangerously-bypass-approvals-and-sandbox'], 'plan', /--dangerously-bypass-approvals-and-sandbox/],
+      [['--approve-for-me'], 'mode', /--approve-for-me/],
+      [['--profile', 'yolo'], 'mode', /--profile/],
+      [['-p', 'yolo'], 'plan', /-p/],
+      [['--add-dir', '/'], 'mode', /--add-dir/],
+    ];
+    for (const [i, [args, when, error]] of refused.entries()) {
+      const adapter = codex(...args, 'app-server');
+      const spec = when === 'plan' ? { interaction: 'plan' as const } : when === 'mode' ? { mode: 'auto' as const } : {};
+      expect(() => engine.addAgent({ name: `b${i}`, adapter, ...spec })).toThrow(error);
+      if (when !== 'always') engine.addAgent({ name: `free${i}`, adapter });
+    }
   });
 });

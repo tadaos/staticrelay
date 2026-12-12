@@ -193,6 +193,22 @@ function checkConfig(
   }
 }
 
+/**
+ * Options of the Codex command line (`codex --help`, 0.175.0) that set approvals, the sandbox,
+ * a profile (which may set both) or what may be written, besides `-c`. Their short forms are
+ * `-s`, `-a` and `-p`.
+ */
+const PERMISSION_FLAGS = [
+  '--sandbox',
+  '--ask-for-approval',
+  '--profile',
+  '--dangerously-bypass-approvals-and-sandbox',
+  '--dangerously-bypass-hook-trust',
+  '--approve-for-me',
+  '--full-auto',
+  '--add-dir',
+];
+
 /** Config keys that change approvals or the sandbox; next to a `mode` they would contradict it. */
 const PERMISSION_KEYS = new Set([
   'approval_policy',
@@ -496,9 +512,23 @@ export class CodexAdapter implements AgentAdapter {
     checkConfig(configPaths((spec.options as CodexOptions).config ?? {}), 'config has', spec);
     // The constructor's `-c key=value` overrides reach Codex too: the same rule holds for them.
     const overrides: string[][] = [];
-    this.args.forEach((arg, index) => {
-      const value = arg === '-c' || arg === '--config' ? this.args[index + 1] : /^(?:-c|--config)=(.*)$/.exec(arg)?.[1];
+    const args = this.args;
+    args.forEach((arg, index) => {
+      // `-c k=v`, `-ck=v`, `-c=k=v`, `--config k=v`, `--config=k=v`: Codex takes them all.
+      const value =
+        arg === '-c' || arg === '--config'
+          ? args[index + 1]
+          : /^--config=(.*)$/.exec(arg)?.[1] ?? /^-c=?(.+)$/.exec(arg)?.[1];
       if (value !== undefined) overrides.push(keySegments(value.split('=')[0]!));
+      // Options of the command line that set approvals or the sandbox themselves.
+      if (!spec.mode && spec.interaction !== 'plan') return;
+      const long = arg.split('=')[0]!;
+      const short = /^-([sap])/.exec(arg)?.[0];
+      const flag = PERMISSION_FLAGS.includes(long) ? long : short;
+      if (flag) {
+        const by = spec.mode ? `a mode ("${spec.mode}")` : 'plan mode';
+        throw new Error(`the adapter's arguments have ${flag}, which changes approvals or the sandbox: with ${by} the engine decides them`);
+      }
     });
     checkConfig(overrides, "the adapter's arguments have", spec);
   }
@@ -723,28 +753,43 @@ export class CodexAdapter implements AgentAdapter {
           const thread = asking.threadId ?? asking.conversationId;
           const named = typeof asking.turnId === 'string' ? asking.turnId : undefined;
           const current = turn;
-          let refused = sessionId === undefined || thread !== sessionId;
+          // No turn in progress (before the first, after turn/completed, between turns): refused
+          // here, named turn or not. Lines are handled in order, so one that comes after the end
+          // of the turn in the same write finds it ended.
+          let refused = sessionId === undefined || thread !== sessionId || !current;
           let unconfirmed: AbortController | undefined;
-          if (!refused) {
-            if (named !== undefined && (!current || stale.has(named))) refused = true;
+          if (!refused && current) {
+            if (named !== undefined && stale.has(named)) refused = true;
             // The turn is not confirmed yet (no answer to turn/start, or no turn/started for a
             // compaction): whatever comes now, naming a turn or not, may not be this turn's.
             // Codex waits for the answer before it confirms, so it goes to the host at once, once.
             else if (current && current.id === undefined) {
               unconfirmed = new AbortController();
               current.unconfirmed.push({ turnId: named, withdraw: unconfirmed });
-            } else if (named !== undefined) refused = current!.id !== named;
+            } else if (named !== undefined) refused = current.id !== named;
           }
-          if (refused && message.method && Object.hasOwn(REFUSALS, message.method)) {
-            child.write({ id, result: REFUSALS[message.method] });
+          const refusal = message.method && Object.hasOwn(REFUSALS, message.method) ? REFUSALS[message.method] : undefined;
+          /**
+           * The one way an answer goes to Codex: only while the session is open and the turn the
+           * request came in is still the one running. Otherwise the server, which waits for an
+           * answer, gets the refusal of the request's kind.
+           */
+          const reply = (answer: { result: unknown } | { error: { code: number; message: string } }) => {
+            if (!alive) return;
+            if (turn === current && current !== undefined) child.write({ id, ...answer });
+            else if (refusal !== undefined) child.write({ id, result: refusal });
+            else child.write({ id, error: { code: -32601, message: 'the turn of this request is over' } });
+          };
+          if (refused && refusal !== undefined) {
+            child.write({ id, result: refusal });
             return;
           }
           // A request of a turn is withdrawn when the turn ends here: no answer to it may count then.
           const signals = [current?.withdraw.signal, unconfirmed?.signal].filter((one): one is AbortSignal => one !== undefined);
           const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
           answerRequest(message, unconfirmed !== undefined, signal).then(
-            (result) => child.write({ id, result }),
-            (error: Error) => child.write({ id, error: { code: -32601, message: error.message } }),
+            (result) => reply({ result }),
+            (error: Error) => reply({ error: { code: -32601, message: error.message } }),
           );
           return;
         }
