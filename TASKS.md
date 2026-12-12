@@ -270,7 +270,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 | 9 | Versão do protocolo, versão do esquema e capacidades declaradas | — | **feita** (2026-12-12) |
 | 10 | Itens ricos: raciocínio, texto parcial, tipos de item e uso de tokens | 9 | **feita** (2026-12-12) |
 | 11 | Anexos e imagens nas mensagens | 10 | pendente |
-| 12 | Fila editável e mensagem no meio do turno | 9 | pendente |
+| 12 | Fila editável e mensagem no meio do turno | 9 | em andamento |
 | 13 | Modos de execução e de interação unificados | 9 | pendente |
 | 14 | Conversas: histórico por agente, título, arquivo e bifurcação | 9 | pendente |
 | 15 | Delegação pelo agente: criar agentes, tarefas com resultado, cancelar e acordar | 12, 14 | pendente |
@@ -484,6 +484,59 @@ Não verificado depois da terceira revisão: nada com agentes reais.
 - *Contagens intercaladas cobravam a mais.* Regra final em "Tokens no Codex", com teste dos dois cenários (50/5 e 20/2) e uma propriedade: 200 sequências embaralhadas de contagens de três turnos, com repetições, em que a soma cobrada é sempre o crescimento do total.
 
 Não verificado depois da quarta revisão: nada com agentes reais.
+
+---
+
+## 12. Fila editável e mensagem no meio do turno
+
+**Problema.** Uma mensagem que chega com o agente ocupado espera o turno acabar, e não há como mudar isso: o usuário não corrige o rumo de um turno em andamento, não edita nem retira o que está na fila, e depois de interromper um turno a fila segue sozinha, mesmo que a interrupção fosse justamente para parar tudo.
+
+**No T3** (commit c7c6075; levantamento em `notes/levantamento-t3.md`, seção 3). `message.dispatch` leva um modo (`steer_active`, `restart_active`, `queue_after_active`, `start_immediately`) ou uma intenção (`auto`, `steer`, `restart`) que o servidor resolve pelas capacidades do provedor, e rebaixa para a fila em vários casos (`CommandPolicy.ts`, `Orchestrator.ts`): sem turno rodando, comando de barra, depois de Stop, pergunta pendente. Cada mensagem enfileirada é uma run `queued` que se pode editar, cancelar, reordenar e promover a steer. Depois de Stop a fila fica retida até o usuário soltar. Não copiamos: as três faixas de fila, o limite de modo de quem envia e a promoção com `steerWhenReadyRunId`.
+
+**Levantado nos CLIs** (Claude Code 2.1.346 e Codex 0.175.0; sondas com `haiku` e `gpt-6-luna`).
+- Claude: uma mensagem `user` escrita no stdin com o turno em andamento entra nesse turno, é lida depois da ferramenta que está rodando, e sai uma só linha `result`. Com `uuid` na mensagem saem linhas `command_lifecycle` (`queued`, `started`, `completed`) com `command_uuid` igual; com `--replay-user-messages` sai também o eco `isReplay: true` com o mesmo `uuid` quando o Claude consome a mensagem. `priority: "next"` não mudou nada em relação a só mandar o `uuid`. `priority: "now"` aborta a ferramenta em andamento e produz dois `result`: não usar.
+- Codex: `turn/steer { threadId, expectedTurnId, clientUserMessageId, input }` responde `{ turnId }` e injeta um item `userMessage` com `clientId` igual ao `clientUserMessageId`. `expectedTurnId` errado ou turno já terminado dá erro -32600.
+- Não verificado: mensagem escrita no instante em que o turno acaba, steer com aprovação pendente no Codex, mensagem durante a geração de texto no Claude.
+
+**O que fazer.**
+
+*Mensagem no meio do turno*
+- `AgentSession.steer?(text)`: entrega o texto ao turno em andamento e resolve com `true` quando o CLI aceitou, `false` quando recusou ou não há turno. Nunca rejeita. Capacidade nova `steer`.
+- Claude: mensagem `user` com `uuid`; aceito quando sai o `command_lifecycle` `queued` (ou o eco) com o mesmo id. Se o turno acabar antes de a mensagem ser consumida, o CLI a roda como turno seguinte: o adaptador tem de tratar esse turno como o da mensagem (devolver `false` para o motor enfileirar não serve, porque o CLI já a tem). Levante com uma sonda o que acontece nessa corrida e escolha o tratamento que nunca perde nem duplica a mensagem; anote aqui.
+- Codex: `turn/steer` com o id do turno ativo; erro -32600 vira `false`.
+- `message.send` e `engine.submit` ganham `mode?: 'queue' | 'steer' | 'auto' | 'interrupt'`. O padrão continua `queue`, que é o comportamento de hoje.
+  - `steer`: entra no turno em andamento do destinatário. Vira fila, sem erro, quando: não há turno rodando; o adaptador não tem a capacidade; o texto é um comando de barra; o turno espera uma pergunta ou aprovação pendente; o turno em andamento é um comando do CLI (`/compact`); o adaptador devolveu `false`.
+  - `auto`: `steer` se der, senão `queue`.
+  - `interrupt`: interrompe o turno em andamento e põe a mensagem na frente da fila; sem turno, é `queue`.
+- A mensagem que entrou num turno fica com `status: 'started'`, `turn` igual ao turno em que entrou e `steered: true`. A resposta de `message.send` passa a dizer como foi entregue: `delivery: 'started' | 'queued' | 'steered'`. Quem espera a resposta de uma mensagem direcionada recebe o texto final do turno em que ela entrou.
+- Só mensagens do usuário podem ser direcionadas. `ask` e `send` entre agentes continuam em fila.
+- O item que registra a mensagem no turno: a mensagem direcionada aparece na ordem certa entre os itens do turno (um item `message` com o id da mensagem, ou outra forma que você escolher e documentar), para o cliente mostrar onde ela entrou.
+
+*Fila editável*
+- `MessageRecord` ganha `order`, a posição na fila do destinatário, e o estado `cancelled`.
+- Comandos novos, todos só para mensagens `queued`; fora disso, erro `already_settled`:
+  - `message.edit { messageId, text }`: só mensagens do usuário.
+  - `message.cancel { messageId }`: qualquer mensagem na fila. Se era um `ask` de outro agente, quem esperava recebe a explicação de que o usuário cancelou, como recebe hoje na interrupção.
+  - `message.move { messageId, before }`: `before` é o id da mensagem que fica logo depois, ou `null` para o fim da fila.
+- Métodos equivalentes no `Engine`.
+
+*Fila retida*
+- `turn.interrupt` e `engine.interrupt` ganham `hold?: boolean`. Com `hold`, o agente fica com `held: true` no registro e não começa a próxima mensagem da fila.
+- Solta com `agent.resume { name }` (`engine.resume`) ou quando chega uma mensagem nova do usuário para o agente. Mensagem de outro agente não solta.
+- Uma falha de turno não retém a fila (comportamento de hoje).
+
+*CLI.* `strelay run` não muda, salvo mostrar a mensagem direcionada e o estado retido se aparecerem.
+
+*Documentação.* `README.md` (conceitos, comandos do servidor, API, "Escrever um adaptador") e as notas aqui. Versão 0.5.0. `PROTOCOL_VERSION` não sobe. Uma linha em "Pendências do staticCore".
+
+**Fora do escopo.** Direcionar mensagem de agente para agente (a tarefa 15 decide, por causa do despertar de tarefas); anexos na mensagem direcionada (tarefa 11); reiniciar o turno do zero com o mesmo contexto.
+
+**Pronto quando.**
+- `test/engine.test.ts`, com adaptador falso: `steer` com turno rodando entra no turno e a resposta é a do turno; cada caso de rebaixamento vira fila; `auto`; `interrupt` põe a mensagem na frente; `edit`, `cancel` e `move` na fila, e o erro fora dela; cancelar um `ask` avisa quem esperava; `hold` retém, `resume` e mensagem do usuário soltam, mensagem de agente não solta; nada disso quebra a recuperação depois de uma queda (`test/state.test.ts`: mensagem `queued` com `order`, agente `held`).
+- CLIs falsas e testes em `test/sessions.test.ts` e `test/codex.test.ts`: steer aceito, steer recusado, steer com o turno acabando.
+- `test/server.test.ts`: os comandos novos e o `delivery` na resposta.
+- Verificação com agentes reais (tarefas pequenas, `haiku`): uma mensagem direcionada muda o que o agente faz no mesmo turno, nos dois CLIs. Diga o que foi e o que não foi conferido.
+- `npm run typecheck`, `npm test` e `npm run build` passam.
 
 ---
 
