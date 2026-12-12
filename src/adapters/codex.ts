@@ -4,7 +4,11 @@ import type {
   ApprovalDecision,
   AgentAdapter,
   AgentSession,
+  FileChange,
   SessionInput,
+  TodoStep,
+  TokenUsage,
+  ToolDetail,
   TurnFailure,
   TurnResult,
   UsageWindow,
@@ -155,13 +159,64 @@ interface Item {
   cwd?: string;
   aggregatedOutput?: string | null;
   exitCode?: number | null;
-  changes?: Array<{ path: string; kind: unknown; diff: string }>;
+  changes?: Array<{ path: string; kind: { type?: string } | null; diff: string }>;
   status?: string;
   server?: string;
   tool?: string;
   arguments?: unknown;
   result?: { content?: Array<{ type?: string; text?: string }> } | null;
   error?: { message?: string } | null;
+  /** Reasoning: the summary the model gives, in parts, and its raw text, if any. */
+  summary?: string[];
+  content?: string[];
+  /** Web search. */
+  query?: string;
+  action?: { type?: string; query?: string | null } | null;
+}
+
+/** A count of `thread/tokenUsage/updated`. */
+interface TokenBreakdown {
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  cacheWriteInputTokens?: number;
+  outputTokens?: number;
+  reasoningOutputTokens?: number;
+  totalTokens?: number;
+}
+
+const COUNTS = ['inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens', 'outputTokens', 'reasoningOutputTokens'] as const;
+
+/**
+ * What the thread spent since `before`, both thread-wide totals. Without a total
+ * to compare with (first report of the process) or with one that went down,
+ * `last`, the newest model response, is what there is.
+ */
+function spentSince(before: TokenBreakdown | undefined, now: TokenBreakdown, last: TokenBreakdown): TokenBreakdown {
+  if (!before || COUNTS.some((key) => (now[key] ?? 0) < (before[key] ?? 0))) return last;
+  return Object.fromEntries(COUNTS.map((key) => [key, (now[key] ?? 0) - (before[key] ?? 0)]));
+}
+
+function addUsage(sum: TokenUsage | undefined, spent: TokenBreakdown): TokenUsage {
+  return {
+    // Codex counts the cache reads and writes inside inputTokens, as TokenUsage does.
+    inputTokens: (sum?.inputTokens ?? 0) + (spent.inputTokens ?? 0),
+    outputTokens: (sum?.outputTokens ?? 0) + (spent.outputTokens ?? 0),
+    cachedInputTokens: (sum?.cachedInputTokens ?? 0) + (spent.cachedInputTokens ?? 0),
+    cacheCreationTokens: (sum?.cacheCreationTokens ?? 0) + (spent.cacheWriteInputTokens ?? 0),
+    reasoningTokens: (sum?.reasoningTokens ?? 0) + (spent.reasoningOutputTokens ?? 0),
+  };
+}
+
+const STEP_STATUS: Record<string, TodoStep['status']> = {
+  pending: 'pending',
+  inProgress: 'running',
+  completed: 'completed',
+};
+
+const OPERATIONS = new Set<FileChange['operation']>(['add', 'update', 'delete']);
+
+function searchQuery(item: Item): string {
+  return item.query || item.action?.query || '';
 }
 
 interface Incoming {
@@ -177,17 +232,39 @@ const debug = process.env.STRELAY_DEBUG ? (line: unknown) => console.error('[cod
 function toolUse(item: Item): AdapterEvent | undefined {
   const id = item.id ?? '';
   switch (item.type) {
-    case 'commandExecution':
-      return { type: 'tool_use', id, name: 'shell', input: { command: item.command, cwd: item.cwd } };
-    case 'fileChange':
+    case 'commandExecution': {
+      const detail: ToolDetail = { kind: 'command', command: item.command ?? '', ...(item.cwd ? { cwd: item.cwd } : {}) };
+      return { type: 'tool_use', id, name: 'shell', input: { command: item.command, cwd: item.cwd }, detail };
+    }
+    case 'fileChange': {
+      const changes = (item.changes ?? []).map((change): FileChange => {
+        const kind = change.kind?.type as FileChange['operation'] | undefined;
+        return {
+          path: change.path,
+          operation: kind && OPERATIONS.has(kind) ? kind : 'update',
+          ...(change.diff ? { diff: change.diff } : {}),
+        };
+      });
       return {
         type: 'tool_use',
         id,
         name: 'apply_patch',
-        input: { files: (item.changes ?? []).map((change) => change.path) },
+        input: { files: changes.map((change) => change.path) },
+        detail: { kind: 'file_change', changes },
       };
+    }
     case 'mcpToolCall':
-      return { type: 'tool_use', id, name: `mcp__${item.server}__${item.tool}`, input: item.arguments };
+      return {
+        type: 'tool_use',
+        id,
+        name: `mcp__${item.server}__${item.tool}`,
+        input: item.arguments,
+        detail: { kind: 'mcp', server: item.server ?? '', tool: item.tool ?? '' },
+      };
+    case 'webSearch': {
+      const query = searchQuery(item);
+      return { type: 'tool_use', id, name: 'web_search', input: { query }, detail: { kind: 'web_search', query } };
+    }
     default:
       return undefined;
   }
@@ -202,7 +279,10 @@ function toolResult(item: Item): AdapterEvent | undefined {
         id,
         isError: item.status !== 'completed' || (item.exitCode ?? 0) !== 0,
         text: item.aggregatedOutput || (item.status === 'completed' ? '' : (item.status ?? '')),
+        ...(typeof item.exitCode === 'number' ? { exitCode: item.exitCode } : {}),
       };
+    case 'webSearch':
+      return { type: 'tool_result', id, isError: false, text: '' };
     case 'fileChange':
       return { type: 'tool_result', id, isError: item.status !== 'completed', text: item.status ?? '' };
     case 'mcpToolCall':
@@ -236,6 +316,9 @@ export class CodexAdapter implements AgentAdapter {
     commands: true, // only /compact
     cost: false,
     resume: true, // thread/resume
+    reasoning: true, // reasoning items
+    streaming: true, // item/agentMessage/delta, item/reasoning/*Delta
+    usage: true, // thread/tokenUsage/updated
   } satisfies Required<AdapterCapabilities>;
   private readonly command: string;
   private readonly args: string[];
@@ -270,9 +353,21 @@ export class CodexAdapter implements AgentAdapter {
       interruptSent?: boolean;
       lastMessage: string;
       lastError?: TurnError;
+      /** Tokens spent so far. */
+      usage?: TokenUsage;
+      /** A compaction notice went out; the deprecated notification repeats the item. */
+      compacted?: boolean;
+      /** Web searches whose tool_use went out; one that starts without its query waits for the end. */
+      searches: Set<string>;
+      /** Which text of a reasoning item streams: the summary or the raw text, whichever came first. */
+      reasoning: Map<string, { source: 'summary' | 'content'; part: number }>;
+      /** Plan updates so far, for their ids. */
+      plans: number;
     }
     /** Latest quota report of the server. */
     let rateLimits: RateLimits | undefined;
+    /** Thread-wide token total last reported; a turn spends what it grows by. */
+    let tokenTotal: TokenBreakdown | undefined;
     let turn: Turn | undefined;
     /** Turns already settled here; Codex may still send events for them. */
     const stale = new Set<string>();
@@ -427,39 +522,96 @@ export class CodexAdapter implements AgentAdapter {
           if (limits.length) input.onStatus?.({ limits });
           return;
         }
+        const completed = params.turn as
+          | { id?: string; status?: string; error?: TurnError | null }
+          | undefined;
+        const turnId = (params.turnId as string | undefined) ?? completed?.id;
+        // Leftovers of a turn that was interrupted or abandoned.
+        const current =
+          !turn || (turnId !== undefined && (stale.has(turnId) || (turn.id && turn.id !== turnId))) ? undefined : turn;
+
         if (message.method === 'thread/tokenUsage/updated') {
           const usage = params.tokenUsage as
-            | { last?: { totalTokens?: number }; modelContextWindow?: number | null }
+            | { total?: TokenBreakdown; last?: TokenBreakdown; modelContextWindow?: number | null }
             | undefined;
           if (typeof usage?.last?.totalTokens === 'number') {
             input.onStatus?.({
               context: { usedTokens: usage.last.totalTokens, maxTokens: usage.modelContextWindow ?? undefined },
             });
           }
+          if (usage?.total && usage.last) {
+            // A late report of an earlier turn only moves the mark.
+            if (current) current.usage = addUsage(current.usage, spentSince(tokenTotal, usage.total, usage.last));
+            tokenTotal = usage.total;
+          }
           return;
         }
-        const completed = params.turn as
-          | { id?: string; status?: string; error?: TurnError | null }
-          | undefined;
-        const turnId = (params.turnId as string | undefined) ?? completed?.id;
-        // Leftovers of a turn that was interrupted or abandoned.
-        if (!turn || (turnId !== undefined && (stale.has(turnId) || (turn.id && turn.id !== turnId)))) {
-          return;
-        }
+        if (!turn || !current) return;
 
         const item = params.item as Item | undefined;
+        const itemId = typeof params.itemId === 'string' ? params.itemId : undefined;
         if (message.method === 'item/started' && item) {
           if (item.id) items.set(item.id, item);
+          if (item.type === 'webSearch' && !searchQuery(item)) return;
           const event = toolUse(item);
-          if (event) turn.onEvent(event);
+          if (event) {
+            if (item.type === 'webSearch') turn.searches.add(item.id ?? '');
+            turn.onEvent(event);
+          }
         } else if (message.method === 'item/completed' && item) {
           if (item.id) items.set(item.id, item);
           if (item.type === 'agentMessage' && item.text) {
             turn.lastMessage = item.text;
-            turn.onEvent({ type: 'text', text: item.text });
+            turn.onEvent({ type: 'text', text: item.text, id: item.id });
+          } else if (item.type === 'reasoning') {
+            const text = (item.summary?.length ? item.summary : (item.content ?? [])).join('\n\n');
+            if (text) turn.onEvent({ type: 'reasoning', text, id: item.id });
+          } else if (item.type === 'contextCompaction') {
+            compactionNotice(turn);
+          } else if (item.type === 'webSearch' && !turn.searches.has(item.id ?? '')) {
+            const event = toolUse(item);
+            if (event) turn.onEvent(event);
           }
           const event = toolResult(item);
           if (event) turn.onEvent(event);
+        } else if (message.method === 'item/agentMessage/delta' && itemId && typeof params.delta === 'string') {
+          turn.onEvent({ type: 'delta', kind: 'text', id: itemId, text: params.delta });
+        } else if (
+          (message.method === 'item/reasoning/summaryTextDelta' || message.method === 'item/reasoning/textDelta') &&
+          itemId &&
+          typeof params.delta === 'string'
+        ) {
+          const source = message.method === 'item/reasoning/summaryTextDelta' ? 'summary' : 'content';
+          const part = Number(source === 'summary' ? params.summaryIndex : params.contentIndex) || 0;
+          const seen = turn.reasoning.get(itemId) ?? { source, part };
+          if (seen.source !== source) return;
+          // The item joins its parts with a blank line; the pieces do the same.
+          const gap = part > seen.part ? '\n\n' : '';
+          turn.reasoning.set(itemId, { source, part: Math.max(part, seen.part) });
+          turn.onEvent({ type: 'delta', kind: 'reasoning', id: itemId, text: gap + params.delta });
+        } else if (message.method === 'turn/plan/updated') {
+          const plan = (params.plan ?? []) as Array<{ step?: string; status?: string }>;
+          turn.onEvent({
+            type: 'tool_use',
+            id: `plan-${turnId ?? ''}-${++turn.plans}`,
+            name: 'update_plan',
+            input: { explanation: params.explanation ?? null, plan },
+            detail: {
+              kind: 'todo',
+              steps: plan.map((step) => ({ text: step.step ?? '', status: STEP_STATUS[step.status ?? ''] ?? 'pending' })),
+            },
+          });
+        } else if (message.method === 'thread/compacted') {
+          compactionNotice(turn);
+        } else if (message.method === 'model/rerouted') {
+          turn.onEvent({
+            type: 'notice',
+            level: 'warning',
+            code: 'model_rerouted',
+            text: `Model changed from ${String(params.fromModel)} to ${String(params.toModel)} (${String(params.reason)}).`,
+          });
+        } else if (message.method === 'warning' && typeof params.message === 'string') {
+          turn.onEvent({ type: 'notice', level: 'warning', text: params.message });
         } else if (message.method === 'turn/started' && completed?.id && turn.idFromStarted && !turn.id) {
           // Only for a turn with no other source: a late one of an earlier turn
           // must not replace an id the answer to `turn/start` gave.
@@ -478,10 +630,17 @@ export class CodexAdapter implements AgentAdapter {
             isError: !ok,
             failure: ok || interrupted ? undefined : classify(error, rateLimits),
             interrupted: interrupted || undefined,
+            usage: turn.usage,
           });
         }
       },
     });
+
+    const compactionNotice = (current: Turn) => {
+      if (current.compacted) return;
+      current.compacted = true;
+      current.onEvent({ type: 'notice', level: 'info', code: 'compaction', text: 'Context compacted.' });
+    };
 
     const request = (
       method: string,
@@ -600,7 +759,16 @@ export class CodexAdapter implements AgentAdapter {
       idFromStarted = false,
     ): Promise<TurnResult> => {
       const finished = new Promise<TurnResult>((finish) => {
-        turn = { onEvent, finish, interrupting: false, lastMessage: silentText, idFromStarted };
+        turn = {
+          onEvent,
+          finish,
+          interrupting: false,
+          lastMessage: silentText,
+          idFromStarted,
+          searches: new Set(),
+          reasoning: new Map(),
+          plans: 0,
+        };
       });
       const mine = turn!;
       try {

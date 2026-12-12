@@ -6,7 +6,14 @@ import { afterEach, describe, expect, test } from 'vitest';
 import { ClaudeAdapter } from '../src/adapters/claude.ts';
 import { CodexAdapter } from '../src/adapters/codex.ts';
 import { Engine } from '../src/engine.ts';
-import { AgentFailure, USER, type AgentAdapter, type ApprovalDecision, type EngineEvent } from '../src/types.ts';
+import {
+  AgentFailure,
+  USER,
+  type AgentAdapter,
+  type ApprovalDecision,
+  type EngineEvent,
+  type TextDelta,
+} from '../src/types.ts';
 
 import { approvalAsked, approvalsAsked, items, questionAsked, questionsAsked, turnsEnded, turnsStarted } from './helpers.ts';
 
@@ -161,6 +168,9 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     commands: true,
     cost: true,
     resume: true,
+    reasoning: true,
+    streaming: true,
+    usage: true,
   });
   expect(adapters.codex!().capabilities).toEqual({
     interrupt: true,
@@ -171,6 +181,9 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     commands: true,
     cost: false,
     resume: true,
+    reasoning: true,
+    streaming: true,
+    usage: true,
   });
   for (const kind of ['claude', 'codex']) {
     const { engine } = await setup(kind);
@@ -328,4 +341,186 @@ test('codex: /compact runs a compaction, and usage and quotas are published', as
 
   expect(engine.updateAgent('a', { options: { effort: 'low' } })).toBe(true);
   expect(JSON.parse(await engine.ask(USER, 'a', 'policy'))).toMatchObject({ effort: 'low' });
+});
+
+/**
+ * Pieces of text, joined per block, and the order in which the engine handed
+ * on pieces and items: every block's pieces must come before its item.
+ */
+function watchText(engine: Engine) {
+  const joined = new Map<string, Pick<TextDelta, 'kind' | 'text'>>();
+  const order: string[] = [];
+  engine.onDelta((delta) => {
+    const open = joined.get(delta.id);
+    joined.set(delta.id, { kind: delta.kind, text: (open?.text ?? '') + delta.text });
+    order.push(`delta ${delta.id}`);
+  });
+  engine.on((event) => {
+    if (event.type === 'item' && 'id' in event.record.event) order.push(`item ${event.record.event.id}`);
+  });
+  return {
+    joined: () => Object.fromEntries(joined),
+    /** True if no piece of a block came after its item. */
+    inOrder: () => order.every((entry, i) => !entry.startsWith('delta') || !order.slice(0, i).includes(entry.replace('delta', 'item'))),
+  };
+}
+
+const itemEvents = (events: EngineEvent[]) => items(events).map((item) => item.event);
+
+test('claude: reasoning and text come in pieces, then whole with the same id, and the turn reports its tokens', async () => {
+  const { engine, events, ends } = await setup('claude');
+  const text = watchText(engine);
+  expect(await engine.ask(USER, 'a', 'rich')).toBe('Hello');
+  // The thinking block with no text gives nothing.
+  expect(itemEvents(events)).toEqual([
+    { type: 'reasoning', text: 'Let me think.', id: 'msg-1:0' },
+    { type: 'text', text: 'Hello', id: 'msg-1:2' },
+  ]);
+  expect(text.joined()).toEqual({
+    'msg-1:0': { kind: 'reasoning', text: 'Let me think.' },
+    'msg-1:2': { kind: 'text', text: 'Hello' },
+  });
+  expect(text.inOrder()).toBe(true);
+  // The CLI's usage is that of the turn; the cache reads and writes count as input.
+  expect(ends().at(-1)!.usage).toEqual({
+    inputTokens: 113,
+    outputTokens: 20,
+    cachedInputTokens: 100,
+    cacheCreationTokens: 10,
+    reasoningTokens: 5,
+  });
+});
+
+test('claude: the tools it recognizes get a detail in shared terms', async () => {
+  const { engine, events } = await setup('claude');
+  expect(await engine.ask(USER, 'a', 'tools')).toBe('used');
+  const uses = itemEvents(events).flatMap((event) => (event.type === 'tool_use' ? [[event.name, event.detail]] : []));
+  expect(uses).toEqual([
+    ['Bash', { kind: 'command', command: 'ls -la' }],
+    ['Edit', { kind: 'file_change', changes: [{ path: 'a.txt', operation: 'update', diff: '-one\n+two\n+three' }] }],
+    ['MultiEdit', { kind: 'file_change', changes: [{ path: 'b.txt', operation: 'update', diff: '-x\n+y\n-p\n+q' }] }],
+    // Whether Write adds or replaces a file depends on the file being there.
+    ['Write', { kind: 'file_change', changes: [{ path: 'new-file.txt', operation: 'add', diff: '+hi\n+there' }] }],
+    ['Write', { kind: 'file_change', changes: [{ path: 'package.json', operation: 'update' }] }],
+    ['NotebookEdit', { kind: 'file_change', changes: [{ path: 'n.ipynb', operation: 'update' }] }],
+    ['WebSearch', { kind: 'web_search', query: 'node sqlite' }],
+    [
+      'TodoWrite',
+      {
+        kind: 'todo',
+        steps: [
+          { text: 'one', status: 'completed' },
+          { text: 'two', status: 'running' },
+          { text: 'three', status: 'pending' },
+        ],
+      },
+    ],
+    ['Agent', { kind: 'subagent', prompt: 'Find the tests', description: 'Look around' }],
+    ['mcp__relay__ask', { kind: 'mcp', server: 'relay', tool: 'ask' }],
+    ['Read', undefined],
+  ]);
+  expect(itemEvents(events).find((event) => event.type === 'tool_use' && event.name === 'Read')).not.toHaveProperty('detail');
+});
+
+test('claude: a compaction becomes a notice, and a command that reports no tokens has no usage', async () => {
+  const { engine, events, ends } = await setup('claude');
+  await engine.ask(USER, 'a', 'pid');
+  await engine.ask(USER, 'a', '/compact');
+  expect(itemEvents(events).at(-1)).toEqual({
+    type: 'notice',
+    level: 'info',
+    code: 'compaction',
+    text: 'Context compacted (5000 → 900 tokens).',
+  });
+  expect(ends().at(-1)).not.toHaveProperty('usage');
+});
+
+test('codex: reasoning and the message come in pieces, then whole with the same id', async () => {
+  const { engine, events } = await setup('codex');
+  const text = watchText(engine);
+  expect(await engine.ask(USER, 'a', 'rich')).toBe('Hello');
+  const whole = itemEvents(events).filter((event) => event.type === 'text' || event.type === 'reasoning');
+  // The summary wins over the raw text, which also streamed, and its parts are joined by a blank line.
+  expect(whole).toEqual([
+    { type: 'reasoning', text: 'Plan it.\n\nAct.', id: 'rs-1' },
+    { type: 'text', text: 'Hello', id: 'msg-turn-1' },
+  ]);
+  expect(text.joined()).toEqual({
+    'rs-1': { kind: 'reasoning', text: 'Plan it.\n\nAct.' },
+    'msg-turn-1': { kind: 'text', text: 'Hello' },
+  });
+  expect(text.inOrder()).toBe(true);
+});
+
+test('codex: tool items get a detail, commands their exit code, and the plan and a reroute are reported', async () => {
+  const { engine, events } = await setup('codex');
+  await engine.ask(USER, 'a', 'rich');
+  const tools = itemEvents(events).filter((event) => event.type !== 'text' && event.type !== 'reasoning');
+  expect(tools).toEqual([
+    { type: 'tool_use', id: 'cmd-1', name: 'shell', input: { command: 'false', cwd: '/w' }, detail: { kind: 'command', command: 'false', cwd: '/w' } },
+    { type: 'tool_result', id: 'cmd-1', isError: true, text: 'nope', exitCode: 2 },
+    {
+      type: 'tool_use',
+      id: 'patch-1',
+      name: 'apply_patch',
+      input: { files: ['a.txt', 'b.txt', 'c.txt'] },
+      detail: {
+        kind: 'file_change',
+        changes: [
+          { path: 'a.txt', operation: 'add', diff: '+hi' },
+          { path: 'b.txt', operation: 'update', diff: '-x\n+y' },
+          { path: 'c.txt', operation: 'delete' },
+        ],
+      },
+    },
+    { type: 'tool_result', id: 'patch-1', isError: false, text: 'completed' },
+    // A search that starts without its query is announced when it ends.
+    { type: 'tool_use', id: 'ws-1', name: 'web_search', input: { query: 'node sqlite' }, detail: { kind: 'web_search', query: 'node sqlite' } },
+    { type: 'tool_result', id: 'ws-1', isError: false, text: '' },
+    { type: 'tool_use', id: 'mcp-1', name: 'mcp__relay__ask', input: { agent: 'b' }, detail: { kind: 'mcp', server: 'relay', tool: 'ask' } },
+    { type: 'tool_result', id: 'mcp-1', isError: false, text: 'pong' },
+    {
+      type: 'tool_use',
+      id: 'plan-turn-1-1',
+      name: 'update_plan',
+      input: expect.objectContaining({ plan: expect.any(Array) }),
+      detail: {
+        kind: 'todo',
+        steps: [
+          { text: 'one', status: 'completed' },
+          { text: 'two', status: 'running' },
+          { text: 'three', status: 'pending' },
+        ],
+      },
+    },
+    { type: 'notice', level: 'warning', code: 'model_rerouted', text: 'Model changed from big to small (highRiskCyberActivity).' },
+  ]);
+});
+
+test("codex: a turn reports the tokens it spent, out of the thread's growing totals", async () => {
+  const { engine, ends } = await setup('codex');
+  const spent = {
+    inputTokens: 150,
+    outputTokens: 35,
+    cachedInputTokens: 100,
+    cacheCreationTokens: 5,
+    reasoningTokens: 10,
+  };
+  await engine.ask(USER, 'a', 'rich');
+  expect(ends().at(-1)!.usage).toEqual(spent);
+  await engine.ask(USER, 'a', 'rich');
+  expect(ends().at(-1)!.usage).toEqual(spent);
+  // A late count of the turn before does not go to this one, nor to the next.
+  await engine.ask(USER, 'a', 'late-usage');
+  expect(ends().at(-1)).not.toHaveProperty('usage');
+  await engine.ask(USER, 'a', 'rich');
+  expect(ends().at(-1)!.usage).toEqual(spent);
+});
+
+test('codex: a compaction becomes one notice', async () => {
+  const { engine, events } = await setup('codex');
+  await engine.ask(USER, 'a', '/compact');
+  expect(itemEvents(events).filter((event) => event.type === 'notice')).toEqual([
+    { type: 'notice', level: 'info', code: 'compaction', text: 'Context compacted.' },
+  ]);
 });

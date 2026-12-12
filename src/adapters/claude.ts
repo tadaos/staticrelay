@@ -1,12 +1,16 @@
-import { writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import type {
   AdapterCapabilities,
   AdapterEvent,
   AgentAdapter,
   AgentCommand,
   AgentSession,
+  FileChange,
   SessionInput,
+  TodoStep,
+  TokenUsage,
+  ToolDetail,
   TurnFailure,
   TurnResult,
   UsageWindow,
@@ -33,6 +37,7 @@ export interface ClaudeOptions {
 interface Block {
   type?: string;
   text?: string;
+  thinking?: string;
   id?: string;
   name?: string;
   input?: unknown;
@@ -83,6 +88,108 @@ function blockText(content: unknown): string {
     .join('\n');
 }
 
+/** Usage of the `result` line, which covers that turn only. */
+interface ResultUsage {
+  input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  cache_read_input_tokens?: number;
+  output_tokens?: number;
+  output_tokens_details?: { thinking_tokens?: number };
+}
+
+function turnUsage(usage: ResultUsage | undefined): TokenUsage | undefined {
+  if (!usage) return undefined;
+  const read = usage.cache_read_input_tokens ?? 0;
+  const written = usage.cache_creation_input_tokens ?? 0;
+  const output = usage.output_tokens ?? 0;
+  const input = (usage.input_tokens ?? 0) + read + written;
+  // A command of the CLI itself (/compact) reports zeros, though the model may have worked.
+  if (input === 0 && output === 0) return undefined;
+  return {
+    inputTokens: input,
+    outputTokens: output,
+    cachedInputTokens: read,
+    cacheCreationTokens: written,
+    reasoningTokens: usage.output_tokens_details?.thinking_tokens,
+  };
+}
+
+const str = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined);
+
+/** Every line of `text` with `sign` in front, as in a diff. */
+const signed = (sign: string, text: string) =>
+  text
+    .split('\n')
+    .map((line) => `${sign}${line}`)
+    .join('\n');
+
+const replacement = (before: unknown, after: unknown) =>
+  [signed('-', str(before) ?? ''), signed('+', str(after) ?? '')].join('\n');
+
+const TODO_STATUS: Record<string, TodoStep['status']> = {
+  pending: 'pending',
+  in_progress: 'running',
+  completed: 'completed',
+};
+
+/** What a tool of the CLI does, in the shared terms; undefined for tools not recognized. */
+function toolDetail(name: string, raw: unknown, cwd: string): ToolDetail | undefined {
+  const input = (raw ?? {}) as Record<string, unknown>;
+  const path = str(input.file_path) ?? str(input.notebook_path);
+  const change = (operation: FileChange['operation'], diff?: string): ToolDetail | undefined =>
+    path ? { kind: 'file_change', changes: [{ path, operation, ...(diff ? { diff } : {}) }] } : undefined;
+  switch (name) {
+    case 'Bash':
+    case 'PowerShell': {
+      const command = str(input.command);
+      return command === undefined ? undefined : { kind: 'command', command };
+    }
+    case 'Edit':
+      return change('update', replacement(input.old_string, input.new_string));
+    case 'MultiEdit': {
+      const edits = Array.isArray(input.edits) ? (input.edits as Array<Record<string, unknown>>) : [];
+      return change('update', edits.map((edit) => replacement(edit.old_string, edit.new_string)).join('\n'));
+    }
+    case 'Write': {
+      // The tool_use comes before the tool runs, so the file as it is now tells which.
+      if (!path) return undefined;
+      return existsSync(resolve(cwd, path)) ? change('update') : change('add', signed('+', str(input.content) ?? ''));
+    }
+    case 'NotebookEdit':
+      return change('update');
+    case 'WebSearch': {
+      const query = str(input.query);
+      return query === undefined ? undefined : { kind: 'web_search', query };
+    }
+    case 'TodoWrite': {
+      const todos = Array.isArray(input.todos) ? (input.todos as Array<Record<string, unknown>>) : [];
+      return {
+        kind: 'todo',
+        steps: todos.map((todo) => ({ text: str(todo.content) ?? '', status: TODO_STATUS[str(todo.status) ?? ''] ?? 'pending' })),
+      };
+    }
+    case 'Agent':
+    case 'Task': {
+      const prompt = str(input.prompt);
+      if (prompt === undefined) return undefined;
+      const description = str(input.description);
+      return { kind: 'subagent', prompt, ...(description ? { description } : {}) };
+    }
+    default: {
+      const mcp = /^mcp__(.+?)__(.+)$/.exec(name);
+      return mcp ? { kind: 'mcp', server: mcp[1]!, tool: mcp[2]! } : undefined;
+    }
+  }
+}
+
+/** A line of `--include-partial-messages`: one event of the model's stream. */
+interface StreamEvent {
+  type?: string;
+  index?: number;
+  message?: { id?: string };
+  delta?: { type?: string; text?: string; thinking?: string };
+}
+
 /**
  * Drives Claude Code headless: one `claude -p` process per session, fed one
  * user message per turn over stream-json stdin. A new process continues the
@@ -99,6 +206,9 @@ export class ClaudeAdapter implements AgentAdapter {
     commands: true,
     cost: true, // total_cost_usd of the result line
     resume: true, // --resume <session id>
+    reasoning: true, // thinking blocks, with showThinkingSummaries on
+    streaming: true, // --include-partial-messages
+    usage: true, // usage of the result line
   } satisfies Required<AdapterCapabilities>;
   private readonly command: string;
   private readonly baseArgs: string[];
@@ -131,6 +241,10 @@ export class ClaudeAdapter implements AgentAdapter {
       '--input-format', 'stream-json',
       '--output-format', 'stream-json',
       '--verbose',
+      // Pieces of text as the model writes them (`stream_event` lines).
+      '--include-partial-messages',
+      // Without it the thinking blocks come with no text.
+      '--settings', JSON.stringify({ showThinkingSummaries: true }),
       '--mcp-config', mcpConfig,
       '--allowedTools', [`mcp__${input.mcp.name}`, ...(options.allowedTools ?? [])].join(','),
       '--append-system-prompt', input.instructions,
@@ -150,6 +264,10 @@ export class ClaudeAdapter implements AgentAdapter {
       interrupting: boolean;
       /** Last thing the agent said, for a command that ends without a result text. */
       lastText: string;
+      /** Blocks of each model message seen so far: the next block's index. */
+      blocks: Map<string, number>;
+      /** Message the stream events are about now. */
+      streaming?: string;
     }
     let turn: Turn | undefined;
     let sessionId = input.sessionId;
@@ -261,7 +379,11 @@ export class ClaudeAdapter implements AgentAdapter {
           type?: string;
           subtype?: string;
           session_id?: string;
-          message?: { content?: Block[] };
+          message?: { id?: string; content?: Block[] };
+          event?: StreamEvent;
+          api_message_id?: string;
+          compact_metadata?: { trigger?: string; pre_tokens?: number; post_tokens?: number };
+          usage?: ResultUsage;
           result?: string;
           is_error?: boolean;
           total_cost_usd?: number;
@@ -338,20 +460,51 @@ export class ClaudeAdapter implements AgentAdapter {
         }
         if (!turn) return;
 
-        if (line.type === 'assistant') {
+        if (line.type === 'stream_event') {
+          const event = line.event ?? {};
+          if (event.type === 'message_start') turn.streaming = event.message?.id;
+          const message = line.api_message_id ?? turn.streaming;
+          if (event.type !== 'content_block_delta' || !message || event.index === undefined) return;
+          const id = `${message}:${event.index}`;
+          if (event.delta?.type === 'text_delta' && event.delta.text) {
+            turn.onEvent({ type: 'delta', kind: 'text', id, text: event.delta.text });
+          } else if (event.delta?.type === 'thinking_delta' && event.delta.thinking) {
+            turn.onEvent({ type: 'delta', kind: 'reasoning', id, text: event.delta.thinking });
+          }
+        } else if (line.type === 'assistant') {
+          const message = line.message?.id ?? '';
           for (const block of line.message?.content ?? []) {
+            // With partial messages each block comes in a line of its own, in the
+            // order of the stream's indexes; the count gives the index the pieces had.
+            const index = turn.blocks.get(message) ?? 0;
+            turn.blocks.set(message, index + 1);
+            const id = `${message}:${index}`;
             if (block.type === 'text' && block.text) {
               turn.lastText = block.text;
-              turn.onEvent({ type: 'text', text: block.text });
+              turn.onEvent({ type: 'text', text: block.text, id });
+            } else if (block.type === 'thinking' && block.thinking) {
+              turn.onEvent({ type: 'reasoning', text: block.thinking, id });
             } else if (block.type === 'tool_use') {
+              const name = block.name ?? '';
+              const detail = toolDetail(name, block.input, input.cwd);
               turn.onEvent({
                 type: 'tool_use',
                 id: block.id ?? '',
-                name: block.name ?? '',
+                name,
                 input: block.input,
+                ...(detail ? { detail } : {}),
               });
             }
           }
+        } else if (line.type === 'system' && line.subtype === 'compact_boundary') {
+          const { pre_tokens: before, post_tokens: after, trigger } = line.compact_metadata ?? {};
+          const tokens = before !== undefined && after !== undefined ? ` (${before} → ${after} tokens)` : '';
+          turn.onEvent({
+            type: 'notice',
+            level: 'info',
+            code: 'compaction',
+            text: `${trigger === 'auto' ? 'Context compacted automatically' : 'Context compacted'}${tokens}.`,
+          });
         } else if (line.type === 'user') {
           const content = line.message?.content;
           for (const block of Array.isArray(content) ? content : []) {
@@ -406,6 +559,7 @@ export class ClaudeAdapter implements AgentAdapter {
             failure,
             interrupted: interrupted || undefined,
             costUsd,
+            usage: turnUsage(line.usage),
           });
           readContext();
         }
@@ -462,7 +616,7 @@ export class ClaudeAdapter implements AgentAdapter {
           });
         }
         return new Promise<TurnResult>((finish) => {
-          turn = { onEvent, finish, interrupting: false, lastText: '' };
+          turn = { onEvent, finish, interrupting: false, lastText: '', blocks: new Map() };
           child.write({
             type: 'user',
             message: { role: 'user', content: [{ type: 'text', text: prompt }] },
