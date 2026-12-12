@@ -6,6 +6,8 @@ Cada agente roda como um processo sem terminal, dirigido pelo protocolo do próp
 
 - **Agentes conversam por duas ferramentas:** `ask` (pergunta e espera a resposta) e `send` (avisa e segue em frente).
 - **O host decide o que é sensível:** toda ferramenta não pré-aprovada vira um pedido que alguém aceita, recusa ou cancela.
+- **Segredos fora da conversa:** o agente pede um token ou uma senha, e recebe o caminho de um arquivo, nunca o valor.
+- **Resposta com formato:** uma mensagem pode levar um JSON Schema, e o agente entrega um dado conferido em vez de texto livre.
 - **Nada se perde numa queda:** o estado fica em SQLite, e as conversas continuam depois de um reinício.
 - **Qualquer interface se liga:** o servidor manda uma fotografia do estado e depois os eventos, com retomada por cursor.
 
@@ -49,7 +51,8 @@ npx strelay run examples/misto.json --to caio "..."
 
 - `--to <agente>`: quem recebe a mensagem (padrão: o primeiro do config).
 - `--resume`: continua as conversas da execução anterior. Sem ele, cada agente começa uma conversa nova.
-- Pedidos de aprovação aparecem no terminal: `[s] sim`, `[t] sempre nesta sessão`, `[n] não` (com motivo opcional na mesma linha) e `[c] cancelar o turno`. Perguntas do agente são respondidas pelo número da opção ou com texto livre.
+- `--output-schema <arquivo>`: um JSON Schema (veja [Saída estruturada](#saída-estruturada)); a mensagem pede o resultado nesse formato, e o JSON entregue é impresso no fim.
+- Pedidos de aprovação aparecem no terminal: `[s] sim`, `[t] sempre nesta sessão`, `[n] não` (com motivo opcional na mesma linha) e `[c] cancelar o turno`. Perguntas do agente são respondidas pelo número da opção ou com texto livre. Um pedido de segredo é digitado sem aparecer na tela (vazio recusa).
 - Ctrl+C uma vez interrompe os turnos em andamento; outra vez encerra.
 - O raciocínio do agente e os avisos do CLI (compactação, troca de modelo) aparecem em uma linha cada; os tokens do turno aparecem junto do custo. O texto parcial não aparece no terminal.
 - O estado fica em `.relay/state.db`, ao lado do config, e cada execução também grava seus eventos em `.relay/runs/*.jsonl`.
@@ -93,7 +96,7 @@ O `node:sqlite` ainda emite um aviso de recurso experimental. A CLI o silencia; 
 ## Conceitos
 
 - **Turno:** uma mensagem entra, uma resposta final sai. Cada agente roda um turno por vez; o que chega no meio espera na fila, a menos que o usuário a mande para dentro do turno em andamento (veja [Fila e mensagem no meio do turno](#fila-e-mensagem-no-meio-do-turno)).
-- **`ask` e `send`:** as únicas formas de um agente falar com outro. O motor as entrega como ferramentas MCP (`ask`, `send`, `list_agents`) por um servidor local; quem chama é identificado pela URL, não pelo que o modelo diz.
+- **`ask` e `send`:** as únicas formas de um agente falar com outro. O motor as entrega como ferramentas MCP (`ask`, `send`, `list_agents`) por um servidor local; quem chama é identificado pela URL, não pelo que o modelo diz. O mesmo servidor dá `request_secret` (veja [Segredos](#segredos)) e `submit_output` (veja [Saída estruturada](#saída-estruturada)).
 - **Usuário:** o pseudoagente `user`. Um `send` para ele vira uma mensagem entregue; um `ask` para ele só funciona se o host responder (`onUserAsk`, ou um pedido de pergunta no modo servidor).
 - **Pares:** `peers` limita com quem um agente pode falar. Sem `peers`, ele alcança todos.
 - **Sessão viva:** o processo de cada agente fica de pé entre os turnos, então só o primeiro turno paga o arranque. Ele é fechado depois de 10 minutos sem turno e reaberto na mensagem seguinte; se morrer, o motor abre outro. Em todos os casos a conversa continua pelo id de sessão. Um agente nunca tem dois processos ao mesmo tempo. Uma sessão nova com o mesmo nome (inclusive a de um agente restaurado ou adicionado de novo) só abre depois de confirmada a saída do processo da anterior, termine ela como terminar: fechada pelo motor (remoção, troca de conversa, `agent.update`), encerrada pelo próprio adaptador, ou com o processo morto sozinho. A mensagem espera na fila enquanto isso, e `idle()` conta essa espera. Passado o prazo de graça da interrupção (10 s), o motor mata a árvore do processo antigo e espera mais até 5 s; se nem assim ele sair, a mensagem não abre sessão: o turno falha como `transport`, dizendo que o processo anterior do agente não encerrou (a seguinte tenta de novo). `stop()` abandona na hora qualquer espera dessas (a mensagem que esperava é descartada, como o resto da fila), mata de uma vez todos os processos ainda vivos e espera a saída de todos juntos, com um teto só de 5 s contado do começo do `stop()`. Depois que `stop()` resolve, não sobra temporizador do motor segurando o Node, nem trabalho dele agendado (como a interrupção que segue uma recusa `cancel`). Se um processo não sair nem depois desse teto, `stop()` resolve mesmo assim e ele pode continuar vivo (e segurar o programa, se for filho dele): o motor já tentou matá-lo e não tem mais o que fazer.
@@ -189,6 +192,8 @@ Com `approvals: true`, cada ferramenta que o agente não tem pré-aprovada vira 
 
 **Pergunta** (`kind: "question"`, com `questions`), respondida por `engine.answerQuestion(id, respostas)`. As respostas são `{ [id da pergunta]: [rótulos escolhidos ou texto livre] }`; `undefined` quer dizer que ninguém respondeu. Vem de `AskUserQuestion` no Claude e de `request_user_input` no Codex.
 
+**Segredo** (`kind: "secret"`, com `label` e `reason`): veja [Segredos](#segredos).
+
 **Validade.** Um pedido pendente expira quando o turno acaba, é interrompido ou o processo morre. Um pedido que chegue fora de um turno é recusado na hora.
 
 **"Sempre nesta sessão".** O que foi aceito com `acceptForSession` não é perguntado de novo (a mesma ferramenta com a mesma entrada, as chaves do JSON em qualquer ordem) enquanto o processo do agente estiver de pé e a conversa for a mesma. Não é gravado: depois de o processo ser reaberto (ociosidade, `agent.update`, morte do processo, reinício do motor), o motor pergunta de novo, mesmo na mesma conversa. O aceito pertence à sessão do agente (cada processo que o motor abre), nunca ao nome do agente:
@@ -199,6 +204,33 @@ Com `approvals: true`, cada ferramenta que o agente não tem pré-aprovada vira 
 - No Codex, um pedido de outra thread ou de outro turno é recusado pelo adaptador sem chegar ao host. Todo pedido que chega antes de o Codex confirmar o turno (resposta a `turn/start`, ou `turn/started` numa compactação), com ou sem `turnId`, vai ao host na hora, nunca é respondido pelo que foi aceito, vale só daquela vez, e é retirado (expira) se a confirmação mostra que o turno era outro. A exceção é o pedido que chega depois de um `turn/completed` desta thread, lido antes da resposta a `turn/start`, de um turno que o adaptador ainda não sabe classificar (um `turn/completed` de outra thread, ou de um turno que ele já sabe encerrado, não conta): se o pedido nomeia o turno que terminou, ou não nomeia turno, é recusado sem chegar ao host, porque veio depois do fim de um turno que pode ser o corrente (se o turno que terminou era outro, um pedido sem `turnId` do turno corrente também é recusado; uma recusa nunca concede nada).
 
 O que o motor compara é a ferramenta e a entrada inteira do pedido. O Codex passa todos os parâmetros do pedido, menos os ids da ocorrência (thread, turno, item, aprovação, chamada): um pedido de rede, por exemplo, só diz o destino em `networkApprovalContext`. No Claude é a entrada da ferramenta, que é o que roda. O Claude recebe ainda, na aceitação, as regras que ele mesmo sugere (como `mkdir sub *`), que valem enquanto o processo dele vive.
+
+## Segredos
+
+Quando o agente precisa de um valor que só o usuário tem (um token, uma senha), ele chama a ferramenta `request_secret { label, reason }` do motor. Ela vira um pedido `kind: "secret"`, preso ao turno e à sessão que chamou, como as perguntas: expira quando o turno acaba, e só o host responde.
+
+- **Dar o valor:** `engine.provideSecret(id, valor)` (`request.secret { requestId, value }` no servidor). **Recusar:** `engine.answerQuestion(id, undefined)` (`request.answer { requestId, answers: null }`), como numa pergunta. Respostas a um pedido de segredo são recusadas com erro.
+- **O valor nunca é gravado nem emitido:** não entra em registro, evento, fotografia, log da CLI, mensagem de erro nem na saída de `STRELAY_DEBUG` (ele nunca chega ao adaptador). O registro do pedido diz só `provided: true` (dado) ou `false` (recusado).
+- **O agente recebe um arquivo:** o motor grava o valor num arquivo de nome aleatório, criado com modo 0600, em `<workDir>/secrets/<pid>-<aleatório>/`, e a ferramenta devolve o caminho com a instrução de usá-lo só dentro de um comando (`--password-file <caminho>`, `"$(cat <caminho>)"`, `(Get-Content -Raw <caminho>)`), sem imprimir o conteúdo. O caminho é sempre do motor, nunca do agente ou do cliente.
+- **O arquivo é apagado** quando o turno termina (de qualquer jeito: resposta, falha, interrupção, tempo-limite), quando a sessão fecha (agente removido, por exemplo, na hora), no `stop()` e numa falha de gravação. A subida do motor (`start()`) apaga as pastas que uma queda deixou: as que levam o `pid` de um processo que não roda mais. Apagar é melhor esforço: um arquivo preso por um comando do agente fica para o `stop()` ou a próxima subida.
+- **Limites:** o valor tem até 64 KiB e não pode ser vazio (`provideSecret` lança erro e o pedido continua pendente); um turno tem no máximo 8 segredos, entre dados e pedidos abertos; `label` tem até 100 caracteres e `reason` até 1000, sem caracteres de controle (`reason` aceita quebra de linha).
+- **Sem host** (`approvals: false`): a ferramenta recusa na hora, sem pedido.
+- **Uma vez só:** a resposta a um pedido que já foi respondido, que expirou ou de uma sessão que não é mais a viva (agente removido e adicionado de novo, por exemplo) devolve `false` e não grava arquivo. Se a gravação do estado falha, `provideSecret` lança o `StateFailure` e o arquivo é apagado na hora.
+- **Limite conhecido:** o agente que recebe o caminho pode ler o arquivo, e o valor pode aparecer na saída de um comando que ele rodar (e daí num item `tool_result`). O motor garante que o valor não passa pelo estado nem pelo texto da conversa por conta própria, não que o agente não o exponha. No Windows o modo 0600 não restringe o acesso: o arquivo fica com as permissões da pasta.
+- **Modo de plano do Claude:** `request_secret` passa antes por um pedido de aprovação (o CLI pergunta por toda ferramenta MCP que não se declara só de leitura). No Codex as ferramentas do motor são aprovadas pela configuração do servidor dele em qualquer modo.
+
+## Saída estruturada
+
+Uma mensagem do usuário pode pedir um resultado num formato: `outputSchema`, um JSON Schema, em `ask(USER, …, { outputSchema })`, `submit(…, { outputSchema })`, `dispatch(…, { outputSchema })` e `message.send { outputSchema }`. A mensagem guarda o esquema (`MessageRecord.outputSchema`).
+
+- O prompt do turno diz ao agente que o resultado vai pela ferramenta `submit_output { json }` (uma string com JSON) e mostra o esquema.
+- O motor confere o valor contra o esquema. Se não bate, a ferramenta recusa dizendo o caminho e o motivo (`$.items[2]: expected string, got integer`), e o agente corrige e chama de novo. Se bate, o valor é gravado no registro do turno (`TurnRecord.output`) na hora, ainda com o turno em andamento; uma chamada válida seguinte substitui a anterior.
+- O turno que termina sem `output` válido termina como falha `output` (com a explicação e a última mensagem do agente), e quem esperava recebe um `AgentFailure`. Um turno que falha ou é interrompido por outro motivo fica com essa falha. Com `output`, `engine.ask` continua resolvendo com o texto final; o dado fica em `turn.output`.
+- `submit_output` só vale no turno cuja mensagem pediu um esquema, enquanto ele roda; fora disso (outro turno, entre turnos, depois do fim) é recusada.
+- A mensagem com esquema nunca entra no meio de um turno: `steer` e `auto` viram fila. Ela não pode ser um comando de barra (nem virar um por `editMessage`), e só o usuário pode mandá-la.
+- `submit_output` é declarada só de leitura (`readOnlyHint`): o Claude em modo de plano a deixa passar sem perguntar, como as leituras (conferido no Claude Code 2.1.346; no Codex 0.175.0 ela passa em plano também).
+
+**Esquemas aceitos.** Um validador pequeno, do próprio motor, para este subconjunto: `type` (um nome ou uma lista, entre `object`, `array`, `string`, `number`, `integer`, `boolean`, `null`), `properties`, `required`, `additionalProperties` (só `true` ou `false`), `items` (um esquema), `enum`, `const`, `minimum`, `maximum`, `minLength`, `maxLength` (em caracteres), `minItems`, `maxItems` e `anyOf`. As anotações `title`, `description`, `$schema`, `$comment`, `default` e `examples` são aceitas e não conferem nada. Qualquer outra palavra-chave (`$ref`, `oneOf`, `allOf`, `not`, `pattern`, `format`…) faz a mensagem ser recusada no envio, com a palavra e o caminho no erro (no servidor, `rejected`), e nada é gravado. Limites: o esquema e o valor têm até 256 KiB em JSON; esquemas aninhados até 32 níveis, valores até 64; uma conferência para em 10 problemas e recusa um valor que daria trabalho demais (muitos ramos de `anyOf` contra muitos itens).
 
 ## Modos
 
@@ -233,7 +265,7 @@ Dois eixos, os mesmos para todo CLI, escolhidos por agente (`mode` e `interactio
   - No Codex, a recusa vem do `initialize` (sem API experimental) ou do `turn/start` (sem `collaborationMode`). Um agente em `default` não falha por isso: o pedido é repetido sem o que o Codex recusou.
   - No Claude, um agente em plano sobe com `--permission-mode plan` e nunca com `--allow-dangerously-skip-permissions` nem `--dangerously-skip-permissions`, qualquer que seja o `mode`; o prompt é escrito na hora. O adaptador acompanha cada anúncio de modo do CLI (resposta ao `initialize`, linha `init`, linhas de status) da conversa corrente, a que só muda por uma linha do turno em andamento: a `init`, o `conversation_reset` do `/clear` ou o `result` dele (uma linha de status nunca a troca, nem uma que chega entre turnos; um anúncio com outro `session_id`, conhecido ou não, é ignorado): se, durante um turno e sem um `ExitPlanMode` aceito, ele diz outro modo que não `plan`, o turno termina na hora com aquela falha e o processo é fechado (a árvore inteira, como num `close()`); nada mais dele é lido nem respondido, então nenhum pedido de permissão dele chega ao host e nenhum `allow` sai. A conversa continua retomável. Um anúncio fora de um turno só atualiza o status. Os pedidos de um turno que o adaptador encerrou (resultado, falha, saída do plano, processo morto) são retirados na hora: expiram, e `resolveApproval`/`answerQuestion` deles devolvem `false`. Nos dois adaptadores, uma resposta só vai ao CLI se, no instante de escrever, a sessão está aberta e o turno do pedido ainda é o que está rodando (no Codex, com a sessão aberta e o turno encerrado, vai a recusa do tipo do pedido; depois de `close()` não sai nada, nem recusa); e um pedido que chega sem turno em andamento (antes do primeiro, depois do fim, entre turnos) é recusado pelo adaptador sem chegar ao host. Entre o prompt e esse anúncio, a defesa é a do próprio CLI: fora do plano e sem os argumentos de acesso total, ele pergunta antes de escrever.
   - As correções de capacidade valem por execução do motor: um agente recriado depois de um reinício volta a declarar o que o adaptador declara (o CLI pode ter sido atualizado) e a recusa é redescoberta na primeira tentativa. Com o registro em `plan`, o Codex continua com sandbox `readOnly` e o Claude sobe em `plan`.
-- **Quem pergunta.** Os modos que perguntam dependem de o host responder pedidos (`approvals: true`). Sem isso, o que seria perguntado é negado, e o modo não muda por baixo. As ferramentas do motor (`ask`, `send`, `list_agents`) não perguntam em modo nenhum.
+- **Quem pergunta.** Os modos que perguntam dependem de o host responder pedidos (`approvals: true`). Sem isso, o que seria perguntado é negado, e o modo não muda por baixo. As ferramentas do motor (`ask`, `send`, `list_agents`, `request_secret`, `submit_output`) são pré-aprovadas e não perguntam fora do modo de plano; no modo de plano do Claude, só as declaradas só de leitura (`submit_output`) passam sem pedido de aprovação.
 - **Troca.** `agent.update { mode, interaction }` (ou `engine.updateAgent`) vale a partir do próximo turno: o processo do agente é reaberto e continua a conversa. No meio de um turno a troca é recusada.
 - **`auto`.** No Claude, quem decide é o classificador do CLI; no Codex, um revisor dele (`approvalsReviewer: "auto_review"`) responde às escaladas no lugar do usuário. O que cada um barra não foi levantado.
 - **Configurações do usuário.** Os arquivos de settings do próprio Claude Code (do usuário, do projeto, gerenciados) podem pré-aprovar ferramentas (`permissions.allow`) ou responder pedidos por ganchos. O motor não os vê nem os limita: um modo nunca é mais restrito do que essas configurações deixam. O mesmo vale para o `config.toml` do Codex naquilo que os parâmetros de cada turno não substituem.
@@ -260,7 +292,7 @@ Uma mensagem do usuário (`submit`, `dispatch`, `ask` com `de = "user"`, ou `mes
 | `auto` | O mesmo que `steer`: entra no turno se der, senão vai para a fila. |
 | `interrupt` | Interrompe o turno em andamento e fica em primeiro na fila. Sem turno, é `queue`. |
 
-`steer` vira fila, sem erro, quando: não há turno rodando; o adaptador não tem a capacidade `steer`; o texto é um comando de barra; o agente espera uma aprovação ou uma resposta do usuário; o turno em andamento roda um comando do CLI (`/compact`) ou já foi mandado parar; ou o CLI recusou. Enquanto o adaptador não responde, a mensagem fica `queued` no seu lugar da fila (sem poder ser editada, cancelada nem movida); aceita, ela fica `started`, com `turn` igual ao turno em que entrou e `steered: true`, e o turno ganha um item `message` no ponto em que o agente a leu. Recusada pelo CLI, ela fica na fila. **Entrega incerta conta como feita:** se o turno acaba sem o adaptador dizer (processo morto, parada, remoção, tempo-limite), a mensagem pode ter chegado ao agente, então fica direcionada àquele turno e termina com ele; ela não volta à fila nem é descartada com a fila. Só volta à fila quando é certo que não foi entregue: o CLI recusou, ou a escrita do texto falhou (o stdin do CLI já estava fechado ou se rompeu antes de a linha sair). Uma recusa que já chegou vale mesmo que o turno seja abandonado logo depois. Uma mensagem aceita cujo turno é interrompido termina com ele: quem esperava recebe a interrupção.
+`steer` vira fila, sem erro, quando: não há turno rodando; a mensagem pede [saída estruturada](#saída-estruturada); o adaptador não tem a capacidade `steer`; o texto é um comando de barra; o agente espera uma aprovação ou uma resposta do usuário; o turno em andamento roda um comando do CLI (`/compact`) ou já foi mandado parar; ou o CLI recusou. Enquanto o adaptador não responde, a mensagem fica `queued` no seu lugar da fila (sem poder ser editada, cancelada nem movida); aceita, ela fica `started`, com `turn` igual ao turno em que entrou e `steered: true`, e o turno ganha um item `message` no ponto em que o agente a leu. Recusada pelo CLI, ela fica na fila. **Entrega incerta conta como feita:** se o turno acaba sem o adaptador dizer (processo morto, parada, remoção, tempo-limite), a mensagem pode ter chegado ao agente, então fica direcionada àquele turno e termina com ele; ela não volta à fila nem é descartada com a fila. Só volta à fila quando é certo que não foi entregue: o CLI recusou, ou a escrita do texto falhou (o stdin do CLI já estava fechado ou se rompeu antes de a linha sair). Uma recusa que já chegou vale mesmo que o turno seja abandonado logo depois. Uma mensagem aceita cujo turno é interrompido termina com ele: quem esperava recebe a interrupção.
 
 Só mensagens do usuário entram no meio do turno; `ask` e `send` entre agentes vão sempre para a fila.
 
@@ -289,6 +321,7 @@ Um turno sem resposta termina com `status` `failed` ou `interrupted` e um campo 
 | `permission` | O agente não pode prosseguir: credencial, sandbox ou política. |
 | `transport` | O processo morreu, travou ou não respondeu; inclui o tempo-limite do turno. |
 | `interrupted` | Parado a pedido. |
+| `output` | A mensagem pediu [saída estruturada](#saída-estruturada) e o turno terminou sem um valor válido entregue a `submit_output`. |
 | `unknown` | O resto. |
 
 O `ask` rejeita com um `AgentFailure` que carrega os mesmos campos, e o texto diz ao agente que perguntou o que houve e se adianta perguntar de novo.
@@ -361,7 +394,7 @@ Tudo o que o motor sabe são registros de sete tipos:
 | `agent` | Um agente, a conversa que ele continua e as capacidades do seu adaptador (`capabilities`). | `busy`, `held`, `removed` |
 | `message` | Uma mensagem entre agentes ou com o usuário. Na fila, leva `order`; a que entrou num turno em andamento, `steered`. | `queued` → `started` ou `cancelled`; ou `delivered`, `rejected`, `dropped` |
 | `turn` | Um turno de um agente. | `running` → `completed`, `failed` ou `interrupted` |
-| `request` | Uma aprovação ou pergunta. | `pending` → `resolved` ou `expired` |
+| `request` | Uma aprovação, pergunta ou pedido de segredo. | `pending` → `resolved` ou `expired` |
 | `item` | Algo que o agente disse ou fez num turno: texto, raciocínio, ferramenta, resultado ou aviso (veja [Itens](#itens-e-texto-parcial)). | não muda |
 | `commands` | Os comandos que um agente aceita. | trocado quando a lista muda |
 | `conversation` | Uma conversa de um agente (veja [Conversas](#conversas)). | `forgotten` |
@@ -442,12 +475,13 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 
 | Comando | O que faz |
 |---|---|
-| `message.send { to, text, kind?, mode? }` | Mensagem do usuário a um agente. A resposta do comando é `{ messageId, delivery }`; a do agente é o texto do turno que ela inicia ou em que entra. Um texto que começa com `/nome` roda o comando do agente. `mode`: veja [Fila e mensagem no meio do turno](#fila-e-mensagem-no-meio-do-turno). |
+| `message.send { to, text, kind?, mode?, outputSchema? }` | Mensagem do usuário a um agente. A resposta do comando é `{ messageId, delivery }`; a do agente é o texto do turno que ela inicia ou em que entra. Um texto que começa com `/nome` roda o comando do agente. `mode`: veja [Fila e mensagem no meio do turno](#fila-e-mensagem-no-meio-do-turno). `outputSchema`: veja [Saída estruturada](#saída-estruturada); um esquema não suportado é `rejected`. |
 | `message.edit { messageId, text }` | Troca o texto de uma mensagem do usuário na fila. |
 | `message.cancel { messageId }` | Tira uma mensagem da fila. |
 | `message.move { messageId, before }` | Põe uma mensagem da fila antes de outra da mesma fila, ou no fim com `null`. |
 | `request.resolve { requestId, decision }` | Decide uma aprovação. |
-| `request.answer { requestId, answers }` | Responde uma pergunta; `answers: null` quando não vai responder. |
+| `request.answer { requestId, answers }` | Responde uma pergunta; `answers: null` quando não vai responder. `answers: null` também recusa um pedido de segredo. |
+| `request.secret { requestId, value }` | Dá o valor de um pedido de segredo (até 64 KiB). O valor não é gravado nem devolvido; a lembrança do `commandId` guarda só o resultado, sem ele. |
 | `turn.interrupt { agent?, hold? }` | Interrompe o turno de um agente, ou todos. Com `hold`, a fila do agente fica retida. |
 | `agent.resume { name }` | Solta a fila retida de um agente. |
 | `agent.add { agent }` | Cria um agente; `agent` tem os campos do config, `mode` e `interaction` inclusive. |
@@ -541,14 +575,15 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 | `addAgent(spec)` / `removeAgent(nome)` | Cria ou remove um agente. |
 | `retireAgent(nome)` | Marca como removido um agente que o estado conhece de uma execução anterior e que não está no motor (um que não pôde ser recriado). |
 | `setPeers(nome, pares)` | Muda com quem o agente fala. |
-| `ask(de, para, texto, modo?)` | Entrega e resolve com a resposta; rejeita com `AgentFailure`. `modo` vale para mensagens do usuário. |
+| `ask(de, para, texto, modo?, { outputSchema? })` | Entrega e resolve com a resposta; rejeita com `AgentFailure`. `modo` e `outputSchema` valem para mensagens do usuário. |
 | `send(de, para, texto)` | Entrega sem esperar. |
-| `submit(para, texto, tipo?, modo?)` | Mensagem do usuário sem esperar; a resposta vem pelos eventos. |
-| `dispatch(para, texto, { kind?, mode? })` | Como `submit`, resolvendo com `{ message, delivery }` quando se sabe como ela foi entregue. |
+| `submit(para, texto, tipo?, modo?, { outputSchema? })` | Mensagem do usuário sem esperar; a resposta vem pelos eventos. |
+| `dispatch(para, texto, { kind?, mode?, outputSchema? })` | Como `submit`, resolvendo com `{ message, delivery }` quando se sabe como ela foi entregue. |
 | `editMessage(id, texto)` / `cancelMessage(id)` / `moveMessage(id, antes)` | Mexem na fila; `false` se a mensagem não está mais nela. |
 | `interrupt(nome?, { hold? })` | Interrompe turnos; devolve quantos. Com `hold`, retém a fila. |
 | `resume(nome)` | Solta a fila retida. |
-| `resolveApproval(id, decisão)` / `answerQuestion(id, respostas)` | Respondem pedidos; `false` se já estavam resolvidos. |
+| `resolveApproval(id, decisão)` / `answerQuestion(id, respostas)` | Respondem pedidos; `false` se já estavam resolvidos. `answerQuestion(id, undefined)` também recusa um pedido de segredo. |
+| `provideSecret(id, valor)` | Dá o valor de um pedido de segredo; `false` se já estava resolvido. Veja [Segredos](#segredos). |
 | `resetSession(nome)` | O próximo turno começa uma conversa nova; a atual fica no histórico. |
 | `switchSession(nome, sessionId)` / `forgetSession(nome, sessionId)` / `renameSession(nome, sessionId, título)` | Voltam a uma conversa do histórico, a tiram dele e lhe dão título (veja [Conversas](#conversas)); lançam erro com o motivo quando recusam. |
 | `restoreAgent(nome, adaptador)` / `forkAgent(de, spec)` | Trazem de volta um agente removido e criam um com a cópia da conversa de outro; lançam erro com o motivo quando recusam. |
@@ -577,7 +612,8 @@ O Node 24 roda os `.ts` da fonte sem build; o `dist/` existe só para o pacote, 
 |---|---|
 | `src/engine.ts` | O núcleo: filas, turnos, pedidos, recuperação. |
 | `src/store.ts` | Registros e log de eventos em SQLite. |
-| `src/bridge.ts` | Servidor MCP local com `ask`, `send` e `list_agents`. |
+| `src/bridge.ts` | Servidor MCP local com `ask`, `send`, `list_agents`, `request_secret` e `submit_output`. |
+| `src/schema.ts` | O validador de JSON Schema da saída estruturada. |
 | `src/adapters/` | Claude, Codex e o utilitário de processo. |
 | `src/server.ts`, `src/protocol.ts` | Servidor WebSocket e o seu contrato. |
 | `src/cli.ts` | `strelay run` e `strelay serve`. |
