@@ -339,7 +339,15 @@ export interface AgentSpec {
   options?: Record<string, unknown>;
 }
 
-export type MessageKind = 'ask' | 'send';
+/**
+ * - ask: the sender waits for the answer.
+ * - send: nobody waits.
+ * - task: a task the sender delegated (`TaskRecord`); nobody waits, and the
+ *   answer of the turn it starts is the task's result.
+ * - task_result: the engine's message with the results of tasks the receiver
+ *   delegated (`tasks`); from the agent that carried out the first of them.
+ */
+export type MessageKind = 'ask' | 'send' | 'task' | 'task_result';
 
 /**
  * How a message of the user is handed to its receiver:
@@ -450,6 +458,11 @@ export interface AgentRecord {
   removed?: boolean;
   /** Stopped with `hold`: its queue waits until the user resumes it or sends it a message. */
   held?: boolean;
+  /**
+   * The agent that created it with `delegate`, to carry out its tasks. Removing
+   * that agent removes this one too.
+   */
+  parent?: string;
 }
 
 /**
@@ -479,6 +492,42 @@ export interface MessageRecord {
   order?: number;
   /** Went into turn `turn` while it was running. */
   steered?: boolean;
+  /** Of a `task_result`: the tasks whose results it carries, in the order they ended. */
+  tasks?: number[];
+}
+
+/**
+ * Work one agent (or the user) handed to another: a turn of `to` started by
+ * the message `messageId` (kind `task`). It ends when that turn ends.
+ * - running: queued or running.
+ * - completed: the turn gave an answer, in `result`.
+ * - failed / interrupted: it gave none; `result` says why, `failure` the class.
+ * - cancelled: stopped by `task_cancel`, `task.cancel` or `message.cancel`.
+ */
+export interface TaskRecord {
+  id: number;
+  /** Who delegated it: an agent, or `user`. */
+  from: string;
+  /** Who carries it out. */
+  to: string;
+  messageId: number;
+  /** What was asked. */
+  text: string;
+  status: 'running' | 'completed' | 'failed' | 'interrupted' | 'cancelled';
+  /** The answer, or what went wrong. Absent while running. */
+  result?: string;
+  /** Present when it ended without an answer. */
+  failure?: Required<Pick<TurnFailure, 'kind' | 'sessionReusable'>> & Pick<TurnFailure, 'retryAt'>;
+  createdAt: number;
+  endedAt?: number;
+  /** The result reached `from`: the message that carries it started a turn of it, or went into one. */
+  delivered: boolean;
+  /** The turn of `from` it was delegated in; absent when the user delegated it. */
+  turn?: number;
+  /** `to` was created for it, as a child of `from`. */
+  child?: boolean;
+  /** The `task_result` message that carries its result to `from`, once there is one. */
+  wake?: number;
 }
 
 export interface TurnRecord {
@@ -607,7 +656,8 @@ export type RecordChange =
   | { type: 'request'; record: RequestRecord }
   | { type: 'item'; record: ItemRecord }
   | { type: 'commands'; record: CommandsRecord }
-  | { type: 'conversation'; record: ConversationRecord };
+  | { type: 'conversation'; record: ConversationRecord }
+  | { type: 'task'; record: TaskRecord };
 
 /**
  * Every event carries the full record after the change, so applying one twice,
@@ -626,6 +676,7 @@ export interface Snapshot {
   items: ItemRecord[];
   commands: CommandsRecord[];
   conversations: ConversationRecord[];
+  tasks: TaskRecord[];
 }
 
 /** What an `ask` rejects with when the other agent's turn gave no answer. */

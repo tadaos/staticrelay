@@ -3,13 +3,34 @@ import type { AddressInfo } from 'node:net';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
+import type { TaskRecord } from './types.ts';
+
+/** What an agent asks for with `delegate`. */
+export interface DelegateRequest {
+  task: string;
+  /** An agent it may contact; without it, a child agent is created for the task. */
+  agent?: string;
+  /** Of the child: its name, role and model. */
+  name?: string;
+  role?: string;
+  model?: string;
+}
 
 /** What one session of an agent can do through the bridge. */
 export interface BridgeCaller {
   peers(): Array<{ name: string; role: string; busy: boolean }>;
   ask(agent: string, message: string): Promise<string>;
   send(agent: string, message: string): void;
+  delegate(request: DelegateRequest): { taskId: number; agent: string };
+  /** A task this agent delegated. */
+  taskStatus(taskId: number): TaskRecord;
+  /** Stops a task this agent delegated; resolves with it as it ended. */
+  taskCancel(taskId: number): Promise<TaskRecord>;
 }
+
+/** What `delegate` tells the agent besides the ids: the result comes by itself. */
+export const DELEGATED_NEXT =
+  'The result comes to you by itself, in a message of kind task_result, when the task ends. Do not poll task_status or wait for it: go on with your other work, and end your turn when none is left.';
 
 export interface Bridge {
   /** The URL of the session that holds `secret`. */
@@ -69,6 +90,59 @@ function serverFor(caller: BridgeCaller): McpServer {
       try {
         caller.send(agent, message);
         return text(`queued for ${agent}`);
+      } catch (error) {
+        return text(error instanceof Error ? error.message : String(error), true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'delegate',
+    {
+      description:
+        'Hand a task to another agent and go on at once. Without agent, a helper agent of your own is created for it (same CLI and directory as you; it talks only to you). The result comes back by itself as a message of kind task_result; do not poll for it.',
+      inputSchema: {
+        task: z.string().describe('The whole task, with all the context the agent needs'),
+        agent: z.string().optional().describe('An agent you can contact; omit it to create a helper'),
+        name: z.string().optional().describe('Name of the helper to create'),
+        role: z.string().optional().describe('Role of the helper to create'),
+        model: z.string().optional().describe('Model of the helper to create; default yours'),
+      },
+    },
+    async (request) => {
+      try {
+        const { taskId, agent } = caller.delegate(request);
+        return text(JSON.stringify({ taskId, agent, next: DELEGATED_NEXT }, null, 2));
+      } catch (error) {
+        return text(error instanceof Error ? error.message : String(error), true);
+      }
+    },
+  );
+
+  const task = { taskId: z.number().int().describe('Id that delegate returned') };
+
+  server.registerTool(
+    'task_status',
+    { description: 'The state of a task you delegated: running, or how it ended and its result.', inputSchema: task },
+    async ({ taskId }) => {
+      try {
+        return text(JSON.stringify(caller.taskStatus(taskId), null, 2));
+      } catch (error) {
+        return text(error instanceof Error ? error.message : String(error), true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'task_cancel',
+    {
+      description:
+        'Stop a task you delegated, and whatever its turn delegated in turn. Returns the task as it ended (it may have ended otherwise first).',
+      inputSchema: task,
+    },
+    async ({ taskId }) => {
+      try {
+        return text(JSON.stringify(await caller.taskCancel(taskId), null, 2));
       } catch (error) {
         return text(error instanceof Error ? error.message : String(error), true);
       }

@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { startBridge, type Bridge, type BridgeCaller } from './bridge.ts';
+import { startBridge, type Bridge, type BridgeCaller, type DelegateRequest } from './bridge.ts';
 import { Store, type Migration } from './store.ts';
 import {
   AgentFailure,
@@ -32,6 +32,7 @@ import {
   type RequestOptions,
   type RequestRecord,
   type Snapshot,
+  type TaskRecord,
   type AdapterEvent,
   type TurnRecord,
   type TurnFailure,
@@ -53,6 +54,13 @@ export interface EngineOptions {
   interruptGraceMs?: number;
   /** An agent process with no turn for this long is closed; the next message reopens it. Default 10 min. */
   idleCloseMs?: number;
+  /**
+   * How deep agents may create agents with `delegate`: an agent nobody created
+   * is at depth 0, its children at 1, and so on. Default 3.
+   */
+  maxDepth?: number;
+  /** How many children (agents it created with `delegate`) an agent may have at once. Default 8. */
+  maxChildren?: number;
   /** Scratch directory for adapters. Default `.relay` in the cwd. */
   workDir?: string;
   /**
@@ -155,6 +163,25 @@ interface Message {
    * cannot be edited, cancelled, moved or started until the adapter says.
    */
   steering?: boolean;
+  /** Of a `task` message: the task it carries. */
+  task?: TaskState;
+  /** Of a `task_result` message: the tasks whose results it carries, as they ended. */
+  results?: TaskRecord[];
+}
+
+/** A task that has not ended yet. */
+interface TaskState {
+  record: TaskRecord;
+  /** The agent object that delegated it; undefined for the user. It alone is woken with the result. */
+  owner?: AgentState;
+  message: Message;
+  /** A cancel was asked: an end without an answer counts as cancelled. */
+  cancelling?: boolean;
+  /** Its end wakes nobody: whoever cancelled it is told otherwise, or is being stopped itself. */
+  quiet?: boolean;
+  ended?: boolean;
+  /** Told the record once it ends. */
+  waiters: Array<(record: TaskRecord) => void>;
 }
 
 /** Controls and state of the turn in progress. */
@@ -196,6 +223,12 @@ export interface Dispatched {
 interface AgentState {
   spec: AgentSpec;
   record: AgentRecord;
+  /**
+   * The id the next turn had when this object was added: its turns, and so the
+   * tasks it delegated, have ids from here on. One added again under the name
+   * owns none of those of the one before.
+   */
+  since: number;
   inbox: Message[];
   busy: boolean;
   session?: AgentSession;
@@ -293,6 +326,50 @@ function checkText(value: unknown, what: string): string {
   return value;
 }
 
+/** How a task ends, as its turn or its queue tell. */
+interface TaskOutcome {
+  status: Exclude<TaskRecord['status'], 'running'>;
+  result: string;
+  failure?: TaskRecord['failure'];
+}
+
+/** Longest name of a child an agent names, and of its role. */
+const MAX_NAME_LENGTH = 64;
+const MAX_ROLE_LENGTH = 2000;
+
+/** A model an agent asks for its child: a name the CLI takes, never an option. */
+function checkModel(value: unknown): string {
+  const model = checkText(value, 'model');
+  if (!/^[A-Za-z0-9][\w.:/@[\]-]{0,99}$/.test(model)) throw new Error(`invalid model "${model}"`);
+  return model;
+}
+
+function checkRole(value: unknown): string {
+  const role = checkText(value, 'role');
+  if (role.length > MAX_ROLE_LENGTH) throw new Error(`role must have at most ${MAX_ROLE_LENGTH} characters`);
+  return role;
+}
+
+/** What wakes the agent that delegated tasks: which ones, what was asked, and how each ended. */
+function wakeText(results: TaskRecord[]): string {
+  const blocks = results.map((task) => {
+    const head = `Task ${task.id}, delegated to ${task.to}: ${titleOf(task.text, 160) ?? ''}`;
+    switch (task.status) {
+      case 'completed':
+        return `${head}\nCompleted. Result:\n${task.result ?? ''}`;
+      case 'cancelled':
+        return `${head}\nCancelled: ${task.result ?? ''}`;
+      case 'interrupted':
+        return `${head}\nInterrupted, with no result: ${task.result ?? ''}`;
+      default:
+        return `${head}\nFailed, with no result: ${task.result ?? ''}`;
+    }
+  });
+  const intro =
+    results.length === 1 ? 'A task you delegated has ended.' : `${results.length} tasks you delegated have ended.`;
+  return `${intro} Nobody waits for an answer to this message.\n\n${blocks.join('\n\n')}`;
+}
+
 /** Pieces of text are gathered and handed on at most this often. */
 const DELTA_INTERVAL_MS = 50;
 
@@ -307,6 +384,9 @@ export class Engine {
   private readonly deltaListeners = new Set<DeltaListener>();
   /** asker -> agents it is currently blocked on. */
   private readonly waiting = new Map<string, Map<string, number>>();
+  /** Tasks that have not ended, by id; an ended one is only a record. */
+  private readonly tasks = new Map<number, TaskState>();
+  private nextTaskId: number;
   private readonly options: Required<Omit<EngineOptions, 'onUserAsk' | 'dbPath' | 'migrations' | 'onFailure' | 'exitCapMs'>> &
     Pick<EngineOptions, 'onUserAsk' | 'onFailure'>;
   private readonly store: Store;
@@ -344,10 +424,10 @@ export class Engine {
   private nextItemId: number;
   /**
    * What opening the state of a previous run changed: turns that were running
-   * (now interrupted), requests left unanswered (now expired) and messages
-   * still queued (now dropped).
+   * (now interrupted), requests left unanswered (now expired), messages still
+   * queued (now dropped) and tasks that had not ended (now interrupted).
    */
-  readonly recovered: { turns: TurnRecord[]; requests: RequestRecord[]; messages: MessageRecord[] };
+  readonly recovered: { turns: TurnRecord[]; requests: RequestRecord[]; messages: MessageRecord[]; tasks: TaskRecord[] };
   private idleWaiters: Array<() => void> = [];
   private readonly requests = new Map<number, PendingRequest>();
   /** Every conversation record, by id: the histories of the agents. */
@@ -384,6 +464,8 @@ export class Engine {
       turnTimeoutMs: options.turnTimeoutMs ?? 30 * 60_000,
       interruptGraceMs: options.interruptGraceMs ?? 10_000,
       idleCloseMs: options.idleCloseMs ?? 10 * 60_000,
+      maxDepth: options.maxDepth ?? 3,
+      maxChildren: options.maxChildren ?? 8,
       workDir: resolve(options.workDir ?? '.relay'),
       onUserAsk: options.onUserAsk,
       onFailure: options.onFailure,
@@ -394,6 +476,7 @@ export class Engine {
     this.nextTurnId = this.store.maxId('turn') + 1;
     this.nextItemId = this.store.maxId('item') + 1;
     this.nextRequestId = this.store.maxId('request') + 1;
+    this.nextTaskId = this.store.maxId('task') + 1;
     for (const record of this.store.all<ConversationRecord>('conversation')) {
       this.conversations.set(record.id, record);
       this.nextConversationId = Math.max(this.nextConversationId, record.id + 1);
@@ -428,14 +511,26 @@ export class Engine {
     const agents = allAgents
       .filter((agent) => agent.busy || agent.held)
       .map((agent): AgentRecord => ({ ...agent, busy: false, held: undefined }));
+    // Nothing of them runs anymore, and nothing wakes whoever delegated them.
+    const tasks = this.store
+      .all<TaskRecord>('task')
+      .filter((task) => task.status === 'running')
+      .map((task): TaskRecord => ({
+        ...task,
+        status: 'interrupted',
+        endedAt: now,
+        result: 'interrupted by a restart',
+        failure: { kind: 'interrupted', sessionReusable: true },
+      }));
     this.commit(
       ...turns.map((record) => ({ type: 'turn' as const, record })),
       ...requests.map((record) => ({ type: 'request' as const, record })),
       ...messages.map((record) => ({ type: 'message' as const, record })),
       ...agents.map((record) => ({ type: 'agent' as const, record })),
+      ...tasks.map((record) => ({ type: 'task' as const, record })),
       ...this.backfill(allAgents, allMessages),
     );
-    return { turns, requests, messages };
+    return { turns, requests, messages, tasks };
   }
 
   /**
@@ -555,6 +650,7 @@ export class Engine {
       items: this.store.all('item'),
       commands: this.store.all('commands'),
       conversations: this.store.all('conversation'),
+      tasks: this.store.all('task'),
     };
   }
 
@@ -597,13 +693,21 @@ export class Engine {
     for (const agent of this.agents.values()) {
       for (const message of this.drain(agent)) {
         message.record = { ...message.record, status: 'dropped', reason: reason.message };
-        this.commit({ type: 'message', record: message.record });
+        const ended = message.task && this.endTask(message.task, { status: 'interrupted', result: reason.message });
+        this.commit({ type: 'message', record: message.record }, ...(ended ? ended.changes : []));
         message.reject?.(reason);
+        ended?.after();
       }
       agent.current?.abandon(reason.message);
       this.closeSession(agent);
     }
     await this.idle(); // Let the abandoned turns record their end.
+    // Every task ended with its message or its turn; one that did not, ends here.
+    for (const task of [...this.tasks.values()]) {
+      const ended = this.endTask(task, { status: 'interrupted', result: reason.message });
+      this.commit(...ended.changes);
+      ended.after();
+    }
     // Every process the engine opened and that has not gone, those opened or closed during the stop
     // included, as the record says now that everything is closed: the ones not closed yet are killed,
     // and all are waited for at once, up to the one cap.
@@ -702,6 +806,19 @@ export class Engine {
   }
 
   private add(spec: AgentSpec, forkFrom?: ConversationRef): void {
+    this.commit(...this.prepare(spec, forkFrom));
+  }
+
+  /**
+   * Puts the agent in the engine and returns what stores it, for the caller to
+   * commit. Throws, changing nothing, when it cannot be added. `child` makes it
+   * a child of `parent`, with the capabilities that agent's record has.
+   */
+  private prepare(
+    spec: AgentSpec,
+    forkFrom?: ConversationRef,
+    child?: { parent: string; capabilities?: AdapterCapabilities },
+  ): RecordChange[] {
     this.checkName(spec.name);
     checkModes(spec);
     if (spec.sessionId !== undefined) checkText(spec.sessionId, 'sessionId');
@@ -714,10 +831,13 @@ export class Engine {
     const modesChanged = known && (known.mode !== spec.mode || known.interaction !== spec.interaction);
     const sessionId = spec.sessionId ?? known?.sessionId;
     const fork = forkFrom ?? (sessionId === undefined ? known?.forkFrom : undefined);
+    // An agent known by the name is that agent: a child stays the child of its parent.
+    const parent = child?.parent ?? known?.parent;
+    const capabilities = child?.capabilities ?? spec.adapter.capabilities;
     const record: AgentRecord = {
       name: spec.name,
       adapter: spec.adapter.kind,
-      capabilities: spec.adapter.capabilities && { ...spec.adapter.capabilities },
+      capabilities: capabilities && { ...capabilities },
       role: spec.role,
       model: spec.model,
       cwd: spec.cwd,
@@ -727,6 +847,7 @@ export class Engine {
       peers: spec.peers,
       sessionId,
       ...(fork ? { forkFrom: fork } : {}),
+      ...(parent ? { parent } : {}),
       busy: false,
       status:
         known?.status && modesChanged
@@ -743,15 +864,16 @@ export class Engine {
     this.agents.set(spec.name, {
       spec,
       record,
+      since: this.nextTurnId,
       inbox: [],
       busy: false,
       commands: commands && JSON.stringify(commands.commands),
     });
-    this.commit(
+    return [
       { type: 'agent', record },
       ...(sessionId ? this.conversationChanges(record, sessionId, {}) : []),
       ...(borrowed ? [{ type: 'commands' as const, record: { agent: spec.name, commands: borrowed.commands } }] : []),
-    );
+    ];
   }
 
   /**
@@ -828,8 +950,9 @@ export class Engine {
 
   /**
    * Takes an agent out: its running turn is abandoned, its queue dropped and its
-   * process closed. Its conversation id stays in the state, so adding an agent
-   * with the same name later continues it. False if there is no such agent.
+   * process closed, and the agents it created with `delegate` are removed too.
+   * Its conversation id stays in the state, so adding an agent with the same
+   * name later continues it. False if there is no such agent.
    */
   removeAgent(name: string): boolean {
     const agent = this.agents.get(name);
@@ -839,8 +962,16 @@ export class Engine {
     agent.record = { ...agent.record, removed: true, busy: false };
     for (const message of this.drain(agent)) {
       message.record = { ...message.record, status: 'dropped', reason: 'agent removed' };
-      this.commit({ type: 'message', record: message.record });
+      const ended =
+        message.task &&
+        this.endTask(message.task, {
+          status: 'failed',
+          result: `${name} was removed before it started the task`,
+          failure: { kind: 'unknown', sessionReusable: true },
+        });
+      this.commit({ type: 'message', record: message.record }, ...(ended ? ended.changes : []));
       message.reject?.(new Error(`${name} was removed`));
+      ended?.after();
     }
     // Now, not when the turn ends: an agent added under the same name meanwhile must not answer them.
     this.expireRequests(agent);
@@ -848,6 +979,10 @@ export class Engine {
     this.commit({ type: 'agent', record: agent.record });
     agent.current?.abandon('agent removed');
     this.closeSession(agent);
+    // Its children go with it; they end their tasks as any removed agent does.
+    for (const other of [...this.agents.values()]) {
+      if (other.record.parent === name) this.removeAgent(other.spec.name);
+    }
     return true;
   }
 
@@ -1003,6 +1138,25 @@ export class Engine {
       send: (to, text) => {
         if (!serving()) throw gone();
         this.send(name, to, text);
+      },
+      delegate: (request) => {
+        if (!serving()) throw gone();
+        const { record } = this.delegateAs(context!.agent, request);
+        return { taskId: record.id, agent: record.to };
+      },
+      taskStatus: (taskId) => {
+        if (!serving()) throw gone();
+        return this.ownTask(context!.agent, taskId);
+      },
+      taskCancel: (taskId) => {
+        try {
+          if (!serving()) throw gone();
+          this.ownTask(context!.agent, taskId);
+        } catch (error) {
+          return Promise.reject(error);
+        }
+        // It hears how the task ended from the tool: no wake-up besides.
+        return this.stopTask(taskId, true);
       },
     };
   }
@@ -1163,10 +1317,13 @@ export class Engine {
    * until the adapter answers: taken, it joins the turn; refused, it stays queued.
    */
   private steer(agent: AgentState, current: CurrentTurn, message: Message): Promise<Delivery> {
+    this.commit(this.place(agent, message));
+    return this.handOver(agent, current, message);
+  }
+
+  /** Hands a message already in the queue, and stored there, to the running turn: see `steer`. */
+  private handOver(agent: AgentState, current: CurrentTurn, message: Message): Promise<Delivery> {
     message.steering = true;
-    agent.inbox.push(message);
-    message.record = { ...message.record, order: this.orderAtEnd(agent) };
-    this.commit({ type: 'message', record: message.record });
     // Not saved: the engine is shutting down and drops it with the queue; the adapter never hears of it.
     if (this.failed) {
       message.steering = false;
@@ -1208,7 +1365,15 @@ export class Engine {
     if (index >= 0) agent.inbox.splice(index, 1);
     message.record = { ...message.record, status: 'started', turn: current.turn, steered: true };
     current.steered.push(message);
-    this.commit({ type: 'message', record: message.record });
+    this.commit({ type: 'message', record: message.record }, ...this.deliveredChanges(message));
+  }
+
+  /** The tasks whose results `message` carries, now that it reached its receiver. */
+  private deliveredChanges(message: Message): RecordChange[] {
+    if (!message.results) return [];
+    const changed = message.results.filter((record) => !record.delivered).map((record) => ({ ...record, delivered: true }));
+    message.results = message.results.map((record) => changed.find((next) => next.id === record.id) ?? record);
+    return changed.map((record) => ({ type: 'task' as const, record }));
   }
 
   /**
@@ -1246,27 +1411,317 @@ export class Engine {
   }
 
   /**
+   * The user hands `text` to agent `to` as a task: a turn of `to`, whose answer
+   * is the task's result (nobody is woken with it: it stays in the record).
+   * Returns the task as it is now. Throws if it cannot be delivered.
+   */
+  delegate(to: string, text: string): TaskRecord {
+    this.turns = 0;
+    return this.delegateAs(undefined, { task: text, agent: to }).record;
+  }
+
+  /**
+   * Hands a task to `request.agent`, or to a child of `owner` made for it when
+   * none is named. `owner` is the agent object that delegates, in a turn of its
+   * own; undefined for the user. The task, its message and the child are stored
+   * in one write.
+   */
+  private delegateAs(owner: AgentState | undefined, request: DelegateRequest): TaskState {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    if (typeof request !== 'object' || request === null) throw new Error('delegate needs a task');
+    const text = checkText(request.task, 'task');
+    const from = owner?.spec.name ?? USER;
+    let turn: number | undefined;
+    if (owner) {
+      const current = owner.current;
+      // A task belongs to the turn that delegated it: that is what stopping the turn cancels.
+      if (!current) throw new Error('tasks are delegated during a turn');
+      if (current.interrupting || current.ending) throw new Error('your turn is ending or being stopped; delegate nothing more');
+      turn = current.turn;
+    }
+    const changes: RecordChange[] = [];
+    let target: AgentState;
+    let child = false;
+    if (request.agent !== undefined) {
+      if (request.name !== undefined || request.role !== undefined || request.model !== undefined) {
+        throw new Error('name, role and model describe a helper to create; leave them out when you name an agent');
+      }
+      const to = checkText(request.agent, 'agent');
+      if (to === USER) throw this.reject(from, to, 'task', 'the user takes no tasks; use send to tell them something');
+      const refusal = this.refusal(from, to, 'task');
+      if (refusal) throw this.reject(from, to, 'task', refusal);
+      target = this.agents.get(to)!;
+    } else {
+      if (!owner) throw new Error('a task of the user needs an agent');
+      if (this.turns + this.queued() >= this.options.maxTurns) {
+        throw new Error(`turn budget of this session (${this.options.maxTurns}) is exhausted; finish your work with what you have`);
+      }
+      target = this.makeChild(owner, request, changes);
+      child = true;
+    }
+    // A message of the user lets a held agent go on, a task as any other.
+    if (!owner && target.record.held) {
+      target.record = { ...target.record, held: undefined };
+      changes.push({ type: 'agent', record: target.record });
+    }
+    const message: Message = { record: this.message(from, target.spec.name, 'task', text, 'queued') };
+    const record: TaskRecord = {
+      id: this.nextTaskId++,
+      from,
+      to: target.spec.name,
+      messageId: message.record.id,
+      text,
+      status: 'running',
+      createdAt: Date.now(),
+      delivered: false,
+      ...(turn !== undefined ? { turn } : {}),
+      ...(child ? { child: true } : {}),
+    };
+    const task: TaskState = { record, owner, message, waiters: [] };
+    message.task = task;
+    this.tasks.set(record.id, task);
+    changes.push(this.place(target, message), { type: 'task', record });
+    this.commit(...changes);
+    // Not saved: the engine is shutting down, and ends the task with the queue.
+    if (this.failed) throw this.failed;
+    this.pump(target);
+    return task;
+  }
+
+  /**
+   * Adds a child of `owner` for a task, putting what stores it (and the parent's
+   * new peer) in `changes`. It runs as its parent: same adapter, directory,
+   * options, modes and what the parent's record says its CLI offers; only its
+   * name, role and model come from the request, checked. It talks to its parent only.
+   */
+  private makeChild(owner: AgentState, request: DelegateRequest, changes: RecordChange[]): AgentState {
+    const parent = owner.spec.name;
+    const depth = this.depthOf(parent) + 1;
+    if (depth > this.options.maxDepth) {
+      throw new Error(
+        `you cannot create a helper: it would be ${depth} levels below an agent nobody created, and the limit is ${this.options.maxDepth}. Delegate to an agent you can contact, or do the work yourself`,
+      );
+    }
+    const children = [...this.agents.values()].filter((agent) => agent.record.parent === parent).length;
+    if (children >= this.options.maxChildren) {
+      throw new Error(
+        `you already have ${children} helpers, the most allowed; delegate to one of them (list_agents) instead of creating another`,
+      );
+    }
+    let name: string;
+    if (request.name !== undefined) {
+      name = checkText(request.name, 'name');
+      if (name.length > MAX_NAME_LENGTH) throw new Error(`name must have at most ${MAX_NAME_LENGTH} characters`);
+      this.checkName(name);
+      // Known by the name, it would be that agent, with its conversation and history.
+      if (this.agentRecord(name)) throw new Error(`"${name}" is the name of an agent the engine knows; choose another`);
+    } else {
+      let n = 1;
+      while (this.agentRecord(`${parent}-${n}`)) n++;
+      name = `${parent}-${n}`;
+    }
+    const model = request.model === undefined ? owner.spec.model : checkModel(request.model);
+    const role =
+      request.role === undefined ? `Helper of ${parent}: carries out the tasks it delegates.` : checkRole(request.role);
+    const spec: AgentSpec = {
+      name,
+      adapter: owner.spec.adapter,
+      role,
+      cwd: owner.spec.cwd,
+      model,
+      peers: [parent],
+      // Never more than the parent may do: its modes, as its record has them now, and its options.
+      mode: owner.record.mode,
+      interaction: owner.record.interaction,
+      options: owner.spec.options && { ...owner.spec.options },
+    };
+    changes.push(...this.prepare(spec, undefined, { parent, capabilities: owner.record.capabilities }));
+    // The parent may reach it.
+    const peers = owner.spec.peers;
+    if (peers && !peers.includes(name)) {
+      owner.spec = { ...owner.spec, peers: [...peers, name] };
+      owner.record = { ...owner.record, peers: owner.spec.peers };
+      changes.push({ type: 'agent', record: owner.record });
+    }
+    return this.agents.get(name)!;
+  }
+
+  /** How many agents created the line that leads to `name`: 0 for one nobody created. */
+  private depthOf(name: string): number {
+    let depth = 0;
+    const seen = new Set<string>([name]);
+    for (let at = this.agentRecord(name)?.parent; at !== undefined && !seen.has(at); at = this.agentRecord(at)?.parent) {
+      seen.add(at);
+      depth++;
+    }
+    return depth;
+  }
+
+  /**
+   * Task `id`, if `agent` (this very object, not another under its name) delegated
+   * it. Throws otherwise.
+   */
+  private ownTask(agent: AgentState, id: number): TaskRecord {
+    const record = this.tasks.get(id)?.record ?? (Number.isInteger(id) ? this.store.get<TaskRecord>('task', String(id)) : undefined);
+    // Its turns, and so its tasks, have ids from `since` on: one added again under the name has none of the earlier one's.
+    if (!record || record.from !== agent.spec.name || record.turn === undefined || record.turn < agent.since) {
+      throw new Error(`task ${id} is not one you delegated`);
+    }
+    return record;
+  }
+
+  /**
+   * Stops task `id`: one still queued is taken out of the queue, one running has
+   * its turn interrupted, and the tasks that turn delegated are cancelled too.
+   * Resolves with the task as it ended (it may have ended otherwise first; then
+   * as it is). Whoever delegated it is woken with the outcome. Rejects for a
+   * task the engine does not know.
+   */
+  cancelTask(id: number): Promise<TaskRecord> {
+    if (this.stopped) return Promise.reject(new Error(this.stoppedReason()));
+    return this.stopTask(id, false);
+  }
+
+  /** `cancelTask`; `quiet` ends it waking nobody, `seen` holds the tasks a cascade already reached. */
+  private stopTask(id: number, quiet: boolean, seen = new Set<number>()): Promise<TaskRecord> {
+    const task = this.tasks.get(id);
+    if (!task) {
+      const known = Number.isInteger(id) ? this.store.get<TaskRecord>('task', String(id)) : undefined;
+      return known ? Promise.resolve(known) : Promise.reject(new Error(`unknown task ${id}`));
+    }
+    seen.add(id);
+    if (quiet) task.quiet = true;
+    task.cancelling = true;
+    const ended = new Promise<TaskRecord>((resolve) => task.waiters.push(resolve));
+    const { message } = task;
+    const to = this.agents.get(task.record.to);
+    const index = to ? to.inbox.indexOf(message) : -1;
+    if (to && index >= 0) {
+      to.inbox.splice(index, 1);
+      message.record = { ...message.record, status: 'cancelled', reason: 'task cancelled' };
+      const end = this.endTask(task, { status: 'cancelled', result: 'cancelled before it started' });
+      this.commit({ type: 'message', record: message.record }, ...end.changes);
+      end.after();
+    } else if (to?.current && to.current.turn === message.record.turn) {
+      this.stopTurn(to, to.current, { tasks: true, seen });
+    }
+    // Otherwise its turn is over already and ends it on its way out.
+    return ended;
+  }
+
+  /** How a task ends with the turn of `agent` that carried it out. */
+  private taskOutcome(agent: string, result: TurnResult, failure: TurnRecord['failure']): TaskOutcome {
+    if (!failure) return { status: 'completed', result: result.text };
+    return {
+      status: failure.kind === 'interrupted' ? 'interrupted' : 'failed',
+      result: this.explain(agent, result.text, failure),
+      failure,
+    };
+  }
+
+  /**
+   * Ends a task, once: returns what stores it, and the wake-up of whoever
+   * delegated it, for the caller to commit, and what to do right after the
+   * commit. After a cancel, an end without an answer is `cancelled`; after a
+   * stop, `interrupted`. The wake-up goes only to the agent object that
+   * delegated it, still in the engine: into its running turn when it can take a
+   * message there, else into its queue, joined to a wake-up that has not started.
+   */
+  private endTask(task: TaskState, outcome: TaskOutcome): { changes: RecordChange[]; after: () => void } {
+    if (task.ended) return { changes: [], after: () => {} };
+    task.ended = true;
+    this.tasks.delete(task.record.id);
+    let { status, result } = outcome;
+    if (status !== 'completed' && task.cancelling) {
+      if (status !== 'cancelled') result = `cancelled while ${task.record.to} worked on it; it gave no result`;
+      status = 'cancelled';
+    } else if (status !== 'completed' && this.stopped) status = 'interrupted';
+    const failure: TaskRecord['failure'] =
+      status === 'completed'
+        ? undefined
+        : status === 'failed'
+          ? (outcome.failure ?? { kind: 'unknown', sessionReusable: true })
+          : { kind: 'interrupted', sessionReusable: true };
+    const { owner } = task;
+    const wakes = owner !== undefined && !task.quiet && !this.stopped && this.agents.get(owner.spec.name) === owner;
+    const joined = wakes
+      ? owner.inbox.find((queued) => queued.record.kind === 'task_result' && !queued.steering && queued.record.status === 'queued')
+      : undefined;
+    const wake: Message | undefined = !wakes
+      ? undefined
+      : (joined ?? { record: this.message(task.record.to, owner.spec.name, 'task_result', '', 'queued'), results: [] });
+    const { failure: _failure, ...rest } = task.record;
+    const record: TaskRecord = {
+      ...rest,
+      status,
+      result,
+      ...(failure ? { failure } : {}),
+      endedAt: Date.now(),
+      ...(wake ? { wake: wake.record.id } : {}),
+    };
+    task.record = record;
+    const changes: RecordChange[] = [{ type: 'task', record }];
+    let after = () => {};
+    if (wake && owner) {
+      wake.results = [...(wake.results ?? []), record];
+      wake.record = { ...wake.record, text: wakeText(wake.results), tasks: wake.results.map((result) => result.id) };
+      if (joined) changes.push({ type: 'message', record: wake.record });
+      else {
+        const current = owner.current;
+        // The exception to "only the user steers": a result may go into the turn that waits for it.
+        const steering = current !== undefined && this.canSteer(owner, wake.record.text);
+        changes.push(this.place(owner, wake));
+        after = steering ? () => void this.handOver(owner, current, wake) : () => this.pump(owner);
+      }
+    }
+    return {
+      changes,
+      after: () => {
+        after();
+        for (const told of task.waiters.splice(0)) told(record);
+      },
+    };
+  }
+
+  /**
    * Stops the turn `name` is running (every running turn when omitted). The
    * turn ends as interrupted and whoever was waiting on it is told so. With
    * `hold`, the agent does not start the next message of its queue until
-   * `resume` or a new message of the user. Returns how many turns were asked to stop.
+   * `resume` or a new message of the user. With `tasks`, the tasks the turn
+   * delegated are cancelled too, and theirs in turn. Returns how many turns were asked to stop.
    */
-  interrupt(name?: string, options: { hold?: boolean } = {}): number {
+  interrupt(name?: string, options: { hold?: boolean; tasks?: boolean } = {}): number {
     let count = 0;
     for (const agent of [...this.agents.values()]) {
       const current = agent.current;
       if ((name === undefined || agent.spec.name === name) && current) {
         count++;
-        // Stopping before anyone hears of it: no message may steer into it meanwhile.
-        current.interrupting = true;
-        if (options.hold && !agent.record.held) {
-          agent.record = { ...agent.record, held: true };
-          this.commit({ type: 'agent', record: agent.record });
-        }
-        current.interrupt();
+        this.stopTurn(agent, current, { hold: options.hold, tasks: options.tasks });
       }
     }
     return count;
+  }
+
+  /** Asks a running turn to stop; with `tasks`, cancels quietly what it delegated (`seen` against loops). */
+  private stopTurn(
+    agent: AgentState,
+    current: CurrentTurn,
+    options: { hold?: boolean; tasks?: boolean; seen?: Set<number> },
+  ): void {
+    // Stopping before anyone hears of it: no message may steer into it, and it delegates nothing more.
+    current.interrupting = true;
+    if (options.hold && !agent.record.held) {
+      agent.record = { ...agent.record, held: true };
+      this.commit({ type: 'agent', record: agent.record });
+    }
+    current.interrupt();
+    if (!options.tasks) return;
+    const seen = options.seen ?? new Set<number>();
+    for (const task of [...this.tasks.values()]) {
+      if (task.record.turn === current.turn && !seen.has(task.record.id)) {
+        void this.stopTask(task.record.id, true, seen).catch(() => {});
+      }
+    }
   }
 
   /** Lets a held agent go on with its queue. False if there is no such agent. */
@@ -1303,7 +1758,10 @@ export class Engine {
     const { message } = found;
     if (message.record.from !== USER) throw new Error(`message ${id} is not the user's`);
     message.record = { ...message.record, text };
-    this.commit({ type: 'message', record: message.record });
+    // A task of the user says what was asked: the same text.
+    const task = message.task;
+    if (task) task.record = { ...task.record, text };
+    this.commit({ type: 'message', record: message.record }, ...(task ? [{ type: 'task' as const, record: task.record }] : []));
     return true;
   }
 
@@ -1317,7 +1775,10 @@ export class Engine {
     const { agent, message } = found;
     agent.inbox.splice(agent.inbox.indexOf(message), 1);
     message.record = { ...message.record, status: 'cancelled', reason: 'cancelled by the user' };
-    this.commit({ type: 'message', record: message.record });
+    const ended =
+      message.task && this.endTask(message.task, { status: 'cancelled', result: 'the user cancelled it before it started' });
+    this.commit({ type: 'message', record: message.record }, ...(ended ? ended.changes : []));
+    ended?.after();
     message.reject?.(
       new AgentFailure(
         agent.spec.name,
@@ -1564,13 +2025,21 @@ export class Engine {
   /** Puts a message in its receiver's queue, at the end or, with `first`, ahead of the others. */
   private enqueue(message: Message, first = false): void {
     const agent = this.agents.get(message.record.to)!;
+    this.commit(this.place(agent, message, first));
+    this.pump(agent);
+  }
+
+  /**
+   * Puts a message in `agent`'s queue and returns what stores it, for the
+   * caller to commit. In the queue before anyone hears of it, so that a
+   * listener can already edit or cancel it.
+   */
+  private place(agent: AgentState, message: Message, first = false): RecordChange {
     const order = first ? (agent.inbox[0]?.record.order ?? 1) - 1 : this.orderAtEnd(agent);
     message.record = { ...message.record, order };
-    // In the queue before anyone hears of it, so that a listener can already edit or cancel it.
     if (first) agent.inbox.unshift(message);
     else agent.inbox.push(message);
-    this.commit({ type: 'message', record: message.record });
-    this.pump(agent);
+    return { type: 'message', record: message.record };
   }
 
   /**
@@ -1764,6 +2233,8 @@ export class Engine {
       { type: 'turn', record },
       { type: 'message', record: message.record },
       { type: 'agent', record: agent.record },
+      // The results it carries reach the agent now.
+      ...this.deliveredChanges(message),
     );
     try {
       if (current.interrupting || abandonedWith) throw new Error('interrupted');
@@ -1943,6 +2414,8 @@ export class Engine {
       record.sessionId = sessionId;
       record.conversation = conversationId(sessionId);
     }
+    // The task the turn carried out ends with it, in the same write, and wakes whoever delegated it.
+    const finished = message.task && this.endTask(message.task, this.taskOutcome(spec.name, result, failure));
     this.commit(
       {
         type: 'turn',
@@ -1957,8 +2430,10 @@ export class Engine {
         },
       },
       ...(superseded ? [] : [{ type: 'agent' as const, record: agent.record }, ...made]),
+      ...(finished ? finished.changes : []),
     );
     this.sessionMoved(current.context, reported);
+    finished?.after();
 
     // Messages that went into the turn get its answer, as the one that started it does.
     for (const answered of [message, ...current.steered]) {
@@ -2291,9 +2766,14 @@ export class Engine {
       '- ask(agent, message): delivers the message and blocks until that agent finishes its turn; the tool result is its answer.',
       '- send(agent, message): delivers the message and returns immediately; no answer comes back through the tool.',
       '- list_agents(): who is reachable right now.',
-      'Every turn you receive starts with a header line "[relay from=<sender> kind=<ask|send>]".',
+      '- delegate(task, agent?, name?, role?, model?): hands a task to an agent you can reach and returns at once with its taskId. Without agent, it creates a helper of your own for the task (same CLI and directory as you; it talks only to you; name, role and model are optional). The result comes back by itself in a message of kind=task_result when the task ends: do not poll or wait for it; go on with your work, and end your turn when nothing else is left.',
+      '- task_status(taskId): the state of a task you delegated, and its result once it ended.',
+      '- task_cancel(taskId): stops a task you delegated (and what it delegated in turn); returns how it ended.',
+      'Every turn you receive starts with a header line "[relay from=<sender> kind=<ask|send|task|task_result>]".',
       'kind=ask: the sender is blocked waiting. Your final message of the turn is returned to it verbatim, so make it the complete answer and do not call ask/send just to reply.',
       'kind=send: nobody is waiting. If the sender needs to hear back, use send.',
+      'kind=task: the sender delegated this task to you and is not waiting. Your final message of the turn is the task\'s result, delivered to it by itself: make it complete, and do not call ask/send just to reply.',
+      'kind=task_result: the results of tasks you delegated. Nobody waits for your answer; use them in your work.',
       'A turn without that header is a command the user ran on you directly; your final message goes to the user.',
       'The other agents do not see your conversation: put all the context they need in the message itself.',
     ]
