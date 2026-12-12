@@ -60,7 +60,13 @@ export type AdapterEvent =
   | { type: 'tool_use'; id: string; name: string; input: unknown; detail?: ToolDetail }
   | { type: 'tool_result'; id: string; isError: boolean; text: string; exitCode?: number }
   /** Something the CLI reports outside the answer. Codes so far: `compaction`, `model_rerouted`. */
-  | { type: 'notice'; level: 'info' | 'warning' | 'error'; code?: string; text: string };
+  | { type: 'notice'; level: 'info' | 'warning' | 'error'; code?: string; text: string }
+  /**
+   * The agent took in the text handed to `steer` with this `id`, at this point
+   * of the turn: the engine stores the message's item here. Also confirms the
+   * text reached the turn.
+   */
+  | { type: 'steered'; id: string };
 
 /** What an adapter needs to open a session for one agent. */
 export interface SessionInput {
@@ -91,6 +97,12 @@ export interface SessionInput {
   onStatus?: (status: Partial<AgentStatus>) => void;
   /** Tells the host which commands the agent takes. */
   onCommands?: (commands: AgentCommand[]) => void;
+  /**
+   * Corrects what the adapter declared, for this agent, once the session finds
+   * that the CLI it runs does not offer something (or does after all). Only the
+   * fields given change; may be called at any time while the session is open.
+   */
+  onCapabilities?: (capabilities: Partial<AdapterCapabilities>) => void;
   /** Directory where the adapter may write scratch files. */
   workDir: string;
   /** Adapter-specific options straight from the agent spec. */
@@ -151,12 +163,15 @@ export interface AgentSession {
   runCommand?(text: string, onEvent: (event: AdapterEvent) => void): Promise<TurnResult> | undefined;
   /**
    * Hands `text` to the turn that is running, for the agent to read before it
-   * ends. Resolves true once the CLI took it into that turn, false when it
-   * refused or no turn is running; never rejects. It settles no later than the
-   * turn does, or than `close`, and a text it accepted is answered by that
-   * turn's result. Offered when `capabilities.steer` is declared.
+   * ends. Resolves true once the CLI took it into that turn, and also when
+   * that is uncertain (the text was written and the process died, or the
+   * session was closed, before the CLI said); false only when the text was
+   * never written or the CLI refused it. Never rejects. The turn's result
+   * answers a text taken in, so `runTurn` does not settle before the CLI is
+   * done with it. Where the agent takes it in, the adapter emits
+   * `{ type: 'steered', id }`. Offered when `capabilities.steer` is declared.
    */
-  steer?(text: string): Promise<boolean>;
+  steer?(text: string, id: string): Promise<boolean>;
   /**
    * Asks the running turn to stop; `runTurn` then settles with `interrupted`.
    * Texts handed to it with `steer` that the agent has not read yet are dropped.
@@ -391,7 +406,7 @@ export type RequestRecord = {
  * that went into the turn while it ran, at the point where it went in.
  */
 export type ItemEvent =
-  | Exclude<AdapterEvent, { type: 'session' } | { type: 'delta' }>
+  | Exclude<AdapterEvent, { type: 'session' } | { type: 'delta' } | { type: 'steered' }>
   | { type: 'message'; messageId: number; text: string };
 
 /** One thing an agent said or did during a turn. Never changes once written. */

@@ -835,3 +835,126 @@ test('claude: an interrupt drops a steered message the CLI has not taken in yet'
   const texts = items(events).flatMap(({ event }) => (event.type === 'text' ? [event.text] : []));
   expect(texts).toEqual([pid, 'waiting', pid]);
 });
+
+/** An engine with one Claude agent on the fake CLI started with `args`. */
+async function claudeWith(args: string[], options: { approvals?: boolean; turnTimeoutMs?: number } = {}) {
+  const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')), ...options });
+  engines.push(engine);
+  await engine.start();
+  engine.addAgent({ name: 'a', adapter: new ClaudeAdapter(process.execPath, [fixture('fake-claude.mjs'), ...args]) });
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+  return { engine, events, ends: () => turnsEnded(events) };
+}
+
+const saidWaiting = (events: EngineEvent[]) => () =>
+  items(events).some(({ event }) => event.type === 'text' && event.text === 'waiting');
+
+/** The turn's items in order: texts, and the steered messages by text. */
+const itemTexts = (events: EngineEvent[]) =>
+  items(events).flatMap(({ event }) =>
+    event.type === 'text' ? [event.text] : event.type === 'message' ? [`message: ${event.text}`] : [],
+  );
+
+test('claude: a steered message reported started before the turn ends still gets its own answer, not the next message', async () => {
+  const { engine, events, ends } = await setup('claude');
+  const first = engine.ask(USER, 'a', 'steer-started');
+  await waitFor(saidWaiting(events));
+  const steered = engine.ask(USER, 'a', 'pid', 'steer');
+  const third = engine.ask(USER, 'a', 'resume');
+  const answer = await first;
+  expect(answer).toMatch(/^\d+$/);
+  expect(await steered).toBe(answer);
+  expect(await third).toBe('none');
+  expect(ends().map((turn) => turn.text)).toEqual([answer, 'none']);
+});
+
+test.each([
+  ['steer-race', 'singular'],
+  ['steer-race', 'none'],
+  ['steer-wait', 'singular'],
+  ['steer-wait', 'none'],
+])('claude: a turn (%s) whose results name the steered message as %s ends when it is answered', async (action, form) => {
+  const { engine, events, ends } = await claudeWith([`--result-uuids=${form}`, '--quiet-start'], { turnTimeoutMs: 3000 });
+  const first = engine.ask(USER, 'a', action);
+  await waitFor(saidWaiting(events));
+  expect((await engine.dispatch('a', 'pid', { mode: 'steer' })).delivery).toBe('steered');
+  expect(await first).toMatch(action === 'steer-wait' ? /^got: pid$/ : /^\d+$/);
+  expect(ends()).toHaveLength(1);
+});
+
+test('claude: with a cancelled approval, the steered message the CLI runs after does not turn the interruption into a success', async () => {
+  const { engine, events, ends } = await setup('claude', true);
+  engine.on((event) => {
+    const asked = approvalAsked(event);
+    if (asked) engine.resolveApproval(asked.id, { type: 'cancel' });
+  });
+  const first = engine.ask(USER, 'a', 'steer-go').catch((error: Error) => error.message);
+  await waitFor(saidWaiting(events));
+  const steered = engine.ask(USER, 'a', 'pid', 'steer').catch((error: Error) => error.message);
+  expect(await first).toMatch(/interrupted/);
+  expect(await steered).toMatch(/interrupted/);
+  await engine.idle();
+  expect(ends().map((turn) => turn.status)).toEqual(['interrupted']);
+});
+
+test('claude: a process that dies after taking a steered message in does not get it again', async () => {
+  const { engine, events, ends } = await setup('claude');
+  const first = engine.ask(USER, 'a', 'steer-die').catch((error: Error) => error.message);
+  await waitFor(saidWaiting(events));
+  const { delivery } = await engine.dispatch('a', 'pid', { mode: 'steer' });
+  expect(delivery).toBe('steered');
+  expect(await first).toMatch(/exited with code 3/);
+  await engine.idle();
+  expect(ends()).toHaveLength(1);
+  expect(engine.snapshot().messages.at(-1)).toMatchObject({ text: 'pid', status: 'started', steered: true });
+});
+
+test('claude: a continuation that dies keeps the cost and tokens of the part that ended', async () => {
+  const { engine, events, ends } = await setup('claude');
+  const first = engine.ask(USER, 'a', 'steer-race').catch((error: Error) => error.message);
+  await waitFor(saidWaiting(events));
+  await engine.dispatch('a', 'die', { mode: 'steer' });
+  expect(await first).toMatch(/exited/);
+  expect(ends()[0]).toMatchObject({ status: 'failed', costUsd: 0.01, usage: { outputTokens: 20 } });
+});
+
+test('claude: a CLI without the lifecycle signals corrects the agent record to no steer', async () => {
+  const { engine, events } = await claudeWith(['--no-lifecycle']);
+  expect(engine.snapshot().agents[0]!.capabilities?.steer).toBe(true);
+  await engine.ask(USER, 'a', 'pid');
+  expect(engine.snapshot().agents[0]!.capabilities?.steer).toBe(false);
+  void events;
+});
+
+describe.each(['claude', 'codex'])('%s: where a steered message goes in', (kind) => {
+  test('its item comes before the answer, with the confirmation and the answer in one burst', async () => {
+    const { engine, events } = await setup(kind);
+    const first = engine.ask(USER, 'a', kind === 'claude' ? 'steer-wait' : 'steer-burst');
+    await waitFor(saidWaiting(events));
+    await engine.ask(USER, 'a', 'pid', 'steer');
+    expect(await first).toBe('got: pid');
+    expect(itemTexts(events)).toEqual(['waiting', 'message: pid', 'got: pid']);
+  });
+});
+
+test('codex: a steer whose turn ends before the request is answered is not run again', async () => {
+  const { engine, events, ends } = await setup('codex');
+  const first = engine.ask(USER, 'a', 'steer-late');
+  await waitFor(saidWaiting(events));
+  expect((await engine.dispatch('a', 'pid', { mode: 'steer' })).delivery).toBe('steered');
+  expect(await first).toBe('got: pid');
+  await engine.idle();
+  expect(ends()).toHaveLength(1);
+  expect(itemTexts(events)).toEqual(['waiting', 'message: pid', 'got: pid']);
+});
+
+test('codex: a server that dies with a steer unanswered does not get it again', async () => {
+  const { engine, events, ends } = await setup('codex');
+  const first = engine.ask(USER, 'a', 'steer-die').catch((error: Error) => error.message);
+  await waitFor(saidWaiting(events));
+  expect((await engine.dispatch('a', 'pid', { mode: 'steer' })).delivery).toBe('steered');
+  expect(await first).toMatch(/exited with code 3/);
+  await engine.idle();
+  expect(ends()).toHaveLength(1);
+});

@@ -607,3 +607,37 @@ test('clients steer messages, edit the queue and hold an agent', async () => {
   await client.waitFor((event) => event.type === 'message' && event.record.id === three.messageId && event.record.status === 'started');
   await expect(client.command({ type: 'agent.resume', name: 'nobody' })).rejects.toMatchObject({ code: 'rejected' });
 });
+
+test('a command still running is not forgotten, however many finish after it', async () => {
+  const handed: string[] = [];
+  let release!: (taken: boolean) => void;
+  const slow: AgentAdapter = {
+    kind: 'slow',
+    capabilities: { interrupt: true, steer: true },
+    open: () => {
+      let finish: ((result: { text: string; isError: boolean; interrupted?: boolean }) => void) | undefined;
+      return {
+        alive: true,
+        runTurn: () => new Promise((res) => (finish = res)),
+        steer(text) {
+          handed.push(text);
+          return new Promise<boolean>((res) => (release = res));
+        },
+        interrupt: () => finish?.({ text: 'interrupted', isError: true, interrupted: true }),
+        close: () => finish?.({ text: 'closed', isError: true }),
+      };
+    },
+  };
+  const { server } = await serve({ slow: () => slow });
+  const client = await connect(server);
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'slow' } });
+  await client.command({ type: 'message.send', to: 'a', text: 'first' });
+  const steer = { type: 'message.send', to: 'a', text: 'steer me', mode: 'steer' } as const;
+  const pending = client.command(steer, 'slow-1');
+  while (handed.length === 0) await new Promise((res) => setTimeout(res, 5));
+  await Promise.all(Array.from({ length: 2001 }, () => client.command({ type: 'turn.interrupt', agent: 'nobody' })));
+  const again = client.command(steer, 'slow-1');
+  release(true);
+  expect(await again).toEqual(await pending);
+  expect(handed).toHaveLength(1);
+});

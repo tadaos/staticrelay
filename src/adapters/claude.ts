@@ -296,14 +296,22 @@ export class ClaudeAdapter implements AgentAdapter {
        * after; that turn is still this one, so the turn ends only when none is left.
        */
       steers: Map<string, Steer>;
-      /** Result of the part of the turn that ended while a steered message was still waiting. */
+      /**
+       * Result of the parts that ended while a steered message was still waiting:
+       * the last one, unless one before it failed or was interrupted, which then
+       * decides how the turn ends (a later part never makes it better).
+       */
       partial?: TurnResult;
       /** Cost and tokens of the parts that ended. */
       spent: { costUsd?: number; usage?: TokenUsage };
     }
     interface Steer {
-      /** Taken in by the agent, or dropped. */
-      done: boolean;
+      /** The engine's id for it. */
+      id: string;
+      /** The agent began on it (`steered` went out). */
+      consumed: boolean;
+      /** A result answered it, the CLI reported it completed, or it was dropped: nothing more of it will run. */
+      resolved: boolean;
       /** Tells `steer` the outcome; unset once told. */
       answer?: (taken: boolean) => void;
     }
@@ -354,13 +362,31 @@ export class ClaudeAdapter implements AgentAdapter {
     const settle = (result: TurnResult) => {
       const current = turn;
       turn = undefined;
-      // Nothing that waits on the turn outlives it (the process died, or was closed).
-      for (const steer of current?.steers.values() ?? []) steer.answer?.(false);
+      // Written and not refused, then the process died or was closed: it may have been
+      // read, and an uncertain delivery counts as made (it must not run a second time).
+      for (const steer of current?.steers.values() ?? []) steer.answer?.(true);
       current?.finish(result);
     };
+    /** The turn ends without an answer; what its parts already spent still counts. */
+    const fail = (text: string, failure: TurnFailure) =>
+      settle({
+        sessionId,
+        text,
+        isError: true,
+        failure,
+        costUsd: turn?.spent.costUsd,
+        usage: turn?.spent.usage,
+      });
     const answerSteer = (steer: Steer | undefined, taken: boolean) => steer?.answer?.(taken);
-    const waiting = (current: Turn) => [...current.steers.values()].some((steer) => !steer.done);
-    /** Ends the turn with its last result once no steered message is left to run. */
+    /** The agent began on it: where its item goes in the turn. */
+    const consume = (current: Turn, steer: Steer) => {
+      answerSteer(steer, true);
+      if (steer.consumed) return;
+      steer.consumed = true;
+      current.onEvent({ type: 'steered', id: steer.id });
+    };
+    const waiting = (current: Turn) => [...current.steers.values()].some((steer) => !steer.resolved);
+    /** Ends the turn once it has a result and no steered message is left to run. */
     const settleIfDone = (current: Turn) => {
       if (!current.partial || waiting(current) || turn !== current) return;
       settle({ ...current.partial, costUsd: current.spent.costUsd, usage: current.spent.usage });
@@ -461,6 +487,7 @@ export class ClaudeAdapter implements AgentAdapter {
           command_uuid?: string;
           state?: string;
           user_message_uuids?: string[];
+          user_message_uuid?: string;
         };
 
         if (line.type === 'rate_limit_event') {
@@ -489,17 +516,21 @@ export class ClaudeAdapter implements AgentAdapter {
         }
 
         if (line.type === 'command_lifecycle') {
-          const steer = turn?.steers.get(line.command_uuid ?? '');
-          if (!steer || !turn) return;
+          const current = turn;
+          const steer = current?.steers.get(line.command_uuid ?? '');
+          if (!steer || !current) return;
+          // `started` comes before the result that answers it: only that result, or
+          // `completed` after it, says nothing more of it will run.
           if (line.state === 'queued') answerSteer(steer, true);
-          else if (line.state === 'started' || line.state === 'completed') {
-            steer.done = true;
-            answerSteer(steer, true);
+          else if (line.state === 'started') consume(current, steer);
+          else if (line.state === 'completed') {
+            consume(current, steer);
+            steer.resolved = true;
           } else if (line.state === 'cancelled') {
-            steer.done = true;
             answerSteer(steer, false);
-            settleIfDone(turn);
+            steer.resolved = true;
           }
+          settleIfDone(current);
           return;
         }
 
@@ -508,6 +539,8 @@ export class ClaudeAdapter implements AgentAdapter {
             steerable =
               line.capabilities?.includes('msg_lifecycle_v1') === true &&
               line.capabilities.includes('interrupt_cancel_queued_v1');
+            // The adapter declares steer; this CLI may be too old to give it.
+            input.onCapabilities?.({ steer: steerable });
             // Whatever the CLI takes that it did not describe is still a command.
             this.undescribed = line.slash_commands ?? [];
             this.terminalOnly = new Set(line.terminal_slash_commands ?? []);
@@ -660,13 +693,14 @@ export class ClaudeAdapter implements AgentAdapter {
           const current = turn;
           if (costUsd !== undefined) current.spent.costUsd = (current.spent.costUsd ?? 0) + costUsd;
           current.spent.usage = addUsage(current.spent.usage, turnUsage(line.usage));
-          for (const uuid of line.user_message_uuids ?? []) {
+          const answered = line.user_message_uuids ?? (line.user_message_uuid ? [line.user_message_uuid] : []);
+          for (const uuid of answered) {
             const steer = current.steers.get(uuid);
             if (!steer) continue;
-            steer.done = true;
-            answerSteer(steer, true);
+            consume(current, steer);
+            steer.resolved = true;
           }
-          current.partial = outcome;
+          if (!current.partial?.isError) current.partial = outcome;
           // A steered message still waiting runs next, as part of this turn. After an
           // interrupt that did not drop it (a cancelled approval ends the turn by itself), drop it now.
           if (waiting(current) && current.interrupting) child.write(interruptRequest());
@@ -700,12 +734,7 @@ export class ClaudeAdapter implements AgentAdapter {
 
     const died = (detail: string) => {
       alive = false;
-      settle({
-        sessionId,
-        text: detail,
-        isError: true,
-        failure: { kind: 'transport', sessionReusable: !/No conversation found/i.test(detail) },
-      });
+      fail(detail, { kind: 'transport', sessionReusable: !/No conversation found/i.test(detail) });
     };
     child.closed.then(
       ({ code, stderr }) => died(`claude exited with code ${code}. ${stderr.trim()}`.trim()),
@@ -753,13 +782,15 @@ export class ClaudeAdapter implements AgentAdapter {
           result.isError || result.text ? result : { ...result, text: `Ran /${name}.` },
         );
       },
-      steer(text) {
+      steer(text, id) {
         const current = turn;
         if (!alive || !current || current.interrupting || !steerable) return Promise.resolve(false);
         const uuid = randomUUID();
         return new Promise<boolean>((resolve) => {
           const steer: Steer = {
-            done: false,
+            id,
+            consumed: false,
+            resolved: false,
             answer: (taken) => {
               steer.answer = undefined;
               resolve(taken);
@@ -775,7 +806,8 @@ export class ClaudeAdapter implements AgentAdapter {
         child.write(interruptRequest());
       },
       close() {
-        for (const steer of turn?.steers.values() ?? []) steer.answer?.(false);
+        // Settled here, not when the process is gone: the engine reads the cost of an abandoned turn now.
+        fail('claude was closed', { kind: 'transport' });
         child.kill();
       },
     };

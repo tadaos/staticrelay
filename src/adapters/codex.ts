@@ -155,6 +155,8 @@ function resolveWindowsShim(): { command: string; args: string[] } | undefined {
 interface Item {
   type?: string;
   id?: string;
+  /** A user message: the `clientUserMessageId` it was sent with. */
+  clientId?: string | null;
   text?: string;
   command?: string;
   cwd?: string;
@@ -434,12 +436,18 @@ export class CodexAdapter implements AgentAdapter {
        * handled once the answer says which turn is this one.
        */
       early: Incoming[];
-      /** `steer` calls not answered yet; the turn's end answers them false. */
-      steers: Set<(taken: boolean) => void>;
     }
     /** Latest quota report of the server. */
     let rateLimits: RateLimits | undefined;
     let turn: Turn | undefined;
+    /**
+     * Texts handed to `turn/steer`, by the `clientUserMessageId` sent with them.
+     * Kept past the turn's end: the answer to the request may come after it.
+     */
+    const steers = new Map<
+      string,
+      { id: string; turn: Turn; consumed: boolean; answered: boolean; answer: (taken: boolean) => void }
+    >();
     /** Turns already settled here; Codex may still send events for them. */
     const stale = new Set<string>();
 
@@ -447,7 +455,8 @@ export class CodexAdapter implements AgentAdapter {
       const current = turn;
       turn = undefined;
       if (current?.id) stale.add(current.id);
-      for (const answer of current?.steers ?? []) answer(false);
+      // Kept only while the request still waits for its answer.
+      for (const [clientId, steer] of steers) if (steer.turn === current && steer.answered) steers.delete(clientId);
       current?.finish(result);
     };
 
@@ -625,6 +634,15 @@ export class CodexAdapter implements AgentAdapter {
 
         const item = params.item as Item | undefined;
         const itemId = typeof params.itemId === 'string' ? params.itemId : undefined;
+        if ((message.method === 'item/started' || message.method === 'item/completed') && item?.type === 'userMessage') {
+          // The steered text, in the turn: delivered, whatever the answer to the request says or when.
+          const steer = steers.get(item.clientId ?? '');
+          if (!steer || steer.consumed) return;
+          steer.consumed = true;
+          steer.answer(true);
+          turn.onEvent({ type: 'steered', id: steer.id });
+          return;
+        }
         if (message.method === 'item/started' && item) {
           if (item.id) items.set(item.id, item);
           if (item.type === 'webSearch' && !searchQuery(item)) return;
@@ -851,7 +869,6 @@ export class CodexAdapter implements AgentAdapter {
           reasoning: new Map(),
           plans: 0,
           early: [],
-          steers: new Set(),
         };
       });
       const mine = turn!;
@@ -910,31 +927,42 @@ export class CodexAdapter implements AgentAdapter {
         // The server runs the compaction as a turn of its own.
         return run(onEvent, 'Context compacted.', (threadId) => request('thread/compact/start', { threadId }), true);
       },
-      steer(text) {
+      steer(text, id) {
         const current = turn;
         // Only into a turn whose id is known: `turn/steer` names the turn it expects.
         if (!alive || !current || !current.answered || !current.id || !sessionId || current.interrupting) {
           return Promise.resolve(false);
         }
-        const { id: turnId } = current;
+        const clientId = randomUUID();
         return new Promise<boolean>((resolve) => {
+          let told = false;
           const answer = (taken: boolean) => {
-            if (!current.steers.delete(answer)) return;
+            if (told) return;
+            told = true;
             resolve(taken);
           };
-          current.steers.add(answer);
+          const steer = { id, turn: current, consumed: false, answered: false, answer };
+          steers.set(clientId, steer);
+          // The item may still come while the turn runs; after it, nothing of this one will.
+          const done = (taken: boolean) => {
+            answer(taken);
+            steer.answered = true;
+            if (turn !== current) steers.delete(clientId);
+          };
           request(
             'turn/steer',
             {
               threadId: sessionId,
-              expectedTurnId: turnId,
-              clientUserMessageId: randomUUID(),
+              expectedTurnId: current.id,
+              clientUserMessageId: clientId,
               input: [{ type: 'text', text, text_elements: [] }],
             },
             undefined,
-            // As the answer is read: the turn may end in the lines that follow it.
-            (value) => answer(turn === current && value.turnId === turnId),
-          ).catch(() => answer(false)); // -32600: that turn is no longer running.
+            () => done(true),
+          ).catch((error: unknown) =>
+            // A refusal (-32600: no such turn running) is certain; a dead or silent server is not.
+            done(error instanceof RequestFailure),
+          );
         });
       },
       interrupt() {
@@ -944,7 +972,6 @@ export class CodexAdapter implements AgentAdapter {
         followUp(turn);
       },
       close() {
-        for (const answer of turn?.steers ?? []) answer(false);
         child.kill();
       },
     };

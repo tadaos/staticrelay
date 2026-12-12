@@ -158,6 +158,16 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     return outcome.result;
   };
 
+  /** Over the limit, forgets the oldest finished command; one still running is never forgotten. */
+  const forgetOldest = () => {
+    if (outcomes.size <= REMEMBERED_COMMANDS) return;
+    for (const [id, known] of outcomes) {
+      if (known instanceof Promise) continue;
+      outcomes.delete(id);
+      return;
+    }
+  };
+
   /** Runs a command once per id; one that settles later (`message.send`) is remembered as it runs. */
   const runOnce = (commandId: string, command: Command): CommandResult | Promise<CommandResult> => {
     const known = outcomes.get(commandId);
@@ -167,16 +177,22 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
       const result = run(command);
       outcome =
         result instanceof Promise
-          ? result.then(
-              (settled): Outcome => ({ result: settled }),
-              (error: unknown): Outcome => ({ error: refusalOf(error) }),
-            )
+          ? result
+              .then(
+                (settled): Outcome => ({ result: settled }),
+                (error: unknown): Outcome => ({ error: refusalOf(error) }),
+              )
+              .then((settled) => {
+                // Same place in the order; from now on it may be forgotten like any other.
+                if (outcomes.get(commandId) === outcome) outcomes.set(commandId, settled);
+                return settled;
+              })
           : { result };
     } catch (error) {
       outcome = { error: refusalOf(error) };
     }
     outcomes.set(commandId, outcome);
-    if (outcomes.size > REMEMBERED_COMMANDS) outcomes.delete(outcomes.keys().next().value!);
+    forgetOldest();
     return unwrap(outcome);
   };
 

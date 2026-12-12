@@ -20,6 +20,13 @@
 //             "got: <its last line>" in the same turn
 //   steer-race  a message written during the turn is queued, but the turn ends first
 //             ("first"); the CLI then runs the message as a turn of its own
+//   steer-started  as steer-race, but the message is reported "started" before the turn ends
+//   steer-go    queues a message written during the turn, then asks permission for a command;
+//             a refusal that interrupts ends the turn, and the queued message runs right after
+//   steer-die   a message written during the turn is applied ("applied"), and the process
+//             dies before reporting anything of it
+// With --result-uuids=singular a result names only `user_message_uuid`; with
+// --result-uuids=none it names none (the lifecycle lines still say).
 // A message written while a turn hangs stays queued: an interrupt with
 // cancel_queued drops it, one without runs it after the interrupted turn.
 // Messages with a uuid get command_lifecycle lines and the result lists the uuids
@@ -31,7 +38,13 @@
 // reports a quota before each answer and its context on request.
 import { createInterface } from 'node:readline';
 
-const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
+/** Lines held back to go out in one write, as one burst of output. */
+let burst;
+const send = (message) => {
+  const line = `${JSON.stringify(message)}\n`;
+  if (burst) burst.push(line);
+  else process.stdout.write(line);
+};
 const resume = process.argv.indexOf('--resume');
 let session_id = resume > 0 ? process.argv[resume + 1] : 'session-1';
 let turns = 0;
@@ -39,6 +52,9 @@ let cost = 0;
 /** A block the stream is in the middle of, sent cut short if the turn is interrupted. */
 let cutting;
 const lifecycle = !process.argv.includes('--no-lifecycle');
+// With --quiet-start a message taken in during a turn gets no "started" line.
+const quietStart = process.argv.includes('--quiet-start');
+const resultUuids = process.argv.find((arg) => arg.startsWith('--result-uuids='))?.slice(15) ?? 'list';
 /** The turn running: the uuid of the message that started it, and those it took in since. */
 let current;
 /** Messages written during a turn that it has not taken in. */
@@ -57,7 +73,8 @@ const usage = {
 const result = (fields) => {
   cost += 0.01;
   const uuids = current ? [current.uuid, ...current.taken].filter(Boolean) : [];
-  send({ type: 'result', session_id, total_cost_usd: cost, usage, ...(lifecycle ? { user_message_uuids: uuids } : {}), ...fields });
+  const named = !lifecycle || resultUuids === 'none' ? {} : resultUuids === 'singular' ? { user_message_uuid: uuids[0] } : { user_message_uuids: uuids };
+  send({ type: 'result', session_id, total_cost_usd: cost, usage, ...named, ...fields });
   for (const uuid of uuids) stage(uuid, 'completed');
   current = undefined;
   // What was written during the turn and not taken in runs next, as a turn of its own.
@@ -116,6 +133,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     return;
   }
   if (message.type === 'control_request') {
+    // An idle CLI has nothing to stop.
+    if (!current) {
+      send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response: { still_queued: [], cancelled: [] } } });
+      return;
+    }
     const dropped = message.request.cancel_queued ? queued.splice(0) : [];
     for (const { uuid } of dropped) stage(uuid, 'cancelled');
     const response = { still_queued: queued.map(({ uuid }) => uuid), cancelled: dropped.map(({ uuid }) => uuid) };
@@ -130,14 +152,28 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   }
   if (current) {
     // Written while a turn runs.
+    if (current.action === 'steer-die') {
+      assistant('msg-applied', [{ type: 'text', text: 'applied' }]);
+      process.exit(3);
+    }
+    // Taken in and answered in the same write as its receipt.
+    if (current.action === 'steer-wait') burst = [];
     stage(message.uuid, 'queued');
     if (current.action === 'steer-wait') {
-      stage(message.uuid, 'started');
+      if (!quietStart) stage(message.uuid, 'started');
       current.taken.push(message.uuid);
-      return answer(`got: ${message.message.content[0].text.split('\n').at(-1)}`);
+      answer(`got: ${message.message.content[0].text.split('\n').at(-1)}`);
+      process.stdout.write(burst.join(''));
+      burst = undefined;
+      return;
     }
+    const { action } = current;
+    if (action === 'steer-started') stage(message.uuid, 'started');
     queued.push(message);
-    if (current.action === 'steer-race') answer('first');
+    if (action === 'steer-race' || action === 'steer-started') answer('first');
+    if (action === 'steer-go') {
+      send({ type: 'control_request', request_id: 'perm-2', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'touch y' }, permission_suggestions: [] } });
+    }
     return;
   }
   stage(message.uuid, 'queued');

@@ -801,14 +801,14 @@ function steerable(options: { steer?: boolean; deaf?: boolean } = {}) {
     kind: 'fake',
     capabilities: { interrupt: true, steer: options.steer ?? true },
     open(input) {
-      let running: { stop(): void } | undefined;
+      let running: { stop(): void; onEvent: (event: AdapterEvent) => void } | undefined;
       const runTurn = (prompt: string, onEvent: (event: AdapterEvent) => void) =>
         new Promise<TurnResult>((res) => {
           const end = (result: TurnResult) => {
             running = undefined;
             res(result);
           };
-          running = { stop: () => end({ text: 'interrupted', isError: true, interrupted: true }) };
+          running = { onEvent, stop: () => end({ text: 'interrupted', isError: true, interrupted: true }) };
           turns.push({ prompt, onEvent, finish: (text) => end({ text, isError: false }) });
           if (prompt.endsWith('approve')) void input.requestApproval!('Bash', {});
         });
@@ -816,10 +816,14 @@ function steerable(options: { steer?: boolean; deaf?: boolean } = {}) {
         alive: true,
         runTurn,
         runCommand: (text, onEvent) => (text === '/compact' ? runTurn(text, onEvent) : undefined),
-        async steer(text) {
-          if (!running) return false;
+        async steer(text, id) {
+          const turn = running;
+          if (!turn) return false;
           handed.push(text);
-          return control.answer(text);
+          const taken = await control.answer(text);
+          // Where the agent took it in.
+          if (taken) turn.onEvent({ type: 'steered', id });
+          return taken;
         },
         interrupt() {
           if (!options.deaf) running?.stop();
@@ -1099,7 +1103,7 @@ test('a failed turn does not hold the queue', async () => {
   await engine.stop();
 });
 
-test('a steered message whose turn is interrupted gets the interruption; one still on its way when the turn is abandoned waits in the queue', async () => {
+test('a steered message whose turn is interrupted gets the interruption; one still on its way when the turn is abandoned ends with it', async () => {
   // Accepted, then the turn is interrupted: the message shares the turn's end.
   {
     const engine = new Engine();
@@ -1113,7 +1117,8 @@ test('a steered message whose turn is interrupted gets the interruption; one sti
     await expect(steered).rejects.toThrow(/interrupted/);
     await engine.stop();
   }
-  // The adapter never answers, and the turn times out: the message is queued and runs next.
+  // The adapter never answers, and the turn times out: it may have reached the agent,
+  // so it ends with the turn instead of running again.
   {
     const engine = new Engine({ turnTimeoutMs: 50 });
     const { adapter, turns, control } = steerable();
@@ -1123,13 +1128,14 @@ test('a steered message whose turn is interrupted gets the interruption; one sti
     engine.on((event) => events.push(event));
     void engine.ask(USER, 'a', 'work').catch(() => {});
     await until(() => turns.length === 1);
-    const dispatched = engine.dispatch('a', 'on its way', { mode: 'steer' });
-    expect((await dispatched).delivery).toBe('queued');
-    await until(() => turns.length === 2);
-    expect(turns[1]!.prompt).toMatch(/on its way$/);
+    const waiting = engine.ask(USER, 'a', 'on its way', 'steer');
+    await expect(waiting).rejects.toThrow(/timed out/);
+    await engine.idle();
+    expect(turns).toHaveLength(1);
+    expect([...messagesOf(events).values()].at(-1)).toMatchObject({ status: 'started', steered: true, turn: 1 });
     await engine.stop();
   }
-  // Stopped while the adapter has not answered: the message is dropped, and dispatch still settles.
+  // Stopped while the adapter has not answered: the same, and dispatch still settles.
   {
     const engine = new Engine();
     const { adapter, turns, control } = steerable();
@@ -1140,7 +1146,7 @@ test('a steered message whose turn is interrupted gets the interruption; one sti
     const dispatched = engine.dispatch('a', 'on its way', { mode: 'steer' });
     await tick();
     await engine.stop();
-    expect(await dispatched).toMatchObject({ delivery: 'queued', message: { status: 'dropped' } });
+    expect(await dispatched).toMatchObject({ delivery: 'steered', message: { status: 'started', steered: true } });
   }
 });
 
@@ -1184,5 +1190,137 @@ test('listeners that act on the queue as messages start or go into a turn', asyn
   expect(refused).toEqual(['steering', 'started']);
   expect(messagesOf(events).get(victim)).toMatchObject({ status: 'cancelled' });
   expect(turns.map((turn) => turn.prompt.split('\n').at(-1))).toEqual(['first', 'steered', 'second']);
+  await engine.stop();
+});
+
+/** Settles with `promise`, or with "pending" if it has not settled after a while. */
+const settledOrPending = <T>(promise: Promise<T>) =>
+  Promise.race([promise.then(String, (error: Error) => `rejected: ${error.message}`), tick(100).then(() => 'pending')]);
+
+test('a stop by a listener of the release of a held queue settles the message that released it', async () => {
+  const engine = new Engine();
+  const { adapter, turns } = steerable();
+  engine.addAgent({ name: 'a', adapter });
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+  void engine.ask(USER, 'a', 'first').catch(() => {});
+  await until(() => turns.length === 1);
+  engine.interrupt('a', { hold: true });
+  await until(() => turnsEnded(events).length === 1);
+  let stopping: Promise<void> | undefined;
+  engine.on((event) => {
+    if (event.type === 'agent' && !event.record.held && !stopping) stopping = engine.stop();
+  });
+  expect(await settledOrPending(engine.ask(USER, 'a', 'release'))).toMatch(/^rejected: .*stopped/);
+  await stopping;
+  expect([...messagesOf(events).values()].some((message) => message.status === 'queued')).toBe(false);
+});
+
+test('a turn can be stopped as soon as listeners hear of it, and a hold is in place before they hear of it', async () => {
+  // Interrupted with hold from the start of its message: it never reaches the adapter.
+  {
+    const engine = new Engine();
+    const { adapter, turns } = steerable();
+    engine.addAgent({ name: 'a', adapter });
+    const counted: number[] = [];
+    engine.on((event) => {
+      if (event.type === 'message' && event.record.status === 'started' && event.record.text === 'first') {
+        counted.push(engine.interrupt('a', { hold: true }));
+      }
+    });
+    await expect(engine.ask(USER, 'a', 'first')).rejects.toThrow(/interrupted/);
+    expect(counted).toEqual([1]);
+    expect(turns).toHaveLength(0);
+    expect(engine.snapshot().agents[0]!.held).toBe(true);
+    await engine.stop();
+  }
+  // Stopped from the start of its message: the adapter is not asked, and the stop does not wait for a timeout.
+  {
+    const engine = new Engine();
+    const { adapter, turns } = steerable();
+    engine.addAgent({ name: 'a', adapter });
+    let stopping: Promise<void> | undefined;
+    engine.on((event) => {
+      if (event.type === 'message' && event.record.status === 'started') stopping ??= engine.stop();
+    });
+    const asked = engine.ask(USER, 'a', 'first').catch((error: Error) => error.message);
+    expect(await settledOrPending(stopping!)).not.toBe('pending');
+    expect(await asked).toMatch(/stopped/);
+    expect(turns).toHaveLength(0);
+  }
+  // While the hold is being told, the turn already counts as stopping: no message steers into it.
+  {
+    const engine = new Engine();
+    const { adapter, turns, handed } = steerable({ deaf: true });
+    engine.addAgent({ name: 'a', adapter });
+    const deliveries: Array<Promise<unknown>> = [];
+    engine.on((event) => {
+      if (event.type === 'agent' && event.record.held && deliveries.length === 0) {
+        deliveries.push(engine.dispatch('a', 'sneak in', { mode: 'steer' }).then((d) => d.delivery));
+      }
+    });
+    void engine.ask(USER, 'a', 'first').catch(() => {});
+    await until(() => turns.length === 1);
+    engine.interrupt('a', { hold: true });
+    expect(await deliveries[0]).toBe('queued');
+    expect(handed).toEqual([]);
+    await engine.stop();
+  }
+});
+
+test('an abandoned turn keeps the cost and tokens its adapter reported', async () => {
+  const engine = new Engine({ turnTimeoutMs: 30 });
+  const usage = { inputTokens: 10, outputTokens: 2 };
+  engine.addAgent({
+    name: 'a',
+    adapter: {
+      kind: 'fake',
+      open: () => {
+        let settle: ((result: TurnResult) => void) | undefined;
+        return {
+          alive: true,
+          runTurn: () => new Promise<TurnResult>((res) => (settle = res)),
+          interrupt() {},
+          // As the Claude adapter does: what the parts that ended spent, at once.
+          close: () => settle?.({ text: 'closed', isError: true, costUsd: 0.5, usage }),
+        };
+      },
+    },
+  });
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+  await expect(engine.ask(USER, 'a', 'go')).rejects.toThrow(/timed out/);
+  expect(turnsEnded(events)[0]).toMatchObject({ status: 'failed', costUsd: 0.5, usage });
+  await engine.stop();
+});
+
+test('idle() does not wait for the queue of a held agent', async () => {
+  const engine = new Engine();
+  const { adapter, turns } = steerable();
+  engine.addAgent({ name: 'a', adapter });
+  void engine.ask(USER, 'a', 'first').catch(() => {});
+  await until(() => turns.length === 1);
+  engine.send(USER, 'a', 'waits');
+  engine.interrupt('a', { hold: true });
+  expect(await settledOrPending(engine.idle())).not.toBe('pending');
+  expect(engine.snapshot().messages.at(-1)).toMatchObject({ text: 'waits', status: 'queued' });
+  await engine.stop();
+});
+
+test('a session that finds its CLI without steer corrects the agent record, and the engine then queues', async () => {
+  const engine = new Engine();
+  const { adapter, turns, handed } = steerable();
+  const opener = adapter.open.bind(adapter);
+  adapter.open = (input) => {
+    input.onCapabilities?.({ steer: false });
+    return opener(input);
+  };
+  engine.addAgent({ name: 'a', adapter });
+  expect(engine.snapshot().agents[0]!.capabilities).toMatchObject({ steer: true });
+  void engine.ask(USER, 'a', 'first').catch(() => {});
+  await until(() => turns.length === 1);
+  expect(engine.snapshot().agents[0]!.capabilities).toMatchObject({ steer: false, interrupt: true });
+  expect((await engine.dispatch('a', 'later', { mode: 'steer' })).delivery).toBe('queued');
+  expect(handed).toEqual([]);
   await engine.stop();
 });

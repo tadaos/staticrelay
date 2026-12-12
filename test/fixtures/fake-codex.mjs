@@ -40,6 +40,9 @@
 //   steer-wait   waits for `turn/steer`, takes it in and answers "got: <its last line>"
 //   steer-race   ends in the same burst of output as the refusal of a `turn/steer`
 //                that came too late ("first")
+//   steer-late   takes in a `turn/steer` and ends the turn before answering the request, all
+//                in one burst ("got: <its last line>")
+//   steer-die    exits as a `turn/steer` comes, answering nothing
 //   steer-refuse refuses `turn/steer` as for another turn, then answers "refused"
 // `turn/steer` for a turn that is not running is refused with -32600, as Codex does.
 // `thread/start` names the thread after `config.fake_thread` when given.
@@ -167,6 +170,22 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       }
       const turnId = active;
       const item = { type: 'userMessage', id: `user-${message.id}`, clientId: clientUserMessageId, content: input };
+      if (activeAction === 'steer-die') process.exit(3);
+      if (activeAction === 'steer-late') {
+        active = undefined;
+        process.stdout.write(
+          [
+            { method: 'item/started', params: { turnId, item } },
+            { method: 'item/completed', params: { turnId, item } },
+            { method: 'item/completed', params: { turnId, item: { type: 'agentMessage', id: `msg-${turnId}`, text: `got: ${input[0].text.split('\n').at(-1)}` } } },
+            { method: 'turn/completed', params: { turn: { id: turnId, status: 'completed', error: null } } },
+            { id: message.id, result: { turnId } },
+          ]
+            .map((line) => `${JSON.stringify(line)}\n`)
+            .join(''),
+        );
+        break;
+      }
       if (activeAction === 'steer-burst') {
         active = undefined;
         process.stdout.write(
