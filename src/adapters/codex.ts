@@ -1057,9 +1057,18 @@ export class CodexAdapter implements AgentAdapter {
         permissionMode: permissionMode(),
       });
       const id = (opened.thread as { id: string }).id;
-      // A new thread has spent nothing yet: its first count is all spending. A fork comes with the
-      // totals of the thread it copies, which it may send before or after this answer: its first count is the mark.
-      if (!sessionId && !input.forkFrom) this.countsOf(id).lastTotal = NOTHING_SPENT;
+      if (!sessionId) {
+        const counts = this.countsOf(id);
+        // A new thread has spent nothing yet: its first count is all spending.
+        if (!input.forkFrom) counts.lastTotal = NOTHING_SPENT;
+        // A fork comes with the totals of the thread it copies, and Codex 0.175.0 does not send them
+        // before the first turn: the copied thread's, when known here, are the mark. A count that
+        // already came (another version may send one) is kept; with neither, the first count is the mark.
+        else if (!counts.lastTotal) {
+          const copied = this.counts.get(input.forkFrom)?.lastTotal;
+          if (copied) counts.lastTotal = { ...copied };
+        }
+      }
       return id;
     };
     const thread = start();

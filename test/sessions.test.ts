@@ -1146,6 +1146,15 @@ test.each([[[]], [['--fork-late']]])('codex: a fork is a thread of its own, with
   expect(engine.snapshot().turns.at(-1)!.usage).toMatchObject({ inputTokens: 100, outputTokens: 10 });
 });
 
+test('codex: a fork with no count before its first turn, as from Codex 0.175.0, takes the copied thread\'s totals as its mark', async () => {
+  const state = join(mkdtempSync(join(tmpdir(), 'strelay-')), 'counts.json');
+  const { engine } = await forking('codex', ['--state', state, '--fork-silent']);
+  await engine.ask(USER, 'a', 'spend');
+  engine.forkAgent('a', { name: 'b' });
+  await engine.ask(USER, 'b', 'spend');
+  expect(engine.snapshot().turns.at(-1)!.usage).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+});
+
 test('codex: a turn quiet while Codex retries says so, and still ends with its answer', async () => {
   const { engine, events } = await forking('codex');
   expect(await engine.ask(USER, 'a', 'retry')).toBe('ok');

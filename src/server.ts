@@ -174,9 +174,9 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
           throw new Refusal('bad_request', 'agent.fork needs an agent with at least a name');
         }
         const { adapter, cwd, ...spec } = command.agent;
-        const source = engine.agentRecord(from);
-        const kind = adapter ?? source?.adapter;
-        const make = kind !== undefined && Object.hasOwn(options.adapters, kind) ? options.adapters[kind] : undefined;
+        // Without one, the origin's adapter: what it knows of the conversation (Codex's token totals) carries over.
+        const make =
+          adapter === undefined ? undefined : Object.hasOwn(options.adapters, adapter) ? options.adapters[adapter] : undefined;
         if (adapter !== undefined && !make) throw new Refusal('rejected', `unknown adapter "${adapter}"`);
         engine.forkAgent(from, {
           ...spec,

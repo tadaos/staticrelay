@@ -24,8 +24,9 @@
 //   fail-<codexErrorInfo>  fails the turn with that error (after reporting a used-up quota)
 // Resuming the thread "missing" is refused.
 // `thread/fork` of a thread makes "<thread>-fork", which comes with the totals of the thread it
-// copies (500 tokens): `thread/started` and a count of them come before the answer, or after it
-// with `--fork-late`. Forking "missing" is refused; with `--no-fork` the method is unknown.
+// copies (those of `--state`, else 500 tokens). `thread/started` and a count of them come before
+// the answer, or after it with `--fork-late`; with `--fork-silent` no count comes, as from Codex
+// 0.175.0. Forking "missing" is refused; with `--no-fork` the method is unknown.
 //   retry  says it is reconnecting (an `error` it will retry by itself), then answers "ok"
 //   mute  never answers `turn/start`
 //   policy       answers with the policies, reviewer, effort and collaboration mode sent in `turn/start`
@@ -204,10 +205,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       const from = message.params.threadId;
       threadId = `${from}-fork`;
       threadSettings = { sandbox: message.params.sandbox, approvalPolicy: message.params.approvalPolicy, approvalsReviewer: message.params.approvalsReviewer, config: message.params.config, forkedFrom: from, model: message.params.model };
-      total = { ...total, totalTokens: 500, inputTokens: 450, outputTokens: 50 };
+      if (stateFile && existsSync(stateFile)) ({ total, lastSpent } = JSON.parse(readFileSync(stateFile, 'utf8')));
+      else total = { ...total, totalTokens: 500, inputTokens: 450, outputTokens: 50 };
       const notices = [
         { method: 'thread/started', params: { thread: { id: threadId, forkedFromId: from } } },
-        { method: 'thread/tokenUsage/updated', params: { threadId, turnId: 'inherited', tokenUsage: { last: { ...lastSpent }, total: { ...total }, modelContextWindow: 100000 } } },
+        ...(process.argv.includes('--fork-silent')
+          ? []
+          : [{ method: 'thread/tokenUsage/updated', params: { threadId, turnId: 'inherited', tokenUsage: { last: { ...lastSpent }, total: { ...total }, modelContextWindow: 100000 } } }]),
       ];
       const answer = { id: message.id, result: { thread: { id: threadId, forkedFromId: from }, model: message.params.model ?? 'fake-model', reasoningEffort: 'medium' } };
       const burst = process.argv.includes('--fork-late') ? [answer, ...notices] : [...notices, answer];

@@ -346,7 +346,7 @@ Cada conversa de um agente tem um registro `conversation`: `{ id, agent, adapter
 - Se a cópia não puder ser feita (o CLI não tem mais a conversa, ou é uma versão que não bifurca), o turno falha com `sessionReusable: false` e o agente continua com `forkFrom`: o turno seguinte tenta de novo. `session.reset` desiste da cópia e começa uma conversa vazia; `session.switch` também tira o `forkFrom`. Um CLI que se revela sem bifurcação corrige `capabilities.fork` do agente para `false`, e os turnos seguintes falham sem começar uma conversa vazia no lugar da cópia.
 - Remover a origem antes do primeiro turno não impede a cópia: ela é feita a partir da conversa, que o CLI guarda.
 - Claude: `--resume <id> --fork-session`. O Claude guarda as conversas por pasta de trabalho; uma bifurcação com outra `cwd` que a da origem não acha a conversa e falha como acima.
-- Codex: `thread/fork`, com o modelo, as políticas e as instruções reenviados (a thread nova volta aos padrões do Codex). A thread nova vem com os totais de tokens da original, que não contam como gasto do primeiro turno.
+- Codex: `thread/fork`, com o modelo, as políticas e as instruções reenviados (a thread nova volta aos padrões do Codex). A thread nova vem com os totais de tokens da original, que não contam como gasto do primeiro turno: o Codex 0.175.0 não os manda antes dele, e o adaptador parte dos da original que ele mesmo viu. Por isso `agent.fork` sem `adapter` usa o mesmo adaptador da origem; com um adaptador novo (ou depois de um reinício), o primeiro turno da cópia pode ficar sem `usage`.
 
 ## Estado e eventos
 
