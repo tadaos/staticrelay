@@ -205,9 +205,11 @@ test('a failing turn rejects the ask and leaves the agent usable', async () => {
 test('an approval waits for the host and is denied if the turn ends first', async () => {
   const engine = new Engine({ approvals: true });
   const decisions: string[] = [];
+  let session: TurnInput | undefined;
   engine.addAgent({
     name: 'a',
     adapter: scripted(async (input) => {
+      session = input;
       decisions.push((await input.requestApproval!('Write', { path: 'x' })).type);
       // Left pending on purpose: the turn ends without an answer.
       void input.requestApproval!('Bash', {}).then((d) => decisions.push(d.type));
@@ -224,7 +226,7 @@ test('an approval waits for the host and is denied if the turn ends first', asyn
   await tick();
   expect(decisions).toEqual(['accept', 'decline', 'undefined']);
   // Nothing is asked outside a turn.
-  expect(await engine.requestApproval('a', 'Bash', {})).toMatchObject({ type: 'decline' });
+  expect(await session!.requestApproval!('Bash', {})).toMatchObject({ type: 'decline' });
 });
 
 test('what was accepted for the session is not asked again', async () => {
@@ -1709,4 +1711,19 @@ describe('what was accepted belongs to the session it was accepted in', () => {
     expect(asked).toHaveLength(2);
     await engine.stop();
   });
+});
+
+test('a request asked in a conversation the session left and came back to counts once', async () => {
+  const engine = new Engine({ approvals: true });
+  const { adapter, opened } = sessionsOf();
+  engine.addAgent({ name: 'a', adapter });
+  const asked = approving(engine, 'hold');
+  const answer = engine.ask(USER, 'a', 'id:A\nask');
+  await vi.waitFor(() => expect(asked).toHaveLength(1));
+  opened[0]!.onEvent!({ type: 'session', sessionId: 'B' });
+  opened[0]!.onEvent!({ type: 'session', sessionId: 'A' });
+  expect(engine.resolveApproval(asked[0]!, { type: 'acceptForSession' })).toBe(true);
+  expect(await answer).toBe('accept');
+  expect(engine.snapshot().allowed.flatMap((list) => list.allowed)).toEqual([]);
+  await engine.stop();
 });

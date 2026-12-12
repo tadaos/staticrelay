@@ -288,8 +288,8 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
       finish();
     },
     // An agent's question to the user becomes a request any client can answer.
-    onUserAsk: async (from, text) => {
-      const answers = await engine.requestUserInput(from, [{ id: 'answer', question: text, options: [] }]);
+    onUserAsk: async (_from, text, session) => {
+      const answers = await session?.askUser([{ id: 'answer', question: text, options: [] }]);
       const answer = answers?.answer?.join(', ');
       if (!answer) throw new Error('the user did not answer');
       return answer;

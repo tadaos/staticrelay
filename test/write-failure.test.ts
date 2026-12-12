@@ -61,7 +61,7 @@ test.each(
         ? new ClaudeAdapter(process.execPath, [fixture('fake-claude.mjs')])
         : new CodexAdapter(process.execPath, [fixture('fake-codex.mjs')], false),
     // Were the failure missed, the request would wait this long and then count as delivered.
-    options: kind === 'codex' ? { requestTimeoutMs: 500 } : undefined,
+    options: kind === 'codex' ? { requestTimeoutMs: { 'turn/steer': 500 } } : undefined,
   });
   const events: EngineEvent[] = [];
   engine.on((event) => events.push(event));

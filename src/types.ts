@@ -96,6 +96,18 @@ export type AdapterEvent =
    */
   | { type: 'interaction'; interaction: InteractionMode };
 
+/** How an adapter asks the host. */
+export interface RequestOptions {
+  /**
+   * The request may not be what it seems (its turn is not known yet to be this
+   * one): never answered from what was accepted for the session, and an
+   * `acceptForSession` for it counts this once.
+   */
+  once?: boolean;
+  /** Withdraws the request: it expires, and the adapter gets a refusal (or no answers). */
+  signal?: AbortSignal;
+}
+
 /** What an adapter needs to open a session for one agent. */
 export interface SessionInput {
   /** Agent name, for adapters that need per-agent files. */
@@ -122,14 +134,15 @@ export interface SessionInput {
   mcp: { name: string; url: string };
   /**
    * Asks the host whether the agent may use a tool. Set when the host decides
-   * approvals; otherwise anything not pre-approved is denied.
+   * approvals; otherwise anything not pre-approved is denied. Refused once the
+   * session is not the agent's live one.
    */
-  requestApproval?: (tool: string, input: unknown) => Promise<ApprovalDecision>;
+  requestApproval?: (tool: string, input: unknown, options?: RequestOptions) => Promise<ApprovalDecision>;
   /**
    * Puts the agent's questions to the user. Resolves with undefined when nobody
    * answered. Set exactly when `requestApproval` is.
    */
-  requestUserInput?: (questions: UserQuestion[]) => Promise<UserAnswers | undefined>;
+  requestUserInput?: (questions: UserQuestion[], options?: RequestOptions) => Promise<UserAnswers | undefined>;
   /**
    * Tells the host what the agent reports about itself. May be called at any
    * time while the session is open, also between turns; only the fields given change.

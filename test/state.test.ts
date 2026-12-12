@@ -8,7 +8,16 @@ import { afterEach, describe, expect, test } from 'vitest';
 import { ClaudeAdapter } from '../src/adapters/claude.ts';
 import { Engine, StateFailure } from '../src/engine.ts';
 import { SCHEMA_VERSION, Store, type Migration } from '../src/store.ts';
-import { USER, type AdapterEvent, type AgentAdapter, type EngineEvent, type Snapshot, type TurnResult } from '../src/types.ts';
+import {
+  USER,
+  type AdapterEvent,
+  type AgentAdapter,
+  type AgentRecord,
+  type AllowedRecord,
+  type EngineEvent,
+  type Snapshot,
+  type TurnResult,
+} from '../src/types.ts';
 import { approvalAsked } from './helpers.ts';
 
 const fixture = (name: string) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
@@ -741,4 +750,46 @@ test('an agent added again with other modes forgets what its last session said o
   expect(other.snapshot().agents[0]!.status).toEqual({ model: 'm' });
   await other.ask(USER, 'a', 'hi');
   expect(other.snapshot().agents[0]!.status).toMatchObject({ mode: 'approval-required' });
+});
+
+test('removing an agent and forgetting what it accepted are one write: both happen or neither', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const first = open({ dbPath, approvals: true });
+  first.addAgent({ name: 'a', adapter: keyed() });
+  first.on((event) => {
+    const request = approvalAsked(event);
+    if (request) first.resolveApproval(request.id, { type: 'acceptForSession' });
+  });
+  await first.ask(USER, 'a', '{"command":"ls"}');
+  await first.stop();
+
+  const state = () => {
+    const store = new Store(dbPath);
+    const agent = store.all<AgentRecord>('agent').find((record) => record.name === 'a')!;
+    const allowed = store.all<AllowedRecord>('allowed').find((record) => record.agent === 'a');
+    store.close();
+    return { removed: agent.removed === true, sessionId: agent.sessionId, allowed: allowed?.allowed.length ?? 0 };
+  };
+  const before = state();
+  expect(before).toEqual({ removed: false, sessionId: 's-1', allowed: 1 });
+
+  // Retired with the write of the list failing: nothing of it is kept.
+  const retiring = open({ dbPath });
+  const healed = failWrites(dbPath, `NEW.type = 'allowed'`);
+  retiring.retireAgent('a');
+  await retiring.stop();
+  expect(retiring.failure).toBeInstanceOf(StateFailure);
+  healed();
+  expect(state()).toEqual(before);
+
+  // The same for resetSession and removeAgent.
+  for (const act of [(engine: Engine) => engine.resetSession('a'), (engine: Engine) => engine.removeAgent('a')]) {
+    const engine = open({ dbPath });
+    engine.addAgent({ name: 'a', adapter: keyed() });
+    const heal = failWrites(dbPath, `NEW.type = 'allowed'`);
+    act(engine);
+    await engine.stop();
+    heal();
+    expect(state()).toEqual(before);
+  }
 });

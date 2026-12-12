@@ -90,7 +90,7 @@ test('a server that never answers initialize fails the turn', async () => {
   engine.addAgent({
     name: 'c',
     adapter: new CodexAdapter(process.execPath, [fake, '--mute-initialize'], false),
-    options: { requestTimeoutMs: 200 },
+    options: { requestTimeoutMs: { initialize: 200 } },
   });
   await expect(engine.ask(USER, 'c', 'pid')).rejects.toThrow(/did not answer initialize/);
   await engine.stop();
@@ -98,7 +98,8 @@ test('a server that never answers initialize fails the turn', async () => {
 
 test('a server that never answers turn/start fails the turn and is replaced', async () => {
   const engine = new Engine();
-  engine.addAgent({ name: 'c', adapter: adapter(), options: { requestTimeoutMs: 300 } });
+  // Only what has to time out is short; the rest keeps its room, also on a busy machine.
+  engine.addAgent({ name: 'c', adapter: adapter(), options: { requestTimeoutMs: { 'turn/start': 300 } } });
   const pid = await engine.ask(USER, 'c', 'pid');
   await expect(engine.ask(USER, 'c', 'mute')).rejects.toThrow(/did not answer turn\/start/);
   expect(await engine.ask(USER, 'c', 'pid')).not.toBe(pid);
@@ -157,7 +158,7 @@ test('what identifies a request is all of it: two network destinations are two r
   await engine.stop();
 });
 
-test('a request that comes before the answer to turn/start waits for it, and a change it cannot see is never like another', async () => {
+test('a change asked before the answer to turn/start shows its changes, and one it cannot see is never like another', async () => {
   const engine = new Engine({ approvals: true });
   engine.addAgent({ name: 'c', adapter: adapter() });
   const asked: unknown[] = [];
@@ -167,8 +168,9 @@ test('a request that comes before the answer to turn/start waits for it, and a c
     asked.push(request.input);
     engine.resolveApproval(request.id, { type: 'acceptForSession' });
   });
-  expect(await engine.ask(USER, 'c', 'patch-early-a.txt')).toBe('acceptForSession');
-  expect(await engine.ask(USER, 'c', 'patch-early-b.txt')).toBe('acceptForSession');
+  // Asked before turn/start is answered: shown with its changes, but counted once ("ran": Codex got accept).
+  expect(await engine.ask(USER, 'c', 'patch-early-a.txt')).toBe('ran');
+  expect(await engine.ask(USER, 'c', 'patch-early-b.txt')).toBe('ran');
   expect(asked.map((input) => (input as { changes: Array<{ path: string }> }).changes.map((change) => change.path))).toEqual([
     ['a.txt'],
     ['b.txt'],
@@ -177,5 +179,49 @@ test('a request that comes before the answer to turn/start waits for it, and a c
   expect(await engine.ask(USER, 'c', 'patch-unknown')).toBe('acceptForSession');
   expect(await engine.ask(USER, 'c', 'patch-unknown')).toBe('acceptForSession');
   expect(asked).toHaveLength(4);
+  await engine.stop();
+});
+
+test('a request of another conversation or another turn never reaches the host', async () => {
+  const engine = new Engine({ approvals: true });
+  engine.addAgent({ name: 'c', adapter: adapter() });
+  const events: EngineEvent[] = [];
+  engine.on((event) => {
+    events.push(event);
+    const request = approvalAsked(event);
+    if (request) engine.resolveApproval(request.id, { type: 'acceptForSession' });
+  });
+  expect(await engine.ask(USER, 'c', 'req-thread')).toBe('decline');
+  await engine.ask(USER, 'c', 'pid');
+  expect(await engine.ask(USER, 'c', 'req-old')).toBe('decline');
+  expect(await engine.ask(USER, 'c', 'req-legacy-thread')).toBe('denied');
+  expect(approvalsAsked(events)).toEqual([]);
+  expect(engine.snapshot().allowed.flatMap((list) => list.allowed)).toEqual([]);
+  await engine.stop();
+});
+
+test('a request that comes before the answer to turn/start reaches the host at once, and counts once', async () => {
+  const engine = new Engine({ approvals: true, turnTimeoutMs: 10_000 });
+  engine.addAgent({ name: 'c', adapter: adapter() });
+  const events: EngineEvent[] = [];
+  engine.on((event) => {
+    events.push(event);
+    const request = approvalAsked(event);
+    if (request && (request.input as { command?: string }).command === 'touch x') {
+      engine.resolveApproval(request.id, { type: 'acceptForSession' });
+    }
+  });
+  // Codex waits for the answer before it answers turn/start: holding the request back would never end.
+  // The host said acceptForSession; Codex was told accept ("ran").
+  expect(await engine.ask(USER, 'c', 'req-early')).toBe('ran');
+  const [early] = approvalsAsked(events);
+  // Not known yet to be this turn's: never like another request, and remembered for this once only.
+  expect(early!.input).toMatchObject({ command: 'touch x', turnUnconfirmed: expect.any(String) });
+  expect(engine.snapshot().requests[0]).toMatchObject({ status: 'resolved', decision: { type: 'accept' } });
+  expect(engine.snapshot().allowed.flatMap((list) => list.allowed)).toEqual([]);
+
+  // One for another turn, which turn/start then shows is not ours: refused, and it expires.
+  expect(await engine.ask(USER, 'c', 'req-foreign')).toBe('foreign: decline');
+  expect(engine.snapshot().requests[1]).toMatchObject({ status: 'expired' });
   await engine.stop();
 });

@@ -29,14 +29,15 @@ import { openJsonl } from './process.ts';
  * - effort: reasoning effort (e.g. "low", "high"); default: Codex's own.
  * - config: extra Codex config overrides, as dotted keys.
  * - requestTimeoutMs: how long to wait for the server to answer a request
- *   (default: 30 s for `initialize`, 2 min for the others).
+ *   (default: 30 s for `initialize`, 2 min for the others): one number for
+ *   all, or one per method (`{ "turn/start": 300 }`; the others keep theirs).
  */
 export interface CodexOptions {
   sandbox?: 'read-only' | 'workspace-write' | 'danger-full-access';
   approvalPolicy?: 'on-request' | 'untrusted';
   effort?: string;
   config?: Record<string, unknown>;
-  requestTimeoutMs?: number;
+  requestTimeoutMs?: number | Record<string, number>;
 }
 
 /** A failed request to the server, with what it means for the turn. */
@@ -151,6 +152,36 @@ const OCCURRENCE = new Set(['threadId', 'turnId', 'itemId', 'startedAtMs', 'appr
  */
 function asked(params: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(params).filter(([key]) => !OCCURRENCE.has(key)));
+}
+
+/** What each kind of request gets when it is refused without asking anyone. */
+const REFUSALS: Record<string, unknown> = {
+  'item/commandExecution/requestApproval': { decision: 'decline' },
+  'item/fileChange/requestApproval': { decision: 'decline' },
+  'item/permissions/requestApproval': { permissions: {}, scope: 'turn' },
+  'mcpServer/elicitation/request': { action: 'decline', content: null, _meta: null },
+  'item/tool/requestUserInput': { answers: {} },
+  execCommandApproval: { decision: { denied: { rejection: 'Not a request of this session.' } } },
+  applyPatchApproval: { decision: { denied: { rejection: 'Not a request of this session.' } } },
+};
+
+/** A key segment as Codex reads it in a dotted path: quoted unless it is bare. */
+const keySegment = (segment: string) => (/^[A-Za-z0-9_-]+$/.test(segment) ? segment : JSON.stringify(segment));
+
+/**
+ * `config` as dotted paths to its leaves: a table sent as one value would
+ * replace the whole table (another server's entry, `mcp_servers` with the
+ * engine's own in it). Empty tables set nothing and are left out.
+ */
+function flatConfig(config: Record<string, unknown>, prefix: string[] = []): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(config).flatMap(([key, value]) => {
+      const path = [...prefix, ...keySegments(key)];
+      return value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.entries(flatConfig(value as Record<string, unknown>, path))
+        : [[path.map(keySegment).join('.'), value]];
+    }),
+  );
 }
 
 /** Config keys that change approvals or the sandbox; next to a `mode` they would contradict it. */
@@ -519,6 +550,12 @@ export class CodexAdapter implements AgentAdapter {
        * handled once the answer says which turn is this one.
        */
       early: Incoming[];
+      /**
+       * Requests of a turn not yet known to be this one: they went to the host at once
+       * (Codex waits for them before it answers), and are withdrawn if the answer shows
+       * their turn is another.
+       */
+      unconfirmed: Array<{ turnId: string; withdraw: AbortController }>;
     }
     /** Latest quota report of the server. */
     let rateLimits: RateLimits | undefined;
@@ -549,10 +586,22 @@ export class CodexAdapter implements AgentAdapter {
     };
 
     /** Answers a request Codex sent us (approvals and the like). */
-    const answerRequest = async (message: Incoming): Promise<unknown> => {
+    /**
+     * Answers a request Codex sent us. `unconfirmed`: its turn is not known yet to
+     * be this one; it is told apart from every other request and counts once.
+     */
+    const answerRequest = async (message: Incoming, unconfirmed?: AbortSignal): Promise<unknown> => {
       const params = message.params ?? {};
-      const ask = async (tool: string, detail: unknown): Promise<ApprovalDecision> =>
-        input.requestApproval ? input.requestApproval(tool, detail) : { type: 'decline' };
+      const ask = async (tool: string, detail: Record<string, unknown>): Promise<ApprovalDecision> => {
+        if (!input.requestApproval) return { type: 'decline' };
+        if (!unconfirmed) return input.requestApproval(tool, detail);
+        const decision = await input.requestApproval(
+          tool,
+          { ...detail, turnUnconfirmed: randomUUID() },
+          { once: true, signal: unconfirmed },
+        );
+        return decision.type === 'acceptForSession' ? { type: 'accept' } : decision;
+      };
       // The current request forms take our decision names as they are, but no message.
       const legacy = (decision: ApprovalDecision) =>
         decision.type === 'accept'
@@ -572,7 +621,12 @@ export class CodexAdapter implements AgentAdapter {
         case 'item/fileChange/requestApproval': {
           // The changes are in the item the request is about. Not known, they are unknown: a mark
           // of its own keeps the request from matching any other (missing information never makes two equal).
-          const changes = items.get(String(params.itemId))?.changes;
+          const itemId = String(params.itemId);
+          // An item that came before the answer to turn/start may still wait with the early events.
+          const early = turn?.early
+            .map((event) => event.params?.item as Item | undefined)
+            .find((item) => item?.id === itemId);
+          const changes = (items.get(itemId) ?? early)?.changes;
           const decision = await ask('apply_patch', {
             ...asked(params),
             ...(changes?.length ? { changes } : { changesUnknown: randomUUID() }),
@@ -616,6 +670,7 @@ export class CodexAdapter implements AgentAdapter {
               question,
               options: options ?? [],
             })),
+            { signal: unconfirmed },
           );
           return {
             answers: Object.fromEntries(
@@ -648,15 +703,28 @@ export class CodexAdapter implements AgentAdapter {
         }
 
         if (message.id !== undefined) {
-          // A request about a turn that came before the answer to turn/start waits with the
-          // other early events, so that it sees what came before it (the item it is about).
-          const named = message.params?.turnId;
-          if (turn && !turn.answered && !turn.idFromStarted && typeof named === 'string') {
-            turn.early.push(message);
+          const { id } = message;
+          const asking = message.params ?? {};
+          // Only this session's thread, and only the running turn, reach the host.
+          const thread = asking.threadId ?? asking.conversationId;
+          const named = typeof asking.turnId === 'string' ? asking.turnId : undefined;
+          const current = turn;
+          let refused = sessionId === undefined || thread !== sessionId;
+          let unconfirmed: AbortController | undefined;
+          if (!refused && named !== undefined) {
+            if (!current || stale.has(named)) refused = true;
+            else if (current.id !== undefined) refused = current.id !== named;
+            // Not known yet whether it is this turn: Codex waits for the answer before it says.
+            else {
+              unconfirmed = new AbortController();
+              current.unconfirmed.push({ turnId: named, withdraw: unconfirmed });
+            }
+          }
+          if (refused && message.method && Object.hasOwn(REFUSALS, message.method)) {
+            child.write({ id, result: REFUSALS[message.method] });
             return;
           }
-          const { id } = message;
-          answerRequest(message).then(
+          answerRequest(message, unconfirmed?.signal).then(
             (result) => child.write({ id, result }),
             (error: Error) => child.write({ id, error: { code: -32601, message: error.message } }),
           );
@@ -809,10 +877,15 @@ export class CodexAdapter implements AgentAdapter {
       current.onEvent({ type: 'notice', level: 'info', code: 'compaction', text: 'Context compacted.' });
     };
 
+    const timeoutFor = (method: string): number => {
+      const given = options.requestTimeoutMs;
+      const own = typeof given === 'number' ? given : given?.[method];
+      return own ?? (method === 'initialize' ? INITIALIZE_TIMEOUT_MS : REQUEST_TIMEOUT_MS);
+    };
     const request = (
       method: string,
       params: unknown,
-      timeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS,
+      timeoutMs = timeoutFor(method),
       /** Runs as the answer is read, before any line that came after it. */
       onAnswer?: (value: Record<string, unknown>) => void,
       /** Told the request's id, for `forget`. */
@@ -929,7 +1002,7 @@ export class CodexAdapter implements AgentAdapter {
           // Only plan mode (`collaborationMode`) needs the experimental methods and fields.
           capabilities: experimental ? { experimentalApi: true } : null,
         },
-        options.requestTimeoutMs ?? INITIALIZE_TIMEOUT_MS,
+        timeoutFor('initialize'),
       );
       child.write({ method: 'initialized' });
 
@@ -941,7 +1014,7 @@ export class CodexAdapter implements AgentAdapter {
         ...reviewer(),
         developerInstructions: input.instructions,
         config: {
-          ...options.config,
+          ...flatConfig(options.config ?? {}),
           // After the options: the engine's own server is not theirs to change.
           [`mcp_servers.${input.mcp.name}.url`]: input.mcp.url,
           // An `ask` lasts as long as the other agent's whole turn.
@@ -1012,6 +1085,7 @@ export class CodexAdapter implements AgentAdapter {
           reasoning: new Map(),
           plans: 0,
           early: [],
+          unconfirmed: [],
         };
       });
       const mine = turn!;
@@ -1026,6 +1100,7 @@ export class CodexAdapter implements AgentAdapter {
           if (idFromStarted || mine.answered) return;
           mine.id = (started.turn as { id?: string } | undefined)?.id;
           mine.answered = true;
+          for (const { turnId, withdraw } of mine.unconfirmed.splice(0)) if (turnId !== mine.id) withdraw.abort();
           for (const message of mine.early.splice(0)) onMessage(message);
         });
         // It may have ended in the same burst of output as the answer, before its id was known.

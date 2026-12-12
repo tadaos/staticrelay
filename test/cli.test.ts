@@ -1,13 +1,20 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { expect, test } from 'vitest';
+import { afterEach, expect, test } from 'vitest';
 import { Store } from '../src/store.ts';
 import type { AgentRecord } from '../src/types.ts';
 
 const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
+
+/** Servers still running: a test that times out or fails before they listen must not leave them behind. */
+const running = new Set<ChildProcess>();
+afterEach(() => {
+  for (const child of running) child.kill();
+  running.clear();
+});
 
 /** Starts `strelay serve`, waits for it to listen or exit, then closes its stdin so that it ends. */
 function serve(args: string[]): Promise<{ code: number | null; listened: boolean; stderr: string }> {
@@ -16,6 +23,7 @@ function serve(args: string[]): Promise<{ code: number | null; listened: boolean
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    running.add(child);
     let stdout = '';
     let stderr = '';
     let listened = false;
@@ -27,7 +35,10 @@ function serve(args: string[]): Promise<{ code: number | null; listened: boolean
       }
     });
     child.stderr.on('data', (data: Buffer) => (stderr += data.toString()));
-    child.on('close', (code) => resolve({ code, listened, stderr }));
+    child.on('close', (code) => {
+      running.delete(child);
+      resolve({ code, listened, stderr });
+    });
     child.stdin.write('test-token\n');
   });
 }

@@ -1,13 +1,19 @@
-import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-import type { Engine } from './engine.ts';
+
+/** What one session of an agent can do through the bridge. */
+export interface BridgeCaller {
+  peers(): Array<{ name: string; role: string; busy: boolean }>;
+  ask(agent: string, message: string): Promise<string>;
+  send(agent: string, message: string): void;
+}
 
 export interface Bridge {
-  urlFor(agent: string): string;
+  /** The URL of the session that holds `secret`. */
+  urlFor(secret: string): string;
   close(): Promise<void>;
 }
 
@@ -16,8 +22,8 @@ const text = (value: string, isError = false) => ({
   isError,
 });
 
-/** The tools one specific agent sees. The caller is fixed by the URL, not by the model. */
-function serverFor(engine: Engine, caller: string): McpServer {
+/** The tools one session of an agent sees. The caller is fixed by the URL, not by the model. */
+function serverFor(caller: BridgeCaller): McpServer {
   const server = new McpServer({ name: 'relay', version: '0.1.0' });
   const target = {
     agent: z.string().describe('Name of the agent to contact'),
@@ -27,7 +33,7 @@ function serverFor(engine: Engine, caller: string): McpServer {
   server.registerTool(
     'list_agents',
     { description: 'List the agents you can contact, with their roles.', inputSchema: {} },
-    async () => text(JSON.stringify(engine.peersOf(caller), null, 2)),
+    async () => text(JSON.stringify(caller.peers(), null, 2)),
   );
 
   server.registerTool(
@@ -39,7 +45,7 @@ function serverFor(engine: Engine, caller: string): McpServer {
     },
     async ({ agent, message }) => {
       try {
-        return text(await engine.ask(caller, agent, message));
+        return text(await caller.ask(agent, message));
       } catch (error) {
         return text(error instanceof Error ? error.message : String(error), true);
       }
@@ -55,7 +61,7 @@ function serverFor(engine: Engine, caller: string): McpServer {
     },
     async ({ agent, message }) => {
       try {
-        engine.send(caller, agent, message);
+        caller.send(agent, message);
         return text(`queued for ${agent}`);
       } catch (error) {
         return text(error instanceof Error ? error.message : String(error), true);
@@ -66,13 +72,15 @@ function serverFor(engine: Engine, caller: string): McpServer {
   return server;
 }
 
-/** Loopback-only MCP endpoint, one URL per agent: /mcp/<agent>/<token>. */
-export async function startBridge(engine: Engine): Promise<Bridge> {
-  const token = randomBytes(16).toString('hex');
-
+/**
+ * Loopback-only MCP endpoint, one URL per session of an agent: /mcp/<secret>.
+ * The secret is the session's own; `resolve` gives nothing once it is revoked.
+ */
+export async function startBridge(resolve: (secret: string) => BridgeCaller | undefined): Promise<Bridge> {
   const http = createServer(async (req, res) => {
-    const [, root, caller, given] = (req.url ?? '').split('?')[0]!.split('/');
-    if (root !== 'mcp' || given !== token || !caller || !engine.hasAgent(caller)) {
+    const [, root, secret, extra] = (req.url ?? '').split('?')[0]!.split('/');
+    const caller = root === 'mcp' && secret && extra === undefined ? resolve(secret) : undefined;
+    if (!caller) {
       res.writeHead(404).end();
       return;
     }
@@ -81,7 +89,7 @@ export async function startBridge(engine: Engine): Promise<Bridge> {
       res.writeHead(405, { Allow: 'POST' }).end();
       return;
     }
-    const server = serverFor(engine, caller);
+    const server = serverFor(caller);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     res.on('close', () => {
       void transport.close();
@@ -105,7 +113,7 @@ export async function startBridge(engine: Engine): Promise<Bridge> {
   const { port } = http.address() as AddressInfo;
 
   return {
-    urlFor: (agent) => `http://127.0.0.1:${port}/mcp/${agent}/${token}`,
+    urlFor: (secret) => `http://127.0.0.1:${port}/mcp/${secret}`,
     close: () =>
       new Promise((res) => {
         http.closeAllConnections();

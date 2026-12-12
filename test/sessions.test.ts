@@ -999,7 +999,7 @@ test('codex: a steer taken in whose request is never answered does not take the 
   const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')) });
   engines.push(engine);
   await engine.start();
-  engine.addAgent({ name: 'a', adapter: adapters.codex!(), options: { requestTimeoutMs: 300 } });
+  engine.addAgent({ name: 'a', adapter: adapters.codex!(), options: { requestTimeoutMs: { 'turn/steer': 300 } } });
   const events: EngineEvent[] = [];
   engine.on((event) => events.push(event));
   const pid = await engine.ask(USER, 'a', 'pid');

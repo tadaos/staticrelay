@@ -489,3 +489,20 @@ describe('engine: modes', () => {
     expect(engine.snapshot().items).toEqual([]);
   });
 });
+
+test('codex: a table in config is sent as its leaves, so it never replaces a whole table', async () => {
+  const { engine } = await setup({
+    adapter: codex(),
+    options: { config: { mcp_servers: { docs: { url: 'http://docs', tools: { a: { enabled: true } } } }, 'a."b.c"': { d: 1 }, empty: {} } },
+  });
+  const { config } = JSON.parse(await engine.ask(USER, 'a', 'thread')) as { config: Record<string, unknown> };
+  for (const value of Object.values(config)) expect(value === null || typeof value !== 'object' || Array.isArray(value)).toBe(true);
+  expect(config).toMatchObject({
+    'mcp_servers.docs.url': 'http://docs',
+    'mcp_servers.docs.tools.a.enabled': true,
+    'a."b.c".d': 1,
+    'mcp_servers.relay.default_tools_approval_mode': 'approve',
+  });
+  expect(config).not.toHaveProperty('empty');
+  expect(config).not.toHaveProperty('mcp_servers');
+});

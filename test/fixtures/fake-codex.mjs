@@ -1,9 +1,17 @@
 // Minimal stand-in for `codex app-server`. The last line of the prompt picks
 // what the turn does:
 //   go    asks to run a command and reports what was decided ("cancel" leaves the turn hanging)
+//   req-thread   asks to run a command for another thread
+//   req-old      asks to run a command for the previous turn
+//   req-legacy-thread  asks in the old form for another conversation
+//   req-early    sends turn/started, a command item and its approval request, and answers
+//                turn/start only once the request is answered
+//   req-foreign  asks, before it answers turn/start, for a turn that is not this one; answers
+//                turn/start 100 ms later and ends this turn with "foreign: <decision>" once
+//                the request is answered
 //   patch-early-<file>  starts a change of <file> and asks to apply it before it answers
 //         turn/start, as Codex may
-//   patch-unknown  asks to apply a change of an item it never started
+//   patch-unknown  answers turn/start, then asks to apply a change of an item it never started
 //   net-<host>  asks for network access to <host>, as Codex does: no command and no cwd, the
 //         destination in `networkApprovalContext`, the same reason for every host
 //   question  asks the user a question and answers with what came back
@@ -87,6 +95,9 @@ let activeAction;
 /** What initialize, thread/start and the turns set. */
 let experimental = false;
 let threadSettings;
+/** turn/start held back until a request is answered (req-early), and what ends the turn then. */
+let heldStart;
+let onAnswer;
 let threadMode = 'default';
 
 const say = (turnId, text) =>
@@ -132,7 +143,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     case 'thread/start':
       if (refusesReviewer(message, false)) break;
       threadId = message.params.config?.fake_thread ?? threadId;
-      threadSettings = { sandbox: message.params.sandbox, approvalPolicy: message.params.approvalPolicy, approvalsReviewer: message.params.approvalsReviewer };
+      threadSettings = { sandbox: message.params.sandbox, approvalPolicy: message.params.approvalPolicy, approvalsReviewer: message.params.approvalsReviewer, config: message.params.config };
       send({ id: message.id, result: { thread: { id: threadId }, model: message.params.model ?? 'fake-model', reasoningEffort: 'medium' } });
       break;
     case 'thread/compact/start': {
@@ -156,7 +167,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         break;
       }
       threadId = message.params.threadId;
-      threadSettings = { sandbox: message.params.sandbox, approvalPolicy: message.params.approvalPolicy, approvalsReviewer: message.params.approvalsReviewer };
+      threadSettings = { sandbox: message.params.sandbox, approvalPolicy: message.params.approvalPolicy, approvalsReviewer: message.params.approvalsReviewer, config: message.params.config };
       const restored = stateFile && existsSync(stateFile);
       if (restored) ({ total, lastSpent } = JSON.parse(readFileSync(stateFile, 'utf8')));
       send({ id: message.id, result: { thread: { id: message.params.threadId }, model: message.params.model ?? 'fake-model', reasoningEffort: 'medium' } });
@@ -285,10 +296,27 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       active = turnId;
       activeAction = action;
       if (action === 'mute') break;
+      if (action === 'req-early') {
+        send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+        send({ method: 'item/started', params: { threadId, turnId, item: { type: 'commandExecution', id: 'cmd-early', command: 'touch x', cwd: '.' } } });
+        send({ method: 'item/commandExecution/requestApproval', id: 400 + turns, params: { threadId, turnId, itemId: 'cmd-early', command: 'touch x', cwd: '.', reason: null } });
+        heldStart = message.id;
+        break;
+      }
+      if (action === 'req-foreign') {
+        send({ method: 'item/commandExecution/requestApproval', id: 500 + turns, params: { threadId, turnId: 'turn-foreign', itemId: 'cmd-f', command: 'rm x', cwd: '.', reason: null } });
+        setTimeout(() => send({ id: message.id, result: { turn: { id: turnId } } }), 100);
+        onAnswer = (decision) => {
+          say(turnId, `foreign: ${decision}`);
+          complete(turnId);
+        };
+        break;
+      }
       if (action.startsWith('patch-early-') || action === 'patch-unknown') {
         const itemId = `patch-${turnId}`;
         const file = action.slice(12);
-        if (action !== 'patch-unknown') {
+        if (action === 'patch-unknown') send({ id: message.id, result: { turn: { id: turnId } } });
+        else {
           started(turnId, { type: 'fileChange', id: itemId, status: 'inProgress', changes: [{ path: file, kind: { type: 'add' }, diff: '+hi' }] });
         }
         send({
@@ -296,7 +324,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
           id: 200 + turns,
           params: { threadId, turnId, itemId, startedAtMs: Date.now(), reason: null, grantRoot: null },
         });
-        send({ id: message.id, result: { turn: { id: turnId } } });
+        if (action !== 'patch-unknown') send({ id: message.id, result: { turn: { id: turnId } } });
         break;
       }
       if (threadMode === 'plan' && action !== 'policy' && action !== 'thread') {
@@ -514,6 +542,25 @@ createInterface({ input: process.stdin }).on('line', (line) => {
             ],
           },
         });
+      } else if (action === 'req-thread' || action === 'req-old') {
+        send({
+          method: 'item/commandExecution/requestApproval',
+          id: 600 + turns,
+          params: {
+            threadId: action === 'req-thread' ? 'thread-other' : threadId,
+            turnId: action === 'req-old' ? `turn-${turns - 1}` : turnId,
+            itemId: 'cmd-x',
+            command: 'touch x',
+            cwd: '.',
+            reason: null,
+          },
+        });
+      } else if (action === 'req-legacy-thread') {
+        send({
+          method: 'execCommandApproval',
+          id: 700 + turns,
+          params: { conversationId: 'thread-other', callId: 'c', approvalId: null, command: ['touch', 'x'], cwd: '.', reason: null, parsedCmd: [] },
+        });
       } else if (action.startsWith('net-')) {
         send({
           method: 'item/commandExecution/requestApproval',
@@ -536,7 +583,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         send({
           method: 'item/commandExecution/requestApproval',
           id: 100,
-          params: { itemId: 'cmd-1', command: 'touch x', cwd: '.', reason: null },
+          params: { threadId, turnId, itemId: 'cmd-1', command: 'touch x', cwd: '.', reason: null },
         });
       }
       break;
@@ -550,6 +597,16 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         break;
       }
       const decision = message.error ? 'unsupported' : message.result?.decision;
+      if (onAnswer) {
+        const then = onAnswer;
+        onAnswer = undefined;
+        then(typeof decision === 'string' ? decision : JSON.stringify(decision));
+        break;
+      }
+      if (heldStart !== undefined) {
+        send({ id: heldStart, result: { turn: { id: turnId } } });
+        heldStart = undefined;
+      }
       if (decision === 'cancel') break; // The client interrupts the turn.
       say(turnId, decision === 'accept' || decision === 'approved' ? 'ran' : decision?.denied ? 'denied' : String(decision));
       complete(turnId);
