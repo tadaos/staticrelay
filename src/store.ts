@@ -1,8 +1,4 @@
-import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { pathToFileURL } from 'node:url';
 import type { EngineEvent, RecordChange } from './types.ts';
 
 const key = (change: RecordChange): string =>
@@ -28,11 +24,14 @@ export const MIGRATIONS: readonly Migration[] = [];
 /** Schema version this code writes. */
 export const SCHEMA_VERSION = MIGRATIONS.length + 1;
 
+/** Test hooks; kept out of the published types (`stripInternal`). */
 export interface StoreOptions {
-  /** Replaces `MIGRATIONS`, and so the current version; for tests. */
+  /** @internal Replaces `MIGRATIONS`, and so the current version. */
   migrations?: readonly Migration[];
-  /** Runs between the first look at the version and the write lock; for tests. */
+  /** @internal Runs after the connection opens, before the write lock. */
   beforeLock?: () => void;
+  /** @internal Runs between the commit that opens the file and the switch to WAL. */
+  afterCommit?: () => void;
 }
 
 const tooNew = (path: string, found: number, current: number) =>
@@ -61,39 +60,6 @@ function storedVersion(db: DatabaseSync): number | undefined {
 }
 
 /**
- * Reads the version without touching the file or its `-wal` and `-shm`. A
- * normal connection folds a pending WAL into the file when it closes, and even
- * a read-only one rewrites `-shm` or leaves new side files. So: `immutable`
- * when there is no WAL to read, otherwise a copy. Undefined when it cannot
- * tell; the check under the write lock still decides.
- */
-function probeVersion(path: string): number | undefined {
-  if (!existsSync(path)) return undefined;
-  const wal = `${path}-wal`;
-  let copyDir: string | undefined;
-  let db: DatabaseSync | undefined;
-  try {
-    if (existsSync(wal) && statSync(wal).size > 0) {
-      copyDir = mkdtempSync(join(tmpdir(), 'strelay-probe-'));
-      const copy = join(copyDir, 'state.db');
-      copyFileSync(path, copy);
-      copyFileSync(wal, `${copy}-wal`);
-      db = new DatabaseSync(copy);
-    } else {
-      const url = pathToFileURL(path);
-      url.searchParams.set('immutable', '1');
-      db = new DatabaseSync(url, { readOnly: true });
-    }
-    return storedVersion(db);
-  } catch {
-    return undefined;
-  } finally {
-    db?.close();
-    if (copyDir) rmSync(copyDir, { recursive: true, force: true });
-  }
-}
-
-/**
  * Durable state of an engine: the latest version of every record, plus a log
  * of the changes in the order they happened. The records are the truth; the
  * log exists for clients to catch up and may be pruned.
@@ -107,22 +73,21 @@ export class Store {
   readonly schemaVersion: number;
   /**
    * Last seq of a log that a migration cleared because the records changed
-   * shape: a client that saw no later event needs a snapshot. 0 when none did.
+   * shape: a client that saw no later event needs a snapshot. Undefined when
+   * no migration did; 0 is a real value (cleared before any event).
    */
-  private readonly clearedThrough: number;
+  private readonly clearedThrough: number | undefined;
 
   /** Without a path the state lives in memory and ends with the process. */
   constructor(path = ':memory:', options: StoreOptions = {}) {
     const migrations = options.migrations ?? MIGRATIONS;
     const current = migrations.length + 1;
-    // Refused before any connection that could change the file, even on close.
-    const probed = path === ':memory:' ? undefined : probeVersion(path);
-    if (probed !== undefined && probed > current) throw tooNew(path, probed, current);
     this.db = new DatabaseSync(path);
     try {
       options.beforeLock?.();
-      // The version that counts is the one read under the write lock: another
-      // engine may have migrated the file since the probe.
+      // Decided on the version read under the write lock, so that another
+      // engine cannot migrate the file in between. A refusal rolls back: the
+      // content stays as it was, though closing may fold a pending WAL in.
       this.db.exec('BEGIN IMMEDIATE');
       try {
         const found = storedVersion(this.db);
@@ -157,17 +122,23 @@ export class Store {
         this.db.exec('ROLLBACK');
         throw error;
       }
-      // Only once the file is known to be ours: a refused or failed open keeps its journal mode.
-      if (path !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+      options.afterCommit?.();
+      if (path !== ':memory:') {
+        // Only once the file is known to be ours: a refused or failed open keeps its journal mode.
+        // Settings, not state: if another connection holds the file, go on with the mode it has.
+        try {
+          this.db.exec('PRAGMA journal_mode = WAL');
+        } catch {}
+        this.db.exec('PRAGMA synchronous = NORMAL');
+      }
     } catch (error) {
       this.open = false;
       this.db.close();
       throw error;
     }
     this.schemaVersion = current;
-    this.clearedThrough = Number(
-      this.db.prepare("SELECT value FROM meta WHERE key = 'log_cleared_through'").get()?.value ?? 0,
-    );
+    const cleared = this.db.prepare("SELECT value FROM meta WHERE key = 'log_cleared_through'").get();
+    this.clearedThrough = cleared ? Number(cleared.value) : undefined;
     // Updating in place keeps the row where it was, so records read back in creation order.
     this.upsert = this.db.prepare(
       'INSERT INTO records (type, id, data) VALUES (?, ?, ?) ON CONFLICT (type, id) DO UPDATE SET data = excluded.data',
@@ -227,7 +198,7 @@ export class Store {
     if (!this.open) return [];
     const oldest = this.db.prepare('SELECT MIN(seq) AS min FROM events').get()?.min;
     const kept = oldest === null || oldest === undefined ? this.lastSeq() + 1 : Number(oldest);
-    if (seq < kept - 1 || (this.clearedThrough > 0 && seq <= this.clearedThrough)) return undefined;
+    if (seq < kept - 1 || (this.clearedThrough !== undefined && seq <= this.clearedThrough)) return undefined;
     return this.db
       .prepare('SELECT seq, ts, type, data FROM events WHERE seq > ? ORDER BY seq')
       .all(seq)
