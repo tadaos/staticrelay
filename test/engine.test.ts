@@ -2715,3 +2715,28 @@ describe('conversations: what the third review of task 14 found', () => {
     await engine.stop();
   });
 });
+
+test.each(['queue', 'reopen'])(
+  'stop() waits for the processes once, from its start, and leaves no timer behind (%s)',
+  async (scenario) => {
+    const script = fileURLToPath(new URL('./fixtures/stop-timers.ts', import.meta.url));
+    const child = spawn(process.execPath, [script, scenario], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let printedAt = 0;
+    child.stdout.on('data', (chunk: Buffer) => {
+      out += String(chunk);
+      printedAt ||= Date.now();
+    });
+    const code = await new Promise<number | null>((res) => child.on('exit', res));
+    const exitedAfter = Date.now() - printedAt;
+    const { stopMs, answer } = JSON.parse(out) as { stopMs: number; answer: string };
+    expect(code).toBe(0);
+    // One cap (1 s here), not the grace (10 s) of the wait under way nor a second cap.
+    expect(stopMs).toBeGreaterThanOrEqual(900);
+    expect(stopMs).toBeLessThan(2_500);
+    expect(answer).toMatch(/^rejected: .*(stopped|removed)/);
+    // Nothing of the engine keeps Node up once the stop resolved.
+    expect(exitedAfter).toBeLessThan(1_000);
+  },
+  20_000,
+);
