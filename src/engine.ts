@@ -45,7 +45,7 @@ export interface EngineOptions {
    * run left behind recovers it: see `Engine.recovered`. Default: in memory.
    */
   dbPath?: string;
-  /** Replaces the state file's migrations (`MIGRATIONS`); for tests. */
+  /** @internal Replaces the state file's migrations (`MIGRATIONS`); for tests, kept out of the published types. */
   migrations?: readonly Migration[];
   /** Answers `ask` calls addressed to the user. Without it they are refused. */
   onUserAsk?: (from: string, text: string) => Promise<string>;

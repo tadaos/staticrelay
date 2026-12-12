@@ -1,5 +1,5 @@
 export { Engine, type EngineOptions } from './engine.ts';
-export { MIGRATIONS, SCHEMA_VERSION, Store, type Migration, type StoreOptions } from './store.ts';
+export { MIGRATIONS, SCHEMA_VERSION, Store, type Migration } from './store.ts';
 export { ClaudeAdapter, type ClaudeOptions } from './adapters/claude.ts';
 export { CodexAdapter, type CodexOptions } from './adapters/codex.ts';
 export { openJsonl, runJsonl } from './adapters/process.ts';
