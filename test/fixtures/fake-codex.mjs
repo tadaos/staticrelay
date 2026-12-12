@@ -70,6 +70,8 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       if (process.argv.includes('--slow-compact')) break;
       // The item and the deprecated notification both say it.
       finished(turnId, { type: 'contextCompaction', id: 'compact-1' });
+      // As Codex 0.175.0 does: the new size of the context, and no tokens spent.
+      tokens(turnId, { totalTokens: 900 });
       send({ method: 'thread/compacted', params: { threadId, turnId } });
       complete(turnId);
       break;

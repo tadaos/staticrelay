@@ -517,9 +517,10 @@ test("codex: a turn reports the tokens it spent, out of the thread's growing tot
   expect(ends().at(-1)!.usage).toEqual(spent);
 });
 
-test('codex: a compaction becomes one notice', async () => {
-  const { engine, events } = await setup('codex');
+test('codex: a compaction becomes one notice, and its count of zero tokens no usage', async () => {
+  const { engine, events, ends } = await setup('codex');
   await engine.ask(USER, 'a', '/compact');
+  expect(ends().at(-1)).not.toHaveProperty('usage');
   expect(itemEvents(events).filter((event) => event.type === 'notice')).toEqual([
     { type: 'notice', level: 'info', code: 'compaction', text: 'Context compacted.' },
   ]);

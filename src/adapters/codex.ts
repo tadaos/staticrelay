@@ -630,7 +630,8 @@ export class CodexAdapter implements AgentAdapter {
             isError: !ok,
             failure: ok || interrupted ? undefined : classify(error, rateLimits),
             interrupted: interrupted || undefined,
-            usage: turn.usage,
+            // A compaction reports zeros, though the model worked: better nothing than a wrong count.
+            usage: turn.usage?.inputTokens || turn.usage?.outputTokens ? turn.usage : undefined,
           });
         }
       },
