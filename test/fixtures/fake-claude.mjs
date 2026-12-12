@@ -11,6 +11,9 @@
 //   args      answers with the command line it was started with
 //   rich      streams a thinking block and a text block in pieces, then each block whole
 //   tools     calls one tool of each kind the adapter recognizes, and one it does not
+//   gap       streams an empty block at index 0, which gets no assistant line, then text at index 1
+//   cut, cut-thinking  streams part of a text (or thinking) block and waits; an interrupt
+//             then sends the block cut short, marked "aborted", as the CLI does
 // Every result reports the usage of its turn. /compact reports the compaction.
 // A prompt that starts with "/" is a command: /clear starts a new conversation,
 // any other is answered with "ran <prompt>".
@@ -23,6 +26,8 @@ const resume = process.argv.indexOf('--resume');
 let session_id = resume > 0 ? process.argv[resume + 1] : 'session-1';
 let turns = 0;
 let cost = 0;
+/** A block the stream is in the middle of, sent cut short if the turn is interrupted. */
+let cutting;
 
 const usage = {
   input_tokens: 3,
@@ -85,6 +90,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   }
   if (message.type === 'control_request') {
     send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id } });
+    if (cutting) {
+      send({ type: 'assistant', session_id, message: { id: 'msg-cut', model: 'fake-model', content: [cutting] }, aborted: true });
+      stream({ type: 'content_block_stop', index: 0 }, 'msg-cut');
+      cutting = undefined;
+    }
     result({ subtype: 'error_during_execution', is_error: true });
     return;
   }
@@ -129,6 +139,24 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     assistant('msg-1', [{ type: 'text', text: 'Hello' }]);
     stream({ type: 'content_block_stop', index: 2 }, 'msg-1');
     return result({ subtype: 'success', is_error: false, result: 'Hello' });
+  }
+  if (action === 'gap') {
+    stream({ type: 'message_start', message: { id: 'msg-3' } });
+    stream({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }, 'msg-3');
+    stream({ type: 'content_block_stop', index: 0 }, 'msg-3');
+    stream({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } }, 'msg-3');
+    stream({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'Hi' } }, 'msg-3');
+    assistant('msg-3', [{ type: 'text', text: 'Hi' }]);
+    stream({ type: 'content_block_stop', index: 1 }, 'msg-3');
+    return result({ subtype: 'success', is_error: false, result: 'Hi' });
+  }
+  if (action === 'cut' || action === 'cut-thinking') {
+    const thinking = action === 'cut-thinking';
+    stream({ type: 'message_start', message: { id: 'msg-cut' } });
+    stream({ type: 'content_block_start', index: 0, content_block: thinking ? { type: 'thinking', thinking: '' } : { type: 'text', text: '' } }, 'msg-cut');
+    stream({ type: 'content_block_delta', index: 0, delta: thinking ? { type: 'thinking_delta', thinking: 'Half a' } : { type: 'text_delta', text: 'Half a' } }, 'msg-cut');
+    cutting = thinking ? { type: 'thinking', thinking: 'Half a', signature: '' } : { type: 'text', text: 'Half a' };
+    return;
   }
   if (action === 'tools') {
     const calls = [

@@ -525,3 +525,24 @@ test('codex: a compaction becomes one notice, and its count of zero tokens no us
     { type: 'notice', level: 'info', code: 'compaction', text: 'Context compacted.' },
   ]);
 });
+
+test('claude: a block takes the index its stream gave it, also after a block that got no line of its own', async () => {
+  const { engine, events } = await setup('claude');
+  const text = watchText(engine);
+  expect(await engine.ask(USER, 'a', 'gap')).toBe('Hi');
+  expect(itemEvents(events)).toEqual([{ type: 'text', text: 'Hi', id: 'msg-3:1' }]);
+  expect(text.joined()).toEqual({ 'msg-3:1': { kind: 'text', text: 'Hi' } });
+});
+
+test.each(['cut', 'cut-thinking'])('claude: a block an interrupt cut short is not stored (%s)', async (action) => {
+  const { engine, events, ends } = await setup('claude');
+  const pieces: TextDelta[] = [];
+  engine.onDelta((delta) => pieces.push(delta));
+  const asked = expect(engine.ask(USER, 'a', action)).rejects.toThrow(/interrupted/);
+  await waitFor(() => pieces.length > 0);
+  engine.interrupt('a');
+  await asked;
+  expect(ends().at(-1)).toMatchObject({ status: 'interrupted' });
+  expect(itemEvents(events)).toEqual([]);
+  expect(engine.snapshot().items).toEqual([]);
+});

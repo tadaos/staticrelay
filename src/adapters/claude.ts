@@ -151,7 +151,8 @@ function toolDetail(name: string, raw: unknown, cwd: string): ToolDetail | undef
       return change('update', edits.map((edit) => replacement(edit.old_string, edit.new_string)).join('\n'));
     }
     case 'Write': {
-      // The tool_use comes before the tool runs, so the file as it is now tells which.
+      // An estimate: the tool_use comes before the tool runs (and before any approval),
+      // so the file as it is now tells which, as seen from the agent's directory.
       if (!path) return undefined;
       return existsSync(resolve(cwd, path)) ? change('update') : change('add', signed('+', str(input.content) ?? ''));
     }
@@ -187,6 +188,7 @@ interface StreamEvent {
   type?: string;
   index?: number;
   message?: { id?: string };
+  content_block?: { type?: string };
   delta?: { type?: string; text?: string; thinking?: string };
 }
 
@@ -264,8 +266,14 @@ export class ClaudeAdapter implements AgentAdapter {
       interrupting: boolean;
       /** Last thing the agent said, for a command that ends without a result text. */
       lastText: string;
-      /** Blocks of each model message seen so far: the next block's index. */
-      blocks: Map<string, number>;
+      /**
+       * Block of each model message that the stream has started and not yet
+       * stopped. The whole block comes in an `assistant` line between the two,
+       * so this gives it the id its pieces had.
+       */
+      open: Map<string, { index: number; type?: string }>;
+      /** Blocks of a message that came without a stream, to tell them apart. */
+      unstreamed: Map<string, number>;
       /** Message the stream events are about now. */
       streaming?: string;
     }
@@ -382,6 +390,7 @@ export class ClaudeAdapter implements AgentAdapter {
           message?: { id?: string; content?: Block[] };
           event?: StreamEvent;
           api_message_id?: string;
+          aborted?: boolean;
           compact_metadata?: { trigger?: string; pre_tokens?: number; post_tokens?: number };
           usage?: ResultUsage;
           result?: string;
@@ -464,7 +473,16 @@ export class ClaudeAdapter implements AgentAdapter {
           const event = line.event ?? {};
           if (event.type === 'message_start') turn.streaming = event.message?.id;
           const message = line.api_message_id ?? turn.streaming;
-          if (event.type !== 'content_block_delta' || !message || event.index === undefined) return;
+          if (!message || event.index === undefined) return;
+          if (event.type === 'content_block_start') {
+            turn.open.set(message, { index: event.index, type: event.content_block?.type });
+            return;
+          }
+          if (event.type === 'content_block_stop') {
+            if (turn.open.get(message)?.index === event.index) turn.open.delete(message);
+            return;
+          }
+          if (event.type !== 'content_block_delta') return;
           const id = `${message}:${event.index}`;
           if (event.delta?.type === 'text_delta' && event.delta.text) {
             turn.onEvent({ type: 'delta', kind: 'text', id, text: event.delta.text });
@@ -472,13 +490,21 @@ export class ClaudeAdapter implements AgentAdapter {
             turn.onEvent({ type: 'delta', kind: 'reasoning', id, text: event.delta.thinking });
           }
         } else if (line.type === 'assistant') {
+          // A block cut short by an interrupt: what it has is not what the agent said.
+          if (line.aborted) return;
           const message = line.message?.id ?? '';
-          for (const block of line.message?.content ?? []) {
-            // With partial messages each block comes in a line of its own, in the
-            // order of the stream's indexes; the count gives the index the pieces had.
-            const index = turn.blocks.get(message) ?? 0;
-            turn.blocks.set(message, index + 1);
-            const id = `${message}:${index}`;
+          const content = line.message?.content ?? [];
+          const open = turn.open.get(message);
+          for (const block of content) {
+            // With partial messages each block comes alone, while the stream has it open.
+            let id: string;
+            if (content.length === 1 && open && (open.type === undefined || open.type === block.type)) {
+              id = `${message}:${open.index}`;
+            } else {
+              const count = turn.unstreamed.get(message) ?? 0;
+              turn.unstreamed.set(message, count + 1);
+              id = `${message}#${count}`;
+            }
             if (block.type === 'text' && block.text) {
               turn.lastText = block.text;
               turn.onEvent({ type: 'text', text: block.text, id });
@@ -616,7 +642,7 @@ export class ClaudeAdapter implements AgentAdapter {
           });
         }
         return new Promise<TurnResult>((finish) => {
-          turn = { onEvent, finish, interrupting: false, lastText: '', blocks: new Map() };
+          turn = { onEvent, finish, interrupting: false, lastText: '', open: new Map(), unstreamed: new Map() };
           child.write({
             type: 'user',
             message: { role: 'user', content: [{ type: 'text', text: prompt }] },
