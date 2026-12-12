@@ -267,7 +267,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 
 | # | Tarefa | Depende de | Estado |
 |---|---|---|---|
-| 9 | Versão do protocolo, versão do esquema e capacidades declaradas | — | a especificar |
+| 9 | Versão do protocolo, versão do esquema e capacidades declaradas | — | em andamento |
 | 10 | Itens ricos: raciocínio, texto parcial, tipos de item e uso de tokens | 9 | pendente |
 | 11 | Anexos e imagens nas mensagens | 10 | pendente |
 | 12 | Fila editável e mensagem no meio do turno | 9 | pendente |
@@ -302,6 +302,46 @@ O que cada uma cobre, em uma linha. A especificação completa é escrita quando
 - **23.** Servidor alcançável fora de 127.0.0.1 com pareamento, e permissões por cliente sobre os métodos.
 
 Fora do roteiro, por serem da interface ou do host e não do motor: PRs, issues e CI, navegador de preview, renderização de HTML, dispositivos móveis e tema.
+
+## 9. Versão do protocolo, versão do esquema e capacidades declaradas
+
+**Problema.** As tarefas seguintes mudam o contrato e o formato do estado várias vezes. Hoje um cliente não sabe com que versão do servidor fala, um arquivo de estado antigo é aberto como se fosse do formato atual, e quem precisa saber o que um agente suporta só tem o nome do adaptador.
+
+**No T3** (commit c7c6075). `ORCHESTRATION_PROTOCOL_VERSION` é um inteiro em `packages/contracts/src/environment.ts`, anunciado no descritor do ambiente junto com `serverVersion` e `databaseMigration`. Cada adaptador devolve `OrchestrationV2ProviderCapabilities` (`packages/contracts/src/orchestrationV2.ts`), e a regra em `docs/internals/03_providers.md` é: orquestração e clientes leem capacidades, nunca o nome do provedor, e um adaptador só declara o que o CLI de fato faz. Não copiamos a estrutura deles (doze grupos de campos): só o princípio.
+
+**O que fazer.**
+
+*Versão do protocolo*
+- `PROTOCOL_VERSION`, um inteiro exportado de `src/protocol.ts`, começando em 1. Sobe só quando uma mudança quebra um cliente que já existe (campo removido, renomeado ou com outro sentido). Acréscimos não sobem. A versão do pacote continua seguindo a regra do `AGENTS.md`.
+- `auth` aceita `protocol?: number`, a versão que o cliente fala, e responde `{ ok: true, protocol, version, adapters }`: a versão do protocolo do servidor, a versão do pacote e as capacidades de cada adaptador registrado, por nome.
+- Cliente que manda um `protocol` diferente do servidor recebe o erro `incompatible`, com as duas versões no texto, e a conexão é fechada. Cliente que não manda `protocol` é aceito: é o caso do staticCore de hoje.
+- `server.json` (`ConnectionFile`) passa a levar `protocol`.
+
+*Versão do esquema*
+- Tabela `meta (key, value)` em `src/store.ts` com a versão do esquema. Arquivo novo recebe a versão atual. Arquivo que já tem registros e não tem `meta` é o formato da 0.2.0: vale como versão 1 e é carimbado.
+- Arquivo com versão maior que a do código não é aberto: erro claro, dizendo que o estado foi gravado por uma versão mais nova do motor. O arquivo não é alterado.
+- Arquivo com versão menor passa pelas migrações, em ordem, numa transação só: ou todas valem, ou nenhuma. Uma migração é uma função que recebe o banco. Hoje não há nenhuma de verdade; o mecanismo entra com teste que usa uma migração de exemplo.
+- Uma migração que muda a forma de um registro apaga o log de eventos (os registros são a verdade), sem reiniciar o `seq`. O cliente com cursor antigo recebe uma fotografia, como já acontece depois de uma poda.
+
+*Capacidades*
+- `AdapterCapabilities` em `src/types.ts`: campos booleanos, um por coisa que o motor ou um cliente precisa decidir. `AgentAdapter` ganha `capabilities?`; ausente quer dizer que nada foi declarado.
+- Só entram campos para o que já existe: `interrupt` (interrompe pelo protocolo, sem matar o processo), `approvals`, `questions`, `declineMessage` (o motivo da recusa chega ao agente), `planMode`, `commands`, `cost` e `resume`. Cada tarefa seguinte acrescenta o seu.
+- Os adaptadores do Claude e do Codex declaram o que fazem de verdade. Confira no código de cada um antes de marcar; o `README.md` já registra as diferenças (motivo da recusa só no Claude e no formato antigo do Codex, plano só no Claude, custo só no Claude).
+- O registro do agente ganha `capabilities`, gravado quando o agente é criado ou recriado. O motor não deve ter desvio por nome de adaptador; se houver, passa a ler a capacidade.
+
+*Documentação*
+- `README.md`: `auth`, erros, estado, "Escrever um adaptador". `AGENTS.md`: quando subir `PROTOCOL_VERSION` e a versão do esquema, e a regra de só declarar a capacidade que o CLI garante.
+- Versão do pacote: 0.3.0. Uma linha em "Pendências do staticCore".
+
+**Fora do escopo.** Capacidades de coisas que ainda não existem (direcionar, bifurcar, imagens, raciocínio). Negociação de versão: o servidor fala uma versão só.
+
+**Pronto quando.**
+- `test/server.test.ts`: `auth` devolve `protocol`, `version` e `adapters`; cliente com `protocol` diferente é recusado com `incompatible` e desconectado; cliente sem `protocol` entra.
+- `test/state.test.ts`: arquivo no formato da 0.2.0 abre, é carimbado e mantém os registros; arquivo de versão maior é recusado sem ser alterado; uma migração de exemplo roda uma vez, e uma migração que falha não deixa nada pela metade.
+- Teste de que o registro do agente leva as capacidades do adaptador, e de que os dois adaptadores declaram as suas.
+- `npm run typecheck`, `npm test` e `npm run build` passam.
+
+---
 
 ## Pendências do staticCore
 
