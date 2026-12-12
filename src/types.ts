@@ -239,6 +239,11 @@ export interface AdapterCapabilities {
    * (`plan` event) and carries nothing out.
    */
   planMode?: boolean;
+  /**
+   * Leaving plan mode comes as an approval request (the agent asks to carry its
+   * plan out). Without it, the client leaves plan mode itself (`interaction: 'default'`).
+   */
+  planApproval?: boolean;
   /** Run modes the CLI guarantees; a mode asked for and not here runs as `approval-required`. */
   modes?: RunMode[];
   /** Runs commands of its own CLI (`runCommand`) and lists them (`onCommands`). */
@@ -265,6 +270,12 @@ export interface AgentAdapter {
   readonly kind: string;
   /** What it does; absent means nothing was declared. */
   readonly capabilities?: AdapterCapabilities;
+  /**
+   * Throws, naming what is wrong, when the options contradict the modes (an
+   * option that changes permissions next to a `mode`). Called when an agent is
+   * added or updated, before anything changes.
+   */
+  checkSpec?(spec: { mode?: RunMode; interaction?: InteractionMode; options: Record<string, unknown> }): void;
   open(input: SessionInput): AgentSession;
 }
 
@@ -498,11 +509,14 @@ export interface CommandsRecord {
 
 /**
  * What the user accepted for an agent's conversation (`acceptForSession`):
- * the same tool with the same input is not asked again until the
- * conversation ends (`resetSession`, `/clear`). Keyed by `agent`.
+ * the same tool with the same input is not asked again while the agent is in
+ * that conversation. It ends with `resetSession`, `/clear`, the agent's removal
+ * or the agent added again for another conversation. Keyed by `agent`.
  */
 export interface AllowedRecord {
   agent: string;
+  /** The conversation it holds for; absent once it holds for none. */
+  sessionId?: string;
   /** Oldest first; only the latest ones are kept. */
   allowed: Array<{ tool: string; input: unknown }>;
 }

@@ -140,6 +140,41 @@ const POLICIES: Record<RunMode, { sandbox: Sandbox; approvalPolicy: string; revi
   'full-access': { sandbox: 'danger-full-access', approvalPolicy: 'never', reviewer: 'user' },
 };
 
+/** Fields of a request that name this occurrence of it, not what it asks for. */
+const OCCURRENCE = new Set(['threadId', 'turnId', 'itemId', 'startedAtMs', 'approvalId', 'conversationId', 'callId', 'elicitationId']);
+
+/**
+ * What a request asks for: its parameters, but for the ids of the occurrence.
+ * The engine tells requests apart by this, so nothing that may tell one from
+ * another is left out (a network request names its destination only in
+ * `networkApprovalContext`).
+ */
+function asked(params: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(params).filter(([key]) => !OCCURRENCE.has(key)));
+}
+
+/** Config keys that change approvals or the sandbox; next to a `mode` they would contradict it. */
+const PERMISSION_KEYS = new Set([
+  'approval_policy',
+  'approvals_reviewer',
+  'sandbox_mode',
+  'sandbox_workspace_write',
+  'permissions',
+  'default_permissions',
+  'profile',
+  'profiles',
+]);
+
+/** Every key of `config` as a dotted path, objects included. */
+function configPaths(config: Record<string, unknown>, prefix = ''): string[] {
+  return Object.entries(config).flatMap(([key, value]) => {
+    const path = prefix + key;
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? [path, ...configPaths(value as Record<string, unknown>, `${path}.`)]
+      : [path];
+  });
+}
+
 /** The per-turn form of the sandbox mode; fields left out take Codex's defaults. */
 function sandboxPolicy(mode: NonNullable<CodexOptions['sandbox']>): { type: string } {
   switch (mode) {
@@ -356,6 +391,7 @@ export class CodexAdapter implements AgentAdapter {
     // Only the legacy request forms carry a reason; the current ones do not.
     declineMessage: false,
     planMode: true, // collaborationMode "plan", with experimentalApi
+    planApproval: false, // nothing asks to leave plan mode: the client does
     // approvalPolicy + sandboxPolicy per turn; auto with approvalsReviewer "auto_review"
     modes: [...RUN_MODES],
     commands: true, // only /compact
@@ -409,6 +445,16 @@ export class CodexAdapter implements AgentAdapter {
     return turnUsage(spent);
   }
 
+  checkSpec(spec: { mode?: RunMode; options: Record<string, unknown> }): void {
+    if (!spec.mode) return;
+    for (const path of configPaths((spec.options as CodexOptions).config ?? {})) {
+      const segments = path.split('.');
+      if (PERMISSION_KEYS.has(segments[0]!) || segments.some((segment) => /approv/i.test(segment))) {
+        throw new Error(`config has ${path}, which changes approvals or the sandbox: with a mode ("${spec.mode}") the mode decides them`);
+      }
+    }
+  }
+
   constructor(command = 'codex', args = ['app-server'], shell?: boolean) {
     const shim =
       shell === undefined && process.platform === 'win32' && command === 'codex' ? resolveWindowsShim() : undefined;
@@ -454,8 +500,6 @@ export class CodexAdapter implements AgentAdapter {
       reasoning: Map<string, { source: 'summary' | 'content'; part: number }>;
       /** Plan updates so far, for their ids. */
       plans: number;
-      /** What `turn/start` asked of Codex, to tell which part it refused. */
-      asked?: { reviewer?: boolean; collaboration?: boolean };
       /** `turn/start` was answered: from then on `id` says which events are this turn's. */
       answered?: boolean;
       /**
@@ -509,57 +553,24 @@ export class CodexAdapter implements AgentAdapter {
               : { denied: { rejection: decision.message ?? 'The user declined the request.' } };
 
       switch (message.method) {
+        // Every form passes on all it asks for (`asked`): the engine tells requests apart by it.
         case 'item/commandExecution/requestApproval': {
-          const decision = await ask('shell', {
-            command: params.command,
-            cwd: params.cwd,
-            reason: params.reason ?? undefined,
-          });
+          const decision = await ask('shell', asked(params));
           return { decision: decision.type };
         }
         case 'item/fileChange/requestApproval': {
+          // The changes are in the item the request is about.
           const item = items.get(String(params.itemId));
-          const decision = await ask('apply_patch', {
-            changes: (item?.changes ?? []).map(({ path, diff }) => ({ path, diff })),
-            reason: params.reason ?? undefined,
-          });
+          const decision = await ask('apply_patch', { ...asked(params), changes: item?.changes ?? [] });
           return { decision: decision.type };
         }
         // Older request forms, still sent by some Codex flows.
-        case 'execCommandApproval': {
-          const command = params.command as string[] | undefined;
-          return {
-            decision: legacy(
-              await ask('shell', {
-                command: (command ?? []).join(' '),
-                cwd: params.cwd,
-                reason: params.reason ?? undefined,
-              }),
-            ),
-          };
-        }
-        case 'applyPatchApproval': {
-          const files = (params.fileChanges ?? {}) as Record<
-            string,
-            { type?: string; content?: string; unified_diff?: string }
-          >;
-          return {
-            decision: legacy(
-              await ask('apply_patch', {
-                changes: Object.entries(files).map(([path, change]) => ({
-                  path,
-                  diff: change.unified_diff ?? change.content ?? '',
-                })),
-                reason: params.reason ?? undefined,
-              }),
-            ),
-          };
-        }
+        case 'execCommandApproval':
+          return { decision: legacy(await ask('shell', asked(params))) };
+        case 'applyPatchApproval':
+          return { decision: legacy(await ask('apply_patch', asked(params))) };
         case 'item/permissions/requestApproval': {
-          const decision = await ask('permissions', {
-            permissions: params.permissions,
-            reason: params.reason ?? undefined,
-          });
+          const decision = await ask('permissions', asked(params));
           const granted = decision.type === 'accept' || decision.type === 'acceptForSession';
           return {
             permissions: granted ? params.permissions : {},
@@ -571,7 +582,7 @@ export class CodexAdapter implements AgentAdapter {
           const decision: ApprovalDecision =
             params.serverName === input.mcp.name
               ? { type: 'accept' }
-              : await ask(`mcp__${String(params.serverName)}`, { message: params.message });
+              : await ask(`mcp__${String(params.serverName)}`, asked(params));
           const action =
             decision.type === 'cancel' ? 'cancel' : decision.type === 'decline' ? 'decline' : 'accept';
           return { action, content: null, _meta: null };
@@ -835,19 +846,58 @@ export class CodexAdapter implements AgentAdapter {
       (error: Error) => died(`codex app-server could not run: ${error.message}`),
     );
 
-    const policy = input.mode && POLICIES[input.mode];
-    const sandbox = policy?.sandbox ?? options.sandbox ?? 'read-only';
-    // A mode keeps its policy without a host too: what it would ask is then declined.
-    const approvalPolicy =
-      policy?.approvalPolicy ?? (input.requestApproval ? (options.approvalPolicy ?? 'on-request') : 'never');
-    // Stated with a mode only: some accounts default to Codex's own reviewer.
-    const reviewer = policy ? { approvalsReviewer: policy.reviewer } : {};
+    /** The run mode in effect: the one given, until Codex refuses what it needs. */
+    let mode = input.mode;
     /** Plan mode needs the experimental API; `default` is sent too, to take a thread out of plan. */
-    const collaborating = input.interaction !== undefined;
+    const experimental = input.interaction !== undefined;
+    /** Whether turns state `collaborationMode`: until Codex refuses it. */
+    let collaborating = experimental;
+    const planning = () => collaborating && input.interaction === 'plan';
+    // In plan mode nothing may be carried out, whatever the run mode.
+    const sandbox = () => (planning() ? 'read-only' : ((mode && POLICIES[mode].sandbox) ?? options.sandbox ?? 'read-only'));
+    // A mode keeps its policy without a host too: what it would ask is then declined.
+    const approvalPolicy = () =>
+      (mode && POLICIES[mode].approvalPolicy) ??
+      (input.requestApproval ? (options.approvalPolicy ?? 'on-request') : 'never');
+    // Stated with a mode only: some accounts default to Codex's own reviewer.
+    const reviewer = () => (mode ? { approvalsReviewer: POLICIES[mode].reviewer } : {});
+    const permissionMode = () =>
+      [sandbox(), approvalPolicy(), ...(mode && POLICIES[mode].reviewer === 'auto_review' ? ['auto_review'] : [])].join(', ');
+    const reportModes = () => {
+      if (input.mode || experimental) {
+        input.onStatus?.({ mode, interaction: planning() ? 'plan' : 'default' });
+      }
+    };
     /** Model and effort in use, which `collaborationMode` has to repeat. */
     let model = input.model;
     let effort = options.effort;
-    if (input.mode || collaborating) input.onStatus?.({ mode: input.mode, interaction: input.interaction ?? 'default' });
+    reportModes();
+    /**
+     * Codex refused what a mode needs: this session goes on without it, and the
+     * agent's record stops offering it. True if the refusal was that.
+     */
+    const refusedReviewer = (error: unknown) =>
+      !(error instanceof RequestFailure) &&
+      mode !== undefined &&
+      POLICIES[mode].reviewer === 'auto_review' &&
+      /approvalsReviewer|auto_review/i.test(error instanceof Error ? error.message : String(error));
+    const dropReviewer = () => {
+      input.onCapabilities?.({ modes: this.capabilities.modes.filter((offered) => offered !== 'auto') });
+      // The floor: nothing in Codex answers what would be asked.
+      mode = 'approval-required';
+      reportModes();
+      input.onStatus?.({ permissionMode: permissionMode() });
+    };
+    const refusedPlan = (error: unknown) =>
+      !(error instanceof RequestFailure) &&
+      collaborating &&
+      /collaborationMode|experimentalApi/i.test(error instanceof Error ? error.message : String(error));
+    const dropPlan = () => {
+      input.onCapabilities?.({ planMode: false });
+      collaborating = false;
+      reportModes();
+      input.onStatus?.({ permissionMode: permissionMode() });
+    };
 
     const start = async (): Promise<string> => {
       await request(
@@ -855,18 +905,18 @@ export class CodexAdapter implements AgentAdapter {
         {
           clientInfo: { name: 'staticrelay', title: 'staticRelay', version: '0.2.0' },
           // Only plan mode (`collaborationMode`) needs the experimental methods and fields.
-          capabilities: collaborating ? { experimentalApi: true } : null,
+          capabilities: experimental ? { experimentalApi: true } : null,
         },
         options.requestTimeoutMs ?? INITIALIZE_TIMEOUT_MS,
       );
       child.write({ method: 'initialized' });
 
-      const settings = {
+      const settings = () => ({
         cwd: input.cwd,
         model: input.model ?? null,
-        sandbox,
-        approvalPolicy,
-        ...reviewer,
+        sandbox: sandbox(),
+        approvalPolicy: approvalPolicy(),
+        ...reviewer(),
         developerInstructions: input.instructions,
         config: {
           [`mcp_servers.${input.mcp.name}.url`]: input.mcp.url,
@@ -878,23 +928,30 @@ export class CodexAdapter implements AgentAdapter {
           ...(input.requestUserInput ? { 'features.default_mode_request_user_input': true } : {}),
           ...options.config,
         },
-      };
-      const opened = sessionId
-        ? await request('thread/resume', { threadId: sessionId, ...settings }).catch((error: Error) => {
-            // The server answered, with a refusal: this thread cannot be continued.
-            if (error instanceof RequestFailure) throw error;
-            throw new RequestFailure(`could not resume the conversation: ${error.message}`, {
-              kind: 'transport',
-              sessionReusable: false,
-            });
-          })
-        : await request('thread/start', settings);
+      });
+      const open = (): Promise<Record<string, unknown>> =>
+        sessionId ? request('thread/resume', { threadId: sessionId, ...settings() }) : request('thread/start', settings());
+      const opened = await open()
+        .catch((error: unknown) => {
+          // A refusal of the mode is not a lost conversation: once more, without it.
+          if (!refusedReviewer(error)) throw error;
+          dropReviewer();
+          return open();
+        })
+        .catch((error: Error) => {
+          // The server answered, with a refusal: this thread cannot be continued.
+          if (!sessionId || error instanceof RequestFailure) throw error;
+          throw new RequestFailure(`could not resume the conversation: ${error.message}`, {
+            kind: 'transport',
+            sessionReusable: false,
+          });
+        });
       model = typeof opened.model === 'string' ? opened.model : model;
       effort = options.effort ?? (typeof opened.reasoningEffort === 'string' ? opened.reasoningEffort : undefined);
       input.onStatus?.({
         model: typeof opened.model === 'string' ? opened.model : undefined,
         effort,
-        permissionMode: [sandbox, approvalPolicy, ...(policy?.reviewer === 'auto_review' ? ['auto_review'] : [])].join(', '),
+        permissionMode: permissionMode(),
       });
       const id = (opened.thread as { id: string }).id;
       // A new thread has spent nothing yet: its first count is all spending.
@@ -920,7 +977,6 @@ export class CodexAdapter implements AgentAdapter {
       silentText: string,
       begin: (threadId: string, answered: (value: Record<string, unknown>) => void) => Promise<Record<string, unknown>>,
       idFromStarted = false,
-      asked?: Turn['asked'],
     ): Promise<TurnResult> => {
       const finished = new Promise<TurnResult>((finish) => {
         turn = {
@@ -933,7 +989,6 @@ export class CodexAdapter implements AgentAdapter {
           reasoning: new Map(),
           plans: 0,
           early: [],
-          asked,
         };
       });
       const mine = turn!;
@@ -955,15 +1010,6 @@ export class CodexAdapter implements AgentAdapter {
         followUp(mine);
       } catch (error) {
         const text = error instanceof Error ? error.message : String(error);
-        // Refused by a Codex that lacks what the mode needs: the agent's record stops offering it.
-        if (!(error instanceof RequestFailure) && mine.asked) {
-          if (mine.asked.collaboration && /collaborationMode|experimentalApi/i.test(text)) {
-            input.onCapabilities?.({ planMode: false });
-          }
-          if (mine.asked.reviewer && /approvalsReviewer|auto_review/i.test(text)) {
-            input.onCapabilities?.({ modes: this.capabilities.modes.filter((mode) => mode !== 'auto') });
-          }
-        }
         if (turn === mine) {
           settle({
             sessionId,
@@ -981,7 +1027,7 @@ export class CodexAdapter implements AgentAdapter {
         return alive;
       },
       runTurn(prompt, onEvent) {
-        return run(onEvent, '', (threadId, answered) => {
+        const params = (threadId: string) => {
           // The mode stays with the thread until a turn says another: state both, every turn.
           const collaborationMode =
             collaborating && model
@@ -990,22 +1036,30 @@ export class CodexAdapter implements AgentAdapter {
                   settings: { model, reasoning_effort: effort ?? null, developer_instructions: null },
                 }
               : undefined;
-          return request(
-            'turn/start',
-            {
-              threadId,
-              input: [{ type: 'text', text: prompt, text_elements: [] }],
-              // A resumed thread only takes a coarse mode; state the policies every turn.
-              approvalPolicy,
-              sandboxPolicy: sandboxPolicy(sandbox),
-              ...reviewer,
-              ...(options.effort ? { effort: options.effort } : {}),
-              ...(collaborationMode ? { collaborationMode } : {}),
-            },
-            undefined,
-            answered,
-          );
-        }, false, { reviewer: policy?.reviewer === 'auto_review', collaboration: collaborating });
+          return {
+            threadId,
+            input: [{ type: 'text', text: prompt, text_elements: [] }],
+            // A resumed thread only takes a coarse mode; state the policies every turn.
+            approvalPolicy: approvalPolicy(),
+            sandboxPolicy: sandboxPolicy(sandbox()),
+            ...reviewer(),
+            ...(options.effort ? { effort: options.effort } : {}),
+            ...(collaborationMode ? { collaborationMode } : {}),
+          };
+        };
+        return run(onEvent, '', (threadId, answered) =>
+          request('turn/start', params(threadId), undefined, answered).catch((error: unknown) => {
+            // Without the reviewer, the turn runs at the floor: more restricted, so it may run now.
+            if (refusedReviewer(error)) {
+              dropReviewer();
+              return request('turn/start', params(threadId), undefined, answered);
+            }
+            // Without plan mode, this turn fails rather than carry out what was only to be planned;
+            // the next ones run out of plan mode, as the agent's status then says.
+            if (refusedPlan(error)) dropPlan();
+            throw error;
+          }),
+        );
       },
       runCommand(text, onEvent) {
         if (text !== `/${COMPACT.name}`) return undefined;

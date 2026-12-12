@@ -86,7 +86,11 @@ export class StateFailure extends Error {
 }
 
 /** Something an agent is waiting for the host to answer. */
-type PendingRequest = { record: RequestRecord } & (
+type PendingRequest = {
+  record: RequestRecord;
+  /** The agent that asked: one removed and added again under the same name is another. */
+  owner: AgentState;
+} & (
   | { kind: 'approval'; key: string; settle: (decision: ApprovalDecision) => void }
   | { kind: 'question'; settle: (answers: UserAnswers | undefined) => void }
 );
@@ -416,6 +420,7 @@ export class Engine {
     if (!/^[\w-]+$/.test(spec.name)) throw new Error(`invalid agent name "${spec.name}"`);
     if (this.agents.has(spec.name)) throw new Error(`agent "${spec.name}" already exists`);
     checkModes(spec);
+    spec.adapter.checkSpec?.({ mode: spec.mode, interaction: spec.interaction, options: spec.options ?? {} });
     // An agent known from a previous run continues its conversation.
     const known = this.store.all<AgentRecord>('agent').find((agent) => agent.name === spec.name);
     // What it said of its modes no longer holds if it now asks for others.
@@ -438,11 +443,10 @@ export class Engine {
           ? { ...known.status, mode: undefined, interaction: undefined, permissionMode: undefined }
           : known?.status,
     };
-    // What the user accepted for this conversation in an earlier run still holds, unless it is another conversation.
-    const allowed =
-      record.sessionId && record.sessionId === known?.sessionId
-        ? (this.store.all<AllowedRecord>('allowed').find((list) => list.agent === spec.name)?.allowed ?? [])
-        : [];
+    // What the user accepted in an earlier run holds only for the conversation it was accepted in.
+    const stored = this.store.all<AllowedRecord>('allowed').find((list) => list.agent === spec.name);
+    const same = stored?.sessionId !== undefined && stored.sessionId === record.sessionId;
+    const allowed = same ? stored.allowed : [];
     const lists = this.store.all<CommandsRecord>('commands');
     const commands = lists.find((list) => list.agent === spec.name);
     // Until a new agent lists its commands, assume those of another agent of the same CLI.
@@ -458,6 +462,7 @@ export class Engine {
       commands: commands && JSON.stringify(commands.commands),
     });
     this.commit({ type: 'agent', record });
+    if (stored && !same && stored.allowed.length > 0) this.saveAllowed(this.agents.get(spec.name)!);
     if (borrowed) this.commit({ type: 'commands', record: { agent: spec.name, commands: borrowed.commands } });
   }
 
@@ -476,6 +481,9 @@ export class Engine {
       this.commit({ type: 'message', record: message.record });
       message.reject?.(new Error(`${name} was removed`));
     }
+    // Now, not when the turn ends: an agent added under the same name meanwhile must not answer them.
+    this.expireRequests(agent);
+    this.forgetAllowed(agent);
     if (agent.current) agent.current.abandon('agent removed'); // The turn's end records the agent too.
     else this.commit({ type: 'agent', record: agent.record });
     this.closeSession(agent);
@@ -522,6 +530,7 @@ export class Engine {
       for (const key of Object.keys(merged)) if (merged[key] === null) delete merged[key];
       spec.options = Object.keys(merged).length ? merged : undefined;
     }
+    spec.adapter.checkSpec?.({ mode: spec.mode, interaction: spec.interaction, options: spec.options ?? {} });
     agent.spec = spec;
     // The process was started with the old settings; the next turn starts one with the new.
     this.closeSession(agent);
@@ -555,15 +564,16 @@ export class Engine {
 
   /**
    * The modes the session runs with: those asked for, as far as the adapter
-   * offers them. A run mode it does not offer runs as `approval-required`; an
-   * adapter that declares no modes gets none and goes by its options. One
-   * without a plan mode gets no interaction mode either: it has nothing to switch.
+   * offers them. A run mode it does not offer runs as `approval-required`, the
+   * floor, even when it offers none (an empty list); only an adapter that
+   * declares no `modes` at all gets none and goes by its options. One without a
+   * plan mode gets no interaction mode either: it has nothing to switch.
    */
   private modesFor(agent: AgentState): { mode?: RunMode; interaction?: InteractionMode } {
     const { mode, interaction, capabilities } = agent.record;
-    const offered = capabilities?.modes ?? [];
+    const offered = capabilities?.modes;
     return {
-      mode: mode === undefined || offered.length === 0 ? undefined : offered.includes(mode) ? mode : 'approval-required',
+      mode: mode === undefined || offered === undefined ? undefined : offered.includes(mode) ? mode : 'approval-required',
       interaction: capabilities?.planMode ? interaction : undefined,
     };
   }
@@ -582,9 +592,18 @@ export class Engine {
     this.commit({ type: 'agent', record: agent.record });
   }
 
-  /** Stores what was accepted for the agent's conversation. */
+  /**
+   * Stores what was accepted, with the conversation it holds for. Before the
+   * conversation has an id it stays in memory, and is stored when the id comes.
+   */
   private saveAllowed(agent: AgentState): void {
-    this.commit({ type: 'allowed', record: { agent: agent.spec.name, allowed: [...agent.sessionAllowed.values()] } });
+    // An empty list holds for no conversation.
+    const sessionId = agent.sessionAllowed.size > 0 ? agent.record.sessionId : undefined;
+    if (sessionId === undefined && agent.sessionAllowed.size > 0) return;
+    this.commit({
+      type: 'allowed',
+      record: { agent: agent.spec.name, ...(sessionId !== undefined ? { sessionId } : {}), allowed: [...agent.sessionAllowed.values()] },
+    });
   }
 
   /** The conversation is over: what was accepted for it no longer holds. */
@@ -594,10 +613,25 @@ export class Engine {
     this.saveAllowed(agent);
   }
 
+  /**
+   * The agent's conversation id went from `previous` to the one in its record:
+   * another conversation forgets what was accepted; the first id stores it.
+   */
+  private conversationChanged(agent: AgentState, previous: string | undefined): void {
+    const now = agent.record.sessionId;
+    if (now === previous) return;
+    if (previous !== undefined) this.forgetAllowed(agent);
+    else if (agent.sessionAllowed.size > 0) this.saveAllowed(agent);
+  }
+
   /** What the session found its CLI does, over what the adapter declared. */
   private setCapabilities(agent: AgentState, capabilities: Partial<AdapterCapabilities>): void {
     if (this.stopped || this.agents.get(agent.spec.name) !== agent) return;
-    const next = { ...agent.record.capabilities, ...capabilities };
+    const known = agent.record.capabilities?.modes;
+    // A session only finds modes missing: corrections take modes away, never add one back.
+    const modes = capabilities.modes && known ? known.filter((mode) => capabilities.modes!.includes(mode)) : known;
+    const next = { ...agent.record.capabilities, ...capabilities, ...(modes ? { modes } : {}) };
+    if (!known) delete next.modes;
     if (JSON.stringify(next) === JSON.stringify(agent.record.capabilities ?? {})) return;
     agent.record = { ...agent.record, capabilities: next };
     this.commit({ type: 'agent', record: agent.record });
@@ -956,7 +990,7 @@ export class Engine {
       input,
     };
     return new Promise((settle) => {
-      this.requests.set(record.id, { record, kind: 'approval', key, settle });
+      this.requests.set(record.id, { record, owner: state, kind: 'approval', key, settle });
       this.commit({ type: 'request', record });
     });
   }
@@ -966,9 +1000,14 @@ export class Engine {
     const pending = this.requests.get(id);
     if (pending?.kind !== 'approval' || pending.record.kind !== 'approval') return false;
     const { agent } = pending.record;
+    const state = pending.owner;
+    // Asked by an agent that is gone: it expired with it.
+    if (this.agents.get(agent) !== state) {
+      this.expireRequests(state);
+      return false;
+    }
     this.requests.delete(id);
-    const state = this.agents.get(agent);
-    if (decision.type === 'acceptForSession' && state && !state.sessionAllowed.has(pending.key)) {
+    if (decision.type === 'acceptForSession' && !state.sessionAllowed.has(pending.key)) {
       state.sessionAllowed.set(pending.key, { tool: pending.record.tool, input: pending.record.input });
       for (const key of state.sessionAllowed.keys()) {
         if (state.sessionAllowed.size <= KEPT_ALLOWED) break;
@@ -986,8 +1025,9 @@ export class Engine {
 
   /** Called by an adapter when `agent` has questions for the user. */
   requestUserInput(agent: string, questions: UserQuestion[]): Promise<UserAnswers | undefined> {
-    const current = this.agents.get(agent)?.current;
-    if (!current) return Promise.resolve(undefined);
+    const owner = this.agents.get(agent);
+    const current = owner?.current;
+    if (!owner || !current) return Promise.resolve(undefined);
     const record: RequestRecord = {
       id: this.nextRequestId++,
       ts: Date.now(),
@@ -998,7 +1038,7 @@ export class Engine {
       questions,
     };
     return new Promise((settle) => {
-      this.requests.set(record.id, { record, kind: 'question', settle });
+      this.requests.set(record.id, { record, owner, kind: 'question', settle });
       this.commit({ type: 'request', record });
     });
   }
@@ -1010,16 +1050,20 @@ export class Engine {
   answerQuestion(id: number, answers: UserAnswers | undefined): boolean {
     const pending = this.requests.get(id);
     if (pending?.kind !== 'question' || pending.record.kind !== 'question') return false;
+    if (this.agents.get(pending.record.agent) !== pending.owner) {
+      this.expireRequests(pending.owner);
+      return false;
+    }
     this.requests.delete(id);
     this.commit({ type: 'request', record: { ...pending.record, status: 'resolved', answers } });
     pending.settle(answers);
     return true;
   }
 
-  /** Closes the requests a turn left unanswered. */
-  private expireRequests(agent: string): void {
+  /** Closes the requests a turn of `agent` left unanswered. */
+  private expireRequests(agent: AgentState): void {
     for (const [id, pending] of this.requests) {
-      if (pending.record.agent !== agent) continue;
+      if (pending.owner !== agent) continue;
       this.requests.delete(id);
       this.commit({ type: 'request', record: { ...pending.record, status: 'expired' } });
       if (pending.kind === 'approval') pending.settle({ type: 'decline', message: 'the turn ended' });
@@ -1283,10 +1327,11 @@ export class Engine {
         } else if (event.type === 'session') {
           // Stored at once: a crash in the middle of the turn must not lose the conversation.
           if (event.sessionId === agent.record.sessionId) return;
-          // Another conversation (`/clear`): what was accepted for the old one does not carry over.
-          if (agent.record.sessionId !== undefined) this.forgetAllowed(agent);
+          const previous = agent.record.sessionId;
           agent.record = { ...agent.record, sessionId: event.sessionId };
           this.commit({ type: 'agent', record: agent.record });
+          // Another conversation (`/clear`): what was accepted for the old one does not carry over.
+          this.conversationChanged(agent, previous);
         } else if (event.type === 'delta') {
           if (!event.text || ended.has(event.id) || this.deltaListeners.size === 0) return;
           const open = gathered.get(event.id);
@@ -1335,7 +1380,7 @@ export class Engine {
       // reached the agent, so they end with the turn instead of running again.
       for (const { message: steering, fallBack } of current.steers.values()) if (steering.steering) fallBack();
       // The turn is over (ended, interrupted, or its process died): nothing is left to answer.
-      this.expireRequests(spec.name);
+      this.expireRequests(agent);
     }
 
     // However the turn stopped after an interrupt was requested (the agent may
@@ -1356,6 +1401,7 @@ export class Engine {
       agent.idleTimer.unref();
     }
 
+    const previousSession = agent.record.sessionId;
     agent.record = { ...agent.record, busy: false, sessionId: result.sessionId ?? agent.record.sessionId };
     this.commit(
       {
@@ -1373,6 +1419,7 @@ export class Engine {
       },
       { type: 'agent', record: agent.record },
     );
+    this.conversationChanged(agent, previousSession);
 
     // Messages that went into the turn get its answer, as the one that started it does.
     for (const answered of [message, ...current.steered]) {

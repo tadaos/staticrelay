@@ -673,6 +673,38 @@ describe('what was accepted for the session', () => {
     expect(other.asked).toHaveLength(1);
   });
 
+  test('belongs to a conversation: an agent added with another one never gets it back', async () => {
+    const dbPath = join(tempDir(), 'state.db');
+    const first = await start(dbPath);
+    await first.engine.ask(USER, 'a', '{"command":"ls"}');
+    expect(first.engine.snapshot().allowed).toEqual([
+      { agent: 'a', sessionId: 's-1', allowed: [{ tool: 'Bash', input: { command: 'ls' } }] },
+    ]);
+    await first.engine.stop();
+
+    // Another conversation, and then a restart that continues that one.
+    const second = await start(dbPath, 'other');
+    // Holds for no conversation anymore.
+    expect(second.engine.snapshot().allowed).toEqual([{ agent: 'a', allowed: [] }]);
+    await second.engine.ask(USER, 'a', '{"command":"pwd"}');
+    await second.engine.stop();
+    const third = await start(dbPath);
+    await third.engine.ask(USER, 'a', '{"command":"ls"}');
+    await third.engine.ask(USER, 'a', '{"command":"pwd"}');
+    expect(third.asked).toEqual(['{"command":"ls"}']);
+  });
+
+  test('is forgotten when the agent is removed', async () => {
+    const dbPath = join(tempDir(), 'state.db');
+    const { engine, asked } = await start(dbPath);
+    await engine.ask(USER, 'a', '{"command":"ls"}');
+    expect(engine.removeAgent('a')).toBe(true);
+    expect(engine.snapshot().allowed).toEqual([{ agent: 'a', allowed: [] }]);
+    engine.addAgent({ name: 'a', adapter: keyed() });
+    await engine.ask(USER, 'a', '{"command":"ls"}');
+    expect(asked).toHaveLength(2);
+  });
+
   test('keeps only the latest entries', async () => {
     const { engine } = await start(join(tempDir(), 'state.db'));
     for (let i = 0; i < 260; i++) await engine.ask(USER, 'a', JSON.stringify({ command: `c${i}` }));

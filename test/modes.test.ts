@@ -48,8 +48,11 @@ async function waitFor(check: () => boolean): Promise<void> {
 
 const record = (engine: Engine, name = 'a'): AgentRecord => engine.snapshot().agents.find((agent) => agent.name === name)!;
 const argsOf = async (engine: Engine, name = 'a') => (JSON.parse(await engine.ask(USER, name, 'args')) as string[]).join(' ');
-/** The value that follows `flag` in a command line, if any. */
-const flag = (args: string, name: string) => new RegExp(`${name} (\\S+)`).exec(args)?.[1];
+/** Every value that follows `name` in a command line, in order: all of them count, not the first. */
+const flag = (args: string, name: string) =>
+  [...args.matchAll(new RegExp(`(?:^| )${name}(?:=| )(\\S+)`, 'g'))].map((match) => match[1]);
+/** How many times a switch appears. */
+const count = (args: string, name: string) => args.split(' ').filter((arg) => arg === name).length;
 
 /** Adapter that records what each session was opened with, and declares `capabilities`. */
 function recorder(capabilities: AdapterCapabilities) {
@@ -83,25 +86,29 @@ describe('claude: modes', () => {
     for (const mode of RUN_MODES) {
       const { engine } = await setup({ adapter: claude(), mode, options: { permissionMode: 'dontAsk' } });
       const args = await argsOf(engine);
-      expect(flag(args, '--permission-mode')).toBe(expected[mode]);
-      expect(args.includes('--allow-dangerously-skip-permissions')).toBe(mode === 'full-access');
+      expect(flag(args, '--permission-mode')).toEqual([expected[mode]]);
+      expect(count(args, '--allow-dangerously-skip-permissions')).toBe(mode === 'full-access' ? 1 : 0);
+      expect(count(args, '--dangerously-skip-permissions')).toBe(0);
       expect(record(engine)).toMatchObject({ mode, status: { mode, interaction: 'default', permissionMode: expected[mode] } });
     }
     // Without a mode, the options decide as before, and nothing is said in the shared terms.
     const { engine } = await setup({ adapter: claude(), options: { permissionMode: 'acceptEdits' } });
-    expect(flag(await argsOf(engine), '--permission-mode')).toBe('acceptEdits');
+    expect(flag(await argsOf(engine), '--permission-mode')).toEqual(['acceptEdits']);
     expect(record(engine).status).not.toHaveProperty('mode');
   });
 
   test('plan mode starts the CLI in plan, whatever the run mode', async () => {
     const { engine } = await setup({ adapter: claude(), mode: 'full-access', interaction: 'plan' });
     const args = await argsOf(engine);
-    expect(flag(args, '--permission-mode')).toBe('plan');
-    expect(args).toContain('--allow-dangerously-skip-permissions');
+    // Plan and nothing else: bypassPermissions is only allowed to come after an approved plan.
+    expect(flag(args, '--permission-mode')).toEqual(['plan']);
+    expect(count(args, '--allow-dangerously-skip-permissions')).toBe(1);
+    expect(count(args, '--dangerously-skip-permissions')).toBe(0);
+    expect(await engine.ask(USER, 'a', 'mode')).toBe('plan');
     expect(record(engine).status).toMatchObject({ mode: 'full-access', interaction: 'plan', permissionMode: 'plan' });
     // `default` keeps an options' plan mode out.
     const other = await setup({ adapter: claude(), interaction: 'default', options: { permissionMode: 'plan' } });
-    expect(flag(await argsOf(other.engine), '--permission-mode')).toBeUndefined();
+    expect(flag(await argsOf(other.engine), '--permission-mode')).toEqual([]);
   });
 
   test('an approved plan goes on in the run mode, and the record leaves plan mode', async () => {
@@ -125,7 +132,7 @@ describe('claude: modes', () => {
       // The same process, and a new one, carry on outside plan mode.
       expect(await engine.ask(USER, 'a', 'mode')).toBe(after);
       expect(engine.updateAgent('a', { role: 'reopened' })).toBe(true);
-      expect(flag(await argsOf(engine), '--permission-mode')).toBe(after);
+      expect(flag(await argsOf(engine), '--permission-mode')).toEqual([after]);
     }
   });
 
@@ -148,7 +155,18 @@ describe('claude: modes', () => {
     // The request stays as asked.
     expect(record(engine).mode).toBe('auto');
     expect(engine.updateAgent('a', { role: 'reopened' })).toBe(true);
-    expect(flag(await argsOf(engine), '--permission-mode')).toBe('default');
+    expect(flag(await argsOf(engine), '--permission-mode')).toEqual(['default']);
+  });
+
+  test('two modes the CLI turns out not to offer both stay off', async () => {
+    const { engine } = await setup({ adapter: claude('--refuse-mode=auto', '--refuse-mode=bypassPermissions'), mode: 'auto' });
+    expect(await engine.ask(USER, 'a', 'mode')).toBe('default');
+    expect(engine.updateAgent('a', { mode: 'full-access' })).toBe(true);
+    expect(await engine.ask(USER, 'a', 'mode')).toBe('default');
+    expect(record(engine).capabilities?.modes).toEqual(['approval-required', 'auto-accept-edits']);
+    expect(engine.updateAgent('a', { mode: 'auto' })).toBe(true);
+    // Not offered anymore: the floor, not auto again.
+    expect(flag(await argsOf(engine), '--permission-mode')).toEqual(['default']);
   });
 
   test('changing the mode keeps the conversation and is refused in the middle of a turn', async () => {
@@ -170,13 +188,13 @@ describe('claude: modes', () => {
     // What was said of the old mode no longer holds.
     expect(record(engine).status).not.toHaveProperty('mode');
     const args = await argsOf(engine);
-    expect(flag(args, '--permission-mode')).toBe('bypassPermissions');
-    expect(flag(args, '--resume')).toBe('session-1');
+    expect(flag(args, '--permission-mode')).toEqual(['bypassPermissions']);
+    expect(flag(args, '--resume')).toEqual(['session-1']);
     expect(record(engine)).toMatchObject({ mode: 'full-access', status: { mode: 'full-access' } });
 
     expect(engine.updateAgent('a', { mode: null })).toBe(true);
     expect(record(engine)).not.toHaveProperty('mode');
-    expect(flag(await argsOf(engine), '--permission-mode')).toBeUndefined();
+    expect(flag(await argsOf(engine), '--permission-mode')).toEqual([]);
     expect(() => engine.updateAgent('a', { mode: 'reckless' as RunMode })).toThrow(/unknown mode/);
   });
 });
@@ -230,11 +248,11 @@ describe('codex: modes', () => {
   });
 
   test('a plan interrupted midway ends as interrupted, without a plan item', async () => {
-    const { engine, events } = await setup({ adapter: codex(), interaction: 'plan' });
+    const { engine, events, deltas } = await setup({ adapter: codex(), interaction: 'plan' });
     const hanging = engine.ask(USER, 'a', 'hang');
     const failure = expect(hanging).rejects.toThrow(/interrupted/);
-    await waitFor(() => turnsStarted(events).length === 1);
-    await new Promise((res) => setTimeout(res, 100));
+    // Interrupted once the plan is under way, not before.
+    await waitFor(() => deltas.some((delta) => delta.kind === 'plan'));
     expect(engine.interrupt('a')).toBe(1);
     await failure;
     expect(turnsEnded(events).at(-1)).toMatchObject({ status: 'interrupted' });
@@ -249,28 +267,108 @@ describe('codex: modes', () => {
     engine.addAgent({ name: 'b', adapter, mode: 'approval-required' });
     const [a, b] = await Promise.all([engine.ask(USER, 'a', 'pid'), engine.ask(USER, 'b', 'thread')]);
     expect(a).toBe('# Plan\n1. pid');
-    expect(JSON.parse(await engine.ask(USER, 'a', 'thread'))).toMatchObject({ experimental: true, sandbox: 'danger-full-access' });
+    // In plan mode nothing runs outside a read-only sandbox, whatever the mode; the mode's policy stays.
+    expect(JSON.parse(await engine.ask(USER, 'a', 'thread'))).toMatchObject({
+      experimental: true,
+      sandbox: 'read-only',
+      approvalPolicy: 'never',
+    });
+    expect(JSON.parse(await engine.ask(USER, 'a', 'policy'))).toMatchObject({ approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly' } });
     expect(JSON.parse(b)).toMatchObject({ experimental: false, sandbox: 'read-only', approvalsReviewer: 'user' });
     expect(JSON.parse(await engine.ask(USER, 'b', 'policy'))).toMatchObject({ approvalPolicy: 'untrusted' });
     expect(record(engine, 'a').status).toMatchObject({ mode: 'full-access', interaction: 'plan' });
     expect(record(engine, 'b').status).toMatchObject({ mode: 'approval-required', interaction: 'default' });
+    // Back to default, the mode's sandbox holds again.
+    expect(engine.updateAgent('a', { interaction: 'default' })).toBe(true);
+    expect(JSON.parse(await engine.ask(USER, 'a', 'policy'))).toMatchObject({ sandboxPolicy: { type: 'dangerFullAccess' } });
   });
 
   test('a Codex without the reviewer or the plan mode has them taken off the agent', async () => {
-    const { engine } = await setup({ adapter: codex('--no-reviewer'), mode: 'auto' });
-    await expect(engine.ask(USER, 'a', 'policy')).rejects.toThrow(/auto_review/);
+    // Refused in turn/start: the turn runs again at the floor, and so do the next ones, in the same process.
+    const { engine } = await setup({ adapter: codex('--no-reviewer=turn'), mode: 'auto' });
+    const floor = { approvalPolicy: 'untrusted', sandboxPolicy: { type: 'readOnly' }, approvalsReviewer: 'user' };
+    const pid = await engine.ask(USER, 'a', 'pid');
+    expect(JSON.parse(await engine.ask(USER, 'a', 'policy'))).toEqual(floor);
+    expect(await engine.ask(USER, 'a', 'pid')).toBe(pid);
     expect(record(engine).capabilities?.modes).toEqual(['approval-required', 'auto-accept-edits', 'full-access']);
-    expect(engine.updateAgent('a', { role: 'reopened' })).toBe(true);
-    expect(JSON.parse(await engine.ask(USER, 'a', 'policy'))).toMatchObject({ approvalPolicy: 'untrusted', approvalsReviewer: 'user' });
-    expect(record(engine).status).toMatchObject({ mode: 'approval-required' });
+    expect(record(engine).status).toMatchObject({ mode: 'approval-required', permissionMode: 'read-only, untrusted' });
 
+    // Refused in thread/resume: not a lost conversation, the session opens at the floor.
+    const resumed = await setup({ adapter: codex('--no-reviewer'), mode: 'auto', sessionId: 'thread-9' });
+    expect(JSON.parse(await resumed.engine.ask(USER, 'a', 'thread'))).toMatchObject({ approvalsReviewer: 'user', sandbox: 'read-only' });
+    expect(resumed.engine.sessions()).toEqual({ a: 'thread-9' });
+    expect(record(resumed.engine).capabilities?.modes).not.toContain('auto');
+
+    // Refused plan mode: that turn fails rather than carry out what was to be planned; the next runs out of plan mode.
     const other = await setup({ adapter: codex('--no-plan'), interaction: 'plan' });
     await expect(other.engine.ask(USER, 'a', 'pid')).rejects.toThrow(/collaborationMode/);
     expect(record(other.engine).capabilities?.planMode).toBe(false);
-    expect(other.engine.updateAgent('a', { role: 'reopened' })).toBe(true);
-    // Plan mode is not offered anymore: the agent runs out of it, and says so.
-    expect(await other.engine.ask(USER, 'a', 'pid')).toMatch(/^\d+$/);
     expect(record(other.engine)).toMatchObject({ interaction: 'plan', status: { interaction: 'default' } });
+    const next = await other.engine.ask(USER, 'a', 'pid');
+    expect(next).toMatch(/^\d+$/);
+    // Same process: no reopening was needed.
+    expect(await other.engine.ask(USER, 'a', 'pid')).toBe(next);
+  });
+});
+
+describe('options that contradict a mode', () => {
+  test('claude: permission arguments in extraArgs are refused next to a mode, in both forms', async () => {
+    const { engine } = await setup({ adapter: claude() });
+    const refused = [
+      ['--permission-mode', 'bypassPermissions'],
+      ['--permission-mode=bypassPermissions'],
+      ['--dangerously-skip-permissions'],
+      ['--allow-dangerously-skip-permissions'],
+      ['--permission-prompt-tool', 'x'],
+      ['--allowedTools', 'Bash'],
+      ['--allowed-tools=Bash'],
+      ['--disallowedTools', 'Bash'],
+      ['--disallowed-tools', 'Bash'],
+      ['--settings', '{}'],
+      ['--setting-sources=user'],
+      ['--add-dir', '/'],
+      ['--agents', '{}'],
+      ['--plugin-dir', 'p'],
+    ];
+    for (const [i, extraArgs] of refused.entries()) {
+      const name = extraArgs[0]!.split('=')[0]!;
+      expect(() =>
+        engine.addAgent({ name: `b${i}`, adapter: claude(), mode: 'approval-required', options: { extraArgs: ['--verbose', ...extraArgs] } }),
+      ).toThrow(new RegExp(`extraArgs has ${name}`));
+      expect(engine.hasAgent(`b${i}`)).toBe(false);
+    }
+    // Without a mode the options decide, as before.
+    engine.addAgent({ name: 'free', adapter: claude(), options: { extraArgs: ['--settings', '{}'] } });
+    // A mode given later, or arguments added later, are refused the same way, and nothing changes.
+    expect(() => engine.updateAgent('free', { mode: 'auto' })).toThrow(/extraArgs has --settings/);
+    expect(record(engine, 'free')).not.toHaveProperty('mode');
+    expect(() => engine.updateAgent('a', { mode: 'auto', options: { extraArgs: ['--dangerously-skip-permissions'] } })).toThrow(
+      /--dangerously-skip-permissions/,
+    );
+    expect(record(engine)).not.toHaveProperty('mode');
+    expect(engine.updateAgent('a', { mode: 'auto', options: { extraArgs: ['--verbose'] } })).toBe(true);
+  });
+
+  test('codex: config keys that change approvals or the sandbox are refused next to a mode', async () => {
+    const { engine } = await setup({ adapter: codex() });
+    const refused: Array<[Record<string, unknown>, string]> = [
+      [{ approval_policy: 'never' }, 'approval_policy'],
+      [{ sandbox_mode: 'danger-full-access' }, 'sandbox_mode'],
+      [{ 'sandbox_workspace_write.network_access': true }, 'sandbox_workspace_write.network_access'],
+      [{ sandbox_workspace_write: { writable_roots: ['/'] } }, 'sandbox_workspace_write'],
+      [{ approvals_reviewer: 'auto_review' }, 'approvals_reviewer'],
+      [{ profile: 'yolo' }, 'profile'],
+      [{ default_permissions: ':danger-full-access' }, 'default_permissions'],
+      [{ 'mcp_servers.other.default_tools_approval_mode': 'approve' }, 'mcp_servers.other.default_tools_approval_mode'],
+    ];
+    for (const [i, [config, key]] of refused.entries()) {
+      expect(() => engine.addAgent({ name: `b${i}`, adapter: codex(), mode: 'auto-accept-edits', options: { config } })).toThrow(
+        `config has ${key}`,
+      );
+    }
+    engine.addAgent({ name: 'ok', adapter: codex(), mode: 'auto-accept-edits', options: { config: { model_verbosity: 'low' } } });
+    engine.addAgent({ name: 'free', adapter: codex(), options: { config: { approval_policy: 'never' } } });
+    expect(() => engine.updateAgent('free', { mode: 'full-access' })).toThrow(/config has approval_policy/);
   });
 });
 
@@ -286,6 +384,22 @@ describe('engine: modes', () => {
     await engine.ask(USER, 'a', 'hi');
     expect(opens[1]!.mode).toBe('full-access');
     expect(opens[1]!.interaction).toBeUndefined();
+  });
+
+  test('approval-required is the floor: an empty list of modes does not let the options decide', async () => {
+    const { adapter, opens } = recorder({ modes: [] });
+    const { engine } = await setup({ adapter, mode: 'full-access' });
+    await engine.ask(USER, 'a', 'hi');
+    expect(opens[0]!.mode).toBe('approval-required');
+  });
+
+  test('corrections of a session only take modes away', async () => {
+    const { adapter, opens } = recorder({ modes: [...RUN_MODES] });
+    const { engine } = await setup({ adapter, mode: 'auto' });
+    await engine.ask(USER, 'a', 'hi');
+    opens[0]!.onCapabilities!({ modes: ['approval-required', 'auto-accept-edits', 'full-access'] });
+    opens[0]!.onCapabilities!({ modes: ['approval-required', 'auto-accept-edits', 'auto'] });
+    expect(record(engine).capabilities?.modes).toEqual(['approval-required', 'auto-accept-edits']);
   });
 
   test('an adapter that declares no modes gets none and goes by its options', async () => {

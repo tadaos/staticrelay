@@ -723,4 +723,15 @@ test('agents are added and updated with their modes, and auth announces the mode
   await expect(
     client.command({ type: 'agent.add', agent: { name: 'b', adapter: 'moded', interaction: 'muse' as 'plan' } }),
   ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('unknown interaction') });
+  await expect(
+    client.command({
+      type: 'agent.add',
+      agent: { name: 'c', adapter: 'claude', mode: 'approval-required', options: { extraArgs: ['--permission-mode=bypassPermissions'] } },
+    }),
+  ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('extraArgs has --permission-mode') });
+  await client.command({ type: 'agent.add', agent: { name: 'x', adapter: 'codex', options: { config: { sandbox_mode: 'danger-full-access' } } } });
+  await expect(client.command({ type: 'agent.update', name: 'x', mode: 'approval-required' })).rejects.toMatchObject({
+    code: 'rejected',
+    message: expect.stringContaining('config has sandbox_mode'),
+  });
 });

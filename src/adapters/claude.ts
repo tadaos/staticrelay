@@ -90,6 +90,30 @@ const PERMISSION_MODES: Record<RunMode, string> = {
   auto: 'auto',
   'full-access': 'bypassPermissions',
 };
+/**
+ * Arguments that change what the agent may do without asking (`claude --help`
+ * of 2.1.346): next to a `mode` they would contradict it. Settings, agents and
+ * plugins can carry permission rules, hooks or a permission mode of their own.
+ */
+const PERMISSION_ARGS = [
+  '--permission-mode',
+  '--permission-prompt-tool',
+  '--permission-prompts',
+  '--dangerously-skip-permissions',
+  '--allow-dangerously-skip-permissions',
+  '--allowedTools',
+  '--allowed-tools',
+  '--disallowedTools',
+  '--disallowed-tools',
+  '--add-dir',
+  '--settings',
+  '--setting-sources',
+  '--agent',
+  '--agents',
+  '--plugin-dir',
+  '--plugin-url',
+];
+
 /** The run mode of a permission mode the CLI reports; `plan` and `dontAsk` have none. */
 const RUN_MODE_OF: Record<string, RunMode> = Object.fromEntries(
   Object.entries(PERMISSION_MODES).map(([mode, permission]) => [permission, mode as RunMode]),
@@ -232,7 +256,8 @@ export class ClaudeAdapter implements AgentAdapter {
     approvals: true, // --permission-prompt-tool stdio
     questions: true, // AskUserQuestion comes through the permission prompt
     declineMessage: true, // the deny message reaches the model
-    planMode: true, // --permission-mode plan; ExitPlanMode comes as an approval
+    planMode: true, // --permission-mode plan
+    planApproval: true, // ExitPlanMode comes as an approval
     modes: [...RUN_MODES], // --permission-mode default, acceptEdits, auto, bypassPermissions
     commands: true,
     cost: true, // total_cost_usd of the result line
@@ -255,6 +280,17 @@ export class ClaudeAdapter implements AgentAdapter {
   constructor(command = 'claude', baseArgs: string[] = []) {
     this.command = command;
     this.baseArgs = baseArgs;
+  }
+
+  checkSpec(spec: { mode?: RunMode; options: Record<string, unknown> }): void {
+    if (!spec.mode) return;
+    const extra = (spec.options as ClaudeOptions).extraArgs ?? [];
+    for (const arg of extra) {
+      const name = String(arg).split('=')[0]!;
+      if (PERMISSION_ARGS.includes(name)) {
+        throw new Error(`extraArgs has ${name}, which changes permissions: with a mode ("${spec.mode}") the mode decides them`);
+      }
+    }
   }
 
   open(input: SessionInput): AgentSession {

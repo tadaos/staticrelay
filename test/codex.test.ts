@@ -57,7 +57,8 @@ test('approval requests in the old form reach the host too', async () => {
   expect(exec.answer).toBe('ran');
   expect(approvalsAsked(exec.events)[0]).toMatchObject({
     tool: 'shell',
-    input: { command: 'touch x', cwd: '.' },
+    // All of what it asks, but for the ids of the occurrence.
+    input: { command: ['touch', 'x'], cwd: '.', reason: null, parsedCmd: [] },
   });
   expect((await run(true, false, 'legacy-exec')).answer).toBe('denied');
 
@@ -65,7 +66,7 @@ test('approval requests in the old form reach the host too', async () => {
   expect(patch.answer).toBe('ran');
   expect(approvalsAsked(patch.events)[0]).toMatchObject({
     tool: 'apply_patch',
-    input: { changes: [{ path: 'a.txt', diff: 'hello' }] },
+    input: { fileChanges: { 'a.txt': { type: 'add', content: 'hello' } }, reason: null, grantRoot: null },
   });
   expect((await run(false, true, 'legacy-patch')).answer).toBe('denied');
 });
@@ -134,3 +135,24 @@ test("a late turn/started of an earlier turn does not become the id the interrup
   expect(events.filter((event) => event.type === 'turn').at(-1)?.record).toMatchObject({ status: 'interrupted' });
   await engine.stop();
 }, 15_000);
+
+test('what identifies a request is all of it: two network destinations are two requests', async () => {
+  const engine = new Engine({ approvals: true });
+  engine.addAgent({ name: 'c', adapter: adapter() });
+  const asked: unknown[] = [];
+  engine.on((event) => {
+    const request = approvalAsked(event);
+    if (!request) return;
+    asked.push(request.input);
+    engine.resolveApproval(request.id, { type: 'acceptForSession' });
+  });
+  expect(await engine.ask(USER, 'c', 'net-a.example')).toBe('acceptForSession');
+  expect(await engine.ask(USER, 'c', 'net-b.example')).toBe('acceptForSession');
+  // The same destination again, in another turn (other ids): not asked.
+  expect(await engine.ask(USER, 'c', 'net-a.example')).toBe('ran');
+  expect(asked).toEqual([
+    { kind: 'command', environmentId: null, reason: 'needs network access', networkApprovalContext: { host: 'a.example', protocol: 'https' } },
+    { kind: 'command', environmentId: null, reason: 'needs network access', networkApprovalContext: { host: 'b.example', protocol: 'https' } },
+  ]);
+  await engine.stop();
+});

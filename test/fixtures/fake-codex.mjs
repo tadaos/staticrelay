@@ -1,6 +1,8 @@
 // Minimal stand-in for `codex app-server`. The last line of the prompt picks
 // what the turn does:
 //   go    asks to run a command and reports what was decided ("cancel" leaves the turn hanging)
+//   net-<host>  asks for network access to <host>, as Codex does: no command and no cwd, the
+//         destination in `networkApprovalContext`, the same reason for every host
 //   question  asks the user a question and answers with what came back
 //   pid   answers with this process id
 //   hang  never ends by itself; `turn/interrupt` ends it as interrupted
@@ -15,7 +17,8 @@
 // Codex does; it is refused without the experimental API. In plan mode a turn (but "policy" and
 // "thread", which still answer) writes a plan in two
 // pieces, ends with the `plan` item and says nothing else; with "hang" it writes one piece and hangs.
-// With `--no-reviewer` a turn/start with approvalsReviewer "auto_review" is refused, and with
+// With `--no-reviewer` a thread/start, thread/resume or turn/start with approvalsReviewer
+// "auto_review" is refused (with `--no-reviewer=turn`, only a turn/start), and with
 // `--no-plan` one with `collaborationMode`, as a Codex without them would.
 //   usage        reports token usage and quotas, then answers "ok"
 // `thread/compact/start` runs a turn that says nothing.
@@ -105,6 +108,13 @@ const tokens = (turnId, spent) => {
   if (stateFile) writeFileSync(stateFile, JSON.stringify({ total, lastSpent }));
   usageUpdate(turnId);
 };
+/** Refuses Codex's own reviewer, as a Codex without it would; true if it did. */
+const refusesReviewer = (message, turn) => {
+  const flag = process.argv.find((arg) => arg.startsWith('--no-reviewer'));
+  if (message.params.approvalsReviewer !== 'auto_review' || !flag || (flag === '--no-reviewer=turn' && !turn)) return false;
+  send({ id: message.id, error: { code: -32600, message: 'Invalid request: unknown variant `auto_review`, expected `user` in approvalsReviewer' } });
+  return true;
+};
 const started = (turnId, item) => send({ method: 'item/started', params: { turnId, item } });
 const finished = (turnId, item) => send({ method: 'item/completed', params: { turnId, item } });
 
@@ -117,6 +127,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       send({ id: message.id, result: {} });
       break;
     case 'thread/start':
+      if (refusesReviewer(message, false)) break;
       threadId = message.params.config?.fake_thread ?? threadId;
       threadSettings = { sandbox: message.params.sandbox, approvalPolicy: message.params.approvalPolicy, approvalsReviewer: message.params.approvalsReviewer };
       send({ id: message.id, result: { thread: { id: threadId }, model: message.params.model ?? 'fake-model', reasoningEffort: 'medium' } });
@@ -136,6 +147,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       break;
     }
     case 'thread/resume':
+      if (refusesReviewer(message, false)) break;
       if (message.params.threadId === 'missing') {
         send({ id: message.id, error: { code: -32600, message: 'no rollout found for thread id missing' } });
         break;
@@ -258,10 +270,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     case 'turn/start': {
       const refuse = (text) => send({ id: message.id, error: { code: -32600, message: text } });
       const { collaborationMode, approvalsReviewer } = message.params;
-      if (approvalsReviewer === 'auto_review' && process.argv.includes('--no-reviewer')) {
-        refuse('Invalid request: unknown variant `auto_review`, expected `user` in approvalsReviewer');
-        break;
-      }
+      if (refusesReviewer(message, true)) break;
       if (collaborationMode && (!experimental || process.argv.includes('--no-plan'))) {
         refuse('turn/start.collaborationMode requires experimentalApi capability');
         break;
@@ -486,6 +495,22 @@ createInterface({ input: process.stdin }).on('line', (line) => {
             questions: [
               { id: 'color', header: 'Color', question: 'Which color?', isOther: true, isSecret: false, options: [{ label: 'Red', description: '' }, { label: 'Blue', description: '' }] },
             ],
+          },
+        });
+      } else if (action.startsWith('net-')) {
+        send({
+          method: 'item/commandExecution/requestApproval',
+          id: 104,
+          params: {
+            kind: 'command',
+            threadId,
+            turnId,
+            itemId: `net-${turns}`,
+            startedAtMs: Date.now(),
+            approvalId: `approval-${turns}`,
+            environmentId: null,
+            reason: 'needs network access',
+            networkApprovalContext: { host: action.slice(4), protocol: 'https' },
           },
         });
       } else if (action === 'go') {

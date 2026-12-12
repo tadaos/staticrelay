@@ -1544,10 +1544,48 @@ test('what the user accepted for the session is not asked again, until the sessi
   expect(await engine.ask(USER, 'a', 'ls')).toBe('acceptForSession');
   expect(await engine.ask(USER, 'a', 'ls')).toBe('accept');
   expect(asked).toBe(1);
-  expect(engine.snapshot().allowed).toEqual([{ agent: 'a', allowed: [{ tool: 'Bash', input: { command: 'ls' } }] }]);
+  expect(engine.snapshot().allowed).toEqual([
+    { agent: 'a', sessionId: 's-1', allowed: [{ tool: 'Bash', input: { command: 'ls' } }] },
+  ]);
   expect(engine.resetSession('a')).toBe(true);
   expect(engine.snapshot().allowed).toEqual([{ agent: 'a', allowed: [] }]);
   expect(await engine.ask(USER, 'a', 'ls')).toBe('acceptForSession');
   expect(asked).toBe(2);
+  await engine.stop();
+});
+
+test('a request of an agent that was removed cannot be answered for the agent added in its place', async () => {
+  const engine = new Engine({ approvals: true });
+  const adapter: AgentAdapter = {
+    kind: 'fake',
+    open: (input) => ({
+      alive: true,
+      async runTurn(prompt, onEvent) {
+        onEvent({ type: 'session', sessionId: 's-1' });
+        const decision = await input.requestApproval!('Bash', { command: prompt.split('\n').at(-1) });
+        return { text: decision.type, isError: false };
+      },
+      interrupt() {},
+      close() {},
+    }),
+  };
+  const pending: number[] = [];
+  engine.on((event) => {
+    const request = approvalAsked(event);
+    if (request) pending.push(request.id);
+  });
+  engine.addAgent({ name: 'a', adapter });
+  const old = engine.ask(USER, 'a', 'ls').catch(() => 'gone');
+  await vi.waitFor(() => expect(pending).toHaveLength(1));
+  engine.removeAgent('a');
+  engine.addAgent({ name: 'a', adapter });
+  // Already expired with the agent that asked it.
+  expect(engine.resolveApproval(pending[0]!, { type: 'acceptForSession' })).toBe(false);
+  expect(engine.snapshot().requests[0]!.status).toBe('expired');
+  expect(await old).toBe('gone');
+  const again = engine.ask(USER, 'a', 'ls');
+  await vi.waitFor(() => expect(pending).toHaveLength(2));
+  expect(engine.resolveApproval(pending[1]!, { type: 'accept' })).toBe(true);
+  expect(await again).toBe('accept');
   await engine.stop();
 });
