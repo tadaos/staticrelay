@@ -501,7 +501,7 @@ describe('attachments nobody used', () => {
   test('nothing runs after stop(); a state in memory takes its attachments with it', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const workDir = tempDir();
-    const engine = new Engine({ workDir });
+    const engine = open({ workDir });
     const kept = engine.addAttachment({ name: 'u.txt', mimeType: 'text/plain', data: bytes('u') });
     expect(stored(workDir)).toHaveLength(1);
     await engine.stop();
@@ -515,7 +515,7 @@ describe('attachments nobody used', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const workDir = tempDir();
     const dbPath = join(tempDir(), 'state.db');
-    const first = new Engine({ workDir, dbPath });
+    const first = open({ workDir, dbPath });
     first.addAgent({ name: 'a', adapter: recorder().adapter });
     const used = first.addAttachment({ name: 'v.txt', mimeType: 'text/plain', data: bytes('v') });
     const unused = first.addAttachment({ name: 'u.png', mimeType: 'image/png', data: PNG });
@@ -523,7 +523,7 @@ describe('attachments nobody used', () => {
     await first.stop();
     expect(stored(workDir)).toHaveLength(2);
 
-    const second = new Engine({ workDir, dbPath });
+    const second = open({ workDir, dbPath });
     expect(second.readAttachment(unused.id).data).toEqual(PNG);
     await second.stop();
     vi.setSystemTime(Date.now() + 61 * 60_000);
@@ -540,7 +540,7 @@ describe('attachments nobody used', () => {
     const workDir = tempDir();
     const one = open({ workDir, dbPath: join(tempDir(), 'one.db') });
     const kept = one.addAttachment({ name: 'a.txt', mimeType: 'text/plain', data: bytes('a') });
-    const memory = new Engine({ workDir });
+    const memory = open({ workDir });
     memory.addAttachment({ name: 'b.txt', mimeType: 'text/plain', data: bytes('b') });
     const other = open({ workDir, dbPath: join(tempDir(), 'two.db') });
     other.addAttachment({ name: 'c.txt', mimeType: 'text/plain', data: bytes('c') });
@@ -587,7 +587,7 @@ describe('attachments and the state file', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const workDir = tempDir();
     const dbPath = join(tempDir(), 'state.db');
-    const engine = new Engine({ workDir, dbPath });
+    const engine = open({ workDir, dbPath });
     engine.addAgent({ name: 'a', adapter: recorder().adapter });
     const file = engine.addAttachment({ name: 'a.txt', mimeType: 'text/plain', data: bytes('a') });
     const db = new DatabaseSync(dbPath);
@@ -607,10 +607,10 @@ describe('attachments and the state file', () => {
     expect(stored(workDir)).toEqual([]);
   });
 
-  test('a file whose state id is not one the engine makes gets a new one', () => {
+  test('a file whose state id is not one the engine makes gets a new one', async () => {
     const dbPath = join(tempDir(), 'state.db');
     const workDir = tempDir();
-    new Engine({ dbPath, workDir }).stop();
+    await open({ dbPath, workDir }).stop();
     const db = new DatabaseSync(dbPath);
     db.prepare("UPDATE meta SET value = '../../outside' WHERE key = 'state_id'").run();
     db.close();
@@ -627,7 +627,7 @@ describe('what the review of task 11 found', () => {
     const workDir = tempDir();
     const dbPath = join(tempDir(), 'state.db');
     const copy = join(tempDir(), 'copy.db');
-    const first = new Engine({ workDir, dbPath });
+    const first = open({ workDir, dbPath });
     await first.stop();
     copyFileSync(dbPath, copy);
     const original = open({ workDir, dbPath });
@@ -645,7 +645,7 @@ describe('what the review of task 11 found', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     const workDir = tempDir();
     const dbPath = join(tempDir(), 'state.db');
-    const first = new Engine({ workDir, dbPath });
+    const first = open({ workDir, dbPath });
     const kept = first.addAttachment({ name: 'k.txt', mimeType: 'text/plain', data: bytes('k') });
     await first.stop();
     // A file of the folder that no record of this state knows stays where it is.
@@ -653,7 +653,7 @@ describe('what the review of task 11 found', () => {
     writeFileSync(stranger, 'not mine');
 
     vi.advanceTimersByTime(30 * 60_000);
-    const second = new Engine({ workDir, dbPath });
+    const second = open({ workDir, dbPath });
     second.addAgent({ name: 'a', adapter: recorder().adapter });
     expect(second.readAttachment(kept.id).data).toEqual(bytes('k'));
     // What is left of its hour still runs.
@@ -803,7 +803,7 @@ describe('what the review of task 11 found', () => {
         close() {},
       }),
     };
-    const engine = new Engine({ workDir: tempDir(), dbPath });
+    const engine = open({ workDir: tempDir(), dbPath });
     engine.addAgent({ name: 'a', adapter });
     void engine.ask(USER, 'a', 'hang').catch(() => {});
     await tick();
@@ -822,5 +822,111 @@ describe('what the review of task 11 found', () => {
     after.close();
     expect(look.steered).toBeUndefined();
     expect(look.status).toBe('queued');
+  });
+});
+
+describe('what the second review of task 11 found', () => {
+  const pendingIn = (dbPath: string) => {
+    const db = new DatabaseSync(dbPath);
+    const rows = db.prepare("SELECT id FROM records WHERE type = 'pending_attachment'").all().map((row) => row.id);
+    db.close();
+    return rows;
+  };
+  /** Puts a folder with a file in it where the file of an attachment was. */
+  const replaceWithFolder = (path: string) => {
+    rmSync(path);
+    mkdirSync(path);
+    writeFileSync(join(path, 'inner.txt'), 'not the engine’s');
+  };
+
+  test('1. the clean-up at the start deletes no folder in the place of a pending attachment, only its record', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const workDir = tempDir();
+    const dbPath = join(tempDir(), 'state.db');
+    const first = open({ workDir, dbPath });
+    const file = first.addAttachment({ name: 'a.txt', mimeType: 'text/plain', data: bytes('a') });
+    const path = pathOf(workDir, file.id);
+    await first.stop();
+    replaceWithFolder(path);
+    vi.setSystemTime(Date.now() + 61 * 60_000);
+    open({ workDir, dbPath });
+    expect(readFileSync(join(path, 'inner.txt'), 'utf8')).toBe('not the engine’s');
+    expect(pendingIn(dbPath)).toEqual([]);
+  });
+
+  test('1. nor does the clean-up of the hour', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const workDir = tempDir();
+    const dbPath = join(tempDir(), 'state.db');
+    const engine = open({ workDir, dbPath });
+    const file = engine.addAttachment({ name: 'a.txt', mimeType: 'text/plain', data: bytes('a') });
+    const path = pathOf(workDir, file.id);
+    replaceWithFolder(path);
+    vi.advanceTimersByTime(61 * 60_000);
+    expect(readFileSync(join(path, 'inner.txt'), 'utf8')).toBe('not the engine’s');
+    expect(() => engine.readAttachment(file.id)).toThrow(/unknown attachment/);
+    expect(pendingIn(dbPath)).toEqual([]);
+  });
+
+  test('1. a state in memory deletes at its stop only the files it made, and its folder only if that left it empty', async () => {
+    const workDir = tempDir();
+    const keeps = open({ workDir });
+    const mine = keeps.addAttachment({ name: 'a.txt', mimeType: 'text/plain', data: bytes('a') });
+    const mineAt = pathOf(workDir, mine.id);
+    const folder = dirname(mineAt);
+    const stranger = join(folder, 'stranger.txt');
+    writeFileSync(stranger, 'not the engine’s');
+    // And a folder in the place of a file of its own.
+    const other = keeps.addAttachment({ name: 'b.txt', mimeType: 'text/plain', data: bytes('b') });
+    const swapped = pathOf(workDir, other.id);
+    replaceWithFolder(swapped);
+    await keeps.stop();
+    expect(existsSync(mineAt)).toBe(false);
+    expect(readFileSync(stranger, 'utf8')).toBe('not the engine’s');
+    expect(readFileSync(join(swapped, 'inner.txt'), 'utf8')).toBe('not the engine’s');
+
+    const alone = tempDir();
+    const empties = open({ workDir: alone });
+    const only = empties.addAttachment({ name: 'c.txt', mimeType: 'text/plain', data: bytes('c') });
+    const onlyFolder = dirname(pathOf(alone, only.id));
+    await empties.stop();
+    expect(existsSync(onlyFolder)).toBe(false);
+  });
+
+  test('3. what is added and not used yet has a ceiling, in count and in bytes', () => {
+    const engine = open({ attachments: { maxPending: 2, maxPendingBytes: 10 } });
+    engine.addAgent({ name: 'a', adapter: recorder().adapter });
+    const one = engine.addAttachment({ name: '1', mimeType: 'text/plain', data: bytes('1234') });
+    engine.addAttachment({ name: '2', mimeType: 'text/plain', data: bytes('5') });
+    expect(() => engine.addAttachment({ name: '3', mimeType: 'text/plain', data: bytes('6') })).toThrow(
+      /already 2 attachments no message used \(at most 2\)/,
+    );
+    // A message uses one: it no longer counts. One byte is left pending.
+    engine.submit('a', 'x', 'send', 'queue', [one.id]);
+    expect(() => engine.addAttachment({ name: '3', mimeType: 'text/plain', data: bytes('1234567890') })).toThrow(
+      /would have 11 bytes \(at most 10\)/,
+    );
+    expect(engine.addAttachment({ name: '3', mimeType: 'text/plain', data: bytes('123456789') }).size).toBe(9);
+  });
+
+  test('3. a refusal never repeats a long value of the client', async () => {
+    const engine = open();
+    // Not a name an agent may have, either.
+    const long = 'x y'.repeat(22 * 1024);
+    const short = (run: () => unknown) => {
+      try {
+        run();
+      } catch (error) {
+        return (error as Error).message.length;
+      }
+      throw new Error('it did not throw');
+    };
+    expect(short(() => engine.submit(long, 'hi'))).toBeLessThan(300);
+    expect(short(() => engine.addAttachment({ name: 'a', mimeType: long, data: bytes('a') }))).toBeLessThan(300);
+    expect(short(() => engine.addAgent({ name: long, adapter: recorder().adapter }))).toBeLessThan(300);
+    expect(short(() => engine.switchSession(long, 's'))).toBeLessThan(300);
+    // Nor does what it stores of the refused message.
+    const rejected = engine.snapshot().messages.find((message) => message.status === 'rejected')!;
+    expect(rejected.reason!.length).toBeLessThan(300);
   });
 });

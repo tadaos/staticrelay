@@ -964,3 +964,64 @@ test('attachments: the default frame limit fits the largest attachment in base64
     attachment: { size: 24 * 1024 * 1024 },
   });
 });
+
+test('attachments: long fields are refused before anything reads them, and no refusal repeats a long value of the client, nor keeps it', async () => {
+  const engine = new Engine({ workDir: scratch(), attachments: { maxImageBytes: 100, maxFileBytes: 100 } });
+  const server = await startServer(engine, { token: TOKEN, adapters: { silent: () => silent } });
+  closers.push(() => engine.stop(), () => server.close());
+  const client = await connect(server);
+  await client.call('auth', { token: TOKEN });
+  const long = 'x'.repeat(64 * 1024);
+  const refusal = (command: Command, commandId?: string) =>
+    client.command(command, commandId).then(
+      () => {
+        throw new Error('it was not refused');
+      },
+      (error: { code: string; message: string }) => error,
+    );
+
+  expect(await refusal({ type: 'attachment.add', name: 'a', mimeType: long, data: 'AAAA' })).toEqual({
+    code: 'bad_request',
+    message: 'mimeType must be a string of at most 127 characters',
+  });
+  expect(await refusal({ type: 'attachment.add', name: 'n'.repeat(256), mimeType: 'text/plain', data: 'AAAA' })).toMatchObject({
+    code: 'bad_request',
+    message: /name must be a string of at most 255 characters/,
+  });
+  // 127 characters pass the length; the type that is echoed in the size refusal is cut short.
+  const typed = `image/${'p'.repeat(121)}`;
+  const tooLarge = await refusal({ type: 'attachment.add', name: 'a', mimeType: typed, data: Buffer.alloc(200, 1).toString('base64') });
+  expect(tooLarge.message.length).toBeLessThan(200);
+  expect(tooLarge.message).toMatch(/at most/);
+
+  // Whatever the engine or the server refuses repeats at most a short cut of what the client sent,
+  // and the memory of commands keeps no more than that.
+  const cases: Command[] = [
+    { type: 'message.send', to: long, text: 'x' },
+    { type: 'agent.add', agent: { name: 'a', adapter: long } },
+    { type: 'agent.add', agent: { name: long + ' !', adapter: 'silent' } },
+    { type: 'agent.remove', name: long },
+    { type: 'session.switch', agent: long, sessionId: long },
+    { type: 'message.cancel', messageId: long as unknown as number },
+    { type: 'request.answer', requestId: long as unknown as number, answers: null },
+    { type: long } as unknown as Command,
+  ];
+  for (const [i, command] of cases.entries()) {
+    const first = await refusal(command, `long-${i}`);
+    expect(first.message.length).toBeLessThan(300);
+    expect(await refusal(command, `long-${i}`)).toEqual(first);
+  }
+  const unknownMethod = await new Promise<{ message: string }>((res) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${server.port}`);
+    closers.push(() => socket.close());
+    socket.onopen = () => {
+      socket.send(JSON.stringify({ id: 1, method: 'auth', params: { token: TOKEN } }));
+      socket.send(JSON.stringify({ id: 2, method: long, params: {} }));
+    };
+    socket.onmessage = (message) => {
+      const frame = JSON.parse(String(message.data)) as { id: number; error?: { message: string } };
+      if (frame.id === 2) res(frame.error!);
+    };
+  });
+  expect(unknownMethod.message.length).toBeLessThan(300);
+});
