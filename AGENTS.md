@@ -58,6 +58,7 @@ Estas são as invariantes. Uma mudança que quebre uma delas precisa de um motiv
 - O motor nunca chama `runTurn` enquanto outro turno da mesma sessão roda.
 - Eventos de um turno já encerrado (interrompido ou abandonado) são descartados, não repassados.
 - O adaptador não conhece o motor: tudo o que ele precisa vem em `SessionInput`.
+- O adaptador não chama o motor de volta: nem `open` nem os métodos de uma `AgentSession` (`runTurn`, `runCommand`, `steer`, `interrupt`, `close`) chamam o `Engine`. O que o adaptador tem a dizer ao motor vai pelos callbacks de `SessionInput` e pelos eventos do turno. O motor não se defende de um adaptador que faça isso (por exemplo, um `close()` que chama `stop()`).
 - `runCommand` segue as regras de `runTurn`. Só mensagens do usuário chegam a ele: um agente não roda comandos em outro.
 - `onStatus` e `onCommands` podem ser chamados fora de um turno. O motor ignora o que chega depois de `stop()` ou da remoção do agente.
 - `capabilities` só declara o que o CLI garante, conferido no código do adaptador. Na dúvida, fica de fora (ausente quer dizer "não"). Uma capacidade nova entra em `AdapterCapabilities` junto com o recurso que ela descreve, nunca antes.

@@ -894,6 +894,13 @@ Não verificado de verdade: tudo com adaptadores e CLIs falsas; em especial, o c
 
 O `setImmediate` do cancelamento de uma aprovação, fora do registro de temporizadores e anterior a esta tarefa, foi para a lista da seção 24.
 
+*Correções da sexta revisão (2026-12-12),* sobre `0021337`. Testes no bloco "waits for an earlier process: what the sixth review of task 14 found" de `test/engine.test.ts`; os dois falham em `0021337` e contam chamadas, não o relógio.
+
+1. **Uma observação da saída por processo.** O registro do processo, feito quando a sessão abre, é o único que se pendura em `exited`; quando ele resolve, marca o processo como saído e avisa um conjunto de ouvintes (`exitListeners`). Cada espera entra nesse conjunto e sai quando termina, por saída, prazo ou parada. Antes, cada espera vencida deixava uma continuação em `exited` (24 depois de 21 mensagens falhadas, na revisão); o teste usa um `exited` que conta as continuações: uma só, qualquer que seja o número de esperas.
+2. **Uma espera por tentativa de abrir.** Quando a fila espera o processo anterior por uma mensagem e desiste, a mensagem segue ao turno marcada com essa desistência (`gaveUp`), e o turno falha na hora como `transport`, sem matar e esperar de novo. A mensagem seguinte é outra tentativa: espera uma vez (morte e teto, já sem a graça). O teste conta os `close()`: 2 para a primeira mensagem (o fechamento e a morte depois da graça), 3 depois da segunda.
+
+Descartado por decisão da coordenação: um `close()` de adaptador que chama `stop()` do motor faz o motor entrar em `close()` de novo na mesma pilha. Não é cenário suportado (o adaptador não conhece o motor); a regra foi escrita no `AGENTS.md` ("Regras que o código mantém", adaptadores) e no README ("Escrever um adaptador"). O teste da quinta revisão com esse adaptador ficou como estava.
+
 ---
 
 ## 24. Endurecimento: defeitos anteriores achados nas revisões

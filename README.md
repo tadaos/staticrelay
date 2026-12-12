@@ -514,6 +514,7 @@ Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comu
 
 Implemente `AgentAdapter` (em `src/types.ts`):
 
+- O adaptador não conhece o motor e não o chama de volta: nem `open` nem os métodos da `AgentSession` (`runTurn`, `runCommand`, `steer`, `interrupt`, `close`) chamam o `Engine` (um `close()` que chama `stop()`, por exemplo, não é suportado). O que ele tem a dizer ao motor vai pelos callbacks de `SessionInput` e pelos eventos do turno.
 - `capabilities` diz o que o CLI faz (veja a tabela acima). Declare só o que o CLI garante; o que ficar de fora conta como não suportado.
 - `open(input)` recebe o `sessionId` a continuar (ou, sem ele, `forkFrom`: a conversa a copiar, para quem declara `fork`; o id da cópia sai num evento `session`, e nunca o da original), as instruções, a URL do servidor MCP e as opções, sobe o CLI e devolve uma `AgentSession`. `input.mode` e `input.interaction` são os modos já resolvidos pelo motor (um modo não oferecido chega como `approval-required`; `interaction` só chega a quem declara `planMode`); quando vêm, mandam sobre as opções de permissão. Informe os modos que valem por `onStatus({ mode, interaction })`.
 - No modo de plano, emita o plano como `{ type: 'plan', text, id? }` (pedaços: `delta` de `kind: 'plan'`). Se o CLI sair do plano sozinho no meio do turno (um plano aprovado), emita `{ type: 'interaction', interaction: 'default' }`: o registro do agente acompanha.
