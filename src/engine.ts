@@ -1,7 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { startBridge, type Bridge } from './bridge.ts';
-import { Store } from './store.ts';
+import { Store, type Migration } from './store.ts';
 import {
   AgentFailure,
   USER,
@@ -45,6 +45,8 @@ export interface EngineOptions {
    * run left behind recovers it: see `Engine.recovered`. Default: in memory.
    */
   dbPath?: string;
+  /** @internal Replaces the state file's migrations (`MIGRATIONS`); for tests, kept out of the published types. */
+  migrations?: readonly Migration[];
   /** Answers `ask` calls addressed to the user. Without it they are refused. */
   onUserAsk?: (from: string, text: string) => Promise<string>;
   /**
@@ -97,7 +99,7 @@ export class Engine {
   private readonly listeners = new Set<Listener>();
   /** asker -> agents it is currently blocked on. */
   private readonly waiting = new Map<string, Map<string, number>>();
-  private readonly options: Required<Omit<EngineOptions, 'onUserAsk' | 'dbPath'>> &
+  private readonly options: Required<Omit<EngineOptions, 'onUserAsk' | 'dbPath' | 'migrations'>> &
     Pick<EngineOptions, 'onUserAsk'>;
   private readonly store: Store;
   /** Events written but not yet handed to the listeners. */
@@ -131,7 +133,7 @@ export class Engine {
       workDir: resolve(options.workDir ?? '.relay'),
       onUserAsk: options.onUserAsk,
     };
-    this.store = new Store(options.dbPath);
+    this.store = new Store(options.dbPath, { migrations: options.migrations });
     this.nextMessageId = this.store.maxId('message') + 1;
     this.nextTurnId = this.store.maxId('turn') + 1;
     this.nextItemId = this.store.maxId('item') + 1;
@@ -237,6 +239,7 @@ export class Engine {
     const record: AgentRecord = {
       name: spec.name,
       adapter: spec.adapter.kind,
+      capabilities: spec.adapter.capabilities && { ...spec.adapter.capabilities },
       role: spec.role,
       model: spec.model,
       cwd: spec.cwd,

@@ -85,7 +85,7 @@ await engine.idle();
 await engine.stop(); // obrigatório: encerra os processos dos agentes e fecha o arquivo de estado
 ```
 
-Um cliente que só fala com o servidor importa apenas os tipos: `import type { Command, ServerFrame } from 'staticrelay/protocol'`.
+Um cliente que só fala com o servidor importa apenas os tipos e a versão do protocolo: `import { PROTOCOL_VERSION, type Command, type ServerFrame } from 'staticrelay/protocol'`.
 
 O `node:sqlite` ainda emite um aviso de recurso experimental. A CLI o silencia; num programa seu, rode o Node com `--disable-warning=ExperimentalWarning`.
 
@@ -243,7 +243,7 @@ Tudo o que o motor sabe são registros de seis tipos:
 
 | Tipo | O que é | Estados |
 |---|---|---|
-| `agent` | Um agente e a conversa que ele continua. | `busy`, `removed` |
+| `agent` | Um agente, a conversa que ele continua e as capacidades do seu adaptador (`capabilities`). | `busy`, `removed` |
 | `message` | Uma mensagem entre agentes ou com o usuário. | `queued` → `started`; ou `delivered`, `rejected`, `dropped` |
 | `turn` | Um turno de um agente. | `running` → `completed`, `failed` ou `interrupted` |
 | `request` | Uma aprovação ou pergunta. | `pending` → `resolved` ou `expired` |
@@ -255,11 +255,22 @@ Tudo o que o motor sabe são registros de seis tipos:
 - **Sincronização:** `engine.snapshot()` devolve o estado e o `seq` em que ele está; `engine.eventsAfter(seq)` devolve o que um cliente perdeu, ou `undefined` se o log já foi podado além desse ponto. `engine.pruneEvents(n)` mantém só os `n` últimos eventos, sem tocar nos registros.
 - **Recuperação:** ao abrir um arquivo que uma execução anterior deixou no meio, os turnos em andamento viram `interrupted`, os pedidos pendentes viram `expired` e as mensagens na fila viram `dropped`. Os ids de sessão ficam, então um agente adicionado com o mesmo nome continua a conversa. `engine.recovered` lista o que foi fechado. O motor não reenvia nada sozinho.
 
+**Versão do esquema.** O arquivo de estado guarda a versão do seu formato numa tabela `meta`. Ao abrir:
+
+- arquivo novo recebe a versão atual;
+- arquivo da 0.2.0 (tem registros e não tem `meta`) vale como versão 1 e é carimbado;
+- arquivo de versão menor passa pelas migrações, em ordem, numa transação só: ou todas valem, ou o arquivo fica como estava (inclusive o modo de journal) e o motor não abre. Depois de abrir, o motor passa o arquivo para o modo WAL; se outra conexão o segura nesse momento, segue com o modo que ele tem;
+- arquivo de versão maior, gravado por um motor mais novo, não é aberto e o seu conteúdo não muda (nenhuma linha, nem a versão, nem o modo de journal): o `Engine` lança um erro que diz isso. Se uma queda deixou um `-wal` pendente, o SQLite pode incorporá-lo ao arquivo principal ao fechar a conexão; o conteúdo continua o mesmo. Garantir também os bytes dos arquivos exigiria ler a versão sem nenhuma conexão de escrita, e isso trouxe mais defeitos do que resolvia.
+
+A decisão vale pela versão lida dentro da transação que grava: se outro motor migrou o arquivo no meio da abertura, ele é recusado, não carimbado de volta.
+
+Uma migração que muda a forma dos registros apaga o log de eventos, que guarda a forma antiga. A numeração continua de onde estava, e um cliente com qualquer cursor de antes da migração, mesmo o mais recente, recebe uma fotografia, como depois de uma poda.
+
 Não é persistido: o que foi aceito "na sessão" (volta a perguntar depois de um reinício) e a contagem de turnos.
 
 ## Servidor
 
-**Como achar e entrar.** O servidor grava `<pasta>/.relay/server.json` com `{ port, pid, token }` e imprime `{"listening": <porta>}` no stdout. Com `--token-stdin`, o token vem da primeira linha do stdin, sem passar pelo disco nem pela linha de comando, e o servidor encerra de forma limpa quando o stdin fecha. É assim que um programa pai deve subi-lo e pará-lo, principalmente no Windows. Depois de uma queda o `server.json` antigo fica para trás: confira o `pid`.
+**Como achar e entrar.** O servidor grava `<pasta>/.relay/server.json` com `{ port, pid, protocol, token }` e imprime `{"listening": <porta>}` no stdout. Com `--token-stdin`, o token vem da primeira linha do stdin, sem passar pelo disco nem pela linha de comando, e o servidor encerra de forma limpa quando o stdin fecha. É assim que um programa pai deve subi-lo e pará-lo, principalmente no Windows. Depois de uma queda o `server.json` antigo fica para trás: confira o `pid`.
 
 **Quadros** (JSON em texto):
 
@@ -273,7 +284,7 @@ Não é persistido: o que foi aceito "na sessão" (volta a perguntar depois de u
 
 | Método | O que faz |
 |---|---|
-| `auth { token }` | Tem de ser o primeiro pedido. Token errado fecha a conexão (código 4401). |
+| `auth { token, protocol? }` | Tem de ser o primeiro pedido. Token errado fecha a conexão (código 4401). `protocol` é a versão do protocolo que o cliente fala; diferente da do servidor, a resposta é `incompatible` e a conexão fecha (código 4426). Sem `protocol` o cliente entra. A resposta é `{ ok, protocol, version, adapters }`: a versão do protocolo do servidor, a do pacote e as capacidades de cada adaptador que os clientes podem usar, por nome. Um adaptador cuja fábrica falha ao subir o servidor (o CLI dele não está instalado, por exemplo) fica fora da lista, e criar um agente com ele falha como antes. |
 | `subscribe { afterSequence? }` | Sem cursor: uma fotografia (`item.kind: "snapshot"`) e depois os eventos. Com cursor: só o que o cliente perdeu (`item.kind: "event"`). Se o log não alcança mais o cursor, vem uma fotografia. A resposta diz o `mode` e até que `seq` vai. |
 | `command { commandId, command }` | Executa um comando. Repetir o mesmo `commandId` devolve o primeiro resultado sem executar de novo. |
 
@@ -291,7 +302,7 @@ Não é persistido: o que foi aceito "na sessão" (volta a perguntar depois de u
 | `agent.update { name, model?, role?, options? }` | Muda como o agente roda a partir do próximo turno; a conversa fica. |
 | `session.reset { agent }` | Esquece a conversa do agente. |
 
-**Erros:** `unauthorized`, `bad_request`, `rejected` (o motor recusou: agente desconhecido, nome em uso, limite de turnos) e `already_settled` (o pedido já foi respondido, por este ou por outro cliente, ou expirou).
+**Erros:** `unauthorized`, `incompatible` (o cliente fala outra versão do protocolo; o texto traz as duas), `bad_request`, `rejected` (o motor recusou: agente desconhecido, nome em uso, limite de turnos) e `already_settled` (o pedido já foi respondido, por este ou por outro cliente, ou expirou).
 
 **Comportamento**
 
@@ -300,11 +311,24 @@ Não é persistido: o que foi aceito "na sessão" (volta a perguntar depois de u
 - Os agentes criados pelos clientes voltam, com suas conversas, quando o servidor reinicia.
 - A lembrança dos `commandId` (os últimos 2000) fica em memória: depois de um reinício do servidor, repetir um comando antigo executa de novo.
 
-Os tipos de tudo isso estão em `staticrelay/protocol`.
+Os tipos de tudo isso estão em `staticrelay/protocol`, com `PROTOCOL_VERSION`, a versão do protocolo. Ela sobe só quando uma mudança quebra um cliente que já existe (campo removido, renomeado ou com outro sentido); acréscimos não a sobem. O servidor fala uma versão só.
 
 ## Adaptadores
 
 Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comuns (`text`, `tool_use`, `tool_result`, `session`) e leva de volta as respostas do host.
+
+**Capacidades.** Cada adaptador declara o que o seu CLI faz em `capabilities`, e o registro do agente leva uma cópia. Clientes e o motor leem isso, não o nome do adaptador. Campo ausente quer dizer que não há.
+
+| Capacidade | O que quer dizer | Claude | Codex |
+|---|---|---|---|
+| `interrupt` | Interrompe o turno pelo protocolo, sem matar o processo. | sim | sim |
+| `approvals` | Pede aprovação ao host. | sim | sim |
+| `questions` | Faz perguntas ao usuário. | sim | sim |
+| `declineMessage` | O motivo de uma recusa chega ao agente. | sim | não (só no formato antigo de pedido) |
+| `planMode` | Tem modo de plano, com o plano chegando como aprovação. | sim | não |
+| `commands` | Roda e lista comandos do próprio CLI. | sim | sim (só `/compact`) |
+| `cost` | Informa o custo de cada turno. | sim | não |
+| `resume` | Um processo novo continua a conversa pelo id. | sim | sim |
 
 **Claude Code.** Um processo `claude -p` com entrada e saída em `stream-json`. Cada turno é uma mensagem escrita no stdin; a interrupção e os pedidos de permissão (`--permission-prompt-tool stdio`) passam pelo mesmo canal. Um processo novo continua a conversa com `--resume`.
 
@@ -319,6 +343,7 @@ Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comu
 
 Implemente `AgentAdapter` (em `src/types.ts`):
 
+- `capabilities` diz o que o CLI faz (veja a tabela acima). Declare só o que o CLI garante; o que ficar de fora conta como não suportado.
 - `open(input)` recebe o `sessionId` a continuar, as instruções, a URL do servidor MCP e as opções, sobe o CLI e devolve uma `AgentSession`.
 - `runTurn(prompt, onEvent)` emite eventos e resolve com um `TurnResult`. Nunca rejeita: falha do agente, inclusive morte do processo no meio, vira `isError: true`, de preferência com a classe em `failure`.
 - `interrupt()` pede ao turno que pare; `runTurn` então resolve com `interrupted: true`.
@@ -350,7 +375,7 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 | `sessions()` / `peersOf(nome)` / `hasAgent(nome)` | Consultas. |
 | `recovered` | O que a abertura do estado fechou de uma execução anterior. |
 
-`startServer(engine, { token, adapters, port?, baseDir? })` sobe o servidor WebSocket sobre um motor seu.
+`startServer(engine, { token, adapters, port?, baseDir? })` sobe o servidor WebSocket sobre um motor seu. A biblioteca exporta também `PROTOCOL_VERSION`, `VERSION` (a versão do pacote) e `SCHEMA_VERSION` (a do arquivo de estado).
 
 ## Desenvolvimento
 
@@ -381,7 +406,6 @@ O Node 24 roda os `.ts` da fonte sem build; o `dist/` existe só para o pacote, 
 - O servidor é local: escuta em 127.0.0.1 e a segurança é um token. Não foi pensado para rede.
 - Um servidor atende uma pasta de estado. Projetos diferentes sobem cada um o seu, com seu próprio `--dir`.
 - Só há adaptadores para Claude Code e Codex.
-- O protocolo ainda não tem número de versão próprio; acompanhe a versão do pacote.
 - O que só existe na interface de terminal dos CLIs (seletor de `/resume`, telas de `/config`, `/mcp` e semelhantes) não passa pelo motor.
 - No Codex, as skills e os comandos de barra além de `/compact` não são oferecidos.
 - Não verificado com agentes reais: o Ctrl+C da CLI num terminal interativo, a forma exata do limite de uso do Claude, e os pedidos de aprovação do Codex no formato antigo.

@@ -104,3 +104,33 @@ test('a server that never answers turn/start fails the turn and is replaced', as
   expect(engine.sessions()).toEqual({ c: 'thread-1' });
   await engine.stop();
 });
+
+test('an interrupt stops a compaction through the protocol, without killing the server', async () => {
+  // A grace period longer than the test: only `turn/interrupt` can end the turn in time.
+  const engine = new Engine({ interruptGraceMs: 60_000 });
+  engine.addAgent({ name: 'c', adapter: new CodexAdapter(process.execPath, [fake, '--slow-compact'], false) });
+  const pid = await engine.ask(USER, 'c', 'pid');
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+  const compacting = engine.ask(USER, 'c', '/compact');
+  const stopped = expect(compacting).rejects.toThrow();
+  while (engine.interrupt('c') === 0) await new Promise((res) => setTimeout(res, 5));
+  await stopped;
+  expect(events.filter((event) => event.type === 'turn').at(-1)?.record).toMatchObject({ status: 'interrupted' });
+  expect(await engine.ask(USER, 'c', 'pid')).toBe(pid);
+  await engine.stop();
+}, 15_000);
+
+test("a late turn/started of an earlier turn does not become the id the interrupt goes to", async () => {
+  // A grace period longer than the test: only a `turn/interrupt` with the right id ends the turn in time.
+  const engine = new Engine({ interruptGraceMs: 60_000 });
+  engine.addAgent({ name: 'c', adapter: adapter() });
+  expect(await engine.ask(USER, 'c', 'burst')).toBe('burst');
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+  const stopped = expect(engine.ask(USER, 'c', 'late-start')).rejects.toThrow();
+  while (engine.interrupt('c') === 0) await new Promise((res) => setTimeout(res, 5));
+  await stopped;
+  expect(events.filter((event) => event.type === 'turn').at(-1)?.record).toMatchObject({ status: 'interrupted' });
+  await engine.stop();
+}, 15_000);

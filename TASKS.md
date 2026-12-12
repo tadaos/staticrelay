@@ -267,7 +267,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 
 | # | Tarefa | Depende de | Estado |
 |---|---|---|---|
-| 9 | Versão do protocolo, versão do esquema e capacidades declaradas | — | em andamento |
+| 9 | Versão do protocolo, versão do esquema e capacidades declaradas | — | **feita** (2026-12-12) |
 | 10 | Itens ricos: raciocínio, texto parcial, tipos de item e uso de tokens | 9 | pendente |
 | 11 | Anexos e imagens nas mensagens | 10 | pendente |
 | 12 | Fila editável e mensagem no meio do turno | 9 | pendente |
@@ -319,7 +319,7 @@ Fora do roteiro, por serem da interface ou do host e não do motor: PRs, issues 
 
 *Versão do esquema*
 - Tabela `meta (key, value)` em `src/store.ts` com a versão do esquema. Arquivo novo recebe a versão atual. Arquivo que já tem registros e não tem `meta` é o formato da 0.2.0: vale como versão 1 e é carimbado.
-- Arquivo com versão maior que a do código não é aberto: erro claro, dizendo que o estado foi gravado por uma versão mais nova do motor. O arquivo não é alterado.
+- Arquivo com versão maior que a do código não é aberto: erro claro, dizendo que o estado foi gravado por uma versão mais nova do motor. O conteúdo do arquivo não muda: nenhuma linha, nem a versão, nem o modo de journal. O SQLite pode incorporar ao arquivo principal um WAL pendente ao fechar a conexão; isso é aceito. (Revisto em 2026-12-12: a primeira versão pedia "o arquivo não é alterado", byte a byte; veja as notas abaixo.)
 - Arquivo com versão menor passa pelas migrações, em ordem, numa transação só: ou todas valem, ou nenhuma. Uma migração é uma função que recebe o banco. Hoje não há nenhuma de verdade; o mecanismo entra com teste que usa uma migração de exemplo.
 - Uma migração que muda a forma de um registro apaga o log de eventos (os registros são a verdade), sem reiniciar o `seq`. O cliente com cursor antigo recebe uma fotografia, como já acontece depois de uma poda.
 
@@ -337,9 +337,35 @@ Fora do roteiro, por serem da interface ou do host e não do motor: PRs, issues 
 
 **Pronto quando.**
 - `test/server.test.ts`: `auth` devolve `protocol`, `version` e `adapters`; cliente com `protocol` diferente é recusado com `incompatible` e desconectado; cliente sem `protocol` entra.
-- `test/state.test.ts`: arquivo no formato da 0.2.0 abre, é carimbado e mantém os registros; arquivo de versão maior é recusado sem ser alterado; uma migração de exemplo roda uma vez, e uma migração que falha não deixa nada pela metade.
+- `test/state.test.ts`: arquivo no formato da 0.2.0 abre, é carimbado e mantém os registros; arquivo de versão maior é recusado sem mudar o conteúdo; uma migração de exemplo roda uma vez, e uma migração que falha não deixa nada pela metade.
 - Teste de que o registro do agente leva as capacidades do adaptador, e de que os dois adaptadores declaram as suas.
 - `npm run typecheck`, `npm test` e `npm run build` passam.
+
+**Feita em 2026-12-12.** Pacote em 0.3.0, `PROTOCOL_VERSION = 1`, esquema na versão 1 (sem migração de verdade). Notas para as próximas tarefas:
+
+- *Versão do pacote no `auth`.* Vem de `src/version.ts` (`VERSION`), não de uma leitura do `package.json` em tempo de execução: o staticCore empacota o motor, e aí o caminho relativo ao `package.json` não vale. O teste do `auth` compara a resposta com o `package.json`, então esquecer de subir uma das duas quebra o teste. O `AGENTS.md` diz isso nos passos de lançamento.
+- *`incompatible`.* O token é conferido antes da versão: quem não tem o token não fica sabendo nada do servidor. Qualquer `protocol` presente e diferente de `PROTOCOL_VERSION` (inclusive um texto como `"1"`) é recusado. A conexão fecha com o código 4426 (a especificação não dava um; 4401 já é o de `unauthorized`).
+- *`src/protocol.ts`* deixou de ser "só tipos": tem a constante `PROTOCOL_VERSION`, sem nenhum import em tempo de execução, então continua leve para clientes. `src/index.ts` exporta `PROTOCOL_VERSION`, `VERSION`, `SCHEMA_VERSION`, `MIGRATIONS` e os tipos `Migration` e `StoreOptions`.
+- *Migração.* A especificação diz "uma função que recebe o banco" e que a migração que muda a forma de um registro apaga o log, sem dizer como ela avisa isso. Decisão: `Migration = (db) => void | { recordsReshaped?: boolean }`; se alguma das que rodaram devolve `recordsReshaped: true`, o log é apagado no fim, na mesma transação. `SCHEMA_VERSION` é `MIGRATIONS.length + 1`, então a versão sobe sozinha ao acrescentar uma migração. O `Store` aceita `{ migrations }` só para os testes.
+- *Ordem ao abrir o arquivo.* Abre a conexão, `BEGIN IMMEDIATE`, lê a versão e decide: versão maior é `ROLLBACK`, fechamento e erro. A criação das tabelas, o carimbo da versão (chave `schema` na `meta`) e as migrações vão nessa mesma transação: um arquivo da 0.2.0 cuja migração falha nem ganha a `meta`. Só depois do `COMMIT` o `PRAGMA journal_mode = WAL`, que é configuração: se outra conexão segura o arquivo e a troca falha, o motor segue com o modo que o arquivo tem.
+- *Capacidades opcionais.* Os campos de `AdapterCapabilities` são booleanos opcionais, ausente valendo "não": um adaptador de fora não quebra quando uma tarefa acrescenta um campo, e um registro antigo lido por um cliente novo também não. Os dois adaptadores usam `satisfies Required<AdapterCapabilities>`, então o compilador obriga a declarar cada campo novo neles.
+- *O que cada adaptador declara.* Claude: tudo. Codex: `declineMessage`, `planMode` e `cost` falsos. `declineMessage` do Codex é falso porque só o formato antigo de pedido leva o motivo; os pedidos atuais não, e o adaptador não escolhe qual formato o Codex manda. `commands` do Codex é verdadeiro, mas só há `/compact`.
+- *Registro do agente.* `capabilities` é uma cópia gravada no `addAgent`. Um arquivo da 0.2.0 não tem o campo até o agente ser adicionado de novo; o `strelay serve` faz isso com todos na subida, então na prática ele aparece logo. Não precisou de migração: é campo opcional novo.
+- *Desvio por nome no motor.* Não havia. O único uso de `record.adapter` no motor é emprestar a lista de comandos de outro agente do mesmo CLI até o novo listar a sua; isso é identidade do CLI, não uma decisão sobre o que ele suporta, e ficou como estava. O motor ainda não lê nenhuma capacidade: nada nele dependia delas.
+- *Capacidades no `auth`.* O servidor chama cada fábrica de `adapters` uma vez, ao subir, para ler as capacidades. As fábricas de hoje só constroem o objeto, sem subir processo.
+- *Não verificado:* um cliente real (o staticCore) contra a resposta nova do `auth`; o motor empacotado por bundler lendo `VERSION`; agentes reais (nada nesta tarefa depende do CLI de verdade).
+
+*Correções da revisão (2026-12-12).* Duas revisões, sobre `dcc5e4a` e `b62aa4d`. Todos os achados se reproduziram antes de serem corrigidos, e cada um tem teste.
+
+- *Arquivo de versão maior com WAL pendente era alterado.* A conexão de escrita, ao fechar, incorpora o WAL ao arquivo e apaga `-wal` e `-shm`. Nenhuma conexão serve para ler sem tocar nos arquivos: uma `readOnly` reescreve o `-shm` de um WAL pendente e, num arquivo fechado direito, deixa `-wal` e `-shm` novos para trás. Houve uma sondagem prévia (abertura com `immutable=1`, ou cópia do arquivo e do `-wal` numa pasta temporária), mas ela trouxe dois defeitos: se a cópia falhava, o motor abria para escrita sem saber a versão; e havia corrida entre a sondagem e o bloqueio. Por decisão da coordenação a garantia mudou (veja "O que fazer") e a sondagem saiu: incorporar um WAL pendente não muda o conteúdo do banco. Os testes comparam, por uma conexão somente leitura (que deixa o WAL pendente), todas as linhas de todas as tabelas e o `journal_mode` antes e depois da recusa, num arquivo fechado normalmente e num deixado por um processo morto (`test/fixtures/newer-state.ts`).
+- *Versão lida fora do bloqueio.* A versão que vale é a lida depois de `BEGIN IMMEDIATE`, na mesma transação que cria as tabelas, migra e carimba. O teste usa o gancho `beforeLock` do `Store` para migrar o arquivo entre a abertura da conexão e o bloqueio; a abertura é recusada e o arquivo fica na versão nova.
+- *Cursor depois de uma migração que remodela.* A migração grava em `meta` a chave `log_cleared_through`, o último `seq` do log apagado; `eventsAfter` devolve `undefined` para todo cursor menor ou igual a ele, inclusive depois de o motor reabrir. A ausência da chave quer dizer que nenhuma migração apagou o log; o valor 0 é real (log apagado antes de qualquer evento) e manda o cursor 0 para uma fotografia. Testado no `Store` e pelo servidor (`subscribe { afterSequence }` dá `mode: 'snapshot'`).
+- *Passos depois do `COMMIT` (terceira revisão).* Tudo o que a abertura lê (`log_cleared_through`) e prepara (as instruções de gravação) acontece dentro da transação, antes do `COMMIT`; depois dele só restam a troca de journal, tolerante, e `synchronous`, dentro do bloco que fecha a conexão se algo lançar. O teste abre um `BEGIN EXCLUSIVE` em outra conexão no gancho `afterCommit`.
+- *Ganchos de teste.* `EngineOptions.migrations` e os campos de `StoreOptions` (`migrations`, `beforeLock`, `afterCommit`) são `@internal`, e o `tsconfig.build.json` tem `stripInternal`: não aparecem nos tipos distribuídos, e `StoreOptions` deixou de ser exportado pela entrada do pacote. Como `Store` é exportado pela entrada `.`, o construtor tem uma sobrecarga pública só com o caminho, e a que aceita os ganchos é `@internal`. `test/package.test.ts` gera as declarações numa pasta temporária e confere. Em JavaScript eles continuam aceitos; um consumidor que os use por fora dos tipos pode gravar uma versão que o motor padrão não abre.
+- *`/compact` do Codex não era interrompido pelo protocolo.* A resposta a `thread/compact/start` não traz o turno; só nesse caminho o id vem de `turn/started`, e nunca substitui um id já conhecido. Turnos comuns tomam o id só da resposta a `turn/start`: um `turn/started` atrasado de um turno anterior (que terminou na mesma rajada de saída que a resposta, antes de o id dele ser conhecido) trocava o id e mandava a interrupção para o turno errado. Além disso, um turno que termina antes de o id ser conhecido entra em `stale` assim que o id chega. O `turn/interrupt` sai uma vez só. A CLI falsa ganhou `--slow-compact`, `burst` e `late-start`, e passou a recusar `turn/interrupt` de um turno que não está rodando. A entrada em `stale` não tem teste próprio: protege o `/compact` de um `turn/started` atrasado, cenário que a CLI falsa não reproduz.
+- *Fábrica de adaptador que lança derrubava o servidor.* Agora o adaptador dela fica fora de `adapters` no `auth` (escolhido em vez de capacidades vazias, que diriam que ele existe), e o `agent.add` com ele falha como antes.
+- *Adaptador chamado `__proto__`.* O mapa do `auth` é montado com `Object.fromEntries`, que cria a chave própria.
+- *Modo de journal depois de uma migração que falha.* O `PRAGMA journal_mode = WAL` só roda depois de a abertura dar certo; um arquivo recusado ou com migração que falhou mantém o modo que tinha. Na segunda revisão: se a troca falha porque outra conexão segura o arquivo logo depois do `COMMIT` (`database is locked`), a abertura não lança mais, e o motor segue no modo que o arquivo tem; o teste usa o gancho `afterCommit` para abrir um leitor nesse ponto.
 
 ---
 
@@ -347,4 +373,9 @@ Fora do roteiro, por serem da interface ou do host e não do motor: PRs, issues 
 
 O staticCore mantém uma cópia manual do contrato (veja "Clientes" no `AGENTS.md`) e não é alterado durante este trabalho. Cada mudança de contrato acrescenta aqui o que ele precisa atualizar.
 
-- Nenhuma ainda.
+- **Tarefa 9 (0.3.0).** Na cópia do contrato (`src/renderer/engine/protocol.ts`):
+  - `auth` aceita `protocol?: number` e responde `{ ok: true, protocol, version, adapters }`. O cliente deve mandar `protocol: 1` (`PROTOCOL_VERSION`) para ser recusado com clareza por um servidor incompatível.
+  - `ErrorCode` ganha `incompatible`; a conexão recusada fecha com o código 4426.
+  - `ConnectionFile` (`server.json`) ganha `protocol`.
+  - `AgentRecord` ganha `capabilities?: AdapterCapabilities` (`interrupt`, `approvals`, `questions`, `declineMessage`, `planMode`, `commands`, `cost`, `resume`, todos booleanos opcionais). O card pode usá-las em vez do nome do adaptador (por exemplo, para mostrar custo ou o campo de motivo da recusa).
+  - Empacotar o motor de novo.

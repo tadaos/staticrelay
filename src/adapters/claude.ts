@@ -1,6 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
+  AdapterCapabilities,
   AdapterEvent,
   AgentAdapter,
   AgentCommand,
@@ -89,6 +90,16 @@ function blockText(content: unknown): string {
  */
 export class ClaudeAdapter implements AgentAdapter {
   readonly kind = 'claude';
+  readonly capabilities = {
+    interrupt: true, // control_request "interrupt" on stdin
+    approvals: true, // --permission-prompt-tool stdio
+    questions: true, // AskUserQuestion comes through the permission prompt
+    declineMessage: true, // the deny message reaches the model
+    planMode: true, // --permission-mode plan; ExitPlanMode comes as an approval
+    commands: true,
+    cost: true, // total_cost_usd of the result line
+    resume: true, // --resume <session id>
+  } satisfies Required<AdapterCapabilities>;
   private readonly command: string;
   private readonly baseArgs: string[];
   /**

@@ -100,11 +100,36 @@ export interface AgentSession {
 }
 
 /**
+ * What an adapter's CLI does for sure. The engine and clients read these, never
+ * the adapter's name. An absent field means the adapter does not offer it.
+ */
+export interface AdapterCapabilities {
+  /** Stops a turn through its protocol, without killing the process. */
+  interrupt?: boolean;
+  /** Asks the host before using a tool it is not pre-approved for (`requestApproval`). */
+  approvals?: boolean;
+  /** Puts questions to the user (`requestUserInput`). */
+  questions?: boolean;
+  /** The `message` of a `decline` reaches the agent. */
+  declineMessage?: boolean;
+  /** Has a plan mode whose plan comes as an approval. */
+  planMode?: boolean;
+  /** Runs commands of its own CLI (`runCommand`) and lists them (`onCommands`). */
+  commands?: boolean;
+  /** Reports the cost of each turn (`costUsd`). */
+  cost?: boolean;
+  /** A new process continues an earlier conversation by its `sessionId`. */
+  resume?: boolean;
+}
+
+/**
  * One adapter per agent CLI. The conversation survives the process: a session
  * opened with the `sessionId` of an earlier one continues it.
  */
 export interface AgentAdapter {
   readonly kind: string;
+  /** What it does; absent means nothing was declared. */
+  readonly capabilities?: AdapterCapabilities;
   open(input: SessionInput): AgentSession;
 }
 
@@ -187,6 +212,8 @@ export interface AgentRecord {
   name: string;
   /** Kind of the adapter that drives it. */
   adapter: string;
+  /** What that adapter declared it does, as of when the agent was added. */
+  capabilities?: AdapterCapabilities;
   role?: string;
   model?: string;
   cwd?: string;

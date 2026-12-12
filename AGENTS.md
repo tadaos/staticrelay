@@ -24,13 +24,14 @@ Uma mudança só está pronta com `typecheck` e `test` passando.
 |---|---|
 | `src/types.ts` | Todos os tipos compartilhados: adaptador, registros, eventos, decisões, falhas. |
 | `src/engine.ts` | O núcleo: caixas de entrada, turnos, pedidos, interrupção, recuperação. |
-| `src/store.ts` | SQLite: a tabela de registros e o log de eventos. |
+| `src/store.ts` | SQLite: a tabela de registros, o log de eventos, a versão do esquema e as migrações. |
 | `src/bridge.ts` | Servidor MCP local que dá `ask`, `send` e `list_agents` a cada agente. |
 | `src/adapters/claude.ts` | Claude Code por `stream-json` no stdin e stdout. |
 | `src/adapters/codex.ts` | Codex por `codex app-server` (JSON-RPC). |
 | `src/adapters/process.ts` | Sobe um processo que fala uma linha de JSON por vez; mata a árvore inteira. |
 | `src/server.ts` | Servidor WebSocket sobre um `Engine`. |
-| `src/protocol.ts` | Contrato do servidor. Só tipos; clientes o importam. |
+| `src/protocol.ts` | Contrato do servidor e `PROTOCOL_VERSION`. Só tipos e essa constante; clientes o importam. |
+| `src/version.ts` | `VERSION`, a versão do pacote, que o servidor anuncia no `auth`. |
 | `src/cli.ts` | `strelay run` e `strelay serve`, e o registro de adaptadores por nome. |
 | `test/fixtures/fake-claude.mjs`, `fake-codex.mjs` | CLIs falsas. A última linha do prompt escolhe o que o turno faz. |
 | `test/helpers.ts` | Seletores de eventos para os testes. |
@@ -59,6 +60,8 @@ Estas são as invariantes. Uma mudança que quebre uma delas precisa de um motiv
 - O adaptador não conhece o motor: tudo o que ele precisa vem em `SessionInput`.
 - `runCommand` segue as regras de `runTurn`. Só mensagens do usuário chegam a ele: um agente não roda comandos em outro.
 - `onStatus` e `onCommands` podem ser chamados fora de um turno. O motor ignora o que chega depois de `stop()` ou da remoção do agente.
+- `capabilities` só declara o que o CLI garante, conferido no código do adaptador. Na dúvida, fica de fora (ausente quer dizer "não"). Uma capacidade nova entra em `AdapterCapabilities` junto com o recurso que ela descreve, nunca antes.
+- O motor e os clientes decidem pelas capacidades, nunca pelo nome do adaptador.
 
 **Núcleo**
 
@@ -68,12 +71,19 @@ Estas são as invariantes. Uma mudança que quebre uma delas precisa de um motiv
 - Todo pedido pendente termina: respondido, ou expirado quando o turno acaba. Um pedido fora de um turno é recusado na hora.
 - Depois de um pedido de interrupção, qualquer falha do turno conta como interrompido.
 - `stop()` precisa deixar tudo encerrado: turnos abandonados, processos fechados, arquivo de estado fechado.
+- Um arquivo de estado de versão maior que `SCHEMA_VERSION` não é aberto, e o seu conteúdo não muda (o SQLite pode incorporar um WAL pendente ao fechar). A versão é lida sob o bloqueio de escrita, e as migrações rodam nessa mesma transação, junto com o carimbo da versão.
 
 **Servidor**
 
 - Escuta só em 127.0.0.1 e exige `auth` como primeiro pedido.
 - O token nunca vai em argumento de linha de comando.
 - Mudou `src/protocol.ts` ou um registro em `src/types.ts`? É uma mudança de contrato: atualize o README, suba a versão e avise os clientes (veja "Clientes" abaixo).
+- Cliente que manda `protocol` diferente de `PROTOCOL_VERSION` é recusado com `incompatible` e desconectado. Cliente que não manda entra.
+
+**Versões**
+
+- `PROTOCOL_VERSION` (`src/protocol.ts`) sobe só quando uma mudança quebra um cliente que já existe: campo removido, renomeado ou com outro sentido, comando ou evento que deixa de existir. Acrescentar campo opcional, comando, evento ou código de erro não sobe.
+- A versão do esquema é `MIGRATIONS.length + 1` (`src/store.ts`). Mudou o que está gravado de um jeito que o código novo não lê do arquivo antigo (forma de um registro, tabela, coluna)? Acrescente uma migração ao fim de `MIGRATIONS`, com teste em `test/state.test.ts`. Se ela muda a forma de um registro, devolva `{ recordsReshaped: true }`, que apaga o log de eventos. Um campo opcional novo num registro não precisa de migração. Nunca altere uma migração que já saiu numa versão.
 
 ## Como testar
 
@@ -110,7 +120,7 @@ Não confie na memória: os protocolos mudam de versão para versão.
 
 - O pacote distribui `dist/` (gerado por `npm run build`, que também roda no `prepare`), com três entradas: a biblioteca (`.`), os tipos do protocolo (`./protocol`) e o comando `strelay`.
 - `"private": true` no `package.json` impede uma publicação acidental no registro npm. A instalação é pelo repositório git, por tag: `npm install github:tadaos/staticrelay#v0.2.0`.
-- Para lançar uma versão: suba `version` no `package.json`, confira `typecheck`, `test` e `build`, faça o commit e crie a tag `vX.Y.Z`.
+- Para lançar uma versão: suba `version` no `package.json` e em `src/version.ts` (um teste confere que são iguais), confira `typecheck`, `test` e `build`, faça o commit e crie a tag `vX.Y.Z`.
 - Enquanto a versão for 0.x, uma mudança de contrato sobe o número do meio.
 
 ## Clientes

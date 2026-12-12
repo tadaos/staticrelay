@@ -1,11 +1,13 @@
 import { spawn } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, test } from 'vitest';
 import { ClaudeAdapter } from '../src/adapters/claude.ts';
 import { Engine } from '../src/engine.ts';
+import { SCHEMA_VERSION, Store, type Migration } from '../src/store.ts';
 import { USER, type AgentAdapter, type EngineEvent, type Snapshot } from '../src/types.ts';
 import { approvalAsked } from './helpers.ts';
 
@@ -186,4 +188,271 @@ test('after a crash mid-turn the turn shows as interrupted and the conversation 
   engine.addAgent({ name: 'a', adapter: new ClaudeAdapter(process.execPath, [fixture('fake-claude.mjs')]) });
   expect(await engine.ask(USER, 'a', 'resume')).toBe('session-1');
   expect(engine.snapshot().turns.at(-1)).toMatchObject({ id: 3, status: 'completed' });
+});
+
+const schemaOf = (dbPath: string): string | undefined => {
+  const db = new DatabaseSync(dbPath);
+  try {
+    const hasMeta = db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'meta'").get();
+    return hasMeta ? (db.prepare("SELECT value FROM meta WHERE key = 'schema'").get()?.value as string) : undefined;
+  } finally {
+    db.close();
+  }
+};
+
+/** A state file as 0.2.0 wrote it: no `meta` table. */
+function writeOldFormat(dbPath: string): void {
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE records (type TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (type, id));
+    CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL);
+  `);
+  const agent = JSON.stringify({ name: 'a', adapter: 'fake', role: 'old', sessionId: 's-old', busy: false });
+  const message = JSON.stringify({ id: 1, ts: 1, from: USER, to: 'a', kind: 'send', text: 'hi', status: 'started', turn: 1 });
+  const turn = JSON.stringify({ id: 1, agent: 'a', messageId: 1, status: 'completed', startedAt: 1, endedAt: 2, text: 'ok' });
+  for (const [type, id, data] of [
+    ['agent', 'a', agent],
+    ['message', '1', message],
+    ['turn', '1', turn],
+  ]) {
+    db.prepare('INSERT INTO records (type, id, data) VALUES (?, ?, ?)').run(type, id, data);
+    db.prepare('INSERT INTO events (ts, type, data) VALUES (?, ?, ?)').run(1, type, data);
+  }
+  db.close();
+}
+
+/**
+ * What a state file holds: every row of every table, and the journal mode. Read
+ * only, so that a pending WAL stays pending.
+ */
+const contents = (dbPath: string) => {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const tables = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+      .all()
+      .map((row) => row.name as string);
+    return {
+      journal: db.prepare('PRAGMA journal_mode').get()?.journal_mode,
+      tables: Object.fromEntries(tables.map((name) => [name, db.prepare(`SELECT * FROM "${name}" ORDER BY rowid`).all()])),
+    };
+  } finally {
+    db.close();
+  }
+};
+
+test('a state file of 0.2.0 opens, is stamped with its version and keeps its records', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  writeOldFormat(dbPath);
+  expect(schemaOf(dbPath)).toBeUndefined();
+
+  const engine = open({ dbPath });
+  expect(schemaOf(dbPath)).toBe(String(SCHEMA_VERSION));
+  const snapshot = engine.snapshot();
+  expect(snapshot.seq).toBe(3);
+  expect(snapshot.agents).toEqual([{ name: 'a', adapter: 'fake', role: 'old', sessionId: 's-old', busy: false }]);
+  expect(snapshot.turns).toMatchObject([{ id: 1, status: 'completed', text: 'ok' }]);
+  expect(engine.eventsAfter(0)).toHaveLength(3);
+
+  // The agent comes back with its conversation, and now with its adapter's capabilities.
+  engine.addAgent({ name: 'a', adapter: { ...asker, capabilities: { approvals: true } } });
+  expect(engine.snapshot().agents[0]).toMatchObject({ sessionId: 's-old', capabilities: { approvals: true } });
+  expect(engine.snapshot().seq).toBe(4);
+});
+
+test('a state file of a newer engine is refused without changing what it holds', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const first = open({ dbPath });
+  first.addAgent({ name: 'a', adapter: asker });
+  await first.stop();
+  const db = new DatabaseSync(dbPath);
+  db.prepare("UPDATE meta SET value = ? WHERE key = 'schema'").run(String(SCHEMA_VERSION + 1));
+  db.close();
+  const before = contents(dbPath);
+  expect(before.tables.meta).toEqual([{ key: 'schema', value: String(SCHEMA_VERSION + 1) }]);
+
+  expect(() => new Engine({ dbPath })).toThrow(/newer version of the engine/);
+  expect(contents(dbPath)).toEqual(before);
+});
+
+test('a state file of a newer engine that crashed is refused without changing what it holds', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const child = spawn(process.execPath, [fixture('newer-state.ts'), dbPath], { stdio: ['ignore', 'pipe', 'inherit'] });
+  await new Promise<void>((ready, failed) => {
+    child.stdout.on('data', (chunk: Buffer) => String(chunk).includes('ready') && ready());
+    child.on('exit', (code) => failed(new Error(`the run ended by itself with code ${code}`)));
+  });
+  child.removeAllListeners('exit');
+  const exited = new Promise((res) => child.on('exit', res));
+  child.kill('SIGKILL');
+  await exited;
+  const before = contents(dbPath);
+  // What the newer engine wrote is only in the WAL yet.
+  expect(statSync(`${dbPath}-wal`).size).toBeGreaterThan(0);
+  expect(before.tables.records).toHaveLength(1);
+  expect(before.tables.meta).toEqual([{ key: 'schema', value: String(SCHEMA_VERSION + 1) }]);
+
+  // SQLite may fold the WAL into the file on close; what the file holds does not change.
+  expect(() => new Engine({ dbPath })).toThrow(/newer version of the engine/);
+  expect(contents(dbPath)).toEqual(before);
+});
+
+test('the version is decided under the write lock: a file migrated meanwhile is refused, not stamped back', () => {
+  const dbPath = join(tempDir(), 'state.db');
+  new Store(dbPath).close();
+  const newer: Migration = (db) => db.exec('CREATE TABLE extra (x TEXT)');
+
+  expect(
+    () => new Store(dbPath, { beforeLock: () => new Store(dbPath, { migrations: [newer] }).close() }),
+  ).toThrow(/newer version of the engine/);
+  expect(schemaOf(dbPath)).toBe('2');
+});
+
+test('a refused or failed open leaves the journal mode of the file as it was', () => {
+  const dbPath = join(tempDir(), 'state.db');
+  writeOldFormat(dbPath);
+  const journal = () => {
+    const db = new DatabaseSync(dbPath);
+    try {
+      return db.prepare('PRAGMA journal_mode').get()?.journal_mode;
+    } finally {
+      db.close();
+    }
+  };
+  expect(journal()).toBe('delete');
+  const broken: Migration = () => {
+    throw new Error('migration bug');
+  };
+  expect(() => new Store(dbPath, { migrations: [broken] })).toThrow('migration bug');
+  expect(journal()).toBe('delete');
+  new Store(dbPath).close();
+  expect(journal()).toBe('wal');
+});
+
+test('migrations run once, in order; one that reshapes records clears the log but not the numbering', () => {
+  const dbPath = join(tempDir(), 'state.db');
+  writeOldFormat(dbPath);
+  const calls: string[] = [];
+  const addColumn: Migration = (db) => {
+    calls.push('addColumn');
+    db.exec('CREATE TABLE extra (x TEXT)');
+  };
+  const renameRole: Migration = (db) => {
+    calls.push('renameRole');
+    for (const row of db.prepare("SELECT id, data FROM records WHERE type = 'agent'").all()) {
+      const { role, ...rest } = JSON.parse(row.data as string) as { role?: string };
+      db.prepare("UPDATE records SET data = ? WHERE type = 'agent' AND id = ?").run(
+        JSON.stringify({ ...rest, purpose: role }),
+        row.id as string,
+      );
+    }
+    return { recordsReshaped: true };
+  };
+  const migrations = [addColumn, renameRole];
+
+  const store = new Store(dbPath, { migrations });
+  expect(calls).toEqual(['addColumn', 'renameRole']);
+  expect(store.schemaVersion).toBe(3);
+  expect(store.all('agent')).toEqual([{ name: 'a', adapter: 'fake', purpose: 'old', sessionId: 's-old', busy: false }]);
+  expect(store.lastSeq()).toBe(3);
+  // Any cursor from before the migration, even the latest, gets a snapshot: the records changed shape.
+  expect(store.eventsAfter(1)).toBeUndefined();
+  expect(store.eventsAfter(3)).toBeUndefined();
+  const [event] = store.put([{ type: 'turn', record: { id: 2, agent: 'a', messageId: 1, status: 'running', startedAt: 3 } }]);
+  expect(event!.seq).toBe(4);
+  expect(store.eventsAfter(3)).toBeUndefined();
+  expect(store.eventsAfter(4)).toEqual([]);
+  store.close();
+
+  const again = new Store(dbPath, { migrations });
+  expect(again.eventsAfter(3)).toBeUndefined();
+  expect(again.eventsAfter(4)).toEqual([]);
+  again.close();
+  expect(calls).toHaveLength(2);
+  expect(schemaOf(dbPath)).toBe('3');
+});
+
+test('a migration that fails leaves the file as it was', () => {
+  const dbPath = join(tempDir(), 'state.db');
+  writeOldFormat(dbPath);
+  const reshape: Migration = (db) => {
+    db.exec("UPDATE records SET data = '{}'");
+    db.exec('DELETE FROM events');
+    return { recordsReshaped: true };
+  };
+  const broken: Migration = () => {
+    throw new Error('migration bug');
+  };
+
+  expect(() => new Store(dbPath, { migrations: [reshape, broken] })).toThrow('migration bug');
+  expect(schemaOf(dbPath)).toBeUndefined();
+
+  const store = new Store(dbPath);
+  expect(store.all('agent')).toEqual([{ name: 'a', adapter: 'fake', role: 'old', sessionId: 's-old', busy: false }]);
+  expect(store.eventsAfter(0)).toHaveLength(3);
+  store.close();
+  expect(schemaOf(dbPath)).toBe('1');
+});
+
+test('a reader that holds the file when the store switches to WAL does not undo a finished open', () => {
+  const dbPath = join(tempDir(), 'state.db');
+  writeOldFormat(dbPath);
+  const reader = new DatabaseSync(dbPath);
+  try {
+    const store = new Store(dbPath, {
+      migrations: [(db) => db.exec('CREATE TABLE extra (x TEXT)')],
+      afterCommit: () => {
+        reader.exec('BEGIN');
+        reader.prepare('SELECT COUNT(*) FROM records').get();
+      },
+    });
+    expect(store.schemaVersion).toBe(2);
+    expect(store.all('agent')).toHaveLength(1);
+    reader.exec('COMMIT');
+    store.close();
+  } finally {
+    reader.close();
+  }
+  expect(schemaOf(dbPath)).toBe('2');
+});
+
+test('a reshaping migration with no event before it still sends a client at cursor 0 to a snapshot', () => {
+  const dbPath = join(tempDir(), 'state.db');
+  new Store(dbPath).close();
+  const seed: Migration = (db) => {
+    db.prepare('INSERT INTO records (type, id, data) VALUES (?, ?, ?)').run(
+      'agent',
+      'a',
+      JSON.stringify({ name: 'a', adapter: 'fake', busy: false }),
+    );
+  };
+  const reshape: Migration = (db) => {
+    db.exec(`UPDATE records SET data = json_set(data, '$.kind', 'fake')`);
+    return { recordsReshaped: true };
+  };
+  const store = new Store(dbPath, { migrations: [seed, reshape] });
+  expect(store.lastSeq()).toBe(0);
+  expect(store.eventsAfter(0)).toBeUndefined();
+  store.close();
+});
+
+test('a writer that holds the file right after the commit cannot leave the open half done', () => {
+  const dbPath = join(tempDir(), 'state.db');
+  writeOldFormat(dbPath);
+  const other = new DatabaseSync(dbPath);
+  let store: Store | undefined;
+  try {
+    store = new Store(dbPath, {
+      migrations: [() => ({ recordsReshaped: true })],
+      afterCommit: () => other.exec('BEGIN EXCLUSIVE'),
+    });
+    other.exec('COMMIT');
+    expect(store.schemaVersion).toBe(2);
+    expect(store.eventsAfter(3)).toBeUndefined();
+    expect(store.all('agent')).toHaveLength(1);
+  } finally {
+    store?.close();
+    other.close();
+  }
+  expect(schemaOf(dbPath)).toBe('2');
 });
