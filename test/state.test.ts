@@ -1070,6 +1070,72 @@ describe('tasks across runs (task 15)', () => {
     expect(after.snapshot().messages.filter((message) => message.kind === 'task_result')).toEqual([]);
   });
 
+  describe('what the second review of task 15 found', () => {
+    test('5. a cancel whose write failed reaches no adapter', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      const base = delegating(() => engine);
+      let interrupts = 0;
+      const adapter: AgentAdapter = {
+        ...base,
+        open: (input) => {
+          const session = base.open(input);
+          const interrupt = session.interrupt.bind(session);
+          return Object.assign(session, { interrupt: () => (interrupts++, interrupt()) });
+        },
+      };
+      engine.addAgent({ name: 'b', adapter });
+      const task = engine.delegate('b', 'hang');
+      await new Promise((res) => setTimeout(res, 20));
+      failWrites(dbPath, `NEW.type = 'task' AND json_extract(NEW.data, '$.status') = 'cancelled'`);
+      await expect(engine.cancelTask(task.id)).rejects.toBeInstanceOf(StateFailure);
+      expect(interrupts).toBe(0);
+      await engine.stop();
+    });
+
+    test('7. a refused delegation whose refusal could not be written throws the failure', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      failWrites(dbPath, `NEW.type = 'message'`);
+      expect(() => engine.delegate('nobody', 'x')).toThrow(StateFailure);
+    });
+
+    test('9. dispatch does not answer steered when the acceptance of the steer could not be written', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      const { adapter } = holding();
+      engine.addAgent({ name: 'a', adapter });
+      const asked = engine.ask(USER, 'a', 'go').catch(() => {});
+      await new Promise((res) => setTimeout(res, 20));
+      failWrites(dbPath, `NEW.type = 'message' AND json_extract(NEW.data, '$.steered') = 1`);
+      await expect(engine.dispatch('a', 'more', { mode: 'steer' })).rejects.toBeInstanceOf(StateFailure);
+      await engine.stop();
+      await asked;
+    });
+
+    test('10. no session opens after the write just before it failed', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      let opened = 0;
+      engine.addAgent({
+        name: 'a',
+        mode: 'auto-accept-edits',
+        adapter: {
+          kind: 'fake',
+          capabilities: { modes: ['approval-required', 'auto-accept-edits'] },
+          open: () => {
+            opened++;
+            return { alive: true, runTurn: async () => ({ text: 'ok', isError: false }), interrupt() {}, close() {} };
+          },
+        },
+      });
+      failWrites(dbPath, `NEW.type = 'agent' AND json_extract(NEW.data, '$.status.mode') IS NOT NULL`);
+      await expect(engine.ask(USER, 'a', 'go')).rejects.toBeInstanceOf(StateFailure);
+      await engine.stop();
+      expect(opened).toBe(0);
+    });
+  });
+
   describe('what the review of task 15 found', () => {
     test('1. a delegation whose turn could not be recorded as started throws the failure', async () => {
       const dbPath = join(tempDir(), 'state.db');

@@ -156,8 +156,19 @@ function serverFor(caller: BridgeCaller): McpServer {
  * Loopback-only MCP endpoint, one URL per session of an agent: /mcp/<secret>.
  * The secret is the session's own; `resolve` gives nothing once it is revoked.
  */
+/** How long closing waits for the answers under way to go out (a refusal of the engine's own end among them). */
+const DRAIN_MS = 1_000;
+
 export async function startBridge(resolve: (secret: string) => BridgeCaller | undefined): Promise<Bridge> {
+  /** Requests whose answer has not gone out. */
+  const inflight = new Set<import('node:http').ServerResponse>();
+  let drained: (() => void) | undefined;
   const http = createServer(async (req, res) => {
+    inflight.add(res);
+    res.on('close', () => {
+      inflight.delete(res);
+      if (inflight.size === 0) drained?.();
+    });
     const [, root, secret, extra] = (req.url ?? '').split('?')[0]!.split('/');
     const caller = root === 'mcp' && secret && extra === undefined ? resolve(secret) : undefined;
     if (!caller) {
@@ -194,10 +205,21 @@ export async function startBridge(resolve: (secret: string) => BridgeCaller | un
 
   return {
     urlFor: (secret) => `http://127.0.0.1:${port}/mcp/${secret}`,
-    close: () =>
-      new Promise((res) => {
-        http.closeAllConnections();
-        http.close(() => res());
-      }),
+    // The answers under way go out first (a tool that failed because the engine is ending says so), then
+    // whatever is left open is cut; the wait is bounded and leaves no timer behind.
+    close: async () => {
+      const closed = new Promise<void>((res) => http.close(() => res()));
+      http.closeIdleConnections();
+      if (inflight.size > 0) {
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([
+          new Promise<void>((res) => (drained = res)),
+          new Promise<void>((res) => (timer = setTimeout(res, DRAIN_MS))),
+        ]);
+        clearTimeout(timer);
+      }
+      http.closeAllConnections();
+      await closed;
+    },
   };
 }

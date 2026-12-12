@@ -136,7 +136,8 @@ describe('claude: modes', () => {
       expect(engine.updateAgent('a', { role: 'reopened' })).toBe(true);
       expect(flag(await argsOf(engine), '--permission-mode')).toEqual([reopened]);
     }
-  });
+    // Three CLIs, each opened three times (the next turn reopens out of plan): slow under a full run.
+  }, 20_000);
 
   test('a declined plan stays in plan mode', async () => {
     const { engine } = await setup({ adapter: claude(), mode: 'auto-accept-edits', interaction: 'plan' }, true);

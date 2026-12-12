@@ -221,3 +221,33 @@ test('delegate, task_status and task_cancel act for the session the URL names, a
   await engine.stop();
   await Promise.all(turns);
 });
+
+test('a write that fails reaches the agent as the tool\'s error, before the bridge goes down', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  const dbPath = join(dir, 'state.db');
+  for (const [what, when, call] of [
+    ['delegate', `NEW.type = 'turn'`, { name: 'delegate', arguments: { task: 'x', agent: 'b' } }],
+    ['task_cancel', `NEW.type = 'task' AND json_extract(NEW.data, '$.status') = 'cancelled'`, { name: 'task_cancel', arguments: { taskId: 1 } }],
+  ] as const) {
+    const path = `${dbPath}-${what}`;
+    const engine = new Engine({ workDir: dir, dbPath: path, onFailure: () => {} });
+    engines.push(engine);
+    await engine.start();
+    const { adapter, opened } = hanging();
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter });
+    void engine.ask(USER, 'a', 'work').catch(() => {});
+    await vi.waitFor(() => expect(opened).toHaveLength(1));
+    const client = await connect(opened[0]!.mcp.url);
+    if (what === 'task_cancel') {
+      await client.callTool({ name: 'delegate', arguments: { task: 'x', agent: 'b' } });
+    }
+    const db = new DatabaseSync(path);
+    db.exec(`CREATE TRIGGER fail_writes BEFORE INSERT ON records WHEN ${when} BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+    db.close();
+    const result = await client.callTool(call);
+    expect(result.isError).toBe(true);
+    expect(said(result)).toMatch(/state could not be saved: disk full/);
+  }
+}, 20_000);
