@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from 'vitest';
-import { Engine } from '../src/engine.ts';
+import { Engine, MAX_CONVERSATIONS } from '../src/engine.ts';
 import {
+  AgentFailure,
   USER,
   type AgentAdapter,
   type EngineEvent,
@@ -1750,4 +1751,481 @@ test('what was accepted does not outlive its process, even across conversations 
   expect(await engine.ask(USER, 'a', 'ask')).toBe('accept');
   expect(asked).toHaveLength(3);
   await engine.stop();
+});
+
+/**
+ * Adapter whose conversations are lists of what the user said, kept across its
+ * sessions like a CLI's on disk. The last line of the prompt: "recall" answers
+ * with the conversation so far; "ask" asks to run `ls` and answers with the
+ * decision; "hang" waits for an interrupt; anything else is kept and answered "ok".
+ * A conversation starts with the first turn of a session, which reports its id
+ * then, as Claude does; `forkFrom` makes it a copy. One that is not there
+ * (`conversations.delete`) fails the turn as lost.
+ */
+function memory(kind = 'mem', capabilities: AgentAdapter['capabilities'] = { resume: true, fork: true }) {
+  const conversations = new Map<string, string[]>();
+  const opens: SessionInput[] = [];
+  /** What each open session reports as its conversation, for tests to make it lie. */
+  const report = { as: undefined as string | undefined };
+  let next = 0;
+  const adapter: AgentAdapter = {
+    kind,
+    capabilities,
+    open(input) {
+      opens.push(input);
+      let id = input.sessionId;
+      let stop: ((result: TurnResult) => void) | undefined;
+      const session = {
+        alive: true,
+        async runTurn(prompt: string, onEvent: (event: AdapterEvent) => void): Promise<TurnResult> {
+          const text = prompt.split('\n').at(-1)!;
+          const lost = (missing: string): TurnResult => {
+            session.alive = false;
+            return { text: `no conversation ${missing}`, isError: true, failure: { kind: 'transport', sessionReusable: false } };
+          };
+          if (id === undefined) {
+            if (input.forkFrom !== undefined) {
+              const source = conversations.get(input.forkFrom);
+              if (!source) return lost(input.forkFrom);
+              id = `${input.forkFrom}+${++next}`;
+              conversations.set(id, [...source]);
+            } else {
+              id = `c${++next}`;
+              conversations.set(id, []);
+            }
+            onEvent({ type: 'session', sessionId: report.as ?? id });
+          } else if (!conversations.has(id)) return lost(id);
+          const said = conversations.get(id)!;
+          if (text === 'recall') return { sessionId: id, text: said.join(','), isError: false };
+          if (text === 'ask') {
+            const decision = await input.requestApproval!('Bash', { command: 'ls' });
+            return { sessionId: id, text: decision.type, isError: false };
+          }
+          if (text === 'hang') return new Promise<TurnResult>((res) => (stop = res));
+          said.push(text);
+          return { sessionId: id, text: 'ok', isError: false };
+        },
+        interrupt() {
+          stop?.({ text: 'interrupted', isError: true, interrupted: true });
+        },
+        close() {
+          session.alive = false;
+          stop?.({ text: 'closed', isError: true });
+        },
+      };
+      return session;
+    },
+  };
+  return { adapter, conversations, opens, report };
+}
+
+const history = (engine: Engine, agent: string) =>
+  engine
+    .snapshot()
+    .conversations.filter((conversation) => conversation.agent === agent && !conversation.forgotten)
+    .map((conversation) => conversation.sessionId);
+
+describe('conversations', () => {
+  test('a reset keeps the conversation in the history; a switch goes back to it and the next turn continues it', async () => {
+    const engine = new Engine();
+    const { adapter, opens } = memory();
+    engine.addAgent({ name: 'a', adapter });
+    expect(await engine.ask(USER, 'a', 'one')).toBe('ok');
+    expect(engine.resetSession('a')).toBe(true);
+    expect(await engine.ask(USER, 'a', 'two')).toBe('ok');
+    expect(history(engine, 'a')).toEqual(['c1', 'c2']);
+    expect(engine.snapshot().conversations).toMatchObject([
+      { id: 1, agent: 'a', adapter: 'mem', sessionId: 'c1', title: 'one' },
+      { id: 2, agent: 'a', adapter: 'mem', sessionId: 'c2', title: 'two' },
+    ]);
+
+    engine.switchSession('a', 'c1');
+    expect(engine.snapshot().agents[0]!.sessionId).toBe('c1');
+    expect(await engine.ask(USER, 'a', 'recall')).toBe('one');
+    // The switch closed the process: the next one resumed c1.
+    expect(opens.map((input) => input.sessionId)).toEqual([undefined, undefined, 'c1']);
+    // And back: A → B → A.
+    engine.switchSession('a', 'c2');
+    engine.switchSession('a', 'c1');
+    expect(await engine.ask(USER, 'a', 'recall')).toBe('one');
+    expect(opens).toHaveLength(4);
+    // Switching to the conversation it is in changes nothing.
+    engine.switchSession('a', 'c1');
+    expect(opens).toHaveLength(4);
+    await engine.stop();
+  });
+
+  test('a switch is refused in the middle of a turn, to a conversation not in the history, and to one of another CLI', async () => {
+    const engine = new Engine();
+    const { adapter } = memory();
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'one');
+    engine.resetSession('a');
+    const running = engine.ask(USER, 'a', 'hang').catch((error: Error) => error.message);
+    await tick();
+    expect(() => engine.switchSession('a', 'c1')).toThrow(/middle of a turn/);
+    engine.interrupt('a');
+    await running;
+    expect(() => engine.switchSession('a', 'nope')).toThrow(/not in the history/);
+    expect(() => engine.switchSession('b', 'c1')).toThrow(/unknown agent/);
+    expect(() => engine.switchSession('a', '' as string)).toThrow(/non-empty string/);
+    // The same name on another kind of CLI is a new start; the old conversations are not its to continue.
+    engine.removeAgent('a');
+    engine.addAgent({ name: 'a', adapter: memory('other').adapter });
+    expect(engine.snapshot().agents[0]!.sessionId).toBeUndefined();
+    expect(() => engine.switchSession('a', 'c1')).toThrow(/of a "mem" CLI/);
+    await engine.stop();
+  });
+
+  test('a switch while messages wait in the queue of a held agent: they run in the conversation switched to', async () => {
+    const engine = new Engine();
+    const { adapter } = memory();
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'one');
+    engine.resetSession('a');
+    await engine.ask(USER, 'a', 'two');
+    const running = engine.ask(USER, 'a', 'hang').catch(() => 'stopped');
+    await tick();
+    const queued = engine.ask(USER, 'a', 'recall');
+    engine.interrupt('a', { hold: true });
+    expect(await running).toBe('stopped');
+    expect(engine.agentRecord('a')!.held).toBe(true);
+    engine.switchSession('a', 'c1');
+    engine.resume('a');
+    expect(await queued).toBe('one');
+    await engine.stop();
+  });
+
+  test('what was accepted for the session does not follow a switch, either way', async () => {
+    const engine = new Engine({ approvals: true });
+    const { adapter } = memory();
+    engine.addAgent({ name: 'a', adapter });
+    const asked = approving(engine);
+    expect(await engine.ask(USER, 'a', 'ask')).toBe('acceptForSession');
+    expect(await engine.ask(USER, 'a', 'ask')).toBe('accept');
+    engine.resetSession('a');
+    expect(await engine.ask(USER, 'a', 'ask')).toBe('acceptForSession');
+    engine.switchSession('a', 'c1');
+    expect(await engine.ask(USER, 'a', 'ask')).toBe('acceptForSession');
+    expect(asked).toHaveLength(3);
+    await engine.stop();
+  });
+
+  test('forget takes a conversation out of the history, but never the current one', async () => {
+    const engine = new Engine();
+    const { adapter, conversations } = memory();
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'one');
+    engine.resetSession('a');
+    await engine.ask(USER, 'a', 'two');
+    expect(() => engine.forgetSession('a', 'c2')).toThrow(/current one/);
+    engine.forgetSession('a', 'c1');
+    expect(history(engine, 'a')).toEqual(['c2']);
+    expect(engine.snapshot().conversations[0]).toMatchObject({ sessionId: 'c1', forgotten: true });
+    // The CLI keeps it; only the history lets it go.
+    expect(conversations.has('c1')).toBe(true);
+    expect(() => engine.switchSession('a', 'c1')).toThrow(/not in the history/);
+    expect(() => engine.forgetSession('a', 'c1')).toThrow(/not in the history/);
+    // A conversation of a removed agent can be forgotten too, but not the one it would come back to.
+    engine.resetSession('a');
+    await engine.ask(USER, 'a', 'three');
+    engine.removeAgent('a');
+    engine.forgetSession('a', 'c2');
+    expect(() => engine.forgetSession('a', 'c3')).toThrow(/current one/);
+    expect(history(engine, 'a')).toEqual(['c3']);
+    await engine.stop();
+  });
+
+  test('a conversation is titled by the first message of the user that runs in it, or as renamed', async () => {
+    const engine = new Engine();
+    const { adapter } = memory();
+    const titleOfA = () => engine.snapshot().conversations.find((conversation) => conversation.agent === 'a')!;
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter: scripted(async () => engine.ask('b', 'a', 'from b')) });
+    // Started by another agent's message: no title yet.
+    await engine.ask(USER, 'b', 'go');
+    expect(titleOfA()).not.toHaveProperty('title');
+    // A command of the CLI is no title either.
+    await engine.ask(USER, 'a', '/compact');
+    expect(titleOfA()).not.toHaveProperty('title');
+    const long = `  ${'word '.repeat(30)}\n\nmore`;
+    await engine.ask(USER, 'a', long);
+    const title = titleOfA()!.title!;
+    expect(Array.from(title)).toHaveLength(80);
+    expect(title).toMatch(/^word word .*…$/);
+    // The first one stays.
+    await engine.ask(USER, 'a', 'later');
+    expect(titleOfA()!.title).toBe(title);
+
+    engine.renameSession('a', 'c1', ' My\n  talk ');
+    expect(titleOfA()!.title).toBe('My talk');
+    engine.renameSession('a', 'c1', 'x'.repeat(500));
+    expect(Array.from(titleOfA()!.title!)).toHaveLength(200);
+    expect(() => engine.renameSession('a', 'c1', '   ')).toThrow(/blank/);
+    expect(() => engine.renameSession('a', 'c1', 3 as unknown as string)).toThrow(/non-empty string/);
+    expect(() => engine.renameSession('a', 'nope', 'x')).toThrow(/not in the history/);
+    expect(() => engine.renameSession('z', 'c1', 'x')).toThrow(/unknown agent/);
+    await engine.stop();
+  });
+
+  test(`the history keeps at most ${MAX_CONVERSATIONS} conversations: the least recently used is forgotten`, async () => {
+    // Each step a second later: the order of use does not hang on the clock's resolution.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const later = () => vi.setSystemTime(Date.now() + 1000);
+    const engine = new Engine();
+    const { adapter } = memory();
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'first');
+    later();
+    engine.resetSession('a');
+    await engine.ask(USER, 'a', 'second');
+    later();
+    // The first is used again: the second is now the oldest.
+    engine.switchSession('a', 'c1');
+    await engine.ask(USER, 'a', 'again');
+    later();
+    for (let i = 3; i <= MAX_CONVERSATIONS + 1; i++) {
+      engine.resetSession('a');
+      await engine.ask(USER, 'a', `n${i}`);
+      later();
+    }
+    vi.useRealTimers();
+    const kept = history(engine, 'a');
+    expect(kept).toHaveLength(MAX_CONVERSATIONS);
+    expect(kept).toContain('c1');
+    expect(kept).not.toContain('c2');
+    expect(engine.snapshot().conversations.find((c) => c.sessionId === 'c2')).toMatchObject({ forgotten: true });
+    await engine.stop();
+  });
+});
+
+describe('restoring an agent', () => {
+  test('brings it back as it was, with its conversation and history', async () => {
+    const engine = new Engine();
+    const { adapter, opens } = memory();
+    engine.addAgent({ name: 'b', adapter: memory('b').adapter });
+    engine.addAgent({ name: 'a', adapter, role: 'helper', model: 'm1', peers: ['b'], mode: 'auto', options: { x: 1 } });
+    await engine.ask(USER, 'a', 'one');
+    engine.resetSession('a');
+    await engine.ask(USER, 'a', 'two');
+    engine.removeAgent('a');
+    expect(() => engine.restoreAgent('a', memory('other').adapter)).toThrow(/cannot be restored on "other"/);
+    expect(() => engine.restoreAgent('nobody', adapter)).toThrow(/unknown agent/);
+    engine.restoreAgent('a', adapter);
+    expect(() => engine.restoreAgent('a', adapter)).toThrow(/already exists/);
+    expect(engine.snapshot().agents.find((agent) => agent.name === 'a')).toMatchObject({
+      role: 'helper',
+      model: 'm1',
+      peers: ['b'],
+      mode: 'auto',
+      options: { x: 1 },
+      sessionId: 'c2',
+      busy: false,
+    });
+    expect(engine.snapshot().agents.find((agent) => agent.name === 'a')).not.toHaveProperty('removed');
+    expect(await engine.ask(USER, 'a', 'recall')).toBe('two');
+    expect(opens.at(-1)).toMatchObject({ sessionId: 'c2', model: 'm1' });
+    engine.switchSession('a', 'c1');
+    expect(await engine.ask(USER, 'a', 'recall')).toBe('one');
+    await engine.stop();
+  });
+
+  test('restored while its removed self is still ending a turn: the end of that turn does not overwrite it', async () => {
+    const engine = new Engine({ approvals: true });
+    const { adapter } = memory();
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'one');
+    const asked: number[] = [];
+    engine.on((event) => {
+      const request = approvalAsked(event);
+      if (request) asked.push(request.id);
+    });
+    const old = engine.ask(USER, 'a', 'ask').catch((error: Error) => error.message);
+    await vi.waitFor(() => expect(asked).toHaveLength(1));
+    engine.removeAgent('a');
+    engine.restoreAgent('a', adapter);
+    expect(await old).toMatch(/removed/);
+    await tick();
+    const record = engine.snapshot().agents[0]!;
+    expect(record).not.toHaveProperty('removed');
+    expect(record.busy).toBe(false);
+    // Its request went with the removed one; nothing of it holds for the restored agent.
+    expect(engine.resolveApproval(asked[0]!, { type: 'accept' })).toBe(false);
+    expect(await engine.ask(USER, 'a', 'recall')).toBe('one');
+    await engine.stop();
+  });
+});
+
+describe('forking an agent', () => {
+  test('makes a copy of the conversation on its first turn; the original stays as it was', async () => {
+    const engine = new Engine();
+    const { adapter, opens } = memory();
+    engine.addAgent({ name: 'a', adapter, role: 'origin', model: 'm1', options: { x: 1 } });
+    await engine.ask(USER, 'a', 'falcon');
+    engine.forkAgent('a', { name: 'b', role: 'copy' });
+    expect(engine.snapshot().agents.find((agent) => agent.name === 'b')).toMatchObject({
+      role: 'copy',
+      model: 'm1',
+      options: { x: 1 },
+      forkFrom: { agent: 'a', sessionId: 'c1' },
+    });
+    expect(history(engine, 'b')).toEqual([]);
+
+    expect(await engine.ask(USER, 'b', 'recall')).toBe('falcon');
+    expect(opens.at(-1)).toMatchObject({ agent: 'b', forkFrom: 'c1' });
+    expect(opens.at(-1)!.sessionId).toBeUndefined();
+    await engine.ask(USER, 'b', 'banjo');
+    expect(await engine.ask(USER, 'b', 'recall')).toBe('falcon,banjo');
+    expect(await engine.ask(USER, 'a', 'recall')).toBe('falcon');
+
+    const b = engine.snapshot().agents.find((agent) => agent.name === 'b')!;
+    expect(b).not.toHaveProperty('forkFrom');
+    expect(b.sessionId).toBe('c1+2');
+    expect(engine.snapshot().conversations.find((c) => c.agent === 'b')).toMatchObject({
+      sessionId: 'c1+2',
+      forkedFrom: { agent: 'a', sessionId: 'c1' },
+      title: 'recall',
+    });
+    // Its next process resumes its own conversation.
+    engine.updateAgent('b', { role: 'reopened' });
+    expect(await engine.ask(USER, 'b', 'recall')).toBe('falcon,banjo');
+    expect(opens.at(-1)).toMatchObject({ agent: 'b', sessionId: 'c1+2' });
+    expect(opens.at(-1)).not.toHaveProperty('forkFrom');
+    await engine.stop();
+  });
+
+  test('is refused when it cannot be done', async () => {
+    const engine = new Engine();
+    const { adapter } = memory();
+    engine.addAgent({ name: 'a', adapter });
+    expect(() => engine.forkAgent('a', { name: 'b' })).toThrow(/no conversation/);
+    await engine.ask(USER, 'a', 'one');
+    expect(() => engine.forkAgent('nobody', { name: 'b' })).toThrow(/unknown agent/);
+    expect(() => engine.forkAgent('a', { name: 'a' })).toThrow(/already exists/);
+    expect(() => engine.forkAgent('a', { name: 'bad name' })).toThrow(/invalid agent name/);
+    expect(() => engine.forkAgent('a', { name: USER })).toThrow(/reserved/);
+    expect(() => engine.forkAgent('a', { name: 'b', adapter: memory('other').adapter })).toThrow(/cannot be forked into "other"/);
+    const running = engine.ask(USER, 'a', 'hang').catch(() => 'stopped');
+    await tick();
+    expect(() => engine.forkAgent('a', { name: 'b' })).toThrow(/middle of a turn/);
+    engine.interrupt('a');
+    await running;
+    // The name of a removed agent is that agent's: restore it instead.
+    engine.addAgent({ name: 'old', adapter: memory('o').adapter });
+    engine.removeAgent('old');
+    expect(() => engine.forkAgent('a', { name: 'old' })).toThrow(/restore it, or choose another name/);
+    // A CLI that does not fork.
+    engine.addAgent({ name: 'plain', adapter: memory('plain', { resume: true }).adapter });
+    await engine.ask(USER, 'plain', 'one');
+    expect(() => engine.forkAgent('plain', { name: 'c' })).toThrow(/cannot fork/);
+    expect(engine.snapshot().agents.map((agent) => agent.name)).toEqual(['a', 'old', 'plain']);
+    await engine.stop();
+  });
+
+  test('a copy that cannot be made fails the turn as a lost conversation; the agent still waits to fork', async () => {
+    const engine = new Engine();
+    const { adapter, conversations } = memory();
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'one');
+    engine.forkAgent('a', { name: 'b' });
+    const saved = conversations.get('c1')!;
+    conversations.delete('c1');
+    const error = await engine.ask(USER, 'b', 'recall').catch((failure: AgentFailure) => failure);
+    expect(error).toBeInstanceOf(AgentFailure);
+    expect(error).toMatchObject({ kind: 'transport', sessionReusable: false });
+    expect(engine.snapshot().agents.find((agent) => agent.name === 'b')).toMatchObject({
+      forkFrom: { agent: 'a', sessionId: 'c1' },
+    });
+    expect(engine.snapshot().agents.find((agent) => agent.name === 'b')!.sessionId).toBeUndefined();
+    // Tried again once the conversation is there.
+    conversations.set('c1', saved);
+    expect(await engine.ask(USER, 'b', 'recall')).toBe('one');
+    // A reset, instead, gives up the copy.
+    engine.forkAgent('a', { name: 'c' });
+    engine.resetSession('c');
+    expect(engine.snapshot().agents.find((agent) => agent.name === 'c')).not.toHaveProperty('forkFrom');
+    expect(await engine.ask(USER, 'c', 'recall')).toBe('');
+    await engine.stop();
+  });
+
+  test('the origin removed before the first turn: the copy is still made from the conversation', async () => {
+    const engine = new Engine();
+    const { adapter } = memory();
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'one');
+    engine.forkAgent('a', { name: 'b' });
+    engine.removeAgent('a');
+    expect(await engine.ask(USER, 'b', 'recall')).toBe('one');
+    await engine.stop();
+  });
+
+  test('removed in the middle of its first turn: nothing of that turn sticks, and restored it forks again', async () => {
+    const engine = new Engine();
+    const { adapter, opens } = memory();
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'one');
+    engine.forkAgent('a', { name: 'b' });
+    const deaf: AgentAdapter = {
+      kind: 'mem',
+      capabilities: { fork: true },
+      open(input) {
+        opens.push(input);
+        let emit: ((event: AdapterEvent) => void) | undefined;
+        return {
+          alive: true,
+          runTurn: (_prompt, onEvent) => {
+            emit = onEvent;
+            return new Promise<TurnResult>(() => {});
+          },
+          interrupt() {},
+          close() {
+            // The copy's id comes after the session was closed.
+            emit?.({ type: 'session', sessionId: 'late-copy' });
+          },
+        };
+      },
+    };
+    engine.removeAgent('b');
+    engine.restoreAgent('b', deaf);
+    const turn = engine.ask(USER, 'b', 'x').catch((error: Error) => error.message);
+    await tick();
+    engine.removeAgent('b');
+    expect(await turn).toMatch(/removed/);
+    await tick();
+    expect(engine.agentRecord('b')).toMatchObject({ removed: true, forkFrom: { agent: 'a', sessionId: 'c1' } });
+    expect(engine.agentRecord('b')!.sessionId).toBeUndefined();
+    expect(history(engine, 'b')).toEqual([]);
+    engine.restoreAgent('b', adapter);
+    expect(await engine.ask(USER, 'b', 'recall')).toBe('one');
+    expect(opens.at(-1)).toMatchObject({ agent: 'b', forkFrom: 'c1' });
+    await engine.stop();
+  });
+
+  test('a session that reports the conversation it copies is not taken into it', async () => {
+    const engine = new Engine();
+    const { adapter, report } = memory();
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'one');
+    engine.forkAgent('a', { name: 'b' });
+    report.as = 'c1';
+    await engine.ask(USER, 'b', 'two');
+    // Neither the event nor the result's id (the copy's own) made it c1.
+    expect(engine.agentRecord('b')!.sessionId).toBe('c1+2');
+    expect(history(engine, 'b')).toEqual(['c1+2']);
+    await engine.stop();
+  });
+
+  test('an agent whose CLI turns out not to fork fails its turn instead of starting anew', async () => {
+    const engine = new Engine();
+    const { adapter } = memory();
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'one');
+    engine.forkAgent('a', { name: 'b' });
+    engine.removeAgent('b');
+    // Brought back on an adapter of the same kind whose CLI does not fork.
+    engine.restoreAgent('b', memory('mem', { resume: true }).adapter);
+    await expect(engine.ask(USER, 'b', 'recall')).rejects.toMatchObject({ sessionReusable: false });
+    expect(engine.agentRecord('b')!.forkFrom).toEqual({ agent: 'a', sessionId: 'c1' });
+    await engine.stop();
+  });
 });
