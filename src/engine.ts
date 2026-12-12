@@ -1,8 +1,8 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, mkdirSync, openSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { startBridge, type Bridge, type BridgeCaller } from './bridge.ts';
-import { Store, type Migration } from './store.ts';
+import { Store, type InternalChange, type Migration } from './store.ts';
 import {
   AgentFailure,
   IMAGE_TYPES,
@@ -171,6 +171,8 @@ interface Message {
   reject?: (error: Error) => void;
   /** Its attachments as they were handed to the running turn with it, while it steers. */
   handing?: MessageAttachment[];
+  /** Takes its attachments out of the pending ones: goes in the write that first stores the message. */
+  claims?: InternalChange[];
   /**
    * Being handed to the running turn: it keeps its place in the queue, but
    * cannot be edited, cancelled, moved or started until the adapter says.
@@ -203,6 +205,8 @@ interface CurrentTurn {
   context?: SessionContext;
   /** Stores an item of the turn; false once the turn is over. */
   note(event: ItemEvent): boolean;
+  /** What stores an item of the turn, for a write of its own or one with other records. */
+  item(event: ItemEvent): RecordChange[];
   interrupt(): void;
   abandon(reason: string): void;
 }
@@ -395,6 +399,15 @@ function removeQuietly(path: string): void {
   }
 }
 
+/** An attachment added and not used yet, as the state keeps it until a message takes it or its hour is over. */
+interface PendingAttachment {
+  attachment: Attachment;
+  addedAt: number;
+}
+
+/** Takes an attachment out of the pending ones in the state. */
+const unpend = (id: string): InternalChange => ({ type: 'pending_attachment', id });
+
 const isCommand = (text: string) => /^\/\S/.test(text);
 
 /** Pieces of text are gathered and handed on at most this often. */
@@ -531,29 +544,40 @@ export class Engine {
   }
 
   /**
-   * The attachments of the stored messages whose files are there. Anything else in
-   * the folder belongs to no message (added and never used before a restart, or
-   * cut short in the middle of a write) and goes.
+   * The attachments of the stored messages, and those added and not used yet,
+   * which the state keeps as pending: the ones whose hour is over go now, file
+   * and record. Nothing else in the folder is touched: a file this state has no
+   * record of may be another's (a copy of the state file shares the folder).
    */
   private loadAttachments(): void {
     for (const message of this.store.all<MessageRecord>('message')) {
       for (const attachment of message.attachments ?? []) {
         if (!ATTACHMENT_ID.test(attachment.id) || this.attachmentFiles.has(attachment.id)) continue;
-        const known = plain(attachment);
-        if (existsSync(this.attachmentPath(known))) this.attachmentFiles.set(known.id, { attachment: known, used: true });
+        this.attachmentFiles.set(attachment.id, { attachment: plain(attachment), used: true });
       }
     }
-    let names: string[];
-    try {
-      names = readdirSync(this.attachmentDir);
-    } catch {
-      return; // No folder yet.
+    const now = Date.now();
+    const done: InternalChange[] = [];
+    for (const { attachment, addedAt } of this.store.all<PendingAttachment>('pending_attachment')) {
+      if (!ATTACHMENT_ID.test(attachment?.id ?? '')) continue;
+      const left = addedAt + UNUSED_ATTACHMENT_MS - now;
+      // A message uses it (it stopped being pending in the same write, so only a file edited by hand
+      // gets here): nothing to clean up.
+      if (this.attachmentFiles.has(attachment.id)) done.push(unpend(attachment.id));
+      else if (left <= 0) {
+        removeQuietly(this.attachmentPath(attachment));
+        done.push(unpend(attachment.id));
+      } else this.attachmentFiles.set(attachment.id, { attachment, used: false, timer: this.expiry(attachment.id, left) });
     }
-    for (const name of names) {
-      const entry = this.attachmentFiles.get(name.slice(0, 32));
-      if (entry && join(this.attachmentDir, name) === this.attachmentPath(entry.attachment)) continue;
-      removeQuietly(join(this.attachmentDir, name));
-    }
+    this.write([], done);
+  }
+
+  /** The clean-up of an attachment nobody used, `ms` from now. */
+  private expiry(id: string, ms: number): NodeJS.Timeout {
+    const timer = this.setTimer(() => this.expireAttachment(id), ms);
+    // Nothing waits on it: it must not keep the process alive.
+    timer.unref();
+    return timer;
   }
 
   /** Where the content of an attachment is: its id, and an extension that comes from its type only. */
@@ -561,13 +585,17 @@ export class Engine {
     return join(this.attachmentDir, attachment.id + (EXTENSIONS[attachment.mimeType] ?? ''));
   }
 
+  /** The most an attachment of this MIME type may have, in bytes. Throws if it is not a MIME type. */
+  attachmentLimitFor(mimeType: string): number {
+    return IMAGE_TYPES.includes(mimeOf(mimeType)) ? this.attachmentLimits.maxImageBytes : this.attachmentLimits.maxFileBytes;
+  }
+
   /**
    * Keeps a file to attach to messages of the user (`submit`, `dispatch`, `ask`).
    * `name` is only a label; the engine makes the id, which is the name of the
    * file on disk, in a folder of its own. Throws if it is not taken: too large,
    * not a MIME type, content that does not match an image type or PDF. One that
-   * no message uses within an hour is deleted, and so is one left unused when
-   * the engine starts.
+   * no message uses within an hour is deleted, also across a restart.
    */
   addAttachment(input: { name: string; mimeType: string; data: Uint8Array }): Attachment {
     if (this.stopped) throw new Error(this.stoppedReason());
@@ -576,53 +604,104 @@ export class Engine {
     const data = input?.data;
     if (!(data instanceof Uint8Array)) throw new Error('the content of an attachment must be bytes (a Uint8Array)');
     const kind = IMAGE_TYPES.includes(mimeType) ? 'image' : 'file';
-    const limit = kind === 'image' ? this.attachmentLimits.maxImageBytes : this.attachmentLimits.maxFileBytes;
+    const limit = this.attachmentLimitFor(mimeType);
     if (data.byteLength > limit) {
       throw new Error(`${kind === 'image' ? 'an image' : 'a file'} may have at most ${limit} bytes; this one has ${data.byteLength}`);
     }
     if (!contentMatches(mimeType, data)) throw new Error(`the content is not of the type it is said to be (${mimeType})`);
     const attachment: Attachment = { id: randomBytes(16).toString('hex'), kind, name, mimeType, size: data.byteLength };
     const path = this.attachmentPath(attachment);
-    // Written at once, not awaited: nothing in the engine changes meanwhile, and the
-    // file is whole or absent when this returns (a crash leaves what the next start removes).
+    // Recorded before the file is written: a crash in between leaves a record whose clean-up finds no file,
+    // never a file no record knows (that one would stay for good).
+    const pending: PendingAttachment = { attachment, addedAt: Date.now() };
+    this.write([], [{ type: 'pending_attachment', id: attachment.id, record: pending }]);
+    if (this.failed) throw this.failed;
+    // Written at once, not awaited: nothing in the engine changes meanwhile, and the file is whole or
+    // absent when this returns.
     try {
       mkdirSync(this.attachmentDir, { recursive: true });
       writeFileSync(path, data, { flag: 'wx' });
     } catch (error) {
       removeQuietly(path);
+      this.write([], [unpend(attachment.id)]);
       throw error;
     }
-    const timer = this.setTimer(() => this.expireAttachment(attachment.id), UNUSED_ATTACHMENT_MS);
-    // Nothing waits on it: it must not keep the process alive.
-    timer.unref();
-    this.attachmentFiles.set(attachment.id, { attachment, used: false, timer });
+    this.attachmentFiles.set(attachment.id, { attachment, used: false, timer: this.expiry(attachment.id, UNUSED_ATTACHMENT_MS) });
     return { ...attachment };
   }
 
-  /** An attachment no message took in time goes. */
+  /** An attachment no message took in time goes, file and record. */
   private expireAttachment(id: string): void {
     const entry = this.attachmentFiles.get(id);
     if (!entry || entry.used || this.stopped) return;
     this.attachmentFiles.delete(id);
+    // The file first: if the record cannot go, the next start finds it and tries again.
     removeQuietly(this.attachmentPath(entry.attachment));
+    this.write([], [unpend(id)]);
+  }
+
+  /**
+   * What is wrong with the file of `attachment`, if anything: it must be a regular
+   * file of the size the engine stored. A file changed from outside is not what
+   * the message says it carries.
+   */
+  private attachmentProblem(attachment: Attachment): string | undefined {
+    let info;
+    try {
+      info = statSync(this.attachmentPath(attachment));
+    } catch {
+      return 'is gone';
+    }
+    if (!info.isFile()) return 'is not a file';
+    if (info.size !== attachment.size) return `changed: it has ${info.size} bytes, not ${attachment.size}`;
+    return undefined;
+  }
+
+  /** The first of these whose file cannot be handed on, and why. */
+  private brokenAttachment(attachments: Attachment[] | undefined): { attachment: Attachment; problem: string } | undefined {
+    for (const attachment of attachments ?? []) {
+      const problem = this.attachmentProblem(attachment);
+      if (problem) return { attachment, problem };
+    }
+    return undefined;
   }
 
   /**
    * An attachment and its content, for a client to show one of a message.
-   * Throws if the id is not one of this engine's attachments, or its content is gone.
+   * Throws if the id is not one of this engine's attachments, or its file is not
+   * what was stored (gone, not a file, another size). Never reads more than the size stored.
    */
   readAttachment(id: string): { attachment: Attachment; data: Uint8Array } {
     if (this.stopped) throw new Error(this.stoppedReason());
     if (typeof id !== 'string' || !ATTACHMENT_ID.test(id)) throw new Error('invalid attachment id');
     const entry = this.attachmentFiles.get(id);
     if (!entry) throw new Error(`unknown attachment ${id}`);
-    let data: Buffer;
+    const { attachment } = entry;
+    const refuse = (problem: string) => new Error(`the content of attachment ${JSON.stringify(attachment.name)} (${id}) ${problem}`);
+    const problem = this.attachmentProblem(attachment);
+    if (problem) throw refuse(problem);
+    let fd: number;
     try {
-      data = readFileSync(this.attachmentPath(entry.attachment));
+      fd = openSync(this.attachmentPath(attachment), 'r');
     } catch {
-      throw new Error(`the content of attachment ${id} is gone`);
+      throw refuse('is gone');
     }
-    return { attachment: { ...entry.attachment }, data: new Uint8Array(data.buffer, data.byteOffset, data.byteLength) };
+    try {
+      // Checked again on what was opened: the file may have changed since.
+      const info = fstatSync(fd);
+      if (!info.isFile() || info.size !== attachment.size) throw refuse(`changed: it has ${info.size} bytes, not ${attachment.size}`);
+      const data = new Uint8Array(attachment.size);
+      let read = 0;
+      while (read < data.length) {
+        const got = readSync(fd, data, read, data.length - read, read);
+        if (got === 0) break;
+        read += got;
+      }
+      if (read !== data.length) throw refuse(`changed: it has ${read} bytes, not ${attachment.size}`);
+      return { attachment: { ...attachment }, data };
+    } finally {
+      closeSync(fd);
+    }
   }
 
   /** The attachments a message lists, by id. Throws, saying why, when one cannot go with it. */
@@ -636,23 +715,29 @@ export class Engine {
       if (typeof id !== 'string' || !ATTACHMENT_ID.test(id)) throw new Error(`invalid attachment id ${JSON.stringify(String(id).slice(0, 40))}`);
       if (found.some((attachment) => attachment.id === id)) throw new Error(`attachment ${id} is listed twice`);
       const entry = this.attachmentFiles.get(id);
-      if (!entry || !existsSync(this.attachmentPath(entry.attachment))) {
-        throw new Error(`unknown attachment ${id}: it was not added to this engine, or it was deleted`);
-      }
+      if (!entry) throw new Error(`unknown attachment ${id}: it was not added to this engine, or it was deleted`);
+      const problem = this.attachmentProblem(entry.attachment);
+      if (problem) throw new Error(`the content of attachment ${JSON.stringify(entry.attachment.name)} (${id}) ${problem}`);
       found.push(entry.attachment);
     }
     return found;
   }
 
-  /** A message uses them: they stay as long as it does. */
-  private markUsed(attachments: Attachment[]): void {
+  /**
+   * A message uses them: they stay as long as it does. Returns what takes the
+   * pending ones out of the state, for the write that stores the message.
+   */
+  private claim(attachments: Attachment[]): InternalChange[] {
+    const claimed: InternalChange[] = [];
     for (const attachment of attachments) {
       const entry = this.attachmentFiles.get(attachment.id);
       if (!entry || entry.used) continue;
       entry.used = true;
       this.clearTimer(entry.timer);
       entry.timer = undefined;
+      claimed.push(unpend(attachment.id));
     }
+    return claimed;
   }
 
   /**
@@ -672,11 +757,6 @@ export class Engine {
     return (attachments ?? [])
       .filter((attachment) => attachment.delivery === 'inline')
       .map((attachment) => ({ ...plain(attachment), path: this.attachmentPath(attachment) }));
-  }
-
-  /** The first of these whose file is gone, if any. */
-  private missingAttachment(attachments: Attachment[] | undefined): Attachment | undefined {
-    return attachments?.find((attachment) => !existsSync(this.attachmentPath(attachment)));
   }
 
   /** Closes what a previous run left open; nothing of it is running anymore. */
@@ -1456,8 +1536,9 @@ export class Engine {
       record: attachments.length ? { ...fresh, attachments: attachments.map((attachment) => ({ ...attachment })) } : fresh,
       ...waiter,
     };
-    // Used from now on, in this same step: the hourly clean-up cannot take them before the message is stored.
-    this.markUsed(attachments);
+    // Used from now on, in this same step: the hourly clean-up cannot take them before the message is stored,
+    // and the state stops counting them as pending in the write that stores it.
+    message.claims = this.claim(attachments);
     const current = agent.current;
     if ((mode === 'steer' || mode === 'auto') && current && this.canSteer(agent, message.record)) {
       const delivery = this.steer(agent, current, message);
@@ -1490,7 +1571,7 @@ export class Engine {
     // Attachments the adapter cannot take into a running turn wait for a turn of their own,
     // as do those whose files are gone: that turn says so.
     if (message.attachments?.length) {
-      if (!agent.record.capabilities.attachments?.steer || this.missingAttachment(message.attachments)) return false;
+      if (!agent.record.capabilities.attachments?.steer || this.brokenAttachment(message.attachments)) return false;
     }
     // The agent is stopped on a question to the user: the answer is what it waits for.
     for (const pending of this.requests.values()) if (pending.record.agent === agent.spec.name) return false;
@@ -1505,7 +1586,7 @@ export class Engine {
     message.steering = true;
     agent.inbox.push(message);
     message.record = { ...message.record, order: this.orderAtEnd(agent) };
-    this.commit({ type: 'message', record: message.record });
+    this.commitMessage(message);
     // Not saved: the engine is shutting down and drops it with the queue; the adapter never hears of it.
     if (this.failed) {
       message.steering = false;
@@ -1546,7 +1627,7 @@ export class Engine {
   }
 
   /** `message` went into `current`: the turn's result answers it. */
-  private takeIn(agent: AgentState, current: CurrentTurn, message: Message): void {
+  private takeIn(agent: AgentState, current: CurrentTurn, message: Message, also: RecordChange[] = []): void {
     if (!message.steering) return;
     message.steering = false;
     const index = agent.inbox.indexOf(message);
@@ -1560,7 +1641,7 @@ export class Engine {
     };
     message.handing = undefined;
     current.steered.push(message);
-    this.commit({ type: 'message', record: message.record });
+    this.commit({ type: 'message', record: message.record }, ...also);
   }
 
   /**
@@ -1932,6 +2013,13 @@ export class Engine {
     return last + 1;
   }
 
+  /** Stores a message, with what its attachments change in the state the first time. */
+  private commitMessage(message: Message): void {
+    const claims = message.claims ?? [];
+    message.claims = undefined;
+    this.write([{ type: 'message', record: message.record }], claims);
+  }
+
   /** Puts a message in its receiver's queue, at the end or, with `first`, ahead of the others. */
   private enqueue(message: Message, first = false): void {
     const agent = this.agents.get(message.record.to)!;
@@ -1940,7 +2028,7 @@ export class Engine {
     // In the queue before anyone hears of it, so that a listener can already edit or cancel it.
     if (first) agent.inbox.unshift(message);
     else agent.inbox.push(message);
-    this.commit({ type: 'message', record: message.record });
+    this.commitMessage(message);
     this.pump(agent);
   }
 
@@ -1996,8 +2084,6 @@ export class Engine {
       ...message.record,
       status: 'started',
       turn,
-      // How each attachment goes, decided as the turn starts, by what the adapter declares now.
-      ...(message.record.attachments ? { attachments: this.handOver(agent, message.record.attachments) } : {}),
     };
     agent.record = { ...agent.record, busy: true };
     this.clearTimer(agent.idleTimer);
@@ -2112,13 +2198,16 @@ export class Engine {
       noted: new Set(),
       note: (event) => {
         if (over) return false;
+        this.commit(...current.item(event));
+        return true;
+      },
+      item: (event) => {
         if (agent.record.sessionId) workedIn = agent.record.sessionId;
         else workedEarly = true;
-        this.commit(
+        return [
           { type: 'item', record: { id: this.nextItemId++, ts: Date.now(), agent: spec.name, turn, event } },
           ...workChanges(),
-        );
-        return true;
+        ];
       },
       interrupt: () => {
         current.interrupting = true;
@@ -2158,15 +2247,6 @@ export class Engine {
       if (agent.record.interaction === 'plan' && !agent.record.capabilities?.planMode) {
         throw new TurnRefusal({ text: PLANLESS, isError: true, failure: { kind: 'permission', sessionReusable: true } });
       }
-      // Its file was deleted from outside the engine: the agent would get less than the user sent.
-      const missing = this.missingAttachment(message.record.attachments);
-      if (missing) {
-        throw new TurnRefusal({
-          text: `the content of attachment "${missing.name}" (${missing.id}) is gone; add it again and send the message again`,
-          isError: true,
-          failure: { kind: 'unknown', sessionReusable: true },
-        });
-      }
       // A session that cannot serve this turn is closed first, and the next opens only once its process is gone.
       if (agent.session && (!agent.session.alive || agent.sessionInstructions !== this.instructions(spec))) {
         this.closeSession(agent);
@@ -2203,8 +2283,15 @@ export class Engine {
         if (event.type === 'steered') {
           const steer = current.steers.get(event.id);
           if (!steer) return;
-          this.takeIn(agent, current, steer.message);
-          // Taken in here: its item goes among the turn's items at this point, once.
+          if (steer.message.steering) {
+            // Taken in here: the message and its item in one write, never one without the other.
+            current.noted.add(steer.message);
+            delivered.push({ message: steer.message.record, sessionId: agent.record.sessionId });
+            const item = current.item({ type: 'message', messageId: steer.message.record.id, text: steer.message.record.text });
+            this.takeIn(agent, current, steer.message, item);
+            return;
+          }
+          // Taken in when the adapter accepted it: its item goes among the turn's items at this point, once.
           if (!steer.message.record.steered || current.noted.has(steer.message)) return;
           current.noted.add(steer.message);
           // Where the CLI took it in, which may not be the order the adapter confirmed them in.
@@ -2251,6 +2338,23 @@ export class Engine {
           current.note(event);
         }
       };
+      const attachments = message.record.attachments;
+      if (attachments?.length) {
+        // Last, after every wait: a file changed from outside never reaches the agent. And how each goes is
+        // decided by what holds now, with what the session found as it opened.
+        const broken = this.brokenAttachment(attachments);
+        if (broken) {
+          const { attachment, problem } = broken;
+          throw new TurnRefusal({
+            text: `the content of attachment ${JSON.stringify(attachment.name)} (${attachment.id}) ${problem}; add it again and send the message again`,
+            isError: true,
+            failure: { kind: 'unknown', sessionReusable: true },
+          });
+        }
+        message.record = { ...message.record, attachments: this.handOver(agent, attachments) };
+        this.commit({ type: 'message', record: message.record });
+        if (this.stopped) throw new Error(this.stoppedReason());
+      }
       const command = runsCommand ? session.runCommand?.(message.record.text.trim(), onEvent) : undefined;
       current.command = command !== undefined;
       const inline = this.inline(message.record.attachments);
@@ -2710,10 +2814,15 @@ export class Engine {
    */
   /** A write that fails is fatal: see `fail`. After that, writes are skipped. */
   private commit(...changes: RecordChange[]): void {
+    this.write(changes, []);
+  }
+
+  /** `commit`, with records the engine keeps for itself in the same transaction. */
+  private write(changes: RecordChange[], internal: InternalChange[]): void {
     if (this.failed) return;
     let events: EngineEvent[];
     try {
-      events = this.store.put(changes);
+      events = this.store.put(changes, undefined, internal);
     } catch (error) {
       this.fail(error);
       return;

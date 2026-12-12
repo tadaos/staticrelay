@@ -116,11 +116,13 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
       }
       case 'attachment.add': {
         if (typeof command.data !== 'string') throw new Refusal('bad_request', 'data must be the content in base64');
-        // Measured before it is decoded: nothing larger than the engine takes is ever allocated.
+        // Measured before it is decoded, against the limit of the type it says it is: nothing larger than
+        // the engine takes is ever allocated.
         const size = base64Size(command.data);
         if (size === undefined) throw new Refusal('bad_request', 'data must be the content in base64');
-        if (size > largestAttachment) {
-          throw new Refusal('rejected', `an attachment may have at most ${largestAttachment} bytes; this one has ${size}`);
+        const limit = engine.attachmentLimitFor(command.mimeType);
+        if (size > limit) {
+          throw new Refusal('rejected', `an attachment of type ${command.mimeType} may have at most ${limit} bytes; this one has ${size}`);
         }
         const attachment = engine.addAttachment({
           name: command.name,

@@ -8,6 +8,13 @@ const RECORD_TYPES = ['agent', 'message', 'turn', 'request', 'item', 'commands',
 const everyType: [Exclude<RecordChange['type'], (typeof RECORD_TYPES)[number]>] extends [never] ? true : never = true;
 void everyType;
 
+/**
+ * A record the engine keeps for itself: stored with the others, in the same
+ * transaction, but with no event, and never in a snapshot or a catch-up (the
+ * lists of types above leave it out). Without `record` it is deleted.
+ */
+export type InternalChange = { type: 'pending_attachment'; id: string; record?: unknown };
+
 const key = (change: RecordChange): string =>
   change.type === 'agent'
     ? change.record.name
@@ -78,6 +85,7 @@ export class Store {
   private readonly db: DatabaseSync;
   private readonly upsert: StatementSync;
   private readonly append: StatementSync;
+  private readonly remove: StatementSync;
   private open = true;
   /** Schema version of the open file. */
   readonly schemaVersion: number;
@@ -149,6 +157,7 @@ export class Store {
           'INSERT INTO records (type, id, data) VALUES (?, ?, ?) ON CONFLICT (type, id) DO UPDATE SET data = excluded.data',
         );
         this.append = this.db.prepare('INSERT INTO events (ts, type, data) VALUES (?, ?, ?)');
+        this.remove = this.db.prepare('DELETE FROM records WHERE type = ? AND id = ?');
         this.db.exec('COMMIT');
       } catch (error) {
         this.db.exec('ROLLBACK');
@@ -172,11 +181,11 @@ export class Store {
   }
 
   /**
-   * Writes the records and their events in one transaction: either all of it
-   * is stored or none. Returns the events, numbered in order.
+   * Writes the records and their events in one transaction, with the internal
+   * records: either all of it is stored or none. Returns the events, numbered in order.
    */
-  put(changes: RecordChange[], ts = Date.now()): EngineEvent[] {
-    if (!this.open || changes.length === 0) return [];
+  put(changes: RecordChange[], ts = Date.now(), internal: InternalChange[] = []): EngineEvent[] {
+    if (!this.open || changes.length + internal.length === 0) return [];
     const events: EngineEvent[] = [];
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -187,6 +196,10 @@ export class Store {
         // Read back through JSON so that a listener cannot alter what later ones see.
         events.push({ seq: Number(lastInsertRowid), ts, type: change.type, record: JSON.parse(data) } as EngineEvent);
       }
+      for (const change of internal) {
+        if (change.record === undefined) this.remove.run(change.type, change.id);
+        else this.upsert.run(change.type, change.id, JSON.stringify(change.record));
+      }
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -196,7 +209,7 @@ export class Store {
   }
 
   /** Every record of a type, oldest first. */
-  all<T>(type: RecordChange['type']): T[] {
+  all<T>(type: RecordChange['type'] | InternalChange['type']): T[] {
     if (!this.open) return [];
     return this.db
       .prepare('SELECT data FROM records WHERE type = ? ORDER BY rowid')
