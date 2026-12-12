@@ -877,6 +877,13 @@ Não verificado de verdade nesta rodada: tudo só com adaptadores e CLIs falsas;
 
 Não verificado de verdade: tudo com adaptadores e CLIs falsas; em especial, o caso da tarefa 13 (Claude real saindo do plano sem autorização) e um processo real que não sai depois de morto.
 
+*Merge da `main` (2026-12-12),* com a tarefa 13 aprovada (`092cf3f`; merge `63d6bd4`). No adaptador do Claude, a conversa corrente passou a mudar só por `init`, `conversation_reset` ou `result` de um turno em andamento; a proteção da bifurcação (nunca adotar o id da conversa copiada) foi para essa regra. Teste novo com a CLI falsa do Claude: o processo que o próprio adaptador mata ao ver o plano abandonado já saiu quando a sessão seguinte abre (prazo de graça 0; a CLI falsa ganhou `--pid-file`).
+
+*Correções da quarta revisão (2026-12-12),* sobre `769a21e`. A coordenação conferiu com agentes reais nesta branch: bifurcação, `reset` e `switch` no Claude `haiku` e no Codex, e um agente Claude perguntando a um agente Codex. Os dois achados eram do `stop()`; o teste roda o motor como biblioteca num processo filho (`test/fixtures/stop-timers.ts`), nos dois roteiros da revisão, e falha no código anterior (o `stop()` levava 11,9 s num; no outro o Node vivia 9,9 s depois dele):
+
+1. **Um teto só.** O `stop()` marca o prazo (`exitCapMs`, 5 s) no começo, resolve na hora a promessa `halted`, com que toda espera por um processo anterior (da fila ou de um turno que reabre) desiste, mata de uma vez os processos ainda vivos (os das sessões abertas e os esperados) e espera todos em paralelo até esse prazo. Nenhum prazo de graça entra na conta; a mensagem que esperava é descartada com o resto da fila.
+2. **Nenhum temporizador depois do `stop()`.** Todo `setTimeout` do motor passa por `setTimer`/`clearTimer`, que os guardam num conjunto; o fim do `stop()` limpa o que sobrar (esperas, prazo de turno, graça da interrupção, ociosidade, pedaços de texto). O teste confere que o Node sai menos de 1 s depois de o `stop()` resolver.
+
 ---
 
 ## 24. Endurecimento: defeitos anteriores achados nas revisões
