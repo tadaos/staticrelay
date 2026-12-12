@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { closeSync, fstatSync, mkdirSync, openSync, readSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { startBridge, type Bridge, type BridgeCaller } from './bridge.ts';
 import { Store, type InternalChange, type Migration } from './store.ts';
@@ -53,6 +53,10 @@ export interface AttachmentLimits {
   maxFileBytes?: number;
   /** Attachments of one message. Default 10. */
   maxPerMessage?: number;
+  /** Attachments added and not used by a message yet, at once. Default 64. */
+  maxPending?: number;
+  /** Bytes of those, all together. Default 256 MiB. */
+  maxPendingBytes?: number;
 }
 
 export interface EngineOptions {
@@ -277,7 +281,7 @@ const allowedKey = (tool: string, input: unknown) => `${tool}\n${canonical(input
 
 function checkModes(changes: { mode?: unknown; interaction?: unknown }): void {
   if (changes.mode != null && !RUN_MODES.includes(changes.mode as RunMode)) {
-    throw new Error(`unknown mode "${String(changes.mode)}"; expected one of ${RUN_MODES.join(', ')}`);
+    throw new Error(`unknown mode ${shown(changes.mode)}; expected one of ${RUN_MODES.join(', ')}`);
   }
   if (changes.interaction != null && !INTERACTION_MODES.includes(changes.interaction as InteractionMode)) {
     throw new Error(
@@ -379,7 +383,7 @@ function mimeOf(value: unknown): string {
   if (typeof value !== 'string') throw new Error('the type of an attachment must be a string');
   const type = value.split(';')[0]!.trim().toLowerCase();
   if (!/^[a-z0-9][\w!#$&^.+-]{0,126}\/[a-z0-9][\w!#$&^.+-]{0,126}$/.test(type)) {
-    throw new Error(`"${value.slice(0, 80)}" is not a MIME type`);
+    throw new Error(`${shown(value)} is not a MIME type`);
   }
   return type;
 }
@@ -390,13 +394,32 @@ function plain(attachment: MessageAttachment): Attachment {
   return rest;
 }
 
-/** Removes a file or folder; one that cannot be removed is left for the next start. */
-function removeQuietly(path: string): void {
+/**
+ * Deletes the file of an attachment, and nothing else: the engine only made a
+ * regular file there. Something else in its place (a folder, a link) is left as
+ * it is. `failed` when the file is there and could not go (held open, say).
+ */
+function removeAttachmentFile(path: string): 'removed' | 'absent' | 'other' | 'failed' {
+  let info;
   try {
-    rmSync(path, { recursive: true, force: true });
-  } catch {
-    // Left behind.
+    info = lstatSync(path);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'failed';
   }
+  if (!info.isFile()) return 'other';
+  try {
+    unlinkSync(path);
+    return 'removed';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'failed';
+  }
+}
+
+/** A value of a client in a message: quoted, on one line, cut short. */
+export function shown(value: unknown): string {
+  if (typeof value === 'number') return String(value);
+  const text = String(value);
+  return JSON.stringify(text.length > 80 ? `${text.slice(0, 80)}…` : text);
 }
 
 /** An attachment added and not used yet, as the state keeps it until a message takes it or its hour is over. */
@@ -404,6 +427,20 @@ interface PendingAttachment {
   attachment: Attachment;
   addedAt: number;
 }
+
+/**
+ * An attachment the engine has. `expired`: its hour is over and its file could
+ * not be deleted yet; no message may use it, and the clean-up tries again.
+ */
+interface AttachmentEntry {
+  attachment: Attachment;
+  used: boolean;
+  expired?: boolean;
+  timer?: NodeJS.Timeout;
+}
+
+/** How long a clean-up that could not delete a file waits before it tries again. */
+const RETRY_REMOVAL_MS = 10 * 60_000;
 
 /** Takes an attachment out of the pending ones in the state. */
 const unpend = (id: string): InternalChange => ({ type: 'pending_attachment', id });
@@ -438,7 +475,7 @@ export class Engine {
    * The attachments that can go with a message, by id: those of the messages
    * stored (used) and those added and not used yet, which expire.
    */
-  private readonly attachmentFiles = new Map<string, { attachment: Attachment; used: boolean; timer?: NodeJS.Timeout }>();
+  private readonly attachmentFiles = new Map<string, AttachmentEntry>();
   private readonly store: Store;
   private readonly exitCapMs: number;
   /** Events written but not yet handed to the listeners. */
@@ -526,6 +563,8 @@ export class Engine {
       maxImageBytes: limits.maxImageBytes ?? 10 * 1024 * 1024,
       maxFileBytes: limits.maxFileBytes ?? 20 * 1024 * 1024,
       maxPerMessage: limits.maxPerMessage ?? 10,
+      maxPending: limits.maxPending ?? 64,
+      maxPendingBytes: limits.maxPendingBytes ?? 256 * 1024 * 1024,
     });
     this.store = new Store(options.dbPath, { migrations: options.migrations });
     this.ephemeral = options.dbPath === undefined || options.dbPath === ':memory:';
@@ -565,8 +604,10 @@ export class Engine {
       // gets here): nothing to clean up.
       if (this.attachmentFiles.has(attachment.id)) done.push(unpend(attachment.id));
       else if (left <= 0) {
-        removeQuietly(this.attachmentPath(attachment));
-        done.push(unpend(attachment.id));
+        // A file that could not go keeps its record: the clean-up tries again, here or at the next start.
+        if (removeAttachmentFile(this.attachmentPath(attachment)) === 'failed') {
+          this.attachmentFiles.set(attachment.id, { attachment, used: false, expired: true, timer: this.expiry(attachment.id, RETRY_REMOVAL_MS) });
+        } else done.push(unpend(attachment.id));
       } else this.attachmentFiles.set(attachment.id, { attachment, used: false, timer: this.expiry(attachment.id, left) });
     }
     this.write([], done);
@@ -609,6 +650,23 @@ export class Engine {
       throw new Error(`${kind === 'image' ? 'an image' : 'a file'} may have at most ${limit} bytes; this one has ${data.byteLength}`);
     }
     if (!contentMatches(mimeType, data)) throw new Error(`the content is not of the type it is said to be (${mimeType})`);
+    // Those nobody used yet take space until their hour is over: a ceiling on them, by count and by bytes.
+    let count = 0;
+    let bytes = 0;
+    for (const entry of this.attachmentFiles.values()) {
+      if (entry.used) continue;
+      count++;
+      bytes += entry.attachment.size;
+    }
+    const { maxPending, maxPendingBytes } = this.attachmentLimits;
+    if (count + 1 > maxPending) {
+      throw new Error(`there are already ${count} attachments no message used (at most ${maxPending}); send them, or wait for them to expire`);
+    }
+    if (bytes + data.byteLength > maxPendingBytes) {
+      throw new Error(
+        `the attachments no message used would have ${bytes + data.byteLength} bytes (at most ${maxPendingBytes}); send them, or wait for them to expire`,
+      );
+    }
     const attachment: Attachment = { id: randomBytes(16).toString('hex'), kind, name, mimeType, size: data.byteLength };
     const path = this.attachmentPath(attachment);
     // Recorded before the file is written: a crash in between leaves a record whose clean-up finds no file,
@@ -618,12 +676,24 @@ export class Engine {
     if (this.failed) throw this.failed;
     // Written at once, not awaited: nothing in the engine changes meanwhile, and the file is whole or
     // absent when this returns.
+    let fd: number;
     try {
       mkdirSync(this.attachmentDir, { recursive: true });
-      writeFileSync(path, data, { flag: 'wx' });
+      // Made here, or not at all: whatever was already at the path is not the engine's to delete.
+      fd = openSync(path, 'wx');
     } catch (error) {
-      removeQuietly(path);
       this.write([], [unpend(attachment.id)]);
+      throw error;
+    }
+    try {
+      try {
+        writeFileSync(fd, data);
+      } finally {
+        closeSync(fd);
+      }
+    } catch (error) {
+      // Cut short: its file goes, and its record with it, unless the file stays (then the clean-up tries again).
+      if (removeAttachmentFile(path) !== 'failed') this.write([], [unpend(attachment.id)]);
       throw error;
     }
     this.attachmentFiles.set(attachment.id, { attachment, used: false, timer: this.expiry(attachment.id, UNUSED_ATTACHMENT_MS) });
@@ -634,9 +704,14 @@ export class Engine {
   private expireAttachment(id: string): void {
     const entry = this.attachmentFiles.get(id);
     if (!entry || entry.used || this.stopped) return;
+    // The file first: the record goes only once the file did (or was not the engine's), so that a
+    // clean-up that failed is tried again, later or at the next start.
+    if (removeAttachmentFile(this.attachmentPath(entry.attachment)) === 'failed') {
+      entry.expired = true;
+      entry.timer = this.expiry(id, RETRY_REMOVAL_MS);
+      return;
+    }
     this.attachmentFiles.delete(id);
-    // The file first: if the record cannot go, the next start finds it and tries again.
-    removeQuietly(this.attachmentPath(entry.attachment));
     this.write([], [unpend(id)]);
   }
 
@@ -675,7 +750,7 @@ export class Engine {
     if (this.stopped) throw new Error(this.stoppedReason());
     if (typeof id !== 'string' || !ATTACHMENT_ID.test(id)) throw new Error('invalid attachment id');
     const entry = this.attachmentFiles.get(id);
-    if (!entry) throw new Error(`unknown attachment ${id}`);
+    if (!entry || entry.expired) throw new Error(`unknown attachment ${id}`);
     const { attachment } = entry;
     const refuse = (problem: string) => new Error(`the content of attachment ${JSON.stringify(attachment.name)} (${id}) ${problem}`);
     const problem = this.attachmentProblem(attachment);
@@ -715,7 +790,7 @@ export class Engine {
       if (typeof id !== 'string' || !ATTACHMENT_ID.test(id)) throw new Error(`invalid attachment id ${JSON.stringify(String(id).slice(0, 40))}`);
       if (found.some((attachment) => attachment.id === id)) throw new Error(`attachment ${id} is listed twice`);
       const entry = this.attachmentFiles.get(id);
-      if (!entry) throw new Error(`unknown attachment ${id}: it was not added to this engine, or it was deleted`);
+      if (!entry || entry.expired) throw new Error(`unknown attachment ${id}: it was not added to this engine, or it was deleted`);
       const problem = this.attachmentProblem(entry.attachment);
       if (problem) throw new Error(`the content of attachment ${JSON.stringify(entry.attachment.name)} (${id}) ${problem}`);
       found.push(entry.attachment);
@@ -986,8 +1061,16 @@ export class Engine {
     this.timers.clear();
     for (const immediate of this.immediates) clearImmediate(immediate);
     this.immediates.clear();
-    // Nothing of a state in memory outlives it; a stored state keeps its attachments for the next run.
-    if (this.ephemeral) removeQuietly(this.attachmentDir);
+    // Nothing of a state in memory outlives it: the files the engine made go, and the folder if that
+    // left it empty. A stored state keeps its attachments for the next run.
+    if (this.ephemeral) {
+      for (const { attachment } of this.attachmentFiles.values()) removeAttachmentFile(this.attachmentPath(attachment));
+      try {
+        rmdirSync(this.attachmentDir);
+      } catch {
+        // Not empty (something the engine did not make), or never made.
+      }
+    }
   }
 
   /** `setTimeout`, kept where `stop()` can clear it. */
@@ -1058,7 +1141,7 @@ export class Engine {
   private checkName(name: unknown): void {
     if (this.stopped) throw new Error(this.stoppedReason());
     if (name === USER) throw new Error(`"${USER}" is reserved`);
-    if (typeof name !== 'string' || !/^[\w-]+$/.test(name)) throw new Error(`invalid agent name "${String(name)}"`);
+    if (typeof name !== 'string' || !/^[\w-]+$/.test(name)) throw new Error(`invalid agent name ${shown(name)}`);
     if (this.agents.has(name)) throw new Error(`agent "${name}" already exists`);
   }
 
@@ -1133,7 +1216,7 @@ export class Engine {
     if (this.stopped) throw new Error(this.stoppedReason());
     if (this.agents.has(name)) throw new Error(`agent "${name}" already exists`);
     const known = this.agentRecord(name);
-    if (!known) throw new Error(`unknown agent "${name}"`);
+    if (!known) throw new Error(`unknown agent ${shown(name)}`);
     if (adapter.kind !== known.adapter) {
       throw new Error(`${name} ran on a "${known.adapter}" adapter; it cannot be restored on "${adapter.kind}"`);
     }
@@ -1156,7 +1239,7 @@ export class Engine {
   ): void {
     if (this.stopped) throw new Error(this.stoppedReason());
     const source = this.agents.get(from);
-    if (!source) throw new Error(`unknown agent "${from}"`);
+    if (!source) throw new Error(`unknown agent ${shown(from)}`);
     this.checkName(spec.name);
     if (this.agentRecord(spec.name)) {
       throw new Error(`"${spec.name}" is the name of an agent the engine knows (removed or of an earlier run); restore it, or choose another name`);
@@ -1942,7 +2025,7 @@ export class Engine {
     if (from === to) return 'you cannot message yourself';
     if (to !== USER && !this.agents.has(to)) {
       const known = this.peersOf(from).map((p) => p.name).join(', ');
-      return `unknown agent "${to}". Available: ${known}`;
+      return `unknown agent ${shown(to)}. Available: ${known}`;
     }
     if (from !== USER && !this.peersOf(from).some((p) => p.name === to)) {
       return `you are not connected to "${to}"`;
@@ -2517,8 +2600,8 @@ export class Engine {
     );
     throw new Error(
       elsewhere && adapter === undefined
-        ? `conversation "${sessionId}" of ${record.name} is of a "${elsewhere.adapter}" CLI; ${record.name} runs on "${record.adapter}"`
-        : `conversation "${sessionId}" is not in the history of ${record.name}`,
+        ? `conversation ${shown(sessionId)} of ${record.name} is of a "${elsewhere.adapter}" CLI; ${record.name} runs on "${record.adapter}"`
+        : `conversation ${shown(sessionId)} is not in the history of ${record.name}`,
     );
   }
 
@@ -2537,7 +2620,7 @@ export class Engine {
   switchSession(name: string, sessionId: string): void {
     if (this.stopped) throw new Error(this.stoppedReason());
     const agent = this.agents.get(name);
-    if (!agent) throw new Error(`unknown agent "${name}"`);
+    if (!agent) throw new Error(`unknown agent ${shown(name)}`);
     if (agent.record.busy) throw new Error(`${name} is in the middle of a turn`);
     this.historyEntry(agent.record, sessionId, undefined);
     if (agent.record.sessionId === sessionId) return;
@@ -2560,7 +2643,7 @@ export class Engine {
   forgetSession(name: string, sessionId: string, adapter?: string): void {
     if (this.stopped) throw new Error(this.stoppedReason());
     const record = this.agentRecord(name);
-    if (!record) throw new Error(`unknown agent "${name}"`);
+    if (!record) throw new Error(`unknown agent ${shown(name)}`);
     const target = this.historyEntry(record, sessionId, adapter);
     if (Engine.current(record, target)) throw new Error(`conversation "${sessionId}" is the current one of ${name}`);
     this.commit(...this.putConversations([{ ...target, forgotten: true }]));
@@ -2576,7 +2659,7 @@ export class Engine {
     const text = titleOf(checkText(title, 'title'), TITLE_LENGTH);
     if (!text) throw new Error('title must not be blank');
     const record = this.agentRecord(name);
-    if (!record) throw new Error(`unknown agent "${name}"`);
+    if (!record) throw new Error(`unknown agent ${shown(name)}`);
     const target = this.historyEntry(record, sessionId, adapter);
     if (target.title === text) return;
     this.commit(...this.putConversations([{ ...target, title: text }]));

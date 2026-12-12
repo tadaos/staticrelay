@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { Engine } from './engine.ts';
+import { shown, type Engine } from './engine.ts';
 import {
   PROTOCOL_VERSION,
   type Command,
@@ -60,10 +60,16 @@ export interface EngineServer {
   close(): Promise<void>;
 }
 
+/**
+ * Most characters of the text of a refusal. What the engine says may repeat
+ * what a client sent; a refusal also stays in the memory of commands.
+ */
+const REFUSAL_LENGTH = 1000;
+
 class Refusal extends Error {
   readonly code: ErrorCode;
   constructor(code: ErrorCode, message: string) {
-    super(message);
+    super(message.length > REFUSAL_LENGTH ? `${message.slice(0, REFUSAL_LENGTH)}…` : message);
     this.code = code;
   }
 }
@@ -104,7 +110,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   const kindOf = (value: unknown): string | undefined => (value === undefined ? undefined : text(value, 'adapter'));
 
   const notQueued = (id: number) =>
-    new Refusal('already_settled', `message ${id} is not queued: it started, ended, or is going into a running turn`);
+    new Refusal('already_settled', `message ${shown(id)} is not queued: it started, ended, or is going into a running turn`);
 
   const run = (command: Command): CommandResult | Promise<CommandResult> => {
     switch (command.type) {
@@ -115,6 +121,13 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
           .then(({ message, delivery }) => ({ type: command.type, messageId: message.id, delivery }));
       }
       case 'attachment.add': {
+        // Their length first, before anything else reads them.
+        if (typeof command.name !== 'string' || command.name.length > 255) {
+          throw new Refusal('bad_request', 'name must be a string of at most 255 characters');
+        }
+        if (typeof command.mimeType !== 'string' || command.mimeType.length > 127) {
+          throw new Refusal('bad_request', 'mimeType must be a string of at most 127 characters');
+        }
         if (typeof command.data !== 'string') throw new Refusal('bad_request', 'data must be the content in base64');
         // Measured before it is decoded, against the limit of the type it says it is: nothing larger than
         // the engine takes is ever allocated.
@@ -122,7 +135,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         if (size === undefined) throw new Refusal('bad_request', 'data must be the content in base64');
         const limit = engine.attachmentLimitFor(command.mimeType);
         if (size > limit) {
-          throw new Refusal('rejected', `an attachment of type ${command.mimeType} may have at most ${limit} bytes; this one has ${size}`);
+          throw new Refusal('rejected', `an attachment of type ${shown(command.mimeType)} may have at most ${limit} bytes; this one has ${size}`);
         }
         const attachment = engine.addAttachment({
           name: command.name,
@@ -145,16 +158,16 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         if (!engine.moveMessage(command.messageId, command.before ?? null)) throw notQueued(command.messageId);
         return { type: command.type };
       case 'agent.resume':
-        if (!engine.resume(command.name)) throw new Refusal('rejected', `unknown agent "${command.name}"`);
+        if (!engine.resume(command.name)) throw new Refusal('rejected', `unknown agent ${shown(command.name)}`);
         return { type: command.type };
       case 'request.resolve':
         if (!engine.resolveApproval(command.requestId, command.decision)) {
-          throw new Refusal('already_settled', `request ${command.requestId} was already answered or has expired`);
+          throw new Refusal('already_settled', `request ${shown(command.requestId)} was already answered or has expired`);
         }
         return { type: command.type };
       case 'request.answer':
         if (!engine.answerQuestion(command.requestId, command.answers ?? undefined)) {
-          throw new Refusal('already_settled', `request ${command.requestId} was already answered or has expired`);
+          throw new Refusal('already_settled', `request ${shown(command.requestId)} was already answered or has expired`);
         }
         return { type: command.type };
       case 'turn.interrupt':
@@ -162,28 +175,28 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
       case 'agent.add': {
         const { adapter, cwd, ...spec } = command.agent;
         const make = Object.hasOwn(options.adapters, adapter) ? options.adapters[adapter] : undefined;
-        if (!make) throw new Refusal('rejected', `unknown adapter "${adapter}"`);
+        if (!make) throw new Refusal('rejected', `unknown adapter ${shown(adapter)}`);
         engine.addAgent({ ...spec, adapter: make(), cwd: resolve(options.baseDir ?? '.', cwd ?? '.') });
         return { type: command.type };
       }
       case 'agent.remove':
-        if (!engine.removeAgent(command.name)) throw new Refusal('rejected', `unknown agent "${command.name}"`);
+        if (!engine.removeAgent(command.name)) throw new Refusal('rejected', `unknown agent ${shown(command.name)}`);
         return { type: command.type };
       case 'agent.setPeers':
         if (!engine.setPeers(command.name, command.peers ?? undefined)) {
-          throw new Refusal('rejected', `unknown agent "${command.name}"`);
+          throw new Refusal('rejected', `unknown agent ${shown(command.name)}`);
         }
         return { type: command.type };
       case 'agent.update': {
         const { name, type, ...changes } = command;
         if (!engine.updateAgent(name, changes)) {
-          throw new Refusal('rejected', `"${name}" is unknown or in the middle of a turn`);
+          throw new Refusal('rejected', `${shown(name)} is unknown or in the middle of a turn`);
         }
         return { type };
       }
       case 'session.reset':
         if (!engine.resetSession(command.agent)) {
-          throw new Refusal('rejected', `"${command.agent}" is unknown or in the middle of a turn`);
+          throw new Refusal('rejected', `${shown(command.agent)} is unknown or in the middle of a turn`);
         }
         return { type: command.type };
       case 'session.switch':
@@ -203,7 +216,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
       case 'agent.restore': {
         const name = text(command.name, 'name');
         const known = engine.agentRecord(name);
-        if (!known) throw new Refusal('rejected', `unknown agent "${name}"`);
+        if (!known) throw new Refusal('rejected', `unknown agent ${shown(name)}`);
         const make = Object.hasOwn(options.adapters, known.adapter) ? options.adapters[known.adapter] : undefined;
         if (!make) throw new Refusal('rejected', `${name} ran on the adapter "${known.adapter}", which this server does not have`);
         engine.restoreAgent(name, make());
@@ -218,7 +231,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         // Without one, the origin's adapter: what it knows of the conversation (Codex's token totals) carries over.
         const make =
           adapter === undefined ? undefined : Object.hasOwn(options.adapters, adapter) ? options.adapters[adapter] : undefined;
-        if (adapter !== undefined && !make) throw new Refusal('rejected', `unknown adapter "${adapter}"`);
+        if (adapter !== undefined && !make) throw new Refusal('rejected', `unknown adapter ${shown(adapter)}`);
         engine.forkAgent(from, {
           ...spec,
           name: text(spec.name, 'agent.name'),
@@ -228,7 +241,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         return { type: command.type };
       }
       default:
-        throw new Refusal('bad_request', `unknown command "${(command as { type?: unknown }).type}"`);
+        throw new Refusal('bad_request', `unknown command ${shown((command as { type?: unknown }).type)}`);
     }
   };
 
@@ -419,7 +432,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         }
         return runOnce(commandId, command);
       }
-      throw new Refusal('bad_request', `unknown method "${(request as { method?: unknown }).method}"`);
+      throw new Refusal('bad_request', `unknown method ${shown((request as { method?: unknown }).method)}`);
     };
 
     socket.on('message', (data) => {
