@@ -478,7 +478,10 @@ export interface TurnRecord {
   id: number;
   agent: string;
   messageId: number;
-  /** Conversation the turn ran in; known once it ends. */
+  /**
+   * Conversation the turn ran in: the one it resumes from the start, a new one as
+   * soon as the CLI says it (stored with that), and the one it ended in.
+   */
   sessionId?: string;
   status: 'running' | 'completed' | 'failed' | 'interrupted';
   startedAt: number;
@@ -549,8 +552,9 @@ export interface ConversationRef {
 }
 
 /**
- * One conversation of an agent, in the history it can go back to. Keyed by
- * `id`; there is one per agent and `sessionId`. Agents are known by name: an
+ * One conversation of an agent, in the history it can go back to. Clients key
+ * it by `id`; there is one per agent, kind of adapter and `sessionId` (two CLIs
+ * may give the same id to conversations that have nothing in common). Agents are known by name: an
  * agent added again under the name of a removed one (or restored) is that
  * agent, and has its history.
  */
@@ -563,8 +567,13 @@ export interface ConversationRecord {
   /** Given by the user, or the start of the first message of the user that ran in it. */
   title?: string;
   createdAt: number;
-  /** When a turn last ran in it. */
+  /** When a message last reached it. */
   lastUsedAt: number;
+  /**
+   * Order of its last use among all conversations: higher was used later. The
+   * history goes by it, not by the clock.
+   */
+  used: number;
   /** The conversation it began as a copy of. */
   forkedFrom?: ConversationRef;
   /** Taken out of the history (`session.forget`); the CLI may still have it. */

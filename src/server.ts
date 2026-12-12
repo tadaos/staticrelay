@@ -88,6 +88,9 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     return value;
   };
 
+  /** An optional kind of adapter a client names. */
+  const kindOf = (value: unknown): string | undefined => (value === undefined ? undefined : text(value, 'adapter'));
+
   const notQueued = (id: number) =>
     new Refusal('already_settled', `message ${id} is not queued: it started, ended, or is going into a running turn`);
 
@@ -154,10 +157,15 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         engine.switchSession(text(command.agent, 'agent'), text(command.sessionId, 'sessionId'));
         return { type: command.type };
       case 'session.forget':
-        engine.forgetSession(text(command.agent, 'agent'), text(command.sessionId, 'sessionId'));
+        engine.forgetSession(text(command.agent, 'agent'), text(command.sessionId, 'sessionId'), kindOf(command.adapter));
         return { type: command.type };
       case 'session.rename':
-        engine.renameSession(text(command.agent, 'agent'), text(command.sessionId, 'sessionId'), text(command.title, 'title'));
+        engine.renameSession(
+          text(command.agent, 'agent'),
+          text(command.sessionId, 'sessionId'),
+          text(command.title, 'title'),
+          kindOf(command.adapter),
+        );
         return { type: command.type };
       case 'agent.restore': {
         const name = text(command.name, 'name');

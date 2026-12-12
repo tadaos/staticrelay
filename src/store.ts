@@ -12,7 +12,10 @@ const key = (change: RecordChange): string =>
     ? change.record.name
     : change.type === 'commands'
       ? change.record.agent
-      : String(change.record.id);
+      : change.type === 'conversation'
+        ? // What makes it one conversation: the same id in another kind of CLI is another.
+          JSON.stringify([change.record.agent, change.record.adapter, change.record.sessionId])
+        : String(change.record.id);
 
 /**
  * Brings a state file one schema version up, inside the transaction that opens

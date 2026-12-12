@@ -151,10 +151,14 @@ export type Command =
    * its next turn continues. Refused in the middle of a turn.
    */
   | { type: 'session.switch'; agent: string; sessionId: string }
-  /** Takes a conversation out of the agent's history; the CLI keeps it. Not the current one. */
-  | { type: 'session.forget'; agent: string; sessionId: string }
-  /** Gives a conversation of the agent's history a title (one line, at most 200 characters). */
-  | { type: 'session.rename'; agent: string; sessionId: string; title: string };
+  /**
+   * Takes a conversation out of the agent's history; the CLI keeps it. Not the
+   * current one. `adapter` is the kind of CLI it is of (a conversation is one
+   * per kind and id); by default, the agent's.
+   */
+  | { type: 'session.forget'; agent: string; sessionId: string; adapter?: string }
+  /** Gives a conversation of the agent's history a title (one line, at most 200 characters); `adapter` as in `session.forget`. */
+  | { type: 'session.rename'; agent: string; sessionId: string; title: string; adapter?: string };
 
 export interface Methods {
   /**

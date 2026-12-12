@@ -331,7 +331,9 @@ export class Engine {
   private readonly requests = new Map<number, PendingRequest>();
   /** Every conversation record, by id: the histories of the agents. */
   private readonly conversations = new Map<number, ConversationRecord>();
-  private nextConversationId: number;
+  private nextConversationId = 1;
+  /** Next value of `ConversationRecord.used`: grows with every use, whatever the clock says. */
+  private nextUse = 1;
   /** Live sessions by the secret of their bridge URL. */
   private readonly secrets = new Map<string, SessionContext>();
   private nextRequestId: number;
@@ -352,8 +354,11 @@ export class Engine {
     this.nextTurnId = this.store.maxId('turn') + 1;
     this.nextItemId = this.store.maxId('item') + 1;
     this.nextRequestId = this.store.maxId('request') + 1;
-    this.nextConversationId = this.store.maxId('conversation') + 1;
-    for (const record of this.store.all<ConversationRecord>('conversation')) this.conversations.set(record.id, record);
+    for (const record of this.store.all<ConversationRecord>('conversation')) {
+      this.conversations.set(record.id, record);
+      this.nextConversationId = Math.max(this.nextConversationId, record.id + 1);
+      this.nextUse = Math.max(this.nextUse, (record.used ?? 0) + 1);
+    }
     this.recovered = this.recover();
   }
 
@@ -399,18 +404,20 @@ export class Engine {
    * ran in it, as far as they tell; does nothing on a file that has them all.
    */
   private backfill(agents: AgentRecord[], messages: MessageRecord[]): RecordChange[] {
-    const missing = agents.filter((agent) => agent.sessionId && !this.conversationOf(agent.name, agent.sessionId));
+    const missing = agents.filter(
+      (agent) => agent.sessionId && !this.conversationOf(agent.name, agent.adapter, agent.sessionId),
+    );
     if (missing.length === 0) return [];
     const turns = this.store.all<TurnRecord>('turn');
     const byId = new Map(messages.map((message) => [message.id, message]));
     const now = Date.now();
-    return missing.map((agent) => {
+    const made = missing.map((agent): ConversationRecord => {
       const ran = turns.filter((turn) => turn.agent === agent.name && turn.sessionId === agent.sessionId);
       const title = ran
         .map((turn) => byId.get(turn.messageId))
         .map((message) => message && autoTitle(message))
         .find((text) => text !== undefined);
-      const record: ConversationRecord = {
+      return {
         id: this.nextConversationId++,
         agent: agent.name,
         adapter: agent.adapter,
@@ -418,16 +425,19 @@ export class Engine {
         ...(title ? { title } : {}),
         createdAt: ran[0]?.startedAt ?? now,
         lastUsedAt: ran.length ? Math.max(...ran.map((turn) => turn.endedAt ?? turn.startedAt)) : now,
+        used: 0,
       };
-      this.conversations.set(record.id, record);
-      return { type: 'conversation' as const, record };
     });
+    // Their order of use, as far as the turns tell, after any conversation already known.
+    made.sort((x, y) => x.lastUsedAt - y.lastUsedAt || x.id - y.id);
+    for (const record of made) record.used = this.nextUse++;
+    return this.putConversations(made.sort((x, y) => x.id - y.id));
   }
 
-  /** The conversation `sessionId` of agent `name`, a forgotten one included. */
-  private conversationOf(name: string, sessionId: string): ConversationRecord | undefined {
+  /** The conversation `sessionId` of agent `name` in a CLI of kind `adapter`, a forgotten one included. */
+  private conversationOf(name: string, adapter: string, sessionId: string): ConversationRecord | undefined {
     for (const record of this.conversations.values()) {
-      if (record.agent === name && record.sessionId === sessionId) return record;
+      if (record.agent === name && record.adapter === adapter && record.sessionId === sessionId) return record;
     }
     return undefined;
   }
@@ -436,7 +446,7 @@ export class Engine {
   private historyOf(name: string): ConversationRecord[] {
     return [...this.conversations.values()]
       .filter((record) => record.agent === name && !record.forgotten)
-      .sort((a, b) => a.lastUsedAt - b.lastUsedAt || a.id - b.id);
+      .sort((a, b) => a.used - b.used || a.id - b.id);
   }
 
   /** Takes the records as they are now, for a `commit`. */
@@ -447,9 +457,11 @@ export class Engine {
 
   /**
    * What puts conversation `sessionId` in the history of the agent of `record`
-   * (its current one, as `record` says): made, or brought back if forgotten;
-   * with `used`, marked as used now. A title fills only one it lacks. A new one
-   * past `MAX_CONVERSATIONS` forgets the one used least recently.
+   * (its current one, as `record` says, in a CLI of the kind `record` says):
+   * made, or brought back if forgotten. With `used` (a message of this turn
+   * reached the CLI), marked as used now; and only then does `title` fill one
+   * that lacks it. A new one past `MAX_CONVERSATIONS` forgets the one used least
+   * recently, never the agent's current one.
    */
   private conversationChanges(
     record: AgentRecord,
@@ -457,38 +469,54 @@ export class Engine {
     how: { used?: boolean; title?: string; forkedFrom?: ConversationRef },
   ): RecordChange[] {
     const now = Date.now();
-    const known = this.conversationOf(record.name, sessionId);
+    const title = how.used ? how.title : undefined;
+    const use = how.used ? { lastUsedAt: now, used: this.nextUse++ } : {};
+    const known = this.conversationOf(record.name, record.adapter, sessionId);
     if (known && !known.forgotten) {
       const next: ConversationRecord = {
         ...known,
-        ...(how.used ? { lastUsedAt: now } : {}),
-        ...(known.title === undefined && how.title ? { title: how.title } : {}),
+        ...use,
+        ...(known.title === undefined && title ? { title } : {}),
       };
       return JSON.stringify(next) === JSON.stringify(known) ? [] : this.putConversations([next]);
     }
     let next: ConversationRecord;
     if (known) {
       const { forgotten: _forgotten, ...rest } = known;
-      next = { ...rest, lastUsedAt: now, ...(rest.title === undefined && how.title ? { title: how.title } : {}) };
+      next = { ...rest, lastUsedAt: now, used: this.nextUse++, ...(rest.title === undefined && title ? { title } : {}) };
     } else {
       next = {
         id: this.nextConversationId++,
         agent: record.name,
         adapter: record.adapter,
         sessionId,
-        ...(how.title ? { title: how.title } : {}),
+        ...(title ? { title } : {}),
         createdAt: now,
         lastUsedAt: now,
+        used: this.nextUse++,
         ...(how.forkedFrom ? { forkedFrom: how.forkedFrom } : {}),
       };
     }
     const others = this.historyOf(record.name).filter((other) => other.id !== next.id);
     const over = others.length + 1 - MAX_CONVERSATIONS;
     const dropped = others
-      .filter((other) => other.sessionId !== record.sessionId)
+      .filter((other) => other.sessionId !== record.sessionId || other.adapter !== record.adapter)
       .slice(0, Math.max(0, over))
       .map((other): ConversationRecord => ({ ...other, forgotten: true }));
     return this.putConversations([next, ...dropped]);
+  }
+
+  /**
+   * A message of the user reached the agent's current conversation while a turn
+   * runs (by `steer`): the conversation's title, if it has none.
+   */
+  private steeredTitle(agent: AgentState, message: MessageRecord): RecordChange[] {
+    const { sessionId } = agent.record;
+    const title = autoTitle(message);
+    if (!sessionId || !title || this.agents.get(agent.spec.name) !== agent) return [];
+    const known = this.conversationOf(agent.record.name, agent.record.adapter, sessionId);
+    if (!known || known.forgotten || known.title !== undefined) return [];
+    return this.putConversations([{ ...known, title }]);
   }
 
   /** Everything the engine knows, as of event `seq`. */
@@ -750,7 +778,8 @@ export class Engine {
     const agent = this.agents.get(name);
     if (!agent) return false;
     this.agents.delete(name);
-    agent.record = { ...agent.record, removed: true };
+    // Its turn, if any, ends abandoned and no longer writes this record.
+    agent.record = { ...agent.record, removed: true, busy: false };
     for (const message of this.drain(agent)) {
       message.record = { ...message.record, status: 'dropped', reason: 'agent removed' };
       this.commit({ type: 'message', record: message.record });
@@ -758,7 +787,7 @@ export class Engine {
     }
     // Now, not when the turn ends: an agent added under the same name meanwhile must not answer them.
     this.expireRequests(agent);
-    // Recorded now; the turn's end records the agent again.
+    // Recorded now, for good: the end of its turn writes only the turn.
     this.commit({ type: 'agent', record: agent.record });
     agent.current?.abandon('agent removed');
     this.closeSession(agent);
@@ -1122,7 +1151,8 @@ export class Engine {
     if (index >= 0) agent.inbox.splice(index, 1);
     message.record = { ...message.record, status: 'started', turn: current.turn, steered: true };
     current.steered.push(message);
-    this.commit({ type: 'message', record: message.record });
+    // It reached the conversation: as the first message of the user there, it titles it.
+    this.commit({ type: 'message', record: message.record }, ...this.steeredTitle(agent, message.record));
   }
 
   /**
@@ -1513,6 +1543,8 @@ export class Engine {
       id: turn,
       agent: spec.name,
       messageId: message.record.id,
+      // The conversation it resumes; a new one is stored as soon as the CLI says it.
+      ...(agent.record.sessionId ? { sessionId: agent.record.sessionId } : {}),
       status: 'running',
       startedAt: Date.now(),
     };
@@ -1580,10 +1612,15 @@ export class Engine {
     );
 
     let result: TurnResult;
+    /** The message was handed to the adapter. */
+    let delivered = false;
     // Only the user runs the agent's own commands; from another agent the same text is a message.
     const isCommand = message.record.from === USER && /^\/\S/.test(message.record.text);
     /** What `runTurn` resolved with, also when the turn was abandoned first: its cost still counts. */
     let settledWith: TurnResult | undefined;
+    /** The first message of the user that reached the CLI in this turn, as a title. */
+    const turnTitle = () =>
+      [message.record, ...current.steered.map((steered) => steered.record)].map(autoTitle).find((title) => title !== undefined);
     const current: CurrentTurn = (agent.current = {
       turn,
       command: false,
@@ -1662,11 +1699,14 @@ export class Engine {
           // A copy never takes the conversation it copies for its own: that one stays as it was.
           if (event.sessionId === agent.record.sessionId || event.sessionId === fork?.sessionId) return;
           agent.record = { ...unforked(agent.record), sessionId: event.sessionId };
+          record.sessionId = event.sessionId;
+          // The turn says where it runs in the same write: a crash must not part them.
           this.commit(
             { type: 'agent', record: agent.record },
+            { type: 'turn', record },
             ...this.conversationChanges(agent.record, event.sessionId, {
               used: true,
-              title: autoTitle(message.record),
+              title: turnTitle(),
               forkedFrom: fork,
             }),
           );
@@ -1695,6 +1735,8 @@ export class Engine {
           current.note(event);
         }
       };
+      // From here the message is the CLI's: it counts as a use of the conversation, and may title it.
+      delivered = true;
       const command = isCommand ? session.runCommand?.(message.record.text.trim(), onEvent) : undefined;
       current.command = command !== undefined;
       const running = command ?? session.runTurn(this.frame(message), onEvent);
@@ -1749,8 +1791,9 @@ export class Engine {
     const reported = result.sessionId !== fork?.sessionId ? result.sessionId : undefined;
     const moved = reported !== undefined && reported !== agent.record.sessionId;
     agent.record = { ...(moved ? unforked(agent.record) : agent.record), busy: false, sessionId: reported ?? agent.record.sessionId };
-    // Removed and added again meanwhile: the record and the history are the new one's to write.
-    const superseded = this.agents.has(spec.name) && this.agents.get(spec.name) !== agent;
+    // Removed meanwhile (and maybe added again, and removed again): the record and the history
+    // are no longer this object's to write; `removeAgent` stored what it had.
+    const superseded = this.agents.get(spec.name) !== agent;
     const sessionId = agent.record.sessionId;
     this.commit(
       {
@@ -1759,7 +1802,7 @@ export class Engine {
           ...record,
           status: !failure ? 'completed' : failure.kind === 'interrupted' ? 'interrupted' : 'failed',
           endedAt: Date.now(),
-          sessionId: agent.record.sessionId,
+          sessionId: superseded ? record.sessionId : agent.record.sessionId,
           text: result.text,
           failure,
           costUsd: result.costUsd,
@@ -1772,8 +1815,8 @@ export class Engine {
             { type: 'agent' as const, record: agent.record },
             ...(sessionId
               ? this.conversationChanges(agent.record, sessionId, {
-                  used: true,
-                  title: autoTitle(message.record),
+                  used: delivered,
+                  title: turnTitle(),
                   forkedFrom: moved ? fork : undefined,
                 })
               : []),
@@ -1834,23 +1877,42 @@ export class Engine {
   }
 
   /**
-   * Makes `sessionId`, a conversation of the history of `name`, the one its next
-   * turn continues. Its process is closed, and with it what was accepted for the
-   * session. Throws if it cannot: the agent is not in the engine or in the
-   * middle of a turn, or the conversation is not in its history or is of
-   * another kind of CLI.
+   * A conversation of the history of agent `record`: of the CLI kind `adapter`,
+   * by default the agent's own. Throws when it is not in the history.
+   */
+  private historyEntry(record: AgentRecord, sessionId: string, adapter: unknown): ConversationRecord {
+    checkText(sessionId, 'sessionId');
+    const kind = adapter === undefined ? record.adapter : checkText(adapter, 'adapter');
+    const target = this.conversationOf(record.name, kind, sessionId);
+    if (target && !target.forgotten) return target;
+    const elsewhere = [...this.conversations.values()].find(
+      (other) => other.agent === record.name && other.sessionId === sessionId && !other.forgotten,
+    );
+    throw new Error(
+      elsewhere && adapter === undefined
+        ? `conversation "${sessionId}" of ${record.name} is of a "${elsewhere.adapter}" CLI; ${record.name} runs on "${record.adapter}"`
+        : `conversation "${sessionId}" is not in the history of ${record.name}`,
+    );
+  }
+
+  /** Whether `conversation` is the one the agent of `record` is in. */
+  private static current(record: AgentRecord, conversation: ConversationRecord): boolean {
+    return record.sessionId === conversation.sessionId && record.adapter === conversation.adapter;
+  }
+
+  /**
+   * Makes `sessionId`, a conversation of the history of `name` in its kind of
+   * CLI, the one its next turn continues. Its process is closed, and with it
+   * what was accepted for the session. Throws if it cannot: the agent is not in
+   * the engine or in the middle of a turn, or the conversation is not in its
+   * history (one of another kind of CLI cannot be continued).
    */
   switchSession(name: string, sessionId: string): void {
     if (this.stopped) throw new Error(this.stoppedReason());
-    checkText(sessionId, 'sessionId');
     const agent = this.agents.get(name);
     if (!agent) throw new Error(`unknown agent "${name}"`);
     if (agent.record.busy) throw new Error(`${name} is in the middle of a turn`);
-    const target = this.conversationOf(name, sessionId);
-    if (!target || target.forgotten) throw new Error(`conversation "${sessionId}" is not in the history of ${name}`);
-    if (target.adapter !== agent.record.adapter) {
-      throw new Error(`conversation "${sessionId}" is of a "${target.adapter}" CLI; ${name} runs on "${agent.record.adapter}"`);
-    }
+    this.historyEntry(agent.record, sessionId, undefined);
     if (agent.record.sessionId === sessionId) return;
     this.closeSession(agent);
     agent.record = {
@@ -1864,33 +1926,31 @@ export class Engine {
 
   /**
    * Takes a conversation out of the history of `name` (an agent in the engine or
-   * one the state still knows). Nothing of it is deleted from the CLI. Throws if
-   * it is not in the history, or is the agent's current one.
+   * one the state still knows); `adapter` names the kind of CLI it is of, by
+   * default the agent's. Nothing of it is deleted from the CLI. Throws if it is
+   * not in the history, or is the agent's current one.
    */
-  forgetSession(name: string, sessionId: string): void {
+  forgetSession(name: string, sessionId: string, adapter?: string): void {
     if (this.stopped) throw new Error(this.stoppedReason());
-    checkText(sessionId, 'sessionId');
     const record = this.agentRecord(name);
     if (!record) throw new Error(`unknown agent "${name}"`);
-    const target = this.conversationOf(name, sessionId);
-    if (!target || target.forgotten) throw new Error(`conversation "${sessionId}" is not in the history of ${name}`);
-    if (record.sessionId === sessionId) throw new Error(`conversation "${sessionId}" is the current one of ${name}`);
+    const target = this.historyEntry(record, sessionId, adapter);
+    if (Engine.current(record, target)) throw new Error(`conversation "${sessionId}" is the current one of ${name}`);
     this.commit(...this.putConversations([{ ...target, forgotten: true }]));
   }
 
   /**
    * Gives a conversation of the history of `name` a title: on one line, cut at
-   * 200 characters. Throws if the conversation is not in the history or the
-   * title is blank.
+   * 200 characters. `adapter` as in `forgetSession`. Throws if the conversation
+   * is not in the history or the title is blank.
    */
-  renameSession(name: string, sessionId: string, title: string): void {
+  renameSession(name: string, sessionId: string, title: string, adapter?: string): void {
     if (this.stopped) throw new Error(this.stoppedReason());
-    checkText(sessionId, 'sessionId');
     const text = titleOf(checkText(title, 'title'), TITLE_LENGTH);
     if (!text) throw new Error('title must not be blank');
-    if (!this.agentRecord(name)) throw new Error(`unknown agent "${name}"`);
-    const target = this.conversationOf(name, sessionId);
-    if (!target || target.forgotten) throw new Error(`conversation "${sessionId}" is not in the history of ${name}`);
+    const record = this.agentRecord(name);
+    if (!record) throw new Error(`unknown agent "${name}"`);
+    const target = this.historyEntry(record, sessionId, adapter);
     if (target.title === text) return;
     this.commit(...this.putConversations([{ ...target, title: text }]));
   }
