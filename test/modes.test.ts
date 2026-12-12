@@ -696,3 +696,72 @@ describe('claude: leaving plan mode', () => {
     }
   });
 });
+
+describe('claude: plan mode, eighth review', () => {
+  test("only the current conversation's word about the mode counts, and status lines change no conversation", async () => {
+    // A status of a conversation never seen takes nothing down.
+    const unknown = await setup({ adapter: claude('--unknown-status'), interaction: 'plan' });
+    expect(await unknown.engine.ask(USER, 'a', 'mode')).toBe('plan');
+    expect(record(unknown.engine).capabilities?.planMode).toBe(true);
+    // After /clear, a status of the old conversation does not hide the new one leaving plan mode.
+    const { engine, events } = await setup({ adapter: claude('--old-then-current'), interaction: 'plan' });
+    expect(await engine.ask(USER, 'a', '/clear')).toBe('Ran /clear.');
+    expect(engine.sessions()).toEqual({ a: 'session-2' });
+    await expect(engine.ask(USER, 'a', 'mode')).rejects.toThrow(/not in plan mode/);
+    expect(turnsEnded(events).at(-1)!.failure).toEqual({ kind: 'permission', sessionReusable: true });
+    expect(engine.sessions()).toEqual({ a: 'session-2' });
+  });
+
+  test("the constructor's arguments are held to the same rule as extraArgs, in both adapters", async () => {
+    const { engine } = await setup({ adapter: claude() });
+    expect(() => engine.addAgent({ name: 'b', adapter: claude('--dangerously-skip-permissions'), interaction: 'plan' })).toThrow(
+      /adapter's arguments have --dangerously-skip-permissions/,
+    );
+    expect(() => engine.addAgent({ name: 'c', adapter: codex('-c', 'approval_policy=never'), mode: 'auto' })).toThrow(
+      /adapter's arguments have approval_policy/,
+    );
+    expect(() => engine.addAgent({ name: 'd', adapter: codex('--config=mcp_servers.relay.url=http://x') })).toThrow(
+      /adapter's arguments have mcp_servers\.relay\.url/,
+    );
+    // Without a mode or plan, the constructor's own permission arguments are the host's business.
+    engine.addAgent({ name: 'e', adapter: claude('--dangerously-skip-permissions') });
+  });
+
+  test('a first init that leaves plan mode still hands over the conversation id', async () => {
+    const { engine } = await setup({ adapter: claude('--no-initial-mode', '--refuse-mode=plan'), interaction: 'plan' });
+    await expect(engine.ask(USER, 'a', 'mode')).rejects.toThrow(/not in plan mode/);
+    expect(engine.sessions()).toEqual({ a: 'session-1' });
+    expect(engine.updateAgent('a', { interaction: 'default' })).toBe(true);
+    expect(await engine.ask(USER, 'a', 'resume')).toBe('session-1');
+  });
+
+  test('requests of a turn the adapter ended are withdrawn, and an ExitPlanMode not answered keeps plan', async () => {
+    const results: boolean[] = [];
+    const ended = await setup({ adapter: claude('--plan-then-fail'), mode: 'auto-accept-edits', interaction: 'plan' }, true);
+    ended.engine.on((event) => {
+      const asked = approvalAsked(event);
+      // Answered as soon as the host hears of it, which is after the adapter read the failing result.
+      if (asked) results.push(ended.engine.resolveApproval(asked.id, { type: 'acceptForSession' }));
+    });
+    await expect(ended.engine.ask(USER, 'a', 'plan')).rejects.toThrow(/API Error 500/);
+    expect(results).toEqual([false]);
+    expect(ended.engine.snapshot().requests[0]).toMatchObject({ status: 'expired' });
+    expect(record(ended.engine)).toMatchObject({ interaction: 'plan', status: { interaction: 'plan' } });
+
+    // A request pending when the CLI leaves plan mode cannot be answered afterwards.
+    const left = await setup({ adapter: claude('--ask-then-leave'), interaction: 'plan' }, true);
+    const pending: number[] = [];
+    const late: boolean[] = [];
+    left.engine.on((event) => {
+      const asked = approvalAsked(event);
+      if (asked) pending.push(asked.id);
+      // Answered as soon as the host hears the CLI left plan mode.
+      if (event.type === 'agent' && event.record.capabilities?.planMode === false && pending.length && !late.length) {
+        late.push(left.engine.resolveApproval(pending[0]!, { type: 'accept' }));
+      }
+    });
+    await expect(left.engine.ask(USER, 'a', 'mode')).rejects.toThrow(/not in plan mode/);
+    expect(late).toEqual([false]);
+    expect(left.engine.snapshot().requests[0]).toMatchObject({ status: 'expired' });
+  });
+});

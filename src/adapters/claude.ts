@@ -303,6 +303,16 @@ export class ClaudeAdapter implements AgentAdapter {
 
   checkSpec(spec: { mode?: RunMode; interaction?: InteractionMode; options: Record<string, unknown> }): void {
     checkOptions(spec.options);
+    // The constructor's arguments go on the command line too: the same rule holds for them.
+    if (spec.mode || spec.interaction === 'plan') {
+      for (const arg of this.baseArgs) {
+        const name = String(arg).split('=')[0]!;
+        if (PERMISSION_ARGS.includes(name)) {
+          const by = spec.mode ? `a mode ("${spec.mode}")` : 'plan mode';
+          throw new Error(`the adapter's arguments have ${name}, which changes permissions: with ${by} the engine decides them`);
+        }
+      }
+    }
     const extra = (spec.options as ClaudeOptions).extraArgs ?? [];
     for (const arg of extra) {
       const name = String(arg).split('=')[0]!;
@@ -403,6 +413,8 @@ export class ClaudeAdapter implements AgentAdapter {
       partial?: TurnResult;
       /** Cost and tokens of the parts that ended. */
       spent: { costUsd?: number; usage?: TokenUsage };
+      /** Withdraws the requests made in the turn once it ended: no answer to them may count. */
+      withdraw: AbortController;
     }
     interface Steer {
       /** The engine's id for it. */
@@ -473,8 +485,6 @@ export class ClaudeAdapter implements AgentAdapter {
     let planRefused: string | undefined;
     /** The process was given up: nothing more of it is read or answered. */
     let shut = false;
-    /** Conversations this process was in before the current one: what they say of the mode is old. */
-    const pastSessions = new Set<string>();
     const notInPlan = (reported: string) =>
       `its CLI is not in plan mode (it reported "${reported}"), and an agent set to plan carries nothing out; change interaction to "default" with agent.update to let it run`;
     /**
@@ -484,8 +494,8 @@ export class ClaudeAdapter implements AgentAdapter {
      * CLI's own to guard, as out of plan it asks before writing.
      */
     const reportMode = (reported: string, from?: string) => {
-      // A word about an earlier conversation says nothing of this one.
-      if (from !== undefined && pastSessions.has(from)) return;
+      // Only a word about the current conversation counts; another, known or not, says nothing of it.
+      if (from !== undefined && from !== sessionId) return;
       input.onStatus?.({ permissionMode: reported });
       const previous = reportedMode;
       reportedMode = reported;
@@ -537,6 +547,7 @@ export class ClaudeAdapter implements AgentAdapter {
       // Written and not refused, then the process died or was closed: it may have been
       // read, and an uncertain delivery counts as made (it must not run a second time).
       for (const steer of current?.steers.values() ?? []) steer.answer?.(true);
+      current?.withdraw.abort();
       current?.finish(result);
     };
     /**
@@ -590,6 +601,7 @@ export class ClaudeAdapter implements AgentAdapter {
               multiSelect: q.multiSelect || undefined,
             }),
           ),
+          { signal: asking.withdraw.signal },
         );
         if (!answers) return { behavior: 'deny', message: 'The user did not answer.' };
         return {
@@ -603,20 +615,13 @@ export class ClaudeAdapter implements AgentAdapter {
         };
       }
 
-      const decision = await input.requestApproval!(request.tool_name ?? '', toolInput);
+      const decision = await input.requestApproval!(request.tool_name ?? '', toolInput, { signal: asking.withdraw.signal });
       // An approved plan goes on in the agent's mode; left alone the CLI goes to `default`.
       // Not in bypassPermissions: a process opened in plan has no full access to go to.
       const afterPlan =
         request.tool_name === 'ExitPlanMode' && outsidePlan && outsidePlan !== 'default' && outsidePlan !== 'bypassPermissions'
           ? [{ type: 'setMode', mode: outsidePlan, destination: 'session' }]
           : [];
-      // An approved plan: the CLI leaves plan mode on the user's word, not by itself. The record
-      // follows the decision now, not the status line the CLI sends after (it may come late).
-      if (request.tool_name === 'ExitPlanMode' && (decision.type === 'accept' || decision.type === 'acceptForSession')) {
-        inPlan = false;
-        if (turn === asking) asking.onEvent({ type: 'interaction', interaction: 'default' });
-        input.onStatus?.({ interaction: 'default' });
-      }
       switch (decision.type) {
         case 'accept':
           return { behavior: 'allow', updatedInput: toolInput, ...(afterPlan.length ? { updatedPermissions: afterPlan } : {}) };
@@ -685,6 +690,16 @@ export class ClaudeAdapter implements AgentAdapter {
             user_message_uuid?: string;
           };
   
+          // The current conversation changes only by the lines that change it: the init line, the
+          // reset of /clear, and the result that ends a turn in it. A status line never does.
+          const switches =
+            (line.type === 'system' && line.subtype === 'init') || line.type === 'conversation_reset' || line.type === 'result';
+          if (switches && line.session_id && line.session_id !== sessionId) {
+            sessionId = line.session_id;
+            // Told before anything else of the line: even a turn this line ends keeps its conversation.
+            turn?.onEvent({ type: 'session', sessionId });
+          }
+
           if (line.type === 'rate_limit_event') {
             rateLimit = line.rate_limit_info;
             const limits = Object.entries(rateLimit?.unifiedWindows ?? {}).flatMap(([name, window]): UsageWindow[] =>
@@ -747,26 +762,35 @@ export class ClaudeAdapter implements AgentAdapter {
           }
   
           if (line.type === 'control_request') {
-            const respond = (response: Record<string, unknown>) => {
-              // A process given up gets no answer, an allow least of all.
-              if (!shut) child.write({ type: 'control_response', response: { request_id: line.request_id, ...response } });
-            };
+            /** True when the answer went to the CLI. A process given up gets none, an allow least of all. */
+            const respond = (response: Record<string, unknown>): boolean =>
+              !shut && child.write({ type: 'control_response', response: { request_id: line.request_id, ...response } });
+            const asking = turn;
             if (line.request?.subtype !== 'can_use_tool') {
               respond({ subtype: 'error', error: `unsupported request ${line.request?.subtype}` });
               return;
             }
+            const leavesPlan = line.request.tool_name === 'ExitPlanMode';
             decide(line.request).then(
-              (response) => respond({ subtype: 'success', response }),
+              (response) => {
+                // An approved plan: the CLI leaves plan mode on the user's word, once that word is
+                // written to it. The record follows the allow as written, not the status line after.
+                const leaving = leavesPlan && response.behavior === 'allow';
+                if (leaving) inPlan = false;
+                const written = respond({ subtype: 'success', response });
+                if (!leaving) return;
+                if (!written) {
+                  inPlan = true;
+                  return;
+                }
+                if (asking && turn === asking) asking.onEvent({ type: 'interaction', interaction: 'default' });
+                input.onStatus?.({ interaction: 'default' });
+              },
               (error: Error) => respond({ subtype: 'error', error: error.message }),
             );
             return;
           }
   
-          if (line.session_id && line.session_id !== sessionId) {
-            if (sessionId) pastSessions.add(sessionId);
-            sessionId = line.session_id;
-            turn?.onEvent({ type: 'session', sessionId });
-          }
           if (!turn) return;
           // The turn this line belongs to, held for the whole line: what it emits cannot take it away midway.
           const now = turn;
@@ -972,6 +996,7 @@ export class ClaudeAdapter implements AgentAdapter {
             unstreamed: new Map(),
             steers: new Map(),
             spent: {},
+            withdraw: new AbortController(),
           };
           child.write({
             type: 'user',

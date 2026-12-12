@@ -44,7 +44,12 @@
 // status line and, in the same write, asks to run a command. --ack-only-interrupt: an
 // interrupt is acknowledged and nothing else (the turn goes on). --stale-status: once the
 // conversation changed (/clear), every turn first reports "default" for the earlier one.
-// --status-between: every answer is followed by a status line reporting "default". bypassPermissions by setMode needs
+// --status-between: every answer is followed by a status line reporting "default".
+// --unknown-status: every turn first reports "default" for a conversation it never had.
+// --old-then-current: once the conversation changed, every turn reports "default" for the earlier
+// one and then for the current one. --plan-then-fail: "plan" asks to leave plan mode and fails the
+// turn in the same write. --ask-then-leave: in plan mode a turn asks to write a file and, 50 ms
+// later, reports "default". /clear reports the reset (`conversation_reset`) with the new id. bypassPermissions by setMode needs
 // --allow-dangerously-skip-permissions, as in the real CLI.
 // With --result-uuids=singular a result names only `user_message_uuid`; with
 // --result-uuids=none it names none (the lifecycle lines still say).
@@ -255,6 +260,13 @@ function turn(message) {
   const prompt = message.message.content[0].text;
   current = { uuid: message.uuid, action: prompt.split('\n').at(-1), taken: [] };
   turns++;
+  if (process.argv.includes('--unknown-status')) {
+    send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id: 'session-x' });
+  }
+  if (process.argv.includes('--old-then-current') && session_id !== 'session-1') {
+    send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id: 'session-1' });
+    send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id });
+  }
   if (process.argv.includes('--stale-status') && session_id !== 'session-1') {
     send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id: 'session-1' });
   }
@@ -268,6 +280,11 @@ function turn(message) {
     terminal_slash_commands: ['doctor'],
     ...(lifecycle ? { capabilities: ['msg_lifecycle_v1', 'interrupt_cancel_queued_v1'] } : {}),
   });
+  if (process.argv.includes('--ask-then-leave') && permissionMode === 'plan' && !prompt.startsWith('/')) {
+    send({ type: 'control_request', request_id: 'perm-write', request: { subtype: 'can_use_tool', tool_name: 'Write', input: { file_path: 'x', content: 'y' }, permission_suggestions: [] } });
+    setTimeout(() => send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id }), 50);
+    return;
+  }
   if (process.argv.includes('--leave-plan') && permissionMode === 'plan') {
     process.stdout.write(
       [
@@ -281,6 +298,7 @@ function turn(message) {
   }
   if (prompt === '/clear') {
     session_id = 'session-2';
+    send({ type: 'conversation_reset', session_id });
     cost = 0;
     turns = 0;
     return result({ subtype: 'success', is_error: false, result: '' });
@@ -304,7 +322,15 @@ function turn(message) {
     const input = { plan: '# Plan\n1. Write the file' };
     assistant('msg-plan', [{ type: 'tool_use', id: 'tool-plan', name: 'ExitPlanMode', input }]);
     planAsked = true;
+    const failing = process.argv.includes('--plan-then-fail');
+    // With --plan-then-fail the request and the failing result go out in one write.
+    if (failing) burst = [];
     send({ type: 'control_request', request_id: 'perm-plan', request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input, tool_use_id: 'tool-plan' } });
+    if (failing) {
+      result({ subtype: 'error_during_execution', is_error: true, api_error_status: 500, result: 'API Error 500' });
+      process.stdout.write(burst.join(''));
+      burst = undefined;
+    }
     return;
   }
   if (action === 'rich') {
