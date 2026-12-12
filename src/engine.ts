@@ -652,10 +652,45 @@ export class Engine {
     );
     clearTimeout(agent.idleTimer);
 
+    let grace: NodeJS.Timeout | undefined;
+    let over = false;
+
+    // Pieces of open blocks, gathered by id in arrival order until the next hand-on.
+    const gathered = new Map<string, Omit<TextDelta, 'agent' | 'turn' | 'id'>>();
+    // Blocks already stored whole: a piece that comes after them is late and dropped.
+    const ended = new Set<string>();
+    let deltaTimer: NodeJS.Timeout | undefined;
+    const handOn = (id: string, kind: TextDelta['kind'], text: string) => {
+      const delta: TextDelta = { agent: spec.name, turn, kind, id, text };
+      for (const listener of this.deltaListeners) {
+        try {
+          listener(delta);
+        } catch {
+          // A broken listener must not take a turn down with it.
+        }
+      }
+    };
+    const flushDeltas = () => {
+      deltaTimer = undefined;
+      const pending = [...gathered];
+      gathered.clear();
+      for (const [id, { kind, text }] of pending) handOn(id, kind, text);
+    };
+    /** From here on nothing the adapter emits for this turn counts. */
+    const end = () => {
+      over = true;
+      // A block the turn did not finish never gets its item; its last pieces are dropped too.
+      clearTimeout(deltaTimer);
+      deltaTimer = undefined;
+      gathered.clear();
+    };
+
     // Settles the turn from our side when the agent process cannot be trusted to.
     let abandon!: (result: TurnResult) => void;
     const abandoned = new Promise<TurnResult>((res) => {
       abandon = (result) => {
+        // Before closing: an adapter may still emit while it shuts down.
+        end();
         this.closeSession(agent);
         res(result);
       };
@@ -669,29 +704,6 @@ export class Engine {
         }),
       this.options.turnTimeoutMs,
     );
-    let grace: NodeJS.Timeout | undefined;
-    let over = false;
-
-    // Pieces of open blocks, gathered by id in arrival order until the next hand-on.
-    const gathered = new Map<string, Omit<TextDelta, 'agent' | 'turn' | 'id'>>();
-    // Blocks already stored whole: a piece that comes after them is late and dropped.
-    const ended = new Set<string>();
-    let deltaTimer: NodeJS.Timeout | undefined;
-    const flushDeltas = () => {
-      clearTimeout(deltaTimer);
-      deltaTimer = undefined;
-      for (const [id, { kind, text }] of gathered) {
-        const delta: TextDelta = { agent: spec.name, turn, kind, id, text };
-        for (const listener of this.deltaListeners) {
-          try {
-            listener(delta);
-          } catch {
-            // A broken listener must not take a turn down with it.
-          }
-        }
-      }
-      gathered.clear();
-    };
 
     let result: TurnResult;
     try {
@@ -726,9 +738,21 @@ export class Engine {
           else gathered.set(event.id, { kind: event.kind, text: event.text });
           deltaTimer ??= setTimeout(flushDeltas, DELTA_INTERVAL_MS);
         } else {
-          if ((event.type === 'text' || event.type === 'reasoning') && event.id !== undefined) ended.add(event.id);
-          // Pieces go out before the item that ends their block, and before anything after them.
-          if (gathered.size) flushDeltas();
+          if ((event.type === 'text' || event.type === 'reasoning') && event.id !== undefined) {
+            ended.add(event.id);
+            // The pieces of this block go out before its item; those of other blocks keep their pace.
+            const open = gathered.get(event.id);
+            if (open) {
+              gathered.delete(event.id);
+              if (gathered.size === 0) {
+                clearTimeout(deltaTimer);
+                deltaTimer = undefined;
+              }
+              handOn(event.id, open.kind, open.text);
+            }
+            // A listener that stopped the engine or the turn ends it here.
+            if (over) return;
+          }
           this.commit({ type: 'item', record: { id: this.nextItemId++, ts: Date.now(), agent: spec.name, turn, event } });
         }
       };
@@ -739,12 +763,9 @@ export class Engine {
     } catch (error) {
       result = { text: error instanceof Error ? error.message : String(error), isError: true };
     } finally {
-      over = true;
+      end();
       clearTimeout(timer);
       clearTimeout(grace);
-      // A block the turn did not finish never gets its item; its last pieces are dropped too.
-      clearTimeout(deltaTimer);
-      gathered.clear();
       agent.current = undefined;
       // The turn is over (ended, interrupted, or its process died): nothing is left to answer.
       this.expireRequests(spec.name);

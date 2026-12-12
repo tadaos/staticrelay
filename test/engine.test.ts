@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { Engine } from '../src/engine.ts';
 import {
   USER,
@@ -487,49 +487,105 @@ function emitting(script: (emit: (event: AdapterEvent) => void) => Promise<Parti
 
 const piece = (id: string, text: string, kind: 'text' | 'reasoning' = 'text'): AdapterEvent => ({ type: 'delta', kind, id, text });
 
-test('pieces are gathered per block, handed on at most every 50 ms and before the item that ends them', async () => {
-  const engine = new Engine();
-  const order: string[] = [];
-  const times: number[] = [];
-  engine.onDelta((delta) => {
-    order.push(`${delta.kind} ${delta.id}: ${delta.text}`);
-    times.push(Date.now());
-  });
-  engine.on((event) => {
-    if (event.type === 'item') order.push(`item ${'id' in event.record.event ? event.record.event.id : ''}`);
-  });
-  let start = 0;
-  engine.addAgent({
-    name: 'a',
-    adapter: emitting(async (emit) => {
-      start = Date.now();
-      emit(piece('r', 'Thinking', 'reasoning'));
-      emit(piece('t', 'He'));
-      emit(piece('t', 'llo'));
-      await tick(120); // The timer hands these on by itself.
-      emit(piece('r', ' more', 'reasoning'));
-      emit(piece('t', ' there'));
-      emit({ type: 'text', text: 'Hello there', id: 't' });
-      emit(piece('t', 'late')); // After its item: dropped.
-      emit({ type: 'reasoning', text: 'Thinking more', id: 'r' });
-      emit(piece('t', 'later'));
+/** An adapter whose one turn the test drives by hand; `close` runs `onClose` with the turn's emitter. */
+function driven(onClose?: (emit: (event: AdapterEvent) => void) => void) {
+  const turn: { emit?: (event: AdapterEvent) => void; finish?: () => void } = {};
+  const adapter: AgentAdapter = {
+    kind: 'fake',
+    open: () => ({
+      alive: true,
+      runTurn: (_prompt, onEvent) =>
+        new Promise<TurnResult>((res) => {
+          turn.emit = onEvent;
+          turn.finish = () => res({ text: 'done', isError: false });
+        }),
+      interrupt() {},
+      close() {
+        if (turn.emit) onClose?.(turn.emit);
+      },
     }),
-  });
-  await engine.ask(USER, 'a', 'go');
-  expect(order).toEqual([
-    'reasoning r: Thinking',
-    'text t: Hello',
-    // The item of "t" takes every piece gathered so far out first, those of "r" too.
-    'reasoning r:  more',
-    'text t:  there',
-    'item t',
-    'item r',
-  ]);
-  // The first pieces waited for the timer, and went out together.
-  expect(times[0]! - start).toBeGreaterThanOrEqual(45);
-  expect(times[1]).toBe(times[0]);
-  await engine.stop();
+  };
+  return { adapter, turn };
+}
+
+const notice: AdapterEvent = { type: 'notice', level: 'info', text: 'note' };
+
+test('pieces are handed on every 50 ms per block, and an item takes out only the pieces of its own block', async () => {
+  // Only the timers are fake: the turn still runs on real promises.
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    const engine = new Engine();
+    const seen: string[] = [];
+    engine.onDelta((delta) => seen.push(`${delta.id}: ${delta.text}`));
+    engine.on((event) => {
+      if (event.type === 'item') seen.push(`item ${'id' in event.record.event ? event.record.event.id : event.record.event.type}`);
+    });
+    const { adapter, turn } = driven();
+    engine.addAgent({ name: 'a', adapter });
+    const answer = engine.ask(USER, 'a', 'go');
+    while (!turn.emit) await Promise.resolve();
+    const emit = turn.emit;
+
+    // Items of other kinds in between do not hurry the pieces.
+    emit(piece('t', 'He'));
+    emit(notice);
+    emit(piece('t', 'llo'));
+    emit(notice);
+    emit(piece('r', 'Hm', 'reasoning'));
+    vi.advanceTimersByTime(49);
+    expect(seen).toEqual(['item notice', 'item notice']);
+    vi.advanceTimersByTime(1);
+    expect(seen.slice(2)).toEqual(['t: Hello', 'r: Hm']);
+
+    // The item of "t" takes out the pieces of "t" only; "r" keeps its pace.
+    emit(piece('t', ' there'));
+    emit(piece('r', ' more', 'reasoning'));
+    emit({ type: 'text', text: 'Hello there', id: 't' });
+    expect(seen.slice(4)).toEqual(['t:  there', 'item t']);
+    vi.advanceTimersByTime(49);
+    expect(seen).toHaveLength(6);
+    vi.advanceTimersByTime(1);
+    expect(seen.slice(6)).toEqual(['r:  more']);
+
+    // A piece after the item of its block is dropped, even when the timer comes.
+    emit(piece('t', 'late'));
+    vi.advanceTimersByTime(100);
+    expect(seen).toHaveLength(7);
+
+    turn.finish!();
+    expect(await answer).toBe('done');
+    await engine.stop();
+  } finally {
+    vi.useRealTimers();
+  }
 });
+
+test.each(['stop', 'removal', 'timeout'])(
+  'what an adapter emits while its abandoned turn is being closed is dropped (%s)',
+  async (how) => {
+    const engine = new Engine({ turnTimeoutMs: how === 'timeout' ? 50 : 60_000 });
+    const deltas: TextDelta[] = [];
+    const items: unknown[] = [];
+    engine.onDelta((delta) => deltas.push(delta));
+    engine.on((event) => {
+      if (event.type === 'item') items.push(event.record.event);
+    });
+    const { adapter, turn } = driven((emit) => {
+      emit(piece('t', 'closing'));
+      emit({ type: 'text', text: 'closing', id: 't' });
+    });
+    engine.addAgent({ name: 'a', adapter });
+    const asked = engine.ask(USER, 'a', 'go').catch(() => 'failed');
+    while (!turn.emit) await tick();
+    if (how === 'stop') await engine.stop();
+    if (how === 'removal') engine.removeAgent('a');
+    expect(await asked).toBe('failed');
+    await tick(100);
+    expect(deltas).toEqual([]);
+    expect(items).toEqual([]);
+    if (how !== 'stop') await engine.stop();
+  },
+);
 
 test('pieces are not records: no event, no seq, nothing stored', async () => {
   const engine = new Engine();
