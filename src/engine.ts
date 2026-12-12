@@ -361,9 +361,15 @@ export class Engine {
   private readonly waitingExit = new Set<AgentState>();
   /** Every timer the engine has pending: `stop()` leaves none behind. */
   private readonly timers = new Set<NodeJS.Timeout>();
-  /** Resolves as `stop()` begins: every wait for an earlier process gives up then. */
-  private halt!: () => void;
-  private readonly halted = new Promise<void>((resolve) => (this.halt = resolve));
+  /**
+   * Waits for an earlier process under way, told when `stop()` begins: each gives
+   * up then. A wait takes itself out when it ends, so nothing of it stays behind.
+   */
+  private readonly haltListeners = new Set<() => void>();
+  /** Every process the engine opened that has not been seen gone, of whatever agent or session. */
+  private readonly unexited = new Set<ProcessEntry>();
+  /** Sessions `close()` was called on by the engine: it kills once. */
+  private readonly closed = new WeakSet<AgentSession>();
   private nextRequestId: number;
 
   constructor(options: EngineOptions = {}) {
@@ -568,7 +574,12 @@ export class Engine {
 
   /** Ends running turns, closes every agent process, the bridge and the state file. */
   stop(): Promise<void> {
-    this.stopping ??= this.shutDown();
+    // Kept before the shutdown runs a line: a call from inside it (an adapter's `open()` or `close()`) gets this one.
+    if (!this.stopping) {
+      let run!: () => void;
+      this.stopping = new Promise<void>((resolve, reject) => (run = () => void this.shutDown().then(resolve, reject)));
+      run();
+    }
     return this.stopping;
   }
 
@@ -576,7 +587,7 @@ export class Engine {
     this.stopped = true;
     // One cap for the whole stop, from now: no grace, no wait already under way, adds to it.
     const deadline = Date.now() + this.exitCapMs;
-    this.halt();
+    for (const giveUp of [...this.haltListeners]) giveUp();
     const reason = this.failed ?? new Error('engine stopped');
     for (const agent of this.agents.values()) {
       for (const message of this.drain(agent)) {
@@ -587,17 +598,12 @@ export class Engine {
       agent.current?.abandon(reason.message);
       this.closeSession(agent);
     }
-    // Every process still running, of an open session or of one being waited for, is killed at once.
-    const running = [...this.processes.values()].filter((entry) => !entry.gone);
-    for (const entry of running) {
-      try {
-        entry.session.close();
-      } catch {
-        // Already gone.
-      }
-    }
     await this.idle(); // Let the abandoned turns record their end.
-    // And they are gone before the stop is over, as far as the kill and the cap see to: all at once.
+    // Every process the engine opened and that has not gone, those opened or closed during the stop
+    // included, as the record says now that everything is closed: the ones not closed yet are killed,
+    // and all are waited for at once, up to the one cap.
+    const running = [...this.unexited];
+    for (const entry of running) this.closeOnce(entry.session);
     await Promise.all(running.map((entry) => this.exitWithin(entry, Math.max(0, deadline - Date.now()), false)));
     try {
       await this.bridge?.close();
@@ -2138,8 +2144,15 @@ export class Engine {
     // What the closed session calls back on from now on is refused, the bridge included.
     if (agent.context) this.secrets.delete(agent.context.secret);
     agent.context = undefined;
+    if (session) this.closeOnce(session);
+  }
+
+  /** Calls `close()` on a session, unless the engine already did. */
+  private closeOnce(session: AgentSession): void {
+    if (this.closed.has(session)) return;
+    this.closed.add(session);
     try {
-      session?.close();
+      session.close();
     } catch {
       // Already gone.
     }
@@ -2158,8 +2171,10 @@ export class Engine {
     }
     const entry: ProcessEntry = { session, gone: false };
     this.processes.set(name, entry);
+    this.unexited.add(entry);
     const seen = () => {
       entry.gone = true;
+      this.unexited.delete(entry);
       if (this.processes.get(name) === entry) this.processes.delete(name);
     };
     session.exited.then(seen, seen);
@@ -2183,18 +2198,30 @@ export class Engine {
    * True if the process is gone within `ms`; false past it, or as a stop begins
    * (`untilStop`). The timer holds the event loop: someone waits on it.
    */
-  private exitWithin(entry: ProcessEntry, ms: number, untilStop = true): Promise<boolean> {
-    if (entry.gone) return Promise.resolve(true);
+  private exitWithin(entry: ProcessEntry, ms: number, untilStop = true): Promise<'gone' | 'late' | 'stopped'> {
+    if (entry.gone) return Promise.resolve('gone');
+    // A stop gives up the waits of turns and queues: it waits for the processes itself.
+    if (untilStop && this.stopped) return Promise.resolve('stopped');
     let timer: NodeJS.Timeout | undefined;
+    let giveUp: (() => void) | undefined;
     return Promise.race([
       entry.session.exited!.then(
-        () => true,
-        () => true,
+        () => 'gone' as const,
+        () => 'gone' as const,
       ),
-      new Promise<boolean>((done) => (timer = this.setTimer(() => done(false), ms))),
-      // A stop gives up the waits of turns and queues: it waits for the processes itself.
-      ...(untilStop ? [this.halted.then(() => false)] : []),
-    ]).finally(() => this.clearTimer(timer));
+      new Promise<'late'>((done) => (timer = this.setTimer(() => done('late'), ms))),
+      ...(untilStop
+        ? [
+            new Promise<'stopped'>((done) => {
+              giveUp = () => done('stopped');
+              this.haltListeners.add(giveUp);
+            }),
+          ]
+        : []),
+    ]).finally(() => {
+      this.clearTimer(timer);
+      if (giveUp) this.haltListeners.delete(giveUp);
+    });
   }
 
   /**
@@ -2204,15 +2231,22 @@ export class Engine {
    */
   private awaitGone(entry: ProcessEntry): Promise<boolean> {
     entry.waiting ??= (async () => {
-      if (!entry.stuck && (await this.exitWithin(entry, this.options.interruptGraceMs))) return true;
+      if (!entry.stuck) {
+        const graced = await this.exitWithin(entry, this.options.interruptGraceMs);
+        if (graced !== 'late') return graced === 'gone';
+      }
+      // Told of a stop, it gives up and does nothing more: the stop closes and waits itself.
+      if (this.stopped) return false;
+      // Killed again even if the engine closed it: the first close may not have taken the tree down.
       try {
         entry.session.close();
       } catch {
         // Gone already, or nothing more to do.
       }
-      const gone = await this.exitWithin(entry, this.exitCapMs);
-      entry.stuck = !gone;
-      return gone;
+      const capped = await this.exitWithin(entry, this.exitCapMs);
+      if (capped === 'stopped') return false;
+      entry.stuck = capped !== 'gone';
+      return capped === 'gone';
     })().finally(() => (entry.waiting = undefined));
     return entry.waiting;
   }
