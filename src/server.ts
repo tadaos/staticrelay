@@ -170,24 +170,25 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     /** Set once the connection is being closed for falling behind: nothing more goes out. */
     let dropped = false;
     /**
-     * Bytes that may wait before the connection is closed. The snapshot or the
-     * catch-up a client asked for does not count: the limit applies on top of
-     * what it left waiting, until the connection drains below the limit once.
+     * Bytes that may wait before the connection is closed. The frames of the
+     * snapshot or catch-up a `subscribe` sends do not count: the limit applies
+     * on top of them, until the connection drains below the limit once.
      * Otherwise a client that missed more than the limit could never catch up.
+     * Only a connection within the limit earns that: see `subscribe`.
      */
     let allowance = bufferLimit;
     let catchingUp = false;
+    const tooSlow = () => {
+      dropped = true;
+      stopStreams();
+      socket.close(CLOSE_TOO_SLOW, 'too far behind: subscribe again from your cursor');
+    };
     const send = (frame: ServerFrame) => {
       if (dropped || socket.readyState !== socket.OPEN) return;
       // Checked before sending, so that one large frame alone does not close the connection.
       const waiting = socket.bufferedAmount;
       if (waiting <= bufferLimit) allowance = bufferLimit;
-      if (!catchingUp && waiting > allowance) {
-        dropped = true;
-        stopStreams();
-        socket.close(CLOSE_TOO_SLOW, 'too far behind: subscribe again from your cursor');
-        return;
-      }
+      if (!catchingUp && waiting > allowance) return tooSlow();
       socket.send(JSON.stringify(frame));
     };
     const push = (item: StreamItem) => send({ stream: 'events', item });
@@ -220,6 +221,13 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
 
       if (request.method === 'subscribe') {
         stopStreams();
+        // What still waits from before (an earlier catch-up included) counts as
+        // anything else: a client over the limit cannot earn a new exception.
+        const before = socket.bufferedAmount;
+        if (before > bufferLimit) {
+          tooSlow();
+          return undefined;
+        }
         // Listen first, then read what is stored: nothing can fall in between.
         // Whatever the live stream repeats is dropped by its sequence number.
         let sent = Number.POSITIVE_INFINITY;
@@ -252,7 +260,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         } finally {
           catchingUp = false;
         }
-        allowance = Math.max(allowance, socket.bufferedAmount + bufferLimit);
+        allowance = bufferLimit + Math.max(0, socket.bufferedAmount - before);
         if (request.params?.deltas === true) {
           unsubscribeDeltas = engine.onDelta((delta) => {
             // Pieces are a nicety: a connection that is behind skips them and gets the items.

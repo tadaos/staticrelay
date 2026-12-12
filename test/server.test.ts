@@ -63,13 +63,19 @@ async function connect(server: EngineServer, token: string | null = TOKEN, proto
   const waiting = new Map<number, { res: (value: unknown) => void; rej: (error: unknown) => void }>();
   const stream: StreamItem[] = [];
   const deltas: TextDelta[] = [];
+  /** Pieces and items of text in the order they arrived, across both kinds of frame. */
+  const arrivals: string[] = [];
   const watchers = new Set<() => void>();
   let nextId = 1;
   socket.onmessage = (message) => {
     const frame = JSON.parse(String(message.data)) as ServerFrame;
-    if ('stream' in frame && frame.stream === 'deltas') deltas.push(frame.item);
-    else if ('stream' in frame) {
+    if ('stream' in frame && frame.stream === 'deltas') {
+      deltas.push(frame.item);
+      arrivals.push(`piece ${frame.item.id}`);
+    } else if ('stream' in frame) {
       stream.push(frame.item);
+      const event = frame.item.kind === 'event' ? frame.item.event : undefined;
+      if (event?.type === 'item' && event.record.event.type === 'text') arrivals.push(`item ${event.record.event.id}`);
       for (const check of watchers) check();
     } else if ('error' in frame) waiting.get(frame.id as number)?.rej(frame.error);
     else waiting.get(frame.id as number)?.res(frame.result);
@@ -88,6 +94,7 @@ async function connect(server: EngineServer, token: string | null = TOKEN, proto
   const client = {
     stream,
     deltas,
+    arrivals,
     closed,
     call,
     command: (command: Command, commandId = `c-${Math.random()}-${commands++}`) =>
@@ -377,11 +384,13 @@ async function slowClient(server: EngineServer) {
   closers.push(() => socket.terminate());
   const events: EngineEvent[] = [];
   const deltas: TextDelta[] = [];
+  const snapshots: Snapshot[] = [];
   const answers = new Map<number, (frame: ServerFrame) => void>();
   socket.on('message', (data) => {
     const frame = JSON.parse(String(data)) as ServerFrame;
     if ('stream' in frame && frame.stream === 'deltas') deltas.push(frame.item);
     else if ('stream' in frame && frame.item.kind === 'event') events.push(frame.item.event);
+    else if ('stream' in frame && frame.item.kind === 'snapshot') snapshots.push(frame.item.snapshot);
     else if ('id' in frame) answers.get(frame.id as number)?.(frame);
   });
   const closed = new Promise<number>((res) => socket.once('close', (code) => res(code)));
@@ -395,7 +404,7 @@ async function slowClient(server: EngineServer) {
   await call('auth', { token: TOKEN });
   // `_socket` is the TCP socket under the WebSocket; pausing it stops reading.
   const tcp = (socket as unknown as { _socket: { pause(): void; resume(): void } })._socket;
-  return { socket, events, deltas, closed, call, pause: () => tcp.pause(), resume: () => tcp.resume() };
+  return { socket, events, deltas, snapshots, closed, call, pause: () => tcp.pause(), resume: () => tcp.resume() };
 }
 
 test('only a client that asks for pieces of text gets them, before the item that ends each block', async () => {
@@ -412,6 +421,7 @@ test('only a client that asks for pieces of text gets them, before the item that
   expect(wants.deltas).toEqual(
     [0, 1, 2].map((i) => ({ agent: 'w', turn: 1, kind: 'text', id: `b${i}`, text: 'x'.repeat(10) })),
   );
+  expect(wants.arrivals).toEqual(['piece b0', 'item b0', 'piece b1', 'item b1', 'piece b2', 'item b2']);
   expect(plain.deltas).toEqual([]);
   // Both got the same events, pieces or not.
   expect(wants.events()).toEqual(plain.events());
@@ -465,3 +475,60 @@ test('a connection too far behind is closed, and resuming from its cursor loses 
   expect(all.map((event) => event.seq)).toEqual(all.map((_, i) => start + 1 + i));
   expect(all).toEqual(engine.eventsAfter(start));
 }, 30_000);
+
+/**
+ * Makes every server-side socket report `amount` bytes waiting to go out, in
+ * place of what the system reports: on Windows the loopback takes in tens of
+ * MiB for a client that stopped reading, so the real figure stays near zero.
+ */
+async function pretendWaiting() {
+  const { WebSocket: Ws } = await import('ws');
+  const real = Object.getOwnPropertyDescriptor(Ws.prototype, 'bufferedAmount')!;
+  const state = { amount: undefined as number | undefined };
+  Object.defineProperty(Ws.prototype, 'bufferedAmount', {
+    configurable: true,
+    get(this: InstanceType<typeof Ws>) {
+      return state.amount ?? real.get!.call(this);
+    },
+  });
+  closers.push(() => {
+    Object.defineProperty(Ws.prototype, 'bufferedAmount', real);
+  });
+  return state;
+}
+
+test('a subscribe on a connection already over the ceiling closes it instead of earning another catch-up', async () => {
+  const waiting = await pretendWaiting();
+  const { engine, server } = await startLimited(256 * 1024);
+  engine.addAgent({ name: 'a', adapter: asker });
+
+  const client = await connect(server);
+  await client.call('subscribe', {});
+  waiting.amount = 300 * 1024;
+  void client.call('subscribe', {}).catch(() => {});
+  expect(await client.closed).toBe(4413);
+  expect(client.stream.filter((item) => item.kind === 'snapshot')).toHaveLength(1);
+});
+
+test('the exception a subscribe earns covers its own frames only, not what was already waiting', async () => {
+  const waiting = await pretendWaiting();
+  const { engine, server } = await startLimited(256 * 1024);
+  engine.addAgent({ name: 'a', adapter: asker });
+
+  const client = await connect(server);
+  // Within the limit, a client may subscribe again.
+  waiting.amount = 200 * 1024;
+  await client.call('subscribe', {});
+  await client.call('subscribe', {});
+  // What waited before the subscribe still counts: a little more goes over the limit.
+  waiting.amount = 300 * 1024;
+  engine.addAgent({ name: 'b', adapter: asker });
+  expect(await client.closed).toBe(4413);
+});
+
+async function startLimited(bufferLimit: number) {
+  const engine = new Engine({ approvals: true });
+  const server = await startServer(engine, { token: TOKEN, adapters: {}, bufferLimit });
+  closers.push(() => engine.stop(), () => server.close());
+  return { engine, server };
+}
