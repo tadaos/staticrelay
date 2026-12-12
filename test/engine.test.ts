@@ -1546,11 +1546,7 @@ test('what the user accepted for the session is not asked again, until the sessi
   expect(await engine.ask(USER, 'a', 'ls')).toBe('acceptForSession');
   expect(await engine.ask(USER, 'a', 'ls')).toBe('accept');
   expect(asked).toBe(1);
-  expect(engine.snapshot().allowed).toEqual([
-    { agent: 'a', sessionId: 's-1', allowed: [{ tool: 'Bash', input: { command: 'ls' } }] },
-  ]);
   expect(engine.resetSession('a')).toBe(true);
-  expect(engine.snapshot().allowed).toEqual([{ agent: 'a', allowed: [] }]);
   expect(await engine.ask(USER, 'a', 'ls')).toBe('acceptForSession');
   expect(asked).toBe(2);
   await engine.stop();
@@ -1595,7 +1591,8 @@ test('a request of an agent that was removed cannot be answered for the agent ad
 /**
  * Adapter whose sessions are kept for the test to call back on. The last line of
  * the prompt: "id:<x>" reports conversation <x>; "ask" asks to run `ls` and answers
- * with the decision; "hang" waits for an interrupt; anything else is echoed.
+ * with the decision; "hang" waits for an interrupt; "die:<x>" dies, its result naming
+ * conversation <x>; anything else is echoed.
  */
 function sessionsOf() {
   const opened: Array<{ input: SessionInput; onEvent?: (event: AdapterEvent) => void }> = [];
@@ -1605,11 +1602,16 @@ function sessionsOf() {
       const session: (typeof opened)[number] = { input };
       opened.push(session);
       let stop: ((result: TurnResult) => void) | undefined;
-      return {
+      const live = {
         alive: true,
-        async runTurn(prompt, onEvent) {
+        async runTurn(prompt: string, onEvent: (event: AdapterEvent) => void): Promise<TurnResult> {
           session.onEvent = onEvent;
           const lines = prompt.split('\n').slice(1);
+          const dies = lines.find((line) => line.startsWith('die:'));
+          if (dies) {
+            live.alive = false;
+            return { sessionId: dies.slice(4), text: 'died', isError: true };
+          }
           for (const line of lines) if (line.startsWith('id:')) onEvent({ type: 'session', sessionId: line.slice(3) });
           if (lines.includes('ask')) {
             const decision = await input.requestApproval!('Bash', { command: 'ls' });
@@ -1623,6 +1625,7 @@ function sessionsOf() {
         },
         close() {},
       };
+      return live;
     },
   };
   return { adapter, opened };
@@ -1650,9 +1653,6 @@ describe('what was accepted belongs to the session it was accepted in', () => {
     expect(engine.updateAgent('a', { role: 'other' })).toBe(true);
     expect(await engine.ask(USER, 'a', 'id:new\nask')).toBe('acceptForSession');
     expect(asked).toHaveLength(2);
-    expect(engine.snapshot().allowed).toEqual([
-      { agent: 'a', sessionId: 'new', allowed: [{ tool: 'Bash', input: { command: 'ls' } }] },
-    ]);
     await engine.stop();
   });
 
@@ -1668,7 +1668,6 @@ describe('what was accepted belongs to the session it was accepted in', () => {
     // Only that once: the agent heard `accept`, and nothing holds for the new conversation.
     expect(await answer).toBe('accept');
     expect(engine.snapshot().requests[0]).toMatchObject({ status: 'resolved', decision: { type: 'accept' } });
-    expect(engine.snapshot().allowed.flatMap((list) => list.allowed)).toEqual([]);
     const again = engine.ask(USER, 'a', 'ask');
     await vi.waitFor(() => expect(asked).toHaveLength(2));
     engine.resolveApproval(asked[1]!, { type: 'accept' });
@@ -1693,7 +1692,6 @@ describe('what was accepted belongs to the session it was accepted in', () => {
     old.onStatus!({ model: 'ghost' });
     expect(asked).toEqual([]);
     expect(engine.snapshot().requests).toEqual([]);
-    expect(engine.snapshot().allowed.flatMap((list) => list.allowed)).toEqual([]);
     expect(engine.snapshot().agents[0]!.status?.model).toBeUndefined();
     engine.interrupt('a');
     await running;
@@ -1724,6 +1722,32 @@ test('a request asked in a conversation the session left and came back to counts
   opened[0]!.onEvent!({ type: 'session', sessionId: 'A' });
   expect(engine.resolveApproval(asked[0]!, { type: 'acceptForSession' })).toBe(true);
   expect(await answer).toBe('accept');
-  expect(engine.snapshot().allowed.flatMap((list) => list.allowed)).toEqual([]);
+  // Asked again: nothing was remembered.
+  const again = engine.ask(USER, 'a', 'ask');
+  await vi.waitFor(() => expect(asked).toHaveLength(2));
+  engine.resolveApproval(asked[1]!, { type: 'accept' });
+  expect(await again).toBe('accept');
+  await engine.stop();
+});
+
+test('what was accepted does not outlive its process, even across conversations named by dead ones', async () => {
+  const engine = new Engine({ approvals: true });
+  const { adapter } = sessionsOf();
+  engine.addAgent({ name: 'a', adapter });
+  const asked = approving(engine);
+  expect(await engine.ask(USER, 'a', 'id:A\nask')).toBe('acceptForSession');
+  // Two processes die, their results naming B and then A again.
+  await expect(engine.ask(USER, 'a', 'die:B')).rejects.toThrow();
+  await expect(engine.ask(USER, 'a', 'die:A')).rejects.toThrow();
+  expect(engine.sessions()).toEqual({ a: 'A' });
+  expect(await engine.ask(USER, 'a', 'ask')).toBe('acceptForSession');
+  expect(asked).toHaveLength(2);
+  // A process reopened on the same conversation asks again too.
+  expect(engine.updateAgent('a', { role: 'reopened' })).toBe(true);
+  expect(await engine.ask(USER, 'a', 'ask')).toBe('acceptForSession');
+  expect(asked).toHaveLength(3);
+  // Within one process it holds.
+  expect(await engine.ask(USER, 'a', 'ask')).toBe('accept');
+  expect(asked).toHaveLength(3);
   await engine.stop();
 });

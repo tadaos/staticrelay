@@ -165,25 +165,6 @@ const REFUSALS: Record<string, unknown> = {
   applyPatchApproval: { decision: { denied: { rejection: 'Not a request of this session.' } } },
 };
 
-/** A key segment as Codex reads it in a dotted path: quoted unless it is bare. */
-const keySegment = (segment: string) => (/^[A-Za-z0-9_-]+$/.test(segment) ? segment : JSON.stringify(segment));
-
-/**
- * `config` as dotted paths to its leaves: a table sent as one value would
- * replace the whole table (another server's entry, `mcp_servers` with the
- * engine's own in it). Empty tables set nothing and are left out.
- */
-function flatConfig(config: Record<string, unknown>, prefix: string[] = []): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(config).flatMap(([key, value]) => {
-      const path = [...prefix, ...keySegments(key)];
-      return value && typeof value === 'object' && !Array.isArray(value)
-        ? Object.entries(flatConfig(value as Record<string, unknown>, path))
-        : [[path.map(keySegment).join('.'), value]];
-    }),
-  );
-}
-
 /** Config keys that change approvals or the sandbox; next to a `mode` they would contradict it. */
 const PERMISSION_KEYS = new Set([
   'approval_policy',
@@ -486,6 +467,10 @@ export class CodexAdapter implements AgentAdapter {
   checkSpec(spec: { mode?: RunMode; options: Record<string, unknown>; mcpName: string }): void {
     for (const segments of configPaths((spec.options as CodexOptions).config ?? {})) {
       const path = segments.join('.');
+      // A whole `mcp_servers`, whatever its value, would replace the table the engine's own server is in.
+      if (segments.length === 1 && segments[0] === 'mcp_servers') {
+        throw new Error('config has mcp_servers as a whole, which would replace the engine\'s own MCP server; set other servers by path (mcp_servers.<name>.<field>)');
+      }
       // The engine's own server is the engine's: its address and its pre-approval are not to be replaced.
       if (segments[0] === 'mcp_servers' && segments[1] === spec.mcpName) {
         throw new Error(`config has ${path}, which belongs to the engine's own MCP server "${spec.mcpName}"`);
@@ -555,7 +540,7 @@ export class CodexAdapter implements AgentAdapter {
        * (Codex waits for them before it answers), and are withdrawn if the answer shows
        * their turn is another.
        */
-      unconfirmed: Array<{ turnId: string; withdraw: AbortController }>;
+      unconfirmed: Array<{ turnId?: string; withdraw: AbortController }>;
     }
     /** Latest quota report of the server. */
     let rateLimits: RateLimits | undefined;
@@ -711,14 +696,15 @@ export class CodexAdapter implements AgentAdapter {
           const current = turn;
           let refused = sessionId === undefined || thread !== sessionId;
           let unconfirmed: AbortController | undefined;
-          if (!refused && named !== undefined) {
-            if (!current || stale.has(named)) refused = true;
-            else if (current.id !== undefined) refused = current.id !== named;
-            // Not known yet whether it is this turn: Codex waits for the answer before it says.
-            else {
+          if (!refused) {
+            if (named !== undefined && (!current || stale.has(named))) refused = true;
+            // The turn is not confirmed yet (no answer to turn/start, or no turn/started for a
+            // compaction): whatever comes now, naming a turn or not, may not be this turn's.
+            // Codex waits for the answer before it confirms, so it goes to the host at once, once.
+            else if (current && current.id === undefined) {
               unconfirmed = new AbortController();
               current.unconfirmed.push({ turnId: named, withdraw: unconfirmed });
-            }
+            } else if (named !== undefined) refused = current!.id !== named;
           }
           if (refused && message.method && Object.hasOwn(REFUSALS, message.method)) {
             child.write({ id, result: REFUSALS[message.method] });
@@ -850,6 +836,7 @@ export class CodexAdapter implements AgentAdapter {
           // Only for a turn with no other source: a late one of an earlier turn
           // must not replace an id the answer to `turn/start` gave.
           turn.id = completed.id;
+          confirmed(turn);
           followUp(turn);
         } else if (message.method === 'error') {
           // One the server will retry by itself is not the turn's failure yet.
@@ -1014,7 +1001,8 @@ export class CodexAdapter implements AgentAdapter {
         ...reviewer(),
         developerInstructions: input.instructions,
         config: {
-          ...flatConfig(options.config ?? {}),
+          // As the user wrote it: Codex reads its keys its own way.
+          ...options.config,
           // After the options: the engine's own server is not theirs to change.
           [`mcp_servers.${input.mcp.name}.url`]: input.mcp.url,
           // An `ask` lasts as long as the other agent's whole turn.
@@ -1059,6 +1047,13 @@ export class CodexAdapter implements AgentAdapter {
     thread.catch(() => child.kill());
     input.onCommands?.([COMPACT]);
 
+    /** The turn's id is known: the requests that named another turn are withdrawn. */
+    const confirmed = (current: Turn) => {
+      for (const { turnId, withdraw } of current.unconfirmed.splice(0)) {
+        if (turnId !== undefined && turnId !== current.id) withdraw.abort();
+      }
+    };
+
     /** Sends the interrupt a turn asked for, once its id is known. */
     const followUp = (current: Turn) => {
       if (!current.interrupting || current.interruptSent || !current.id || !sessionId || turn !== current) return;
@@ -1100,7 +1095,7 @@ export class CodexAdapter implements AgentAdapter {
           if (idFromStarted || mine.answered) return;
           mine.id = (started.turn as { id?: string } | undefined)?.id;
           mine.answered = true;
-          for (const { turnId, withdraw } of mine.unconfirmed.splice(0)) if (turnId !== mine.id) withdraw.abort();
+          confirmed(mine);
           for (const message of mine.early.splice(0)) onMessage(message);
         });
         // It may have ended in the same burst of output as the answer, before its id was known.

@@ -13,7 +13,6 @@ import {
   type AdapterEvent,
   type AgentAdapter,
   type AgentRecord,
-  type AllowedRecord,
   type EngineEvent,
   type Snapshot,
   type TurnResult,
@@ -58,7 +57,7 @@ function replica() {
       const id =
         event.type === 'agent'
           ? event.record.name
-          : event.type === 'commands' || event.type === 'allowed'
+          : event.type === 'commands'
             ? event.record.agent
             : event.record.id;
       records.set(`${event.type}:${id}`, event.record);
@@ -74,7 +73,6 @@ function replica() {
         requests: of('request'),
         items: of('item'),
         commands: of('commands'),
-        allowed: of('allowed'),
       } as Snapshot;
     },
   };
@@ -631,9 +629,9 @@ function keyed(): AgentAdapter {
 }
 
 describe('what was accepted for the session', () => {
-  async function start(dbPath: string, sessionId?: string) {
+  async function start(dbPath: string) {
     const engine = open({ dbPath, approvals: true });
-    engine.addAgent({ name: 'a', adapter: keyed(), sessionId });
+    engine.addAgent({ name: 'a', adapter: keyed() });
     const asked: string[] = [];
     engine.on((event) => {
       const request = approvalAsked(event);
@@ -643,84 +641,52 @@ describe('what was accepted for the session', () => {
     });
     return { engine, asked };
   }
-  const allowed = (engine: Engine) => engine.snapshot().allowed.find((list) => list.agent === 'a')?.allowed;
 
-  test('survives a restart, for the same input whatever the order of its keys', async () => {
+  test('holds within the process, for the same input whatever the order of its keys, and is never stored', async () => {
     const dbPath = join(tempDir(), 'state.db');
     const first = await start(dbPath);
     expect(await first.engine.ask(USER, 'a', '{"command":"ls","cwd":"/w"}')).toBe('acceptForSession');
-    expect(allowed(first.engine)).toEqual([{ tool: 'Bash', input: { command: 'ls', cwd: '/w' } }]);
+    expect(await first.engine.ask(USER, 'a', '{"cwd":"/w","command":"ls"}')).toBe('accept');
+    expect(first.asked).toHaveLength(1);
     await first.engine.stop();
+    const store = new Store(dbPath);
+    expect(store.all('allowed' as 'agent')).toEqual([]);
+    store.close();
 
+    // A restart continues the conversation, and asks again.
     const second = await start(dbPath);
-    expect(await second.engine.ask(USER, 'a', '{"cwd":"/w","command":"ls"}')).toBe('accept');
-    expect(second.asked).toEqual([]);
-    // Another input is asked.
-    expect(await second.engine.ask(USER, 'a', '{"command":"rm"}')).toBe('acceptForSession');
-    expect(second.asked).toEqual(['{"command":"rm"}']);
+    expect(await second.engine.ask(USER, 'a', '{"command":"ls","cwd":"/w"}')).toBe('acceptForSession');
+    expect(second.asked).toHaveLength(1);
   });
 
-  test('is forgotten with the conversation: resetSession, a new conversation, another session id', async () => {
-    const dbPath = join(tempDir(), 'state.db');
-    const { engine, asked } = await start(dbPath);
-    await engine.ask(USER, 'a', '{"command":"ls"}');
-    expect(engine.resetSession('a')).toBe(true);
-    expect(allowed(engine)).toEqual([]);
-    await engine.ask(USER, 'a', '{"command":"ls"}');
-    expect(asked).toHaveLength(2);
-
-    // The CLI started another conversation (`/clear`).
-    expect(await engine.ask(USER, 'a', 'new')).toBe('new conversation');
-    expect(allowed(engine)).toEqual([]);
-    await engine.ask(USER, 'a', '{"command":"ls"}');
-    expect(asked).toHaveLength(3);
-    await engine.stop();
-
-    // Added again to continue another conversation: nothing of this one holds.
-    const other = await start(dbPath, 'elsewhere');
-    await other.engine.ask(USER, 'a', '{"command":"ls"}');
-    expect(other.asked).toHaveLength(1);
-  });
-
-  test('belongs to a conversation: an agent added with another one never gets it back', async () => {
+  test('an allowed record left in the file by an earlier build of this branch is ignored', async () => {
     const dbPath = join(tempDir(), 'state.db');
     const first = await start(dbPath);
-    await first.engine.ask(USER, 'a', '{"command":"ls"}');
-    expect(first.engine.snapshot().allowed).toEqual([
-      { agent: 'a', sessionId: 's-1', allowed: [{ tool: 'Bash', input: { command: 'ls' } }] },
-    ]);
+    await first.engine.ask(USER, 'a', '{"command":"pwd"}');
     await first.engine.stop();
-
-    // Another conversation, and then a restart that continues that one.
-    const second = await start(dbPath, 'other');
-    // Holds for no conversation anymore.
-    expect(second.engine.snapshot().allowed).toEqual([{ agent: 'a', allowed: [] }]);
-    await second.engine.ask(USER, 'a', '{"command":"pwd"}');
-    await second.engine.stop();
-    const third = await start(dbPath);
-    await third.engine.ask(USER, 'a', '{"command":"ls"}');
-    await third.engine.ask(USER, 'a', '{"command":"pwd"}');
-    expect(third.asked).toEqual(['{"command":"ls"}']);
+    const db = new DatabaseSync(dbPath);
+    db.prepare("INSERT INTO records (type, id, data) VALUES ('allowed', 'a', ?)").run(
+      JSON.stringify({ agent: 'a', sessionId: 's-1', allowed: [{ tool: 'Bash', input: { command: 'ls' } }] }),
+    );
+    db.close();
+    const second = await start(dbPath);
+    expect(second.engine.snapshot()).not.toHaveProperty('allowed');
+    await second.engine.ask(USER, 'a', '{"command":"ls"}');
+    expect(second.asked).toEqual(['{"command":"ls"}']);
   });
 
-  test('is forgotten when the agent is removed', async () => {
-    const dbPath = join(tempDir(), 'state.db');
-    const { engine, asked } = await start(dbPath);
+  test('is forgotten with the conversation: resetSession and a new conversation', async () => {
+    const { engine, asked } = await start(join(tempDir(), 'state.db'));
     await engine.ask(USER, 'a', '{"command":"ls"}');
-    expect(engine.removeAgent('a')).toBe(true);
-    expect(engine.snapshot().allowed).toEqual([{ agent: 'a', allowed: [] }]);
-    engine.addAgent({ name: 'a', adapter: keyed() });
+    expect(engine.resetSession('a')).toBe(true);
     await engine.ask(USER, 'a', '{"command":"ls"}');
     expect(asked).toHaveLength(2);
-  });
-
-  test('keeps only the latest entries', async () => {
-    const { engine } = await start(join(tempDir(), 'state.db'));
-    for (let i = 0; i < 260; i++) await engine.ask(USER, 'a', JSON.stringify({ command: `c${i}` }));
-    const kept = allowed(engine)!;
-    expect(kept).toHaveLength(256);
-    expect(kept[0]).toEqual({ tool: 'Bash', input: { command: 'c4' } });
-    expect(kept.at(-1)).toEqual({ tool: 'Bash', input: { command: 'c259' } });
+    // The CLI started another conversation (`/clear`) in the same process.
+    await engine.ask(USER, 'a', '{"command":"ls"}');
+    expect(asked).toHaveLength(2);
+    expect(await engine.ask(USER, 'a', 'new')).toBe('new conversation');
+    await engine.ask(USER, 'a', '{"command":"ls"}');
+    expect(asked).toHaveLength(3);
   });
 });
 
@@ -752,44 +718,3 @@ test('an agent added again with other modes forgets what its last session said o
   expect(other.snapshot().agents[0]!.status).toMatchObject({ mode: 'approval-required' });
 });
 
-test('removing an agent and forgetting what it accepted are one write: both happen or neither', async () => {
-  const dbPath = join(tempDir(), 'state.db');
-  const first = open({ dbPath, approvals: true });
-  first.addAgent({ name: 'a', adapter: keyed() });
-  first.on((event) => {
-    const request = approvalAsked(event);
-    if (request) first.resolveApproval(request.id, { type: 'acceptForSession' });
-  });
-  await first.ask(USER, 'a', '{"command":"ls"}');
-  await first.stop();
-
-  const state = () => {
-    const store = new Store(dbPath);
-    const agent = store.all<AgentRecord>('agent').find((record) => record.name === 'a')!;
-    const allowed = store.all<AllowedRecord>('allowed').find((record) => record.agent === 'a');
-    store.close();
-    return { removed: agent.removed === true, sessionId: agent.sessionId, allowed: allowed?.allowed.length ?? 0 };
-  };
-  const before = state();
-  expect(before).toEqual({ removed: false, sessionId: 's-1', allowed: 1 });
-
-  // Retired with the write of the list failing: nothing of it is kept.
-  const retiring = open({ dbPath });
-  const healed = failWrites(dbPath, `NEW.type = 'allowed'`);
-  retiring.retireAgent('a');
-  await retiring.stop();
-  expect(retiring.failure).toBeInstanceOf(StateFailure);
-  healed();
-  expect(state()).toEqual(before);
-
-  // The same for resetSession and removeAgent.
-  for (const act of [(engine: Engine) => engine.resetSession('a'), (engine: Engine) => engine.removeAgent('a')]) {
-    const engine = open({ dbPath });
-    engine.addAgent({ name: 'a', adapter: keyed() });
-    const heal = failWrites(dbPath, `NEW.type = 'allowed'`);
-    act(engine);
-    await engine.stop();
-    heal();
-    expect(state()).toEqual(before);
-  }
-});

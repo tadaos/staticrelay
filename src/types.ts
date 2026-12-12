@@ -526,20 +526,6 @@ export interface CommandsRecord {
   commands: AgentCommand[];
 }
 
-/**
- * What the user accepted for an agent's conversation (`acceptForSession`):
- * the same tool with the same input is not asked again while the agent is in
- * that conversation. It ends with `resetSession`, `/clear`, the agent's removal
- * or the agent added again for another conversation. Keyed by `agent`.
- */
-export interface AllowedRecord {
-  agent: string;
-  /** The conversation it holds for; absent once it holds for none. */
-  sessionId?: string;
-  /** Oldest first; only the latest ones are kept. */
-  allowed: Array<{ tool: string; input: unknown }>;
-}
-
 /** A record as it is now, whole. */
 export type RecordChange =
   | { type: 'agent'; record: AgentRecord }
@@ -547,8 +533,7 @@ export type RecordChange =
   | { type: 'turn'; record: TurnRecord }
   | { type: 'request'; record: RequestRecord }
   | { type: 'item'; record: ItemRecord }
-  | { type: 'commands'; record: CommandsRecord }
-  | { type: 'allowed'; record: AllowedRecord };
+  | { type: 'commands'; record: CommandsRecord };
 
 /**
  * Every event carries the full record after the change, so applying one twice,
@@ -566,7 +551,6 @@ export interface Snapshot {
   requests: RequestRecord[];
   items: ItemRecord[];
   commands: CommandsRecord[];
-  allowed: AllowedRecord[];
 }
 
 /** What an `ask` rejects with when the other agent's turn gave no answer. */

@@ -33,7 +33,13 @@ function serverFor(caller: BridgeCaller): McpServer {
   server.registerTool(
     'list_agents',
     { description: 'List the agents you can contact, with their roles.', inputSchema: {} },
-    async () => text(JSON.stringify(caller.peers(), null, 2)),
+    async () => {
+      try {
+        return text(JSON.stringify(caller.peers(), null, 2));
+      } catch (error) {
+        return text(error instanceof Error ? error.message : String(error), true);
+      }
+    },
   );
 
   server.registerTool(

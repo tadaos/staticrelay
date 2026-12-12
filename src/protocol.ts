@@ -35,7 +35,6 @@ export type {
   AgentCommand,
   AgentRecord,
   AgentStatus,
-  AllowedRecord,
   CommandsRecord,
   InteractionMode,
   RunMode,

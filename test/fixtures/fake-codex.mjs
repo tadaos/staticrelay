@@ -6,6 +6,9 @@
 //   req-legacy-thread  asks in the old form for another conversation
 //   req-early    sends turn/started, a command item and its approval request, and answers
 //                turn/start only once the request is answered
+//   legacy-early asks in the old form (no turnId) before it answers turn/start, which it
+//                answers only once the request is answered
+//   elicit-early asks a question of another MCP server (turnId null) the same way
 //   req-foreign  asks, before it answers turn/start, for a turn that is not this one; answers
 //                turn/start 100 ms later and ends this turn with "foreign: <decision>" once
 //                the request is answered
@@ -77,7 +80,8 @@
 // leaves that out, as Codex does when it cannot tell which turn they belong to).
 // Token counts are thread-wide totals that grow across turns, as Codex's do.
 // Started with `--mute-initialize` it never answers `initialize`; with
-// `--slow-compact` a compaction only ends when interrupted.
+// `--slow-compact` a compaction only ends when interrupted; with `--compact-foreign` it first asks,
+// before its turn/started, for a turn that is not it, and ends once that request is answered.
 // A turn that follows an interrupted one first replays a late event of the old
 // turn, which the client must ignore. `turn/interrupt` for a turn other than the
 // running one is refused and changes nothing.
@@ -150,6 +154,16 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       const turnId = `turn-${++turns}`;
       running = turnId;
       send({ id: message.id, result: {} });
+      if (process.argv.includes('--compact-foreign')) {
+        send({ method: 'item/commandExecution/requestApproval', id: 900, params: { threadId, turnId: 'turn-foreign', itemId: 'cmd-f', command: 'rm x', cwd: '.', reason: null } });
+        setTimeout(() => send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } }), 50);
+        onAnswer = (decision) => {
+          send({ method: 'warning', params: { threadId, turnId, message: `foreign: ${decision}` } });
+          finished(turnId, { type: 'contextCompaction', id: 'compact-1' });
+          complete(turnId);
+        };
+        break;
+      }
       send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
       if (process.argv.includes('--slow-compact')) break;
       // The item and the deprecated notification both say it.
@@ -300,6 +314,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
         send({ method: 'item/started', params: { threadId, turnId, item: { type: 'commandExecution', id: 'cmd-early', command: 'touch x', cwd: '.' } } });
         send({ method: 'item/commandExecution/requestApproval', id: 400 + turns, params: { threadId, turnId, itemId: 'cmd-early', command: 'touch x', cwd: '.', reason: null } });
+        heldStart = message.id;
+        break;
+      }
+      if (action === 'legacy-early' || action === 'elicit-early') {
+        send(
+          action === 'legacy-early'
+            ? { method: 'execCommandApproval', id: 800 + turns, params: { conversationId: threadId, callId: 'c', approvalId: null, command: ['touch', 'x'], cwd: '.', reason: null, parsedCmd: [] } }
+            : { method: 'mcpServer/elicitation/request', id: 800 + turns, params: { threadId, turnId: null, serverName: 'docs', environmentId: null, mode: 'form', _meta: null, message: 'Allow?', requestedSchema: { type: 'object', properties: {} } } },
+        );
         heldStart = message.id;
         break;
       }
@@ -596,7 +619,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         complete(turnId);
         break;
       }
-      const decision = message.error ? 'unsupported' : message.result?.decision;
+      const decision = message.error ? 'unsupported' : (message.result?.decision ?? message.result?.action);
       if (onAnswer) {
         const then = onAnswer;
         onAnswer = undefined;

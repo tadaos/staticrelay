@@ -1,4 +1,4 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -393,9 +393,11 @@ describe("the engine's own MCP server", () => {
       { mcp_servers: { '"relay"': { enabled: false } } },
     ];
     for (const [i, config] of refused.entries()) {
-      expect(() => engine.addAgent({ name: `b${i}`, adapter: codex(), options: { config } })).toThrow(/mcp_servers\.relay/);
+      // By path it names the engine's server; as a table it is mcp_servers as a whole: refused either way.
+      const refusal = 'mcp_servers' in config ? /mcp_servers as a whole/ : /mcp_servers\.relay/;
+      expect(() => engine.addAgent({ name: `b${i}`, adapter: codex(), options: { config } })).toThrow(refusal);
       expect(() => engine.addAgent({ name: `m${i}`, adapter: codex(), mode: 'approval-required', options: { config } })).toThrow(
-        /mcp_servers\.relay/,
+        refusal,
       );
     }
     // Quoted keys are read as Codex reads them.
@@ -490,19 +492,46 @@ describe('engine: modes', () => {
   });
 });
 
-test('codex: a table in config is sent as its leaves, so it never replaces a whole table', async () => {
-  const { engine } = await setup({
-    adapter: codex(),
-    options: { config: { mcp_servers: { docs: { url: 'http://docs', tools: { a: { enabled: true } } } }, 'a."b.c"': { d: 1 }, empty: {} } },
-  });
-  const { config } = JSON.parse(await engine.ask(USER, 'a', 'thread')) as { config: Record<string, unknown> };
-  for (const value of Object.values(config)) expect(value === null || typeof value !== 'object' || Array.isArray(value)).toBe(true);
-  expect(config).toMatchObject({
+test('codex: config goes as written; mcp_servers at the root is refused, servers by path pass', async () => {
+  const { engine } = await setup({ adapter: codex() });
+  for (const [i, value] of [{ docs: { url: 'http://docs' } }, null, [], false].entries()) {
+    for (const mode of [undefined, 'auto-accept-edits'] as const) {
+      expect(() => engine.addAgent({ name: `r${i}${mode ?? ''}`, adapter: codex(), mode, options: { config: { mcp_servers: value } } })).toThrow(
+        /config has mcp_servers.*mcp_servers\.<name>\.<field>/,
+      );
+    }
+  }
+  const config = {
     'mcp_servers.docs.url': 'http://docs',
-    'mcp_servers.docs.tools.a.enabled': true,
-    'a."b.c".d': 1,
-    'mcp_servers.relay.default_tools_approval_mode': 'approve',
-  });
-  expect(config).not.toHaveProperty('empty');
-  expect(config).not.toHaveProperty('mcp_servers');
+    'projects."C:\\work.v2".trust_level': 'trusted',
+    '"quoted"': 1,
+    model_providers: { local: { base_url: 'http://x' } },
+  };
+  engine.addAgent({ name: 'b', adapter: codex(), mode: 'auto-accept-edits', options: { config } });
+  const sent = (JSON.parse(await engine.ask(USER, 'b', 'thread')) as { config: Record<string, unknown> }).config;
+  // As written: nothing split, nothing unquoted.
+  expect(sent).toMatchObject(config);
+  expect(sent).toMatchObject({ 'mcp_servers.relay.default_tools_approval_mode': 'approve' });
+});
+
+test("claude: the MCP file with the session's secret is one per session, and goes with it", async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  const engine = new Engine({ workDir });
+  engines.push(engine);
+  await engine.start();
+  engine.addAgent({ name: 'a', adapter: claude() });
+  engine.addAgent({ name: 'b', adapter: claude() });
+  const files = () => readdirSync(workDir).filter((file) => file.startsWith('mcp-')).sort();
+  await engine.ask(USER, 'a', 'pid');
+  await engine.ask(USER, 'b', 'pid');
+  const first = files();
+  expect(first).toHaveLength(2);
+  expect(engine.updateAgent('a', { role: 'reopened' })).toBe(true);
+  await waitFor(() => files().length === 1);
+  await engine.ask(USER, 'a', 'pid');
+  const second = files();
+  expect(second).toHaveLength(2);
+  expect(second.filter((file) => file.startsWith('mcp-a-'))).not.toEqual(first.filter((file) => file.startsWith('mcp-a-')));
+  await engine.stop();
+  expect(files()).toEqual([]);
 });

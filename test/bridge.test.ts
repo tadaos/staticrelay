@@ -4,6 +4,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
+import type { BridgeCaller } from '../src/bridge.ts';
 import { Engine } from '../src/engine.ts';
 import { USER, type AgentAdapter, type EngineEvent, type SessionInput, type TurnResult } from '../src/types.ts';
 
@@ -94,4 +95,44 @@ test('each session reaches the bridge with a secret of its own, revoked when the
   // A closed session is revoked too.
   expect(engine.resetSession('a')).toBe(true);
   await expect(current.callTool({ name: 'list_agents', arguments: {} })).rejects.toThrow();
+});
+
+test('a bridge call acts only while its session is live and its process alive', async () => {
+  const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')) });
+  engines.push(engine);
+  await engine.start();
+  const opened: Array<{ input: SessionInput; session: { alive: boolean } }> = [];
+  const adapter: AgentAdapter = {
+    kind: 'fake',
+    open(input) {
+      const session = {
+        alive: true,
+        runTurn: async () => ({ text: 'ok', isError: false }),
+        interrupt() {},
+        close() {},
+      };
+      opened.push({ input, session });
+      return session;
+    },
+  };
+  engine.addAgent({ name: 'a', adapter });
+  engine.addAgent({ name: 'b', adapter, role: 'the other one' });
+  await engine.ask(USER, 'a', 'hi');
+  const secret = new URL(opened[0]!.input.mcp.url).pathname.split('/').at(-1)!;
+
+  // A call let in before the session closed: it does not act once the session is gone.
+  const callerFor = (engine as unknown as { callerFor(secret: string): BridgeCaller | undefined }).callerFor.bind(engine);
+  const caller = callerFor(secret)!;
+  expect(caller.peers().map((peer) => peer.name)).toContain('b');
+  expect(engine.resetSession('a')).toBe(true);
+  expect(() => caller.peers()).toThrow(/over/);
+  expect(() => caller.send('b', 'hi')).toThrow(/over/);
+  await expect(caller.ask('b', 'hi')).rejects.toThrow(/over/);
+
+  // A session whose process died between turns, not yet closed by the engine, calls nothing.
+  await engine.ask(USER, 'a', 'again');
+  const client = await connect(opened[1]!.input.mcp.url);
+  opened[1]!.session.alive = false;
+  await expect(client.callTool({ name: 'send', arguments: { agent: 'b', message: 'hi' } })).rejects.toThrow();
+  expect(engine.snapshot().messages.filter((message) => message.from === 'a')).toEqual([]);
 });

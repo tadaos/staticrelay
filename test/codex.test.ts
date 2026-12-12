@@ -196,7 +196,6 @@ test('a request of another conversation or another turn never reaches the host',
   expect(await engine.ask(USER, 'c', 'req-old')).toBe('decline');
   expect(await engine.ask(USER, 'c', 'req-legacy-thread')).toBe('denied');
   expect(approvalsAsked(events)).toEqual([]);
-  expect(engine.snapshot().allowed.flatMap((list) => list.allowed)).toEqual([]);
   await engine.stop();
 });
 
@@ -218,10 +217,48 @@ test('a request that comes before the answer to turn/start reaches the host at o
   // Not known yet to be this turn's: never like another request, and remembered for this once only.
   expect(early!.input).toMatchObject({ command: 'touch x', turnUnconfirmed: expect.any(String) });
   expect(engine.snapshot().requests[0]).toMatchObject({ status: 'resolved', decision: { type: 'accept' } });
-  expect(engine.snapshot().allowed.flatMap((list) => list.allowed)).toEqual([]);
 
   // One for another turn, which turn/start then shows is not ours: refused, and it expires.
   expect(await engine.ask(USER, 'c', 'req-foreign')).toBe('foreign: decline');
   expect(engine.snapshot().requests[1]).toMatchObject({ status: 'expired' });
+  await engine.stop();
+});
+
+test('every request before the turn is confirmed counts once, with or without a turnId', async () => {
+  const engine = new Engine({ approvals: true, turnTimeoutMs: 10_000 });
+  engine.addAgent({ name: 'c', adapter: adapter() });
+  const events: EngineEvent[] = [];
+  engine.on((event) => {
+    events.push(event);
+    const request = approvalAsked(event);
+    if (request) engine.resolveApproval(request.id, { type: 'acceptForSession' });
+  });
+  for (const action of ['legacy-early', 'legacy-early', 'elicit-early', 'elicit-early']) {
+    // Codex is told accept ("ran"), never accept for the session.
+    expect(await engine.ask(USER, 'c', action)).toBe('ran');
+  }
+  const asked = approvalsAsked(events);
+  expect(asked).toHaveLength(4);
+  for (const request of asked) expect(request.input).toMatchObject({ turnUnconfirmed: expect.any(String) });
+  expect(engine.snapshot().requests.map((request) => request.kind === 'approval' && request.decision?.type)).toEqual([
+    'accept',
+    'accept',
+    'accept',
+    'accept',
+  ]);
+  await engine.stop();
+});
+
+test('a compaction withdraws a request of another turn once turn/started says which turn it is', async () => {
+  const engine = new Engine({ approvals: true, turnTimeoutMs: 10_000 });
+  engine.addAgent({ name: 'c', adapter: new CodexAdapter(process.execPath, [fake, '--compact-foreign'], false) });
+  const events: EngineEvent[] = [];
+  engine.on((event) => events.push(event));
+  await engine.ask(USER, 'c', 'pid');
+  expect(await engine.ask(USER, 'c', '/compact')).toBe('Context compacted.');
+  expect(approvalsAsked(events)).toHaveLength(1);
+  expect(engine.snapshot().requests[0]).toMatchObject({ status: 'expired' });
+  // Codex heard the refusal.
+  expect(events.some((event) => event.type === 'item' && event.record.event.type === 'notice' && event.record.event.text === 'foreign: decline')).toBe(true);
   await engine.stop();
 });

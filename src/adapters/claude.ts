@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   RUN_MODES,
@@ -299,12 +299,15 @@ export class ClaudeAdapter implements AgentAdapter {
   open(input: SessionInput): AgentSession {
     const options = input.options as ClaudeOptions;
 
-    // A file avoids quoting a JSON document on the command line.
-    const mcpConfig = join(input.workDir, `mcp-${input.agent}.json`);
+    // A file avoids quoting a JSON document on the command line. It holds the session's
+    // bridge secret: one file per session, readable by its owner only, gone when the session is.
+    const mcpConfig = join(input.workDir, `mcp-${input.agent}-${randomUUID()}.json`);
     writeFileSync(
       mcpConfig,
       JSON.stringify({ mcpServers: { [input.mcp.name]: { type: 'http', url: input.mcp.url } } }),
+      { mode: 0o600 },
     );
+    const forgetConfig = () => rmSync(mcpConfig, { force: true });
 
     const args = [
       ...this.baseArgs,
@@ -835,6 +838,7 @@ export class ClaudeAdapter implements AgentAdapter {
 
     const died = (detail: string) => {
       alive = false;
+      forgetConfig();
       fail(detail, { kind: 'transport', sessionReusable: !/No conversation found/i.test(detail) });
     };
     child.closed.then(
@@ -919,6 +923,7 @@ export class ClaudeAdapter implements AgentAdapter {
         // Settled here, not when the process is gone: the engine reads the cost of an abandoned turn now.
         fail('claude was closed', { kind: 'transport' });
         child.kill();
+        forgetConfig();
       },
     };
   }
