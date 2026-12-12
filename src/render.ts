@@ -65,13 +65,19 @@ function renderTurn(turn: TurnRecord): string {
  */
 export function createRenderer(): (event: EngineEvent) => string | undefined {
   const announced = new Set<number>();
-  /** Tasks shown in their current state: a record stored again (`delivered`, a new text) says nothing new. */
-  const tasks = new Map<number, TaskRecord['status']>();
+  /** Tasks shown running, until they end: a record stored again (a new text) says nothing new. */
+  const running = new Set<number>();
   return (event) => {
     if (event.type === 'task') {
-      const { id, status } = event.record;
-      if (tasks.get(id) === status) return undefined;
-      tasks.set(id, status);
+      const { id, status, delivered } = event.record;
+      if (status === 'running') {
+        if (running.has(id)) return undefined;
+        running.add(id);
+      } else {
+        running.delete(id);
+        // An end is stored once with `delivered` false; stored again, it only says the result reached its delegator.
+        if (delivered) return undefined;
+      }
       return renderTask(event.record);
     }
     if (event.type === 'turn' && event.record.status === 'running') {
