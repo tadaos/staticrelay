@@ -1,6 +1,8 @@
 # Tarefas
 
-> **Situação (2026-12-11):** as tarefas abaixo estão feitas (a 8 em 2026-12-12). Este arquivo fica como histórico: o que cada tarefa pedia, o que foi decidido e o que foi descoberto dos protocolos dos CLIs. Depois delas o motor virou um pacote instalável (`npm run build` gera `dist/`; entradas `.`, `./protocol` e o comando `strelay`), descrito no `README.md` e no `AGENTS.md`.
+> **Situação (2026-12-12):** as tarefas 1 a 8 estão feitas. Elas ficam como histórico: o que cada uma pedia, o que foi decidido e o que foi descoberto dos protocolos dos CLIs. Depois delas o motor virou um pacote instalável (`npm run build` gera `dist/`; entradas `.`, `./protocol` e o comando `strelay`), descrito no `README.md` e no `AGENTS.md`.
+>
+> As tarefas 9 em diante são o roteiro da [paridade com o T3 Code](#paridade-com-o-t3-code), aberto em 2026-12-12 a pedido. Só essa parte do arquivo é lista de pendências.
 
 Cada tarefa abaixo foi escrita para ser iniciada numa sessão nova, sem o histórico das anteriores. Leia antes o `README.md` (como o motor funciona) e os arquivos citados na tarefa.
 
@@ -243,3 +245,66 @@ Ao terminar uma tarefa: marque-a como feita aqui, atualize o `README.md` se o co
 **Verificado de verdade.** Claude haiku pelo motor: `/compact` (a palavra combinada sobreviveu), `/context`, `/clear` (conversa nova, palavra esquecida), status com modelo, contexto e limites de 5h e 7d, e `updateAgent` com `effort` e `permissionMode` mantendo a conversa. Codex pelo motor: `/compact`, status com modelo, esforço, contexto e limites.
 
 **Não verificado.** Skills e comandos do usuário pelo motor; `/model` e `/effort` digitados; `agent.update` pelo servidor com agente real; troca de modelo no Codex.
+
+---
+
+# Paridade com o T3 Code
+
+**Objetivo (2026-12-12).** O motor deve fazer, no mínimo, tudo o que a camada de orquestração do T3 Code faz (o que fica entre a interface e os CLIs), e depois ir além. Isso muda uma decisão anterior: itens que a seção "O que não copiar do T3" deixava de fora (troca de provedor no meio da conversa, checkpoints em git, acesso por rede) entram no roteiro. Continua valendo o resto dela: copiamos a capacidade com o menor mecanismo que a sustenta, não a arquitetura (sem Effect, sem orquestrador de 19 mil linhas, sem dezenas de tabelas).
+
+**Correspondência de termos.** O que o T3 chama de *thread* (uma conversa com modelo, modo de permissão e sessão do provedor) é, aqui, o *agente*. O que o T3 chama de *run* é o nosso *turno*. *Projeto* e *worktree* ainda não têm equivalente: hoje só existe o `cwd` de cada agente.
+
+## Como cada tarefa corre
+
+1. **Especificação.** Quem coordena consulta o T3 (clone raso, veja "Referência: T3 Code" acima) e os protocolos dos CLIs, e escreve nesta seção o "O que fazer" e o "Pronto quando" da tarefa.
+2. **Implementação.** Um agente implementa num worktree e numa branch próprios (`tarefa-N-…`), com testes, `README.md` atualizado e as notas "Feita em" aqui. `npm run typecheck` e `npm test` têm de passar.
+3. **Revisão.** Abre-se um PR; outro agente, de outro modelo, revisa contra a especificação e as invariantes do `AGENTS.md`. Os achados voltam a quem implementou até não sobrar nenhum que importe.
+4. **Merge.** Com revisão, `typecheck` e `test` em ordem, o PR entra na `main`. Mudou o contrato? Sobe o número do meio da versão e acrescenta uma linha em "Pendências do staticCore".
+
+Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificação com agentes reais segue o `AGENTS.md`: tarefas pequenas, `haiku` no Claude, e o relato diz o que foi e o que não foi conferido.
+
+## Roteiro
+
+| # | Tarefa | Depende de | Estado |
+|---|---|---|---|
+| 9 | Versão do protocolo, versão do esquema e capacidades declaradas | — | a especificar |
+| 10 | Itens ricos: raciocínio, texto parcial, tipos de item e uso de tokens | 9 | pendente |
+| 11 | Anexos e imagens nas mensagens | 10 | pendente |
+| 12 | Fila editável e mensagem no meio do turno | 9 | pendente |
+| 13 | Modos de execução e de interação unificados | 9 | pendente |
+| 14 | Conversas: histórico por agente, título, arquivo e bifurcação | 9 | pendente |
+| 15 | Delegação pelo agente: criar agentes, tarefas com resultado, cancelar e acordar | 12, 14 | pendente |
+| 16 | Catálogo de modelos e opções; troca de provedor com a conversa | 14, 17 | pendente |
+| 17 | Transferência de contexto entre conversas | 14 | pendente |
+| 18 | Projetos, worktrees e checkpoints | 14 | pendente |
+| 19 | Pedidos novos: segredos e saída estruturada | 9 | pendente |
+| 20 | Segundo plano: agendamento, compactação automática e continuação após reinício | 12 | pendente |
+| 21 | Servidores MCP e ferramentas por agente | 9 | pendente |
+| 22 | Mais provedores: adaptador ACP | 9, 13 | pendente |
+| 23 | Acesso por rede: autenticação por pareamento e permissões por cliente | 9 | pendente |
+
+O que cada uma cobre, em uma linha. A especificação completa é escrita quando a tarefa começa.
+
+- **9.** O servidor informa a versão do protocolo na entrada e recusa cliente incompatível; o arquivo de estado ganha versão de esquema e migração; cada adaptador declara o que suporta (interromper, direcionar, bifurcar, plano, imagens, raciocínio), e o motor e os clientes leem isso em vez do nome do adaptador.
+- **10.** Hoje o adaptador repassa só `text`, `tool_use` e `tool_result`, com o texto já pronto. Entram: raciocínio, texto em fluxo parcial (com limite), itens próprios para comando executado, mudança de arquivo, busca na web, lista de tarefas, compactação e aviso, e os tokens gastos por turno.
+- **11.** Mensagens levam anexos (imagens e arquivos), guardados fora da pasta do projeto e entregues a cada CLI no formato dele.
+- **12.** Editar, cancelar e reordenar o que está na fila; mandar uma mensagem que entra no turno em andamento; escolher entre enfileirar, direcionar ou interromper e enviar.
+- **13.** Um conjunto só de modos de execução (pedir aprovação, aceitar edições, automático, acesso total) traduzido para cada CLI, sem imitar o que o CLI não garante; troca no meio da conversa; modo de plano também no Codex; o "aceito na sessão" passa a sobreviver a um reinício.
+- **14.** Um agente guarda as conversas anteriores e pode voltar a uma; título (dado ou gerado), arquivar e desarquivar; bifurcar um agente a partir da conversa de outro.
+- **15.** Ferramentas para o agente criar outro agente com uma tarefa, consultar e cancelar a tarefa, e ser acordado com o resultado; interromper um par; limites de profundidade e de quantidade; pedidos do filho visíveis a quem responde.
+- **16.** Lista de modelos e opções de cada adaptador, consultável por clientes e agentes; trocar o adaptador de um agente levando a conversa (usa a 17).
+- **17.** Levar o contexto de uma conversa para outra: cópia portátil (resumo e transcrição) quando o CLI não bifurca, e a volta do resultado.
+- **18.** Registro de projetos num servidor só; worktree por agente (criar a partir de uma base, mover um agente, limpar); checkpoint do estado dos arquivos a cada turno em refs ocultas do git, diff por turno e volta a um checkpoint.
+- **19.** Pedido de segredo com campo privado, entregue ao agente sem passar pelo log; mensagem com esquema de saída, cuja resposta é JSON validado.
+- **20.** Mensagens agendadas (uma vez ou recorrentes) que rodam sem cliente ligado; compactação automática e por ociosidade; aviso de trabalho que o agente deixou rodando; retomar sozinho o turno cortado por um reinício.
+- **21.** Servidores MCP configurados por agente ou por projeto e repassados ao CLI; ligar e desligar ferramentas por agente.
+- **22.** Um adaptador para o Agent Client Protocol, que abre o motor a outros CLIs (Cursor, OpenCode, Kiro, Pi e semelhantes).
+- **23.** Servidor alcançável fora de 127.0.0.1 com pareamento, e permissões por cliente sobre os métodos.
+
+Fora do roteiro, por serem da interface ou do host e não do motor: PRs, issues e CI, navegador de preview, renderização de HTML, dispositivos móveis e tema.
+
+## Pendências do staticCore
+
+O staticCore mantém uma cópia manual do contrato (veja "Clientes" no `AGENTS.md`) e não é alterado durante este trabalho. Cada mudança de contrato acrescenta aqui o que ele precisa atualizar.
+
+- Nenhuma ainda.
