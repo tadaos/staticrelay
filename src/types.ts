@@ -108,6 +108,13 @@ export interface RequestOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * Why a turn of an agent set to plan (`interaction: 'plan'`) whose CLI has no
+ * plan mode runs nothing: it never carries a message out by itself.
+ */
+export const PLANLESS =
+  'its CLI has no plan mode, and an agent set to plan carries nothing out; change interaction to "default" with agent.update to let it run';
+
 /** What an adapter needs to open a session for one agent. */
 export interface SessionInput {
   /** Agent name, for adapters that need per-agent files. */

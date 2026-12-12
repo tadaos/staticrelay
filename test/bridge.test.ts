@@ -1,6 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { mkdtempSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, test, vi } from 'vitest';
@@ -136,3 +137,30 @@ test('a bridge call acts only while its session is live and its process alive', 
   await expect(client.callTool({ name: 'send', arguments: { agent: 'b', message: 'hi' } })).rejects.toThrow();
   expect(engine.snapshot().messages.filter((message) => message.from === 'a')).toEqual([]);
 });
+
+test('a session whose process exited serves nothing, though a child of it still holds its output open', async () => {
+  const { ClaudeAdapter } = await import('../src/adapters/claude.ts');
+  const fake = new URL('./fixtures/fake-claude.mjs', import.meta.url);
+  const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')) });
+  engines.push(engine);
+  await engine.start();
+  engine.addAgent({ name: 'a', adapter: new ClaudeAdapter(process.execPath, [fileURLToPath(fake)]) });
+  engine.addAgent({ name: 'b', adapter: new ClaudeAdapter(process.execPath, [fileURLToPath(fake)]) });
+  const pid = Number(await engine.ask(USER, 'a', 'pid'));
+  const callerFor = (engine as unknown as { callerFor(secret: string): BridgeCaller | undefined }).callerFor.bind(engine);
+  const secret = (engine as unknown as { agents: Map<string, { context?: { secret: string } }> }).agents.get('a')!.context!.secret;
+  expect(callerFor(secret)).toBeDefined();
+  const dying = engine.ask(USER, 'a', 'orphan-die').catch(() => 'died');
+  const exited = () => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  await vi.waitFor(() => expect(exited()).toBe(true), { timeout: 3000 });
+  // Well before the child lets go of the output (4 s).
+  await vi.waitFor(() => expect(callerFor(secret)).toBeUndefined(), { timeout: 1000 });
+  expect(await dying).toBe('died');
+}, 15_000);

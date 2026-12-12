@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
+  PLANLESS,
   RUN_MODES,
   type AdapterCapabilities,
   type AdapterEvent,
@@ -308,7 +309,14 @@ export class ClaudeAdapter implements AgentAdapter {
       JSON.stringify({ mcpServers: { [input.mcp.name]: { type: 'http', url: input.mcp.url } } }),
       { mode: 0o600 },
     );
-    const forgetConfig = () => rmSync(mcpConfig, { force: true });
+    // Best effort: a file that cannot be removed must not take the turn down with it.
+    const forgetConfig = () => {
+      try {
+        rmSync(mcpConfig, { force: true });
+      } catch {
+        // Left behind; it names a session that is over, whose secret the engine has revoked.
+      }
+    };
 
     const args = [
       ...this.baseArgs,
@@ -443,11 +451,24 @@ export class ClaudeAdapter implements AgentAdapter {
      * by itself (an approved plan). A mode it did not start in, though asked, is
      * one it does not offer here.
      */
+    /** Asked to plan, the CLI started out of plan mode: it has none, and runs nothing. */
+    let planRefused = false;
+    /** Settles once the CLI said its mode (or died): a turn in plan mode waits for it. */
+    let modeKnown!: () => void;
+    const knownMode = new Promise<void>((resolve) => (modeKnown = resolve));
     const reportMode = (reported: string) => {
       input.onStatus?.({ permissionMode: reported });
-      if (!managed) return;
       const previous = reportedMode;
       reportedMode = reported;
+      modeKnown();
+      if (!managed || planRefused) return;
+      if (previous === undefined && planning && reported !== 'plan') {
+        // It still asks for a plan, and does not run.
+        planRefused = true;
+        input.onCapabilities?.({ planMode: false });
+        input.onStatus?.({ interaction: 'plan' });
+        return;
+      }
       if (previous === undefined && input.mode && !planning && reported !== permissionMode) {
         input.onCapabilities?.({ modes: this.capabilities.modes.filter((mode) => mode !== input.mode) });
       }
@@ -560,265 +581,272 @@ export class ClaudeAdapter implements AgentAdapter {
       }
     };
 
-    const child = openJsonl({
-      command: this.command,
-      args,
-      cwd: input.cwd,
-      // An `ask` lasts as long as the other agent's whole turn.
-      env: { ...process.env, MCP_TOOL_TIMEOUT: String(2 * 60 * 60_000) },
-      onJson: (value) => {
-        const line = value as {
-          type?: string;
-          subtype?: string;
-          session_id?: string;
-          message?: { id?: string; content?: Block[] };
-          event?: StreamEvent;
-          api_message_id?: string;
-          aborted?: boolean;
-          compact_metadata?: { trigger?: string; pre_tokens?: number; post_tokens?: number };
-          usage?: ResultUsage;
-          result?: string;
-          is_error?: boolean;
-          total_cost_usd?: number;
-          request_id?: string;
-          request?: PermissionRequest;
-          api_error_status?: number;
-          errors?: string[];
-          startup_failure_reason?: string;
-          rate_limit_info?: RateLimitInfo;
-          model?: string;
-          permissionMode?: string;
-          slash_commands?: string[];
-          terminal_slash_commands?: string[];
-          response?: { request_id?: string; subtype?: string; response?: Record<string, unknown> };
-          capabilities?: string[];
-          command_uuid?: string;
-          state?: string;
-          user_message_uuids?: string[];
-          user_message_uuid?: string;
-        };
-
-        if (line.type === 'rate_limit_event') {
-          rateLimit = line.rate_limit_info;
-          const limits = Object.entries(rateLimit?.unifiedWindows ?? {}).flatMap(([name, window]): UsageWindow[] =>
-            typeof window?.utilization === 'number'
-              ? [
-                  {
-                    name: WINDOW_NAMES[name] ?? name,
-                    usedPercent: Math.round(window.utilization * 100),
-                    resetsAt: window.resetsAt ? window.resetsAt * 1000 : undefined,
-                  },
-                ]
-              : [],
-          );
-          if (limits.length) input.onStatus?.({ limits });
-          return;
-        }
-
-        if (line.type === 'control_response') {
-          const id = line.response?.request_id ?? '';
-          const onAnswer = queries.get(id);
-          queries.delete(id);
-          if (line.response?.subtype === 'success') onAnswer?.(line.response.response ?? {});
-          return;
-        }
-
-        if (line.type === 'command_lifecycle') {
-          const current = turn;
-          const steer = current?.steers.get(line.command_uuid ?? '');
-          if (!steer || !current) return;
-          // `started` comes before the result that answers it: only that result, or
-          // `completed` after it, says nothing more of it will run.
-          if (line.state === 'queued') answerSteer(steer, true);
-          else if (line.state === 'started') consume(current, steer);
-          else if (line.state === 'completed') {
-            consume(current, steer);
-            steer.resolved = true;
-          } else if (line.state === 'cancelled') {
-            answerSteer(steer, false);
-            steer.resolved = true;
-          }
-          settleIfDone(current);
-          return;
-        }
-
-        if (line.type === 'system') {
-          if (line.subtype === 'init') {
-            steerable =
-              line.capabilities?.includes('msg_lifecycle_v1') === true &&
-              line.capabilities.includes('interrupt_cancel_queued_v1');
-            // The adapter declares steer; this CLI may be too old to give it.
-            input.onCapabilities?.({ steer: steerable });
-            // Whatever the CLI takes that it did not describe is still a command.
-            this.undescribed = line.slash_commands ?? [];
-            this.terminalOnly = new Set(line.terminal_slash_commands ?? []);
-            publishCommands();
-          }
-          if (line.model) input.onStatus?.({ model: line.model });
-          if (line.permissionMode) reportMode(line.permissionMode);
-        }
-
-        if (line.type === 'control_request') {
-          const respond = (response: Record<string, unknown>) =>
-            child.write({ type: 'control_response', response: { request_id: line.request_id, ...response } });
-          if (line.request?.subtype !== 'can_use_tool') {
-            respond({ subtype: 'error', error: `unsupported request ${line.request?.subtype}` });
-            return;
-          }
-          decide(line.request).then(
-            (response) => respond({ subtype: 'success', response }),
-            (error: Error) => respond({ subtype: 'error', error: error.message }),
-          );
-          return;
-        }
-
-        // A copy being made never reports the conversation it copies as its own.
-        if (line.session_id && line.session_id !== sessionId && line.session_id !== input.forkFrom) {
-          sessionId = line.session_id;
-          turn?.onEvent({ type: 'session', sessionId });
-        }
-        if (!turn) return;
-        // The turn this line belongs to, held for the whole line: what it emits cannot take it away midway.
-        const now = turn;
-
-        if (line.type === 'stream_event') {
-          const event = line.event ?? {};
-          if (event.type === 'message_start') now.streaming = event.message?.id;
-          const message = line.api_message_id ?? now.streaming;
-          if (!message || event.index === undefined) return;
-          if (event.type === 'content_block_start') {
-            now.open.set(message, { index: event.index, type: event.content_block?.type });
-            return;
-          }
-          if (event.type === 'content_block_stop') {
-            if (now.open.get(message)?.index === event.index) now.open.delete(message);
-            return;
-          }
-          if (event.type !== 'content_block_delta') return;
-          const id = `${message}:${event.index}`;
-          if (event.delta?.type === 'text_delta' && event.delta.text) {
-            now.onEvent({ type: 'delta', kind: 'text', id, text: event.delta.text });
-          } else if (event.delta?.type === 'thinking_delta' && event.delta.thinking) {
-            now.onEvent({ type: 'delta', kind: 'reasoning', id, text: event.delta.thinking });
-          }
-        } else if (line.type === 'assistant') {
-          // A block cut short by an interrupt: what it has is not what the agent said.
-          if (line.aborted) return;
-          const message = line.message?.id ?? '';
-          const content = line.message?.content ?? [];
-          const open = now.open.get(message);
-          for (const block of content) {
-            // With partial messages each block comes alone, while the stream has it open.
-            let id: string;
-            if (content.length === 1 && open && (open.type === undefined || open.type === block.type)) {
-              id = `${message}:${open.index}`;
-            } else {
-              const count = now.unstreamed.get(message) ?? 0;
-              now.unstreamed.set(message, count + 1);
-              id = `${message}#${count}`;
-            }
-            if (block.type === 'text' && block.text) {
-              now.lastText = block.text;
-              now.onEvent({ type: 'text', text: block.text, id });
-            } else if (block.type === 'thinking' && block.thinking) {
-              now.onEvent({ type: 'reasoning', text: block.thinking, id });
-            } else if (block.type === 'tool_use') {
-              const name = block.name ?? '';
-              const plan = name === 'ExitPlanMode' ? str((block.input as Record<string, unknown> | undefined)?.plan) : undefined;
-              // The plan it proposes, before it asks to carry it out.
-              if (plan) now.onEvent({ type: 'plan', text: plan, id: `${block.id ?? ''}:plan` });
-              const detail = toolDetail(name, block.input, input.cwd);
-              now.onEvent({
-                type: 'tool_use',
-                id: block.id ?? '',
-                name,
-                input: block.input,
-                ...(detail ? { detail } : {}),
-              });
-            }
-          }
-        } else if (line.type === 'system' && line.subtype === 'compact_boundary') {
-          const { pre_tokens: before, post_tokens: after, trigger } = line.compact_metadata ?? {};
-          const tokens = before !== undefined && after !== undefined ? ` (${before} → ${after} tokens)` : '';
-          now.onEvent({
-            type: 'notice',
-            level: 'info',
-            code: 'compaction',
-            text: `${trigger === 'auto' ? 'Context compacted automatically' : 'Context compacted'}${tokens}.`,
-          });
-        } else if (line.type === 'user') {
-          const content = line.message?.content;
-          for (const block of Array.isArray(content) ? content : []) {
-            if (block.type === 'tool_result') {
-              now.onEvent({
-                type: 'tool_result',
-                id: block.tool_use_id ?? '',
-                isError: block.is_error === true,
-                text: blockText(block.content),
-              });
-            }
-          }
-        } else if (line.type === 'result') {
-          const isError = line.is_error === true || line.subtype !== 'success';
-          // The count starts over when the CLI starts a new conversation (/clear).
-          const costUsd =
-            line.total_cost_usd === undefined
-              ? undefined
-              : line.total_cost_usd >= totalCost
-                ? line.total_cost_usd - totalCost
-                : line.total_cost_usd;
-          totalCost = line.total_cost_usd ?? totalCost;
-          // An interrupt that lost the race with a normal ending changes nothing.
-          const interrupted = isError && now.interrupting;
-          const status = line.api_error_status;
-          // The quota report only explains a failure that has no status of its own.
-          const limited = status === 429 || (status === undefined && rateLimit?.status === 'rejected');
-          const failure: TurnFailure | undefined = !isError
-            ? undefined
-            : line.startup_failure_reason === 'resume_target_not_found'
-              ? { kind: 'transport', sessionReusable: false }
-              : limited
-                ? {
-                    kind: 'usage_limit',
-                    retryAt:
-                      rateLimit?.status === 'rejected' && rateLimit.resetsAt ? rateLimit.resetsAt * 1000 : undefined,
-                  }
-                : status === 401 || status === 403
-                  ? { kind: 'permission' }
-                  : status !== undefined
-                    ? { kind: 'provider' }
-                    : undefined;
-          const outcome: TurnResult = {
-            sessionId,
-            text: interrupted
-              ? 'interrupted'
-              : line.result ||
-                line.errors?.join('; ') ||
-                // A command of the CLI may end with nothing to say.
-                (isError ? `turn ended without an answer (${line.subtype ?? 'unknown'})` : now.lastText),
-            isError,
-            failure,
-            interrupted: interrupted || undefined,
+    let child: ReturnType<typeof openJsonl>;
+    try {
+      child = openJsonl({
+        command: this.command,
+        args,
+        cwd: input.cwd,
+        // An `ask` lasts as long as the other agent's whole turn.
+        env: { ...process.env, MCP_TOOL_TIMEOUT: String(2 * 60 * 60_000) },
+        onJson: (value) => {
+          const line = value as {
+            type?: string;
+            subtype?: string;
+            session_id?: string;
+            message?: { id?: string; content?: Block[] };
+            event?: StreamEvent;
+            api_message_id?: string;
+            aborted?: boolean;
+            compact_metadata?: { trigger?: string; pre_tokens?: number; post_tokens?: number };
+            usage?: ResultUsage;
+            result?: string;
+            is_error?: boolean;
+            total_cost_usd?: number;
+            request_id?: string;
+            request?: PermissionRequest;
+            api_error_status?: number;
+            errors?: string[];
+            startup_failure_reason?: string;
+            rate_limit_info?: RateLimitInfo;
+            model?: string;
+            permissionMode?: string;
+            slash_commands?: string[];
+            terminal_slash_commands?: string[];
+            response?: { request_id?: string; subtype?: string; response?: Record<string, unknown> };
+            capabilities?: string[];
+            command_uuid?: string;
+            state?: string;
+            user_message_uuids?: string[];
+            user_message_uuid?: string;
           };
-          const current = now;
-          if (costUsd !== undefined) current.spent.costUsd = (current.spent.costUsd ?? 0) + costUsd;
-          current.spent.usage = addUsage(current.spent.usage, turnUsage(line.usage));
-          const answered = line.user_message_uuids ?? (line.user_message_uuid ? [line.user_message_uuid] : []);
-          for (const uuid of answered) {
-            const steer = current.steers.get(uuid);
-            if (!steer) continue;
-            consume(current, steer);
-            steer.resolved = true;
+  
+          if (line.type === 'rate_limit_event') {
+            rateLimit = line.rate_limit_info;
+            const limits = Object.entries(rateLimit?.unifiedWindows ?? {}).flatMap(([name, window]): UsageWindow[] =>
+              typeof window?.utilization === 'number'
+                ? [
+                    {
+                      name: WINDOW_NAMES[name] ?? name,
+                      usedPercent: Math.round(window.utilization * 100),
+                      resetsAt: window.resetsAt ? window.resetsAt * 1000 : undefined,
+                    },
+                  ]
+                : [],
+            );
+            if (limits.length) input.onStatus?.({ limits });
+            return;
           }
-          if (!current.partial?.isError) current.partial = outcome;
-          // A steered message still waiting runs next, as part of this turn. After an
-          // interrupt that did not drop it (a cancelled approval ends the turn by itself), drop it now.
-          if (waiting(current) && current.interrupting) child.write(interruptRequest());
-          settleIfDone(current);
-          readContext();
-        }
-      },
-    });
+  
+          if (line.type === 'control_response') {
+            const id = line.response?.request_id ?? '';
+            const onAnswer = queries.get(id);
+            queries.delete(id);
+            if (line.response?.subtype === 'success') onAnswer?.(line.response.response ?? {});
+            return;
+          }
+  
+          if (line.type === 'command_lifecycle') {
+            const current = turn;
+            const steer = current?.steers.get(line.command_uuid ?? '');
+            if (!steer || !current) return;
+            // `started` comes before the result that answers it: only that result, or
+            // `completed` after it, says nothing more of it will run.
+            if (line.state === 'queued') answerSteer(steer, true);
+            else if (line.state === 'started') consume(current, steer);
+            else if (line.state === 'completed') {
+              consume(current, steer);
+              steer.resolved = true;
+            } else if (line.state === 'cancelled') {
+              answerSteer(steer, false);
+              steer.resolved = true;
+            }
+            settleIfDone(current);
+            return;
+          }
+  
+          if (line.type === 'system') {
+            if (line.subtype === 'init') {
+              steerable =
+                line.capabilities?.includes('msg_lifecycle_v1') === true &&
+                line.capabilities.includes('interrupt_cancel_queued_v1');
+              // The adapter declares steer; this CLI may be too old to give it.
+              input.onCapabilities?.({ steer: steerable });
+              // Whatever the CLI takes that it did not describe is still a command.
+              this.undescribed = line.slash_commands ?? [];
+              this.terminalOnly = new Set(line.terminal_slash_commands ?? []);
+              publishCommands();
+            }
+            if (line.model) input.onStatus?.({ model: line.model });
+            if (line.permissionMode) reportMode(line.permissionMode);
+          }
+  
+          if (line.type === 'control_request') {
+            const respond = (response: Record<string, unknown>) =>
+              child.write({ type: 'control_response', response: { request_id: line.request_id, ...response } });
+            if (line.request?.subtype !== 'can_use_tool') {
+              respond({ subtype: 'error', error: `unsupported request ${line.request?.subtype}` });
+              return;
+            }
+            decide(line.request).then(
+              (response) => respond({ subtype: 'success', response }),
+              (error: Error) => respond({ subtype: 'error', error: error.message }),
+            );
+            return;
+          }
+  
+          // A copy being made never reports the conversation it copies as its own.
+          if (line.session_id && line.session_id !== sessionId && line.session_id !== input.forkFrom) {
+            sessionId = line.session_id;
+            turn?.onEvent({ type: 'session', sessionId });
+          }
+          if (!turn) return;
+          // The turn this line belongs to, held for the whole line: what it emits cannot take it away midway.
+          const now = turn;
+  
+          if (line.type === 'stream_event') {
+            const event = line.event ?? {};
+            if (event.type === 'message_start') now.streaming = event.message?.id;
+            const message = line.api_message_id ?? now.streaming;
+            if (!message || event.index === undefined) return;
+            if (event.type === 'content_block_start') {
+              now.open.set(message, { index: event.index, type: event.content_block?.type });
+              return;
+            }
+            if (event.type === 'content_block_stop') {
+              if (now.open.get(message)?.index === event.index) now.open.delete(message);
+              return;
+            }
+            if (event.type !== 'content_block_delta') return;
+            const id = `${message}:${event.index}`;
+            if (event.delta?.type === 'text_delta' && event.delta.text) {
+              now.onEvent({ type: 'delta', kind: 'text', id, text: event.delta.text });
+            } else if (event.delta?.type === 'thinking_delta' && event.delta.thinking) {
+              now.onEvent({ type: 'delta', kind: 'reasoning', id, text: event.delta.thinking });
+            }
+          } else if (line.type === 'assistant') {
+            // A block cut short by an interrupt: what it has is not what the agent said.
+            if (line.aborted) return;
+            const message = line.message?.id ?? '';
+            const content = line.message?.content ?? [];
+            const open = now.open.get(message);
+            for (const block of content) {
+              // With partial messages each block comes alone, while the stream has it open.
+              let id: string;
+              if (content.length === 1 && open && (open.type === undefined || open.type === block.type)) {
+                id = `${message}:${open.index}`;
+              } else {
+                const count = now.unstreamed.get(message) ?? 0;
+                now.unstreamed.set(message, count + 1);
+                id = `${message}#${count}`;
+              }
+              if (block.type === 'text' && block.text) {
+                now.lastText = block.text;
+                now.onEvent({ type: 'text', text: block.text, id });
+              } else if (block.type === 'thinking' && block.thinking) {
+                now.onEvent({ type: 'reasoning', text: block.thinking, id });
+              } else if (block.type === 'tool_use') {
+                const name = block.name ?? '';
+                const plan = name === 'ExitPlanMode' ? str((block.input as Record<string, unknown> | undefined)?.plan) : undefined;
+                // The plan it proposes, before it asks to carry it out.
+                if (plan) now.onEvent({ type: 'plan', text: plan, id: `${block.id ?? ''}:plan` });
+                const detail = toolDetail(name, block.input, input.cwd);
+                now.onEvent({
+                  type: 'tool_use',
+                  id: block.id ?? '',
+                  name,
+                  input: block.input,
+                  ...(detail ? { detail } : {}),
+                });
+              }
+            }
+          } else if (line.type === 'system' && line.subtype === 'compact_boundary') {
+            const { pre_tokens: before, post_tokens: after, trigger } = line.compact_metadata ?? {};
+            const tokens = before !== undefined && after !== undefined ? ` (${before} → ${after} tokens)` : '';
+            now.onEvent({
+              type: 'notice',
+              level: 'info',
+              code: 'compaction',
+              text: `${trigger === 'auto' ? 'Context compacted automatically' : 'Context compacted'}${tokens}.`,
+            });
+          } else if (line.type === 'user') {
+            const content = line.message?.content;
+            for (const block of Array.isArray(content) ? content : []) {
+              if (block.type === 'tool_result') {
+                now.onEvent({
+                  type: 'tool_result',
+                  id: block.tool_use_id ?? '',
+                  isError: block.is_error === true,
+                  text: blockText(block.content),
+                });
+              }
+            }
+          } else if (line.type === 'result') {
+            const isError = line.is_error === true || line.subtype !== 'success';
+            // The count starts over when the CLI starts a new conversation (/clear).
+            const costUsd =
+              line.total_cost_usd === undefined
+                ? undefined
+                : line.total_cost_usd >= totalCost
+                  ? line.total_cost_usd - totalCost
+                  : line.total_cost_usd;
+            totalCost = line.total_cost_usd ?? totalCost;
+            // An interrupt that lost the race with a normal ending changes nothing.
+            const interrupted = isError && now.interrupting;
+            const status = line.api_error_status;
+            // The quota report only explains a failure that has no status of its own.
+            const limited = status === 429 || (status === undefined && rateLimit?.status === 'rejected');
+            const failure: TurnFailure | undefined = !isError
+              ? undefined
+              : line.startup_failure_reason === 'resume_target_not_found'
+                ? { kind: 'transport', sessionReusable: false }
+                : limited
+                  ? {
+                      kind: 'usage_limit',
+                      retryAt:
+                        rateLimit?.status === 'rejected' && rateLimit.resetsAt ? rateLimit.resetsAt * 1000 : undefined,
+                    }
+                  : status === 401 || status === 403
+                    ? { kind: 'permission' }
+                    : status !== undefined
+                      ? { kind: 'provider' }
+                      : undefined;
+            const outcome: TurnResult = {
+              sessionId,
+              text: interrupted
+                ? 'interrupted'
+                : line.result ||
+                  line.errors?.join('; ') ||
+                  // A command of the CLI may end with nothing to say.
+                  (isError ? `turn ended without an answer (${line.subtype ?? 'unknown'})` : now.lastText),
+              isError,
+              failure,
+              interrupted: interrupted || undefined,
+            };
+            const current = now;
+            if (costUsd !== undefined) current.spent.costUsd = (current.spent.costUsd ?? 0) + costUsd;
+            current.spent.usage = addUsage(current.spent.usage, turnUsage(line.usage));
+            const answered = line.user_message_uuids ?? (line.user_message_uuid ? [line.user_message_uuid] : []);
+            for (const uuid of answered) {
+              const steer = current.steers.get(uuid);
+              if (!steer) continue;
+              consume(current, steer);
+              steer.resolved = true;
+            }
+            if (!current.partial?.isError) current.partial = outcome;
+            // A steered message still waiting runs next, as part of this turn. After an
+            // interrupt that did not drop it (a cancelled approval ends the turn by itself), drop it now.
+            if (waiting(current) && current.interrupting) child.write(interruptRequest());
+            settleIfDone(current);
+            readContext();
+          }
+        },
+      });
+    } catch (error) {
+      // The process could not even start (an argument it refuses): the file goes too.
+      forgetConfig();
+      throw error;
+    }
     // The answer lists the commands; the CLI gives it before the first turn.
     query('initialize', (info) => {
       described = ((info.commands ?? []) as ListedCommand[]).flatMap((command): AgentCommand[] => {
@@ -842,6 +870,7 @@ export class ClaudeAdapter implements AgentAdapter {
 
     const died = (detail: string) => {
       alive = false;
+      modeKnown();
       forgetConfig();
       // A CLI too old to fork: neither this copy nor any other can be made with it.
       const cannotFork = input.forkFrom !== undefined && /unknown option.*fork-session/i.test(detail);
@@ -855,9 +884,15 @@ export class ClaudeAdapter implements AgentAdapter {
 
     return {
       get alive() {
-        return alive;
+        // The process may have exited before its output closed (a descendant holds it).
+        return alive && child.running;
       },
       runTurn(prompt, onEvent) {
+        // In plan mode nothing is written before the CLI says it is in plan mode.
+        if (planning && reportedMode === undefined && alive) return knownMode.then(() => this.runTurn(prompt, onEvent));
+        if (planRefused) {
+          return Promise.resolve({ sessionId, text: PLANLESS, isError: true, failure: { kind: 'permission', sessionReusable: true } });
+        }
         if (!alive) {
           return Promise.resolve({
             sessionId,

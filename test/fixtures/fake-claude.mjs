@@ -30,6 +30,7 @@
 //             dies before reporting anything of it
 //   steer-401   a message written during the turn is queued; the turn fails with API error 401,
 //             and the process exits before running the message
+//   orphan-die  starts a process that keeps this one's stdout open for 4 s, then exits
 //   two-blocks  answers with one assistant line of two text blocks, "one" and "two"
 //   mode        answers with its permission mode
 //   plan        proposes a plan with ExitPlanMode and asks to carry it out; allowed, it leaves
@@ -50,6 +51,7 @@
 // any other is answered with "ran <prompt>".
 // It lists its commands in the answer to `initialize` and in the init line,
 // reports a quota before each answer and its context on request.
+import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
 /** Lines held back to go out in one write, as one burst of output. */
@@ -319,6 +321,10 @@ function turn(message) {
   if (action === 'pid') answer(String(process.pid));
   else if (action === 'resume') answer(resume > 0 ? session_id : 'none');
   else if (action === 'die') process.exit(3);
+  else if (action === 'orphan-die') {
+    spawn(process.execPath, ['-e', 'setTimeout(() => {}, 4000)'], { stdio: ['ignore', 1, 'ignore'], detached: true }).unref();
+    setTimeout(() => process.exit(3), 100);
+  }
   else if (action.startsWith('api-')) {
     const status = Number(action.slice(4));
     if (status === 429) {
