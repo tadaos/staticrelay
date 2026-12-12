@@ -68,6 +68,8 @@ Estas são as invariantes. Uma mudança que quebre uma delas precisa de um motiv
 - Toda mudança de estado passa por `commit`, que grava os registros e os eventos numa transação e só depois avisa os ouvintes.
 - Um evento leva o registro inteiro. Não crie eventos do tipo "aconteceu X" sem registro.
 - Os ouvintes recebem os eventos em ordem de `seq`, mesmo quando um ouvinte causa outra mudança durante a entrega.
+- **Os ouvintes nunca rodam dentro de uma operação do motor.** `commit` grava na hora, mas a entrega aos ouvintes (`on` e `onDelta`) é adiada para quando a pilha síncrona em curso termina (`queueMicrotask`, um dreno por vez). Assim o que um ouvinte chamar (`stop`, `interrupt`, `removeAgent`, `submit`…) encontra o motor inteiro, e nunca roda dentro de um callback de adaptador. `stop()` entrega o que estiver na fila antes de resolver, e nada depois; um ouvinte removido não recebe o que ainda esperava. Não acrescente defesa contra reentrância síncrona de ouvinte: ela não acontece.
+- Depois de cada `await` numa operação do motor (abrir a sessão, esperar um `steer`, esperar o turno), a continuação confere de novo se o motor parou, se o agente ainda existe e se o turno ainda é o corrente.
 - Todo pedido pendente termina: respondido, ou expirado quando o turno acaba. Um pedido fora de um turno é recusado na hora.
 - Depois de um pedido de interrupção, qualquer falha do turno conta como interrompido.
 - `stop()` precisa deixar tudo encerrado: turnos abandonados, processos fechados, arquivo de estado fechado.
