@@ -17,6 +17,10 @@
 //   patch-unknown  answers turn/start, then asks to apply a change of an item it never started
 //   done-then-legacy, done-then-elicit  answer "ok", end the turn and, in the same write, ask in
 //                the old form (no turnId) or ask a question of another MCP server (turnId null)
+//   unanswered-done-then-legacy, unanswered-done-then-req, unanswered-legacy-then-done  as
+//                done-then-legacy, but turn/start is answered only 50 ms after that write; "req"
+//                asks in the current form, naming the turn that ended; "legacy-then-done" asks
+//                before the turn/completed, in the same write
 //   net-<host>  asks for network access to <host>, as Codex does: no command and no cwd, the
 //         destination in `networkApprovalContext`, the same reason for every host
 //   question  asks the user a question and answers with what came back
@@ -87,6 +91,7 @@
 // right after the answer to `thread/resume`, as Codex 0.175.0 does (`--no-replay`
 // leaves that out, as Codex does when it cannot tell which turn they belong to).
 // Token counts are thread-wide totals that grow across turns, as Codex's do.
+// With `--answer-log=<file>` every answer to a request of the server is appended to <file>.
 // Started with `--mute-initialize` it never answers `initialize`; with
 // `--slow-compact` a compaction only ends when interrupted; with `--compact-foreign` it first asks,
 // before its turn/started, for a turn that is not it, and ends once that request is answered.
@@ -371,6 +376,20 @@ createInterface({ input: process.stdin }).on('line', (line) => {
             .map((line) => `${JSON.stringify(line)}\n`)
             .join(''),
         );
+        break;
+      }
+      if (action.startsWith('unanswered-')) {
+        const legacy = { method: 'execCommandApproval', id: 1000 + turns, params: { conversationId: threadId, callId: 'c', approvalId: null, command: ['touch', 'x'], cwd: '.', reason: null, parsedCmd: [] } };
+        const current = { method: 'item/commandExecution/requestApproval', id: 1000 + turns, params: { threadId, turnId, itemId: 'cmd-x', command: 'touch x', cwd: '.', reason: null } };
+        const request = action === 'unanswered-done-then-req' ? current : legacy;
+        const done = [
+          { method: 'item/completed', params: { turnId, item: { type: 'agentMessage', id: `msg-${turnId}`, text: 'ok' } } },
+          { method: 'turn/completed', params: { turn: { id: turnId, status: 'completed', error: null } } },
+        ];
+        active = undefined;
+        const burst = action === 'unanswered-legacy-then-done' ? [request, ...done] : [...done, request];
+        process.stdout.write(burst.map((line) => `${JSON.stringify(line)}\n`).join(''));
+        setTimeout(() => send({ id: message.id, result: { turn: { id: turnId } } }), 50);
         break;
       }
       if (action === 'legacy-early' || action === 'elicit-early') {
@@ -673,10 +692,9 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     }
     case undefined: {
       const answerLog = process.argv.find((arg) => arg.startsWith('--answer-log='))?.slice(13);
-      if (answerLog && message.id >= 1000) {
-        appendFileSync(answerLog, `${JSON.stringify(message.result ?? message.error)}\n`);
-        break;
-      }
+      // Every answer to a request of ours is logged; those of the requests numbered from 1000 end there.
+      if (answerLog) appendFileSync(answerLog, `${JSON.stringify(message.result ?? message.error)}\n`);
+      if (answerLog && message.id >= 1000) break;
       // The answer to our approval request.
       const turnId = `turn-${turns}`;
       if (message.result?.answers) {
