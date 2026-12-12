@@ -267,7 +267,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 
 | # | Tarefa | Depende de | Estado |
 |---|---|---|---|
-| 9 | Versão do protocolo, versão do esquema e capacidades declaradas | — | em andamento |
+| 9 | Versão do protocolo, versão do esquema e capacidades declaradas | — | **feita** (2026-12-12) |
 | 10 | Itens ricos: raciocínio, texto parcial, tipos de item e uso de tokens | 9 | pendente |
 | 11 | Anexos e imagens nas mensagens | 10 | pendente |
 | 12 | Fila editável e mensagem no meio do turno | 9 | pendente |
@@ -341,10 +341,29 @@ Fora do roteiro, por serem da interface ou do host e não do motor: PRs, issues 
 - Teste de que o registro do agente leva as capacidades do adaptador, e de que os dois adaptadores declaram as suas.
 - `npm run typecheck`, `npm test` e `npm run build` passam.
 
+**Feita em 2026-12-12.** Pacote em 0.3.0, `PROTOCOL_VERSION = 1`, esquema na versão 1 (sem migração de verdade). Notas para as próximas tarefas:
+
+- *Versão do pacote no `auth`.* Vem de `src/version.ts` (`VERSION`), não de uma leitura do `package.json` em tempo de execução: o staticCore empacota o motor, e aí o caminho relativo ao `package.json` não vale. O teste do `auth` compara a resposta com o `package.json`, então esquecer de subir uma das duas quebra o teste. O `AGENTS.md` diz isso nos passos de lançamento.
+- *`incompatible`.* O token é conferido antes da versão: quem não tem o token não fica sabendo nada do servidor. Qualquer `protocol` presente e diferente de `PROTOCOL_VERSION` (inclusive um texto como `"1"`) é recusado. A conexão fecha com o código 4426 (a especificação não dava um; 4401 já é o de `unauthorized`).
+- *`src/protocol.ts`* deixou de ser "só tipos": tem a constante `PROTOCOL_VERSION`, sem nenhum import em tempo de execução, então continua leve para clientes. `src/index.ts` exporta `PROTOCOL_VERSION`, `VERSION`, `SCHEMA_VERSION`, `MIGRATIONS` e os tipos `Migration` e `StoreOptions`.
+- *Migração.* A especificação diz "uma função que recebe o banco" e que a migração que muda a forma de um registro apaga o log, sem dizer como ela avisa isso. Decisão: `Migration = (db) => void | { recordsReshaped?: boolean }`; se alguma das que rodaram devolve `recordsReshaped: true`, o log é apagado no fim, na mesma transação. `SCHEMA_VERSION` é `MIGRATIONS.length + 1`, então a versão sobe sozinha ao acrescentar uma migração. O `Store` aceita `{ migrations }` só para os testes.
+- *Ordem ao abrir o arquivo.* A versão é lida antes de qualquer escrita (inclusive o `PRAGMA journal_mode = WAL`), para o arquivo de versão maior ficar idêntico, byte a byte; o teste confere o hash. A criação das tabelas, o carimbo da versão (chave `schema` na `meta`) e as migrações vão numa transação só: um arquivo da 0.2.0 cuja migração falha nem ganha a `meta`.
+- *Capacidades opcionais.* Os campos de `AdapterCapabilities` são booleanos opcionais, ausente valendo "não": um adaptador de fora não quebra quando uma tarefa acrescenta um campo, e um registro antigo lido por um cliente novo também não. Os dois adaptadores usam `satisfies Required<AdapterCapabilities>`, então o compilador obriga a declarar cada campo novo neles.
+- *O que cada adaptador declara.* Claude: tudo. Codex: `declineMessage`, `planMode` e `cost` falsos. `declineMessage` do Codex é falso porque só o formato antigo de pedido leva o motivo; os pedidos atuais não, e o adaptador não escolhe qual formato o Codex manda. `commands` do Codex é verdadeiro, mas só há `/compact`.
+- *Registro do agente.* `capabilities` é uma cópia gravada no `addAgent`. Um arquivo da 0.2.0 não tem o campo até o agente ser adicionado de novo; o `strelay serve` faz isso com todos na subida, então na prática ele aparece logo. Não precisou de migração: é campo opcional novo.
+- *Desvio por nome no motor.* Não havia. O único uso de `record.adapter` no motor é emprestar a lista de comandos de outro agente do mesmo CLI até o novo listar a sua; isso é identidade do CLI, não uma decisão sobre o que ele suporta, e ficou como estava. O motor ainda não lê nenhuma capacidade: nada nele dependia delas.
+- *Capacidades no `auth`.* O servidor chama cada fábrica de `adapters` uma vez, ao subir, para ler as capacidades. As fábricas de hoje só constroem o objeto, sem subir processo.
+- *Não verificado:* um cliente real (o staticCore) contra a resposta nova do `auth`; o motor empacotado por bundler lendo `VERSION`; agentes reais (nada nesta tarefa depende do CLI de verdade).
+
 ---
 
 ## Pendências do staticCore
 
 O staticCore mantém uma cópia manual do contrato (veja "Clientes" no `AGENTS.md`) e não é alterado durante este trabalho. Cada mudança de contrato acrescenta aqui o que ele precisa atualizar.
 
-- Nenhuma ainda.
+- **Tarefa 9 (0.3.0).** Na cópia do contrato (`src/renderer/engine/protocol.ts`):
+  - `auth` aceita `protocol?: number` e responde `{ ok: true, protocol, version, adapters }`. O cliente deve mandar `protocol: 1` (`PROTOCOL_VERSION`) para ser recusado com clareza por um servidor incompatível.
+  - `ErrorCode` ganha `incompatible`; a conexão recusada fecha com o código 4426.
+  - `ConnectionFile` (`server.json`) ganha `protocol`.
+  - `AgentRecord` ganha `capabilities?: AdapterCapabilities` (`interrupt`, `approvals`, `questions`, `declineMessage`, `planMode`, `commands`, `cost`, `resume`, todos booleanos opcionais). O card pode usá-las em vez do nome do adaptador (por exemplo, para mostrar custo ou o campo de motivo da recusa).
+  - Empacotar o motor de novo.
