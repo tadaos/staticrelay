@@ -259,8 +259,8 @@ Tudo o que o motor sabe são registros de seis tipos:
 
 - arquivo novo recebe a versão atual;
 - arquivo da 0.2.0 (tem registros e não tem `meta`) vale como versão 1 e é carimbado;
-- arquivo de versão menor passa pelas migrações, em ordem, numa transação só: ou todas valem, ou o arquivo fica como estava (inclusive o modo de journal) e o motor não abre;
-- arquivo de versão maior, gravado por um motor mais novo, não é aberto nem alterado, nem ele nem o `-wal` e o `-shm` que uma queda tenha deixado: o `Engine` lança um erro que diz isso.
+- arquivo de versão menor passa pelas migrações, em ordem, numa transação só: ou todas valem, ou o arquivo fica como estava (inclusive o modo de journal) e o motor não abre. Depois de abrir, o motor passa o arquivo para o modo WAL; se outra conexão o segura nesse momento, segue com o modo que ele tem;
+- arquivo de versão maior, gravado por um motor mais novo, não é aberto e o seu conteúdo não muda (nenhuma linha, nem a versão, nem o modo de journal): o `Engine` lança um erro que diz isso. Se uma queda deixou um `-wal` pendente, o SQLite pode incorporá-lo ao arquivo principal ao fechar a conexão; o conteúdo continua o mesmo. Garantir também os bytes dos arquivos exigiria ler a versão sem nenhuma conexão de escrita, e isso trouxe mais defeitos do que resolvia.
 
 A decisão vale pela versão lida dentro da transação que grava: se outro motor migrou o arquivo no meio da abertura, ele é recusado, não carimbado de volta.
 

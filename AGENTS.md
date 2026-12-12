@@ -71,7 +71,7 @@ Estas são as invariantes. Uma mudança que quebre uma delas precisa de um motiv
 - Todo pedido pendente termina: respondido, ou expirado quando o turno acaba. Um pedido fora de um turno é recusado na hora.
 - Depois de um pedido de interrupção, qualquer falha do turno conta como interrompido.
 - `stop()` precisa deixar tudo encerrado: turnos abandonados, processos fechados, arquivo de estado fechado.
-- Um arquivo de estado de versão maior que `SCHEMA_VERSION` não é aberto nem alterado. As migrações rodam numa transação só, junto com o carimbo da versão.
+- Um arquivo de estado de versão maior que `SCHEMA_VERSION` não é aberto, e o seu conteúdo não muda (o SQLite pode incorporar um WAL pendente ao fechar). A versão é lida sob o bloqueio de escrita, e as migrações rodam nessa mesma transação, junto com o carimbo da versão.
 
 **Servidor**
 
