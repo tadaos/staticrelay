@@ -213,6 +213,11 @@ interface AgentState {
 interface ProcessEntry {
   session: AgentSession;
   gone: boolean;
+  /**
+   * Waits told when it is seen gone. The entry watches `exited` once, as the
+   * session opens; a wait joins here and leaves when it ends, however it ends.
+   */
+  exitListeners: Set<() => void>;
   /** It outlived a kill and `EXIT_CAP_MS`: messages fail instead of waiting for it. */
   stuck?: boolean;
   /** The wait under way, shared by whoever waits. */
@@ -1568,7 +1573,11 @@ export class Engine {
     this.pump(agent);
   }
 
-  private pump(agent: AgentState): void {
+  /**
+   * `gaveUp`: the earlier process the queue just waited for, in vain, on behalf
+   * of the message that starts now: its turn fails at once instead of waiting again.
+   */
+  private pump(agent: AgentState, gaveUp?: ProcessEntry): void {
     if (agent.busy || this.stopped || agent.record.held || this.agents.get(agent.spec.name) !== agent) return;
     // Its turn to start comes once the running turn has said whether it took it.
     if (agent.inbox[0]?.steering) return;
@@ -1580,10 +1589,10 @@ export class Engine {
       if (this.waitingExit.has(agent)) return;
       this.waitingExit.add(agent);
       this.running++;
-      void this.awaitGone(earlier).then(() => {
+      void this.awaitGone(earlier).then((gone) => {
         this.waitingExit.delete(agent);
         this.running--;
-        this.pump(agent);
+        this.pump(agent, gone ? undefined : earlier);
         this.wakeIfIdle();
       });
       return;
@@ -1591,7 +1600,7 @@ export class Engine {
     const message = agent.inbox.shift()!;
     agent.busy = true;
     this.running++;
-    void this.runTurn(agent, message).finally(() => {
+    void this.runTurn(agent, message, gaveUp).finally(() => {
       agent.busy = false;
       this.running--;
       this.pump(agent);
@@ -1599,7 +1608,7 @@ export class Engine {
     });
   }
 
-  private async runTurn(agent: AgentState, message: Message): Promise<void> {
+  private async runTurn(agent: AgentState, message: Message, gaveUp?: ProcessEntry): Promise<void> {
     const { spec } = agent;
     this.turns++;
     const turn = this.nextTurnId++;
@@ -1778,7 +1787,11 @@ export class Engine {
       }
       const earlier = this.pendingExit(agent);
       if (earlier) {
-        const gone = await Promise.race([this.awaitGone(earlier), abandoned.then(() => true)]);
+        // One wait per attempt to open: the one the queue made for this message counts.
+        const gone =
+          earlier === gaveUp && earlier.stuck
+            ? false
+            : await Promise.race([this.awaitGone(earlier), abandoned.then(() => true)]);
         if (abandonedWith || this.gone(agent)) throw new Error(this.gone(agent) ?? 'abandoned');
         if (current.interrupting) throw new Error('interrupted');
         // Two processes of the CLI on one conversation could corrupt it: no session rather than a second one.
@@ -2169,13 +2182,15 @@ export class Engine {
       this.processes.delete(name);
       return;
     }
-    const entry: ProcessEntry = { session, gone: false };
+    const entry: ProcessEntry = { session, gone: false, exitListeners: new Set() };
     this.processes.set(name, entry);
     this.unexited.add(entry);
     const seen = () => {
       entry.gone = true;
       this.unexited.delete(entry);
       if (this.processes.get(name) === entry) this.processes.delete(name);
+      for (const told of [...entry.exitListeners]) told();
+      entry.exitListeners.clear();
     };
     session.exited.then(seen, seen);
   }
@@ -2204,11 +2219,13 @@ export class Engine {
     if (untilStop && this.stopped) return Promise.resolve('stopped');
     let timer: NodeJS.Timeout | undefined;
     let giveUp: (() => void) | undefined;
+    let gone: (() => void) | undefined;
     return Promise.race([
-      entry.session.exited!.then(
-        () => 'gone' as const,
-        () => 'gone' as const,
-      ),
+      // Through the entry's one watch of `exited`: a wait that ends leaves nothing hanging on it.
+      new Promise<'gone'>((done) => {
+        gone = () => done('gone');
+        entry.exitListeners.add(gone);
+      }),
       new Promise<'late'>((done) => (timer = this.setTimer(() => done('late'), ms))),
       ...(untilStop
         ? [
@@ -2221,6 +2238,7 @@ export class Engine {
     ]).finally(() => {
       this.clearTimer(timer);
       if (giveUp) this.haltListeners.delete(giveUp);
+      if (gone) entry.exitListeners.delete(gone);
     });
   }
 
