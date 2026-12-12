@@ -1,4 +1,8 @@
+import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import type { EngineEvent, RecordChange } from './types.ts';
 
 const key = (change: RecordChange): string =>
@@ -27,6 +31,66 @@ export const SCHEMA_VERSION = MIGRATIONS.length + 1;
 export interface StoreOptions {
   /** Replaces `MIGRATIONS`, and so the current version; for tests. */
   migrations?: readonly Migration[];
+  /** Runs between the first look at the version and the write lock; for tests. */
+  beforeLock?: () => void;
+}
+
+const tooNew = (path: string, found: number, current: number) =>
+  new Error(
+    `the state in ${path} was written by a newer version of the engine (schema ${found}; this one reads up to ${current})`,
+  );
+
+const setMeta = (db: DatabaseSync, key: string, value: string) =>
+  db
+    .prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value')
+    .run(key, value);
+
+/**
+ * Schema version of the file as found: undefined for a new one, 1 for one of
+ * 0.2.0 (records but no `meta`).
+ */
+function storedVersion(db: DatabaseSync): number | undefined {
+  const tables = new Set(
+    db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name as string),
+  );
+  if (tables.has('meta')) {
+    const row = db.prepare("SELECT value FROM meta WHERE key = 'schema'").get();
+    if (row) return Number(row.value);
+  }
+  return tables.has('records') ? 1 : undefined;
+}
+
+/**
+ * Reads the version without touching the file or its `-wal` and `-shm`. A
+ * normal connection folds a pending WAL into the file when it closes, and even
+ * a read-only one rewrites `-shm` or leaves new side files. So: `immutable`
+ * when there is no WAL to read, otherwise a copy. Undefined when it cannot
+ * tell; the check under the write lock still decides.
+ */
+function probeVersion(path: string): number | undefined {
+  if (!existsSync(path)) return undefined;
+  const wal = `${path}-wal`;
+  let copyDir: string | undefined;
+  let db: DatabaseSync | undefined;
+  try {
+    if (existsSync(wal) && statSync(wal).size > 0) {
+      copyDir = mkdtempSync(join(tmpdir(), 'strelay-probe-'));
+      const copy = join(copyDir, 'state.db');
+      copyFileSync(path, copy);
+      copyFileSync(wal, `${copy}-wal`);
+      db = new DatabaseSync(copy);
+    } else {
+      const url = pathToFileURL(path);
+      url.searchParams.set('immutable', '1');
+      db = new DatabaseSync(url, { readOnly: true });
+    }
+    return storedVersion(db);
+  } catch {
+    return undefined;
+  } finally {
+    db?.close();
+    if (copyDir) rmSync(copyDir, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -41,23 +105,28 @@ export class Store {
   private open = true;
   /** Schema version of the open file. */
   readonly schemaVersion: number;
+  /**
+   * Last seq of a log that a migration cleared because the records changed
+   * shape: a client that saw no later event needs a snapshot. 0 when none did.
+   */
+  private readonly clearedThrough: number;
 
   /** Without a path the state lives in memory and ends with the process. */
   constructor(path = ':memory:', options: StoreOptions = {}) {
     const migrations = options.migrations ?? MIGRATIONS;
     const current = migrations.length + 1;
+    // Refused before any connection that could change the file, even on close.
+    const probed = path === ':memory:' ? undefined : probeVersion(path);
+    if (probed !== undefined && probed > current) throw tooNew(path, probed, current);
     this.db = new DatabaseSync(path);
     try {
-      // Read before writing anything: a file of a newer engine must stay as it is.
-      const found = this.storedVersion();
-      if (found !== undefined && found > current) {
-        throw new Error(
-          `the state in ${path} was written by a newer version of the engine (schema ${found}; this one reads up to ${current})`,
-        );
-      }
-      if (path !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+      options.beforeLock?.();
+      // The version that counts is the one read under the write lock: another
+      // engine may have migrated the file since the probe.
       this.db.exec('BEGIN IMMEDIATE');
       try {
+        const found = storedVersion(this.db);
+        if (found !== undefined && found > current) throw tooNew(path, found, current);
         this.db.exec(`
           CREATE TABLE IF NOT EXISTS records (
             type TEXT NOT NULL,
@@ -77,42 +146,33 @@ export class Store {
         for (let version = found ?? current; version < current; version++) {
           reshaped = migrations[version - 1](this.db)?.recordsReshaped === true || reshaped;
         }
-        // Not a reset of the numbering: sqlite_sequence keeps the last seq.
-        if (reshaped) this.db.exec('DELETE FROM events');
-        this.db
-          .prepare("INSERT INTO meta (key, value) VALUES ('schema', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
-          .run(String(current));
+        if (reshaped) {
+          // Not a reset of the numbering: sqlite_sequence keeps the last seq.
+          this.db.exec('DELETE FROM events');
+          setMeta(this.db, 'log_cleared_through', String(this.lastSeq()));
+        }
+        setMeta(this.db, 'schema', String(current));
         this.db.exec('COMMIT');
       } catch (error) {
         this.db.exec('ROLLBACK');
         throw error;
       }
+      // Only once the file is known to be ours: a refused or failed open keeps its journal mode.
+      if (path !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
     } catch (error) {
-      this.db.close();
       this.open = false;
+      this.db.close();
       throw error;
     }
     this.schemaVersion = current;
+    this.clearedThrough = Number(
+      this.db.prepare("SELECT value FROM meta WHERE key = 'log_cleared_through'").get()?.value ?? 0,
+    );
     // Updating in place keeps the row where it was, so records read back in creation order.
     this.upsert = this.db.prepare(
       'INSERT INTO records (type, id, data) VALUES (?, ?, ?) ON CONFLICT (type, id) DO UPDATE SET data = excluded.data',
     );
     this.append = this.db.prepare('INSERT INTO events (ts, type, data) VALUES (?, ?, ?)');
-  }
-
-  /**
-   * Schema version of the file as found: undefined for a new one, 1 for one of
-   * 0.2.0 (records but no `meta`).
-   */
-  private storedVersion(): number | undefined {
-    const tables = new Set(
-      this.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name as string),
-    );
-    if (tables.has('meta')) {
-      const row = this.db.prepare("SELECT value FROM meta WHERE key = 'schema'").get();
-      if (row) return Number(row.value);
-    }
-    return tables.has('records') ? 1 : undefined;
   }
 
   /**
@@ -167,7 +227,7 @@ export class Store {
     if (!this.open) return [];
     const oldest = this.db.prepare('SELECT MIN(seq) AS min FROM events').get()?.min;
     const kept = oldest === null || oldest === undefined ? this.lastSeq() + 1 : Number(oldest);
-    if (seq < kept - 1) return undefined;
+    if (seq < kept - 1 || (this.clearedThrough > 0 && seq <= this.clearedThrough)) return undefined;
     return this.db
       .prepare('SELECT seq, ts, type, data FROM events WHERE seq > ? ORDER BY seq')
       .all(seq)

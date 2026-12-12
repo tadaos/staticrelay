@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -223,6 +223,11 @@ function writeOldFormat(dbPath: string): void {
 }
 
 const digest = (path: string) => createHash('sha256').update(readFileSync(path)).digest('hex');
+/** The state file and its side files, as they are on disk. */
+const files = (dbPath: string) =>
+  Object.fromEntries(
+    ['', '-wal', '-shm'].map((suffix) => [suffix, existsSync(dbPath + suffix) ? digest(dbPath + suffix) : null]),
+  );
 
 test('a state file of 0.2.0 opens, is stamped with its version and keeps its records', async () => {
   const dbPath = join(tempDir(), 'state.db');
@@ -251,11 +256,61 @@ test('a state file of a newer engine is refused and left untouched', async () =>
   const db = new DatabaseSync(dbPath);
   db.prepare("UPDATE meta SET value = ? WHERE key = 'schema'").run(String(SCHEMA_VERSION + 1));
   db.close();
-  const before = digest(dbPath);
+  const before = files(dbPath);
 
   expect(() => new Engine({ dbPath })).toThrow(/newer version of the engine/);
-  expect(digest(dbPath)).toBe(before);
+  expect(files(dbPath)).toEqual(before);
   expect(schemaOf(dbPath)).toBe(String(SCHEMA_VERSION + 1));
+});
+
+test('a state file of a newer engine that crashed is refused without folding in its WAL', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const child = spawn(process.execPath, [fixture('newer-state.ts'), dbPath], { stdio: ['ignore', 'pipe', 'inherit'] });
+  await new Promise<void>((ready, failed) => {
+    child.stdout.on('data', (chunk: Buffer) => String(chunk).includes('ready') && ready());
+    child.on('exit', (code) => failed(new Error(`the run ended by itself with code ${code}`)));
+  });
+  child.removeAllListeners('exit');
+  const exited = new Promise((res) => child.on('exit', res));
+  child.kill('SIGKILL');
+  await exited;
+  expect(statSync(`${dbPath}-wal`).size).toBeGreaterThan(0);
+  const before = files(dbPath);
+
+  expect(() => new Engine({ dbPath })).toThrow(/newer version of the engine/);
+  expect(files(dbPath)).toEqual(before);
+});
+
+test('the version is decided under the write lock: a file migrated meanwhile is refused, not stamped back', () => {
+  const dbPath = join(tempDir(), 'state.db');
+  new Store(dbPath).close();
+  const newer: Migration = (db) => db.exec('CREATE TABLE extra (x TEXT)');
+
+  expect(
+    () => new Store(dbPath, { beforeLock: () => new Store(dbPath, { migrations: [newer] }).close() }),
+  ).toThrow(/newer version of the engine/);
+  expect(schemaOf(dbPath)).toBe('2');
+});
+
+test('a refused or failed open leaves the journal mode of the file as it was', () => {
+  const dbPath = join(tempDir(), 'state.db');
+  writeOldFormat(dbPath);
+  const journal = () => {
+    const db = new DatabaseSync(dbPath);
+    try {
+      return db.prepare('PRAGMA journal_mode').get()?.journal_mode;
+    } finally {
+      db.close();
+    }
+  };
+  expect(journal()).toBe('delete');
+  const broken: Migration = () => {
+    throw new Error('migration bug');
+  };
+  expect(() => new Store(dbPath, { migrations: [broken] })).toThrow('migration bug');
+  expect(journal()).toBe('delete');
+  new Store(dbPath).close();
+  expect(journal()).toBe('wal');
 });
 
 test('migrations run once, in order; one that reshapes records clears the log but not the numbering', () => {
@@ -284,14 +339,19 @@ test('migrations run once, in order; one that reshapes records clears the log bu
   expect(store.schemaVersion).toBe(3);
   expect(store.all('agent')).toEqual([{ name: 'a', adapter: 'fake', purpose: 'old', sessionId: 's-old', busy: false }]);
   expect(store.lastSeq()).toBe(3);
-  // A client with an old cursor gets a snapshot, as after a prune.
+  // Any cursor from before the migration, even the latest, gets a snapshot: the records changed shape.
   expect(store.eventsAfter(1)).toBeUndefined();
-  expect(store.eventsAfter(3)).toEqual([]);
+  expect(store.eventsAfter(3)).toBeUndefined();
   const [event] = store.put([{ type: 'turn', record: { id: 2, agent: 'a', messageId: 1, status: 'running', startedAt: 3 } }]);
   expect(event!.seq).toBe(4);
+  expect(store.eventsAfter(3)).toBeUndefined();
+  expect(store.eventsAfter(4)).toEqual([]);
   store.close();
 
-  new Store(dbPath, { migrations }).close();
+  const again = new Store(dbPath, { migrations });
+  expect(again.eventsAfter(3)).toBeUndefined();
+  expect(again.eventsAfter(4)).toEqual([]);
+  again.close();
   expect(calls).toHaveLength(2);
   expect(schemaOf(dbPath)).toBe('3');
 });
