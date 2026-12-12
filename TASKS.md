@@ -272,7 +272,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 | 11 | Anexos e imagens nas mensagens | 10 | pendente |
 | 12 | Fila editável e mensagem no meio do turno | 9 | **feita** (2026-12-12) |
 | 13 | Modos de execução e de interação unificados | 9 | **feita** (2026-12-12) |
-| 14 | Conversas: histórico por agente, título, arquivo e bifurcação | 9 | pendente |
+| 14 | Conversas: histórico por agente, título, arquivo e bifurcação | 9 | em andamento |
 | 15 | Delegação pelo agente: criar agentes, tarefas com resultado, cancelar e acordar | 12, 14 | pendente |
 | 16 | Catálogo de modelos e opções; troca de provedor com a conversa | 14, 17 | pendente |
 | 17 | Transferência de contexto entre conversas | 14 | pendente |
@@ -726,6 +726,53 @@ Observado: numa das rodadas completas, o teste antigo "a server that never answe
 - **C3. `/compact`.** Quando o `turn/started` diz o id da compactação, os pedidos pendentes que nomeiam outro turno são retirados, como na resposta a `turn/start`. CLI falsa: `--compact-foreign`.
 
 *Não verificado de verdade (inclusive depois das revisões):* as correções das quatro revisões só com CLIs falsas, nenhuma com agentes reais (em especial a ponte por segredo com um Claude e um Codex de verdade); as correções da revisão só com CLIs falsas, nenhuma com agentes reais; o que o `auto` dos dois barra; o Claude com um modo desligado nas configurações do usuário (só a CLI falsa com `--refuse-mode`); um Codex sem `approvalsReviewer` ou sem `collaborationMode` (só a CLI falsa); o "aceito na sessão" depois de reiniciar o motor com um CLI real (só adaptadores do teste); `strelay run`/`serve` com `mode` no config; o servidor e o staticCore com os campos novos (só o cliente de teste); se o modo de plano do Codex fica na thread depois de `thread/resume` (o adaptador manda `collaborationMode` em todo turno, então não depende disso).
+
+---
+
+## 14. Conversas: histórico por agente, título, arquivo e bifurcação
+
+**Problema.** Um agente tem uma conversa só. `session.reset` a esquece para sempre, mesmo que o CLI ainda a tenha em disco; não há como voltar a ela, dar-lhe um nome, nem partir de uma conversa para explorar outro caminho sem perder a original. Um agente removido só volta se o cliente souber recriá-lo com as mesmas opções.
+
+**No T3** (commit c7c6075; levantamento em `notes/levantamento-t3.md`, seção 1). A thread é a conversa do app e a sessão do provedor é um anexo substituível. `thread.fork` cria uma thread nova com `forkedFrom`; na primeira mensagem ela vira bifurcação nativa (`forkSession` no Claude, `thread/fork` no Codex) ou contexto portátil quando o provedor não bifurca. Há arquivar, desarquivar, renomear e título gerado por uma chamada barata ao modelo. Não copiamos: título gerado por modelo, fixar, adiar, grupos, importação de sessões nativas.
+
+**Levantado nos CLIs** (Claude Code 2.1.346 e Codex 0.175.0; `sondas/achados.md`, itens 6 e 7).
+- Claude: `--resume <id> --fork-session` cria uma conversa nova a partir da antiga. O `session_id` novo só aparece na linha `system`/`init` do primeiro turno. A original continua retomável e não recebe o que se disse na bifurcação.
+- Codex: `thread/fork` devolve uma thread nova, que lembra da conversa até ali e é independente. Ela volta ao modelo e ao esforço padrão: quem bifurca reenvia `model` e as políticas. `forkedFromId` não é confiável em `thread/list`.
+
+**O que fazer.**
+
+*Histórico de conversas*
+- Registro novo `conversation`, um por conversa de um agente: `{ agent, sessionId, title?, createdAt, lastUsedAt, forkedFrom? }`. É criado quando o adaptador informa uma sessão nova e atualizado a cada turno que roda nela.
+- `session.reset` (e o `/clear`) deixa de apagar: a conversa antiga fica no histórico e o agente começa outra.
+- `session.switch { agent, sessionId }` (`engine.switchSession`): o próximo turno do agente continua essa conversa. Só para conversas do histórico do próprio agente; recusado no meio de um turno. O que foi aceito "na sessão" não acompanha a troca: ele vive na sessão aberta (tarefa 13) e a troca de conversa fecha o processo.
+- `session.forget { agent, sessionId }` (`engine.forgetSession`): tira uma conversa do histórico. Não apaga nada do CLI. A conversa atual não pode ser esquecida.
+- Título: `session.rename { agent, sessionId, title }`. Sem título dado, vale o começo da primeira mensagem do usuário naquela conversa (cortado em 80 caracteres), gravado quando a conversa é criada.
+
+*Arquivar e restaurar um agente*
+- `agent.remove` já guarda o registro e a conversa. Falta a volta: `agent.restore { name }` (`engine.restoreAgent`) recria o agente removido com o adaptador, as opções, os pares e a conversa que ele tinha. Recusado se o nome está em uso ou o adaptador não está registrado.
+
+*Bifurcar*
+- `agent.fork { from, agent }` (`engine.forkAgent`): cria o agente descrito em `agent` (mesma forma de `agent.add`; o que faltar vem do agente de origem) com uma conversa que começa como cópia da conversa atual de `from`.
+- `SessionInput` ganha `forkFrom?`: a sessão a bifurcar na abertura. Capacidade nova `fork`. Claude: `--resume <forkFrom> --fork-session`. Codex: `thread/fork` e depois os turnos na thread nova, reenviando modelo e políticas como já faz a cada turno.
+- A bifurcação acontece na abertura da primeira sessão do agente novo, isto é, no primeiro turno dele. Até lá o registro do agente leva `forkFrom`. Se a abertura falhar, o turno falha com a classe certa e o agente continua com `forkFrom`, para tentar de novo.
+- Recusado quando: `from` não tem conversa; `from` está no meio de um turno; o adaptador de `from` não declara `fork`; o adaptador pedido é diferente do de `from` (levar a conversa entre CLIs diferentes é a tarefa 17).
+- O registro `conversation` da bifurcação leva `forkedFrom { agent, sessionId }`.
+
+*Estado e contrato.* `Snapshot.conversations`; evento `conversation`. Um registro novo não precisa de migração, mas os arquivos antigos não têm histórico: na subida, cada agente com `sessionId` e sem registro de conversa ganha um. Versão 0.7.0. `PROTOCOL_VERSION` não sobe. Uma linha em "Pendências do staticCore".
+
+*CLI e documentação.* `strelay run --resume` continua valendo. `README.md`: conceitos (conversa e agente), comandos do servidor, API, "Escrever um adaptador".
+
+*Também nesta tarefa: aviso de nova tentativa do Codex.* Quando o modelo está sem capacidade, o `codex app-server` manda a notificação `error` com `willRetry: true` (visto no 0.175.0: `message: "Reconnecting... 1/5"`, `codexErrorInfo: "serverOverloaded"`, `additionalDetails: "Selected model is at capacity…"`) e o turno fica mudo até a tentativa dar certo ou esgotar. Hoje o adaptador ignora essas notificações, o que é certo para a falha do turno, mas o cliente não vê nada. Passam a virar `notice` de nível `info`, com o código `retrying` e o texto da mensagem e dos detalhes; continuam sem encerrar o turno.
+
+**Fora do escopo.** Título gerado por modelo; listar ou importar conversas que o CLI tem e o motor não conhece; apagar conversas do CLI; bifurcar a partir de um ponto anterior da conversa; bifurcar entre adaptadores diferentes (tarefa 17).
+
+**Pronto quando.**
+- `test/engine.test.ts`, com adaptador falso: o histórico cresce com `reset`; `switch` volta a uma conversa e o turno seguinte a continua; `forget`; `rename` e o título automático; `restore` de um agente removido; `fork` e cada recusa; o aceito na sessão não vaza entre conversas.
+- CLIs falsas e testes em `test/sessions.test.ts` e `test/codex.test.ts`: os argumentos e mensagens da bifurcação; o id novo chegando no primeiro turno; falha na abertura.
+- `test/state.test.ts`: o histórico sobrevive a um reinício; arquivo da versão anterior ganha os registros de conversa na subida.
+- `test/server.test.ts`: os comandos novos.
+- Verificação com agentes reais (tarefas pequenas, `haiku`): nos dois CLIs, a bifurcação lembra de uma palavra combinada na conversa original e a original não vê o que se disse na bifurcação; `switch` volta a uma conversa anterior. Diga o que foi e o que não foi conferido.
+- `npm run typecheck`, `npm test` e `npm run build` passam.
 
 ---
 
