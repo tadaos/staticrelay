@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -19,7 +19,13 @@ import {
 import { turnsEnded, turnsStarted } from './helpers.ts';
 
 const fixture = (name: string) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
-const tempDir = () => mkdtempSync(join(tmpdir(), 'strelay-'));
+/** Folders the tests make: removed once the engines are stopped. */
+const made: string[] = [];
+const tempDir = () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  made.push(dir);
+  return dir;
+};
 const bytes = (text: string) => new TextEncoder().encode(text);
 const PNG = new Uint8Array(Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex'));
 const PDF = bytes('%PDF-1.4\n%%EOF\n');
@@ -29,6 +35,7 @@ const engines: Engine[] = [];
 afterEach(async () => {
   vi.useRealTimers();
   for (const engine of engines.splice(0)) await engine.stop();
+  for (const dir of made.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 });
 function open(options: ConstructorParameters<typeof Engine>[0] = {}): Engine {
   const engine = new Engine({ workDir: tempDir(), ...options });
@@ -504,7 +511,8 @@ describe('attachments nobody used', () => {
     expect(() => engine.readAttachment(kept.id)).toThrow(/stopped/);
   });
 
-  test('a stored state keeps them across a stop, and drops the unused ones on the next start', async () => {
+  test('a stored state keeps them across a stop: the used ones for good, the unused ones until their hour is over', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const workDir = tempDir();
     const dbPath = join(tempDir(), 'state.db');
     const first = new Engine({ workDir, dbPath });
@@ -515,13 +523,17 @@ describe('attachments nobody used', () => {
     await first.stop();
     expect(stored(workDir)).toHaveLength(2);
 
-    const second = open({ workDir, dbPath });
+    const second = new Engine({ workDir, dbPath });
+    expect(second.readAttachment(unused.id).data).toEqual(PNG);
+    await second.stop();
+    vi.setSystemTime(Date.now() + 61 * 60_000);
+    const third = open({ workDir, dbPath });
     expect(stored(workDir)).toHaveLength(1);
-    expect(second.readAttachment(used.id)).toEqual({ attachment: used, data: bytes('v') });
-    expect(() => second.readAttachment(unused.id)).toThrow(/unknown attachment/);
+    expect(third.readAttachment(used.id)).toEqual({ attachment: used, data: bytes('v') });
+    expect(() => third.readAttachment(unused.id)).toThrow(/unknown attachment/);
     // A used one can go with another message.
-    second.addAgent({ name: 'a', adapter: recorder().adapter });
-    expect(await second.ask(USER, 'a', 'again', 'queue', { attachments: [used.id] })).toBe('again');
+    third.addAgent({ name: 'a', adapter: recorder().adapter });
+    expect(await third.ask(USER, 'a', 'again', 'queue', { attachments: [used.id] })).toBe('again');
   });
 
   test("two states in one working folder never touch each other's attachments", async () => {
@@ -563,14 +575,16 @@ describe('attachments and the state file', () => {
     expect(engine.recovered.turns).toHaveLength(1);
     expect(engine.readAttachment(ids.queued).data).toEqual(bytes('later'));
     expect(engine.readAttachment(ids.running).attachment).toMatchObject({ kind: 'image', name: 'running.png' });
-    expect(() => engine.readAttachment(ids.unused)).toThrow(/unknown attachment/);
-    expect(stored(workDir)).toHaveLength(2);
+    // Not used, and its hour is not over: it is still pending, in the state, and can still be sent.
+    expect(engine.readAttachment(ids.unused).data).toEqual(bytes('never'));
+    expect(stored(workDir)).toHaveLength(3);
     // The message that ran says how its attachment went.
     const ran = engine.snapshot().messages.find((message) => message.text === 'hang')!;
     expect(ran.attachments).toEqual([expect.objectContaining({ id: ids.running, delivery: 'path' })]);
   });
 
-  test('a write that fails leaves no message pointing at nothing, and the next start takes the file', async () => {
+  test('a write that fails leaves no message pointing at nothing, and the start after its hour takes the file', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const workDir = tempDir();
     const dbPath = join(tempDir(), 'state.db');
     const engine = new Engine({ workDir, dbPath });
@@ -587,6 +601,8 @@ describe('attachments and the state file', () => {
     expect(again.prepare("SELECT COUNT(*) AS n FROM records WHERE type = 'message'").get()!.n).toBe(0);
     again.close();
     expect(stored(workDir)).toHaveLength(1);
+    // It is still pending in the state: the message that would have used it was never stored.
+    vi.setSystemTime(Date.now() + 61 * 60_000);
     open({ workDir, dbPath });
     expect(stored(workDir)).toEqual([]);
   });
@@ -603,5 +619,208 @@ describe('attachments and the state file', () => {
     const [path] = stored(workDir);
     expect(dirname(dirname(path!))).toBe(join(workDir, 'attachments'));
     expect(statSync(path!).size).toBe(1);
+  });
+});
+
+describe('what the review of task 11 found', () => {
+  test('1. the clean-up of a copy of the state leaves the files of the original alone', async () => {
+    const workDir = tempDir();
+    const dbPath = join(tempDir(), 'state.db');
+    const copy = join(tempDir(), 'copy.db');
+    const first = new Engine({ workDir, dbPath });
+    await first.stop();
+    copyFileSync(dbPath, copy);
+    const original = open({ workDir, dbPath });
+    original.addAgent({ name: 'a', adapter: recorder().adapter });
+    const image = original.addAttachment({ name: 'cat.png', mimeType: 'image/png', data: PNG });
+    expect(await original.ask(USER, 'a', 'x', 'queue', { attachments: [image.id] })).toBe('x');
+    const pending = original.addAttachment({ name: 'later.txt', mimeType: 'text/plain', data: bytes('later') });
+    // The copy shares the folder (same state id) and knows neither file.
+    open({ workDir, dbPath: copy });
+    expect(original.readAttachment(image.id).data).toEqual(PNG);
+    expect(original.readAttachment(pending.id).data).toEqual(bytes('later'));
+  });
+
+  test('1. an unused attachment is in the state: it outlives a restart within the hour, and the start after it removes it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const workDir = tempDir();
+    const dbPath = join(tempDir(), 'state.db');
+    const first = new Engine({ workDir, dbPath });
+    const kept = first.addAttachment({ name: 'k.txt', mimeType: 'text/plain', data: bytes('k') });
+    await first.stop();
+    // A file of the folder that no record of this state knows stays where it is.
+    const stranger = join(dirname(stored(workDir)[0]!), `${'f'.repeat(32)}.txt`);
+    writeFileSync(stranger, 'not mine');
+
+    vi.advanceTimersByTime(30 * 60_000);
+    const second = new Engine({ workDir, dbPath });
+    second.addAgent({ name: 'a', adapter: recorder().adapter });
+    expect(second.readAttachment(kept.id).data).toEqual(bytes('k'));
+    // What is left of its hour still runs.
+    vi.advanceTimersByTime(31 * 60_000);
+    expect(() => second.readAttachment(kept.id)).toThrow(/unknown attachment/);
+    const again = second.addAttachment({ name: 'g.txt', mimeType: 'text/plain', data: bytes('g') });
+    await second.stop();
+
+    vi.advanceTimersByTime(2 * 60 * 60_000);
+    open({ workDir, dbPath });
+    expect(stored(workDir)).toEqual([stranger]);
+    expect(existsSync(join(dirname(stranger), `${again.id}.txt`))).toBe(false);
+    const db = new DatabaseSync(dbPath);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM records WHERE type = 'pending_attachment'").get()!.n).toBe(0);
+    db.close();
+  });
+
+  test('1. a used attachment stops being pending in the same write as its message', async () => {
+    const workDir = tempDir();
+    const dbPath = join(tempDir(), 'state.db');
+    const engine = open({ workDir, dbPath });
+    engine.addAgent({ name: 'a', adapter: recorder().adapter });
+    const file = engine.addAttachment({ name: 'a.txt', mimeType: 'text/plain', data: bytes('a') });
+    const pending = () => {
+      const db = new DatabaseSync(dbPath);
+      const rows = db.prepare("SELECT id FROM records WHERE type = 'pending_attachment'").all().map((row) => row.id);
+      db.close();
+      return rows;
+    };
+    expect(pending()).toEqual([file.id]);
+    engine.submit('a', 'x', 'send', 'queue', [file.id]);
+    expect(pending()).toEqual([]);
+    // Neither in the snapshot nor in the log: it is not a record of the contract.
+    expect(Object.keys(engine.snapshot())).not.toContain('pendingAttachments');
+    expect(engine.eventsAfter(0)!.map((event) => event.type)).not.toContain('pending_attachment');
+  });
+
+  /** An adapter whose sessions say they exited only when told; a test reopens them by changing the instructions. */
+  function waiting(capabilities: AdapterCapabilities = {}) {
+    const calls: Array<TurnAttachment[] | undefined> = [];
+    const exits: Array<() => void> = [];
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      capabilities,
+      open: () => {
+        let exit!: () => void;
+        const exited = new Promise<void>((res) => (exit = res));
+        exits.push(exit);
+        return {
+          alive: true,
+          exited,
+          async runTurn(prompt, _onEvent, attachments) {
+            calls.push(attachments);
+            return { text: prompt.split('\n').at(-1)!, isError: false };
+          },
+          interrupt() {},
+          close() {},
+        };
+      },
+    };
+    return { adapter, calls, exits };
+  }
+
+  test('2. an attachment deleted while the turn waits for the earlier process never reaches the adapter', async () => {
+    const workDir = tempDir();
+    const engine = open({ workDir });
+    const events = watch(engine);
+    const { adapter, calls, exits } = waiting({ attachments: { images: true } });
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter: recorder().adapter });
+    await engine.ask(USER, 'a', 'first');
+    // New instructions: the turn closes the session and waits for its process before it opens another.
+    engine.setPeers('a', []);
+    const image = engine.addAttachment({ name: 'cat.png', mimeType: 'image/png', data: PNG });
+    const later = engine.ask(USER, 'a', 'look', 'queue', { attachments: [image.id] });
+    await waitFor(() => turnsStarted(events).length === 2);
+    rmSync(pathOf(workDir, image.id));
+    exits[0]!();
+    await expect(later).rejects.toThrow(/content of attachment "cat.png" .* is gone/);
+    expect(calls).toHaveLength(1);
+    // It says nothing of a delivery that did not happen.
+    expect(messagesOf(events, 'look').at(-1)!.attachments![0]!.delivery).toBeUndefined();
+    // The session opened since has a process too: gone, so that the stop does not wait for it.
+    for (const exit of exits) exit();
+  });
+
+  test('3. inline or path is decided with what the session found as it opened', async () => {
+    const engine = open();
+    const events = watch(engine);
+    const { adapter, calls } = recorder({ attachments: { images: true } });
+    const opening = adapter.open.bind(adapter);
+    adapter.open = (input) => {
+      input.onCapabilities?.({ attachments: { images: false } });
+      return opening(input);
+    };
+    engine.addAgent({ name: 'a', adapter });
+    const image = engine.addAttachment({ name: 'cat.png', mimeType: 'image/png', data: PNG });
+    await engine.ask(USER, 'a', 'look', 'queue', { attachments: [image.id] });
+    expect(calls[0]!.attachments).toBeUndefined();
+    expect(calls[0]!.prompt).toContain(`${image.id}.png`);
+    expect(messagesOf(events, 'look').at(-1)!.attachments).toEqual([{ ...image, delivery: 'path' }]);
+  });
+
+  test('5. a file changed from outside is neither read past its size nor delivered', async () => {
+    const workDir = tempDir();
+    const engine = open({ workDir });
+    const events = watch(engine);
+    const { adapter, calls } = recorder({ attachments: { images: true } });
+    engine.addAgent({ name: 'a', adapter });
+    const grown = engine.addAttachment({ name: 'g.txt', mimeType: 'text/plain', data: bytes('12345678') });
+    appendFileSync(pathOf(workDir, grown.id), 'x'.repeat(120));
+    expect(() => engine.readAttachment(grown.id)).toThrow(/attachment "g.txt" .* changed: it has 128 bytes, not 8/);
+    await expect(engine.ask(USER, 'a', 'x', 'queue', { attachments: [grown.id] })).rejects.toThrow(/changed/);
+
+    const image = engine.addAttachment({ name: 'cat.png', mimeType: 'image/png', data: PNG });
+    const running = engine.ask(USER, 'a', 'hang');
+    await tick();
+    const later = engine.ask(USER, 'a', 'look', 'queue', { attachments: [image.id] });
+    const path = pathOf(workDir, image.id);
+    rmSync(path);
+    mkdirSync(path);
+    calls.length = 0;
+    engine.interrupt('a');
+    await running.catch(() => {});
+    await expect(later).rejects.toThrow(/attachment "cat.png" .* is not a file/);
+    expect(calls).toEqual([]);
+    expect(turnsEnded(events).at(-1)).toMatchObject({ status: 'failed', failure: { kind: 'unknown' } });
+  });
+
+  test('7. a steer taken in and its item are stored in one write', async () => {
+    const dbPath = join(tempDir(), 'state.db');
+    let emit!: (event: { type: 'steered'; id: string }) => void;
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      capabilities: { steer: true },
+      open: () => ({
+        alive: true,
+        runTurn: (_prompt, onEvent) => {
+          emit = onEvent;
+          return new Promise<TurnResult>(() => {});
+        },
+        async steer(_text, id) {
+          emit({ type: 'steered', id });
+          return true;
+        },
+        interrupt() {},
+        close() {},
+      }),
+    };
+    const engine = new Engine({ workDir: tempDir(), dbPath });
+    engine.addAgent({ name: 'a', adapter });
+    void engine.ask(USER, 'a', 'hang').catch(() => {});
+    await tick();
+    const db = new DatabaseSync(dbPath);
+    db.exec(`CREATE TRIGGER fail_writes BEFORE INSERT ON records WHEN NEW.type = 'item' BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+    db.close();
+    await engine.dispatch('a', 'look', { mode: 'steer' }).catch(() => {});
+    await engine.stop();
+    expect(engine.failure).toBeInstanceOf(StateFailure);
+    const after = new DatabaseSync(dbPath);
+    const look = after
+      .prepare("SELECT data FROM records WHERE type = 'message'")
+      .all()
+      .map((row) => JSON.parse(row.data as string) as MessageRecord)
+      .find((message) => message.text === 'look')!;
+    after.close();
+    expect(look.steered).toBeUndefined();
+    expect(look.status).toBe('queued');
   });
 });

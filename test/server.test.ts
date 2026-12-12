@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from 'vitest';
 import { Engine } from '../src/engine.ts';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -26,6 +26,14 @@ import {
 } from '../src/types.ts';
 
 const TOKEN = 'test-token';
+
+/** A folder for a test, removed after everything else of the test is closed. */
+function scratch(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  // Closers run last first: pushed before the engine's, this one runs after it stopped.
+  closers.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  return dir;
+}
 
 /** Asks for an approval in every turn and answers with what was decided. */
 const asker: AgentAdapter = {
@@ -866,7 +874,8 @@ test('attachments: add, send with a message, read back', async () => {
       close() {},
     }),
   };
-  const { server } = await serve({ echo: () => echo }, new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')) }));
+  const workDir = scratch();
+  const { server } = await serve({ echo: () => echo }, new Engine({ workDir }));
   const client = await connect(server);
   await client.call('auth', { token: TOKEN });
   await client.call('subscribe', {});
@@ -885,10 +894,16 @@ test('attachments: add, send with a message, read back', async () => {
   const message = client.events().flatMap((event) => (event.type === 'message' && event.record.text === 'look' ? [event.record] : [])).at(-1);
   expect(message!.attachments).toEqual([{ ...attachment, delivery: 'inline' }]);
 
-  // Read twice with one commandId: a read is never remembered, so both read.
+  // What comes back is what was sent.
   const read = await client.command({ type: 'attachment.read', id: attachment.id }, 'same');
   expect(read).toEqual({ type: 'attachment.read', attachment, data: png.toString('base64') });
-  expect(await client.command({ type: 'attachment.read', id: attachment.id }, 'same')).toEqual(read);
+  // A read is never remembered: with the file gone, the same commandId reads again, and fails.
+  const folder = join(workDir, 'attachments', readdirSync(join(workDir, 'attachments'))[0]!);
+  rmSync(join(folder, `${attachment.id}.png`));
+  await expect(client.command({ type: 'attachment.read', id: attachment.id }, 'same')).rejects.toMatchObject({
+    code: 'rejected',
+    message: /is gone/,
+  });
 
   await expect(client.command({ type: 'attachment.read', id: '../../x' })).rejects.toMatchObject({ code: 'rejected', message: /invalid attachment id/ });
   await expect(client.command({ type: 'attachment.read', id: '' })).rejects.toMatchObject({ code: 'bad_request' });
@@ -906,7 +921,7 @@ test('attachments: add, send with a message, read back', async () => {
 });
 
 test('attachments: a size past the limit is refused before it is decoded; a frame past the limit closes the connection', async () => {
-  const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')), attachments: { maxImageBytes: 100, maxFileBytes: 200 } });
+  const engine = new Engine({ workDir: scratch(), attachments: { maxImageBytes: 100, maxFileBytes: 20 * 1024 * 1024 } });
   const decoded: unknown[] = [];
   const add = engine.addAttachment.bind(engine);
   engine.addAttachment = (input) => {
@@ -917,25 +932,28 @@ test('attachments: a size past the limit is refused before it is decoded; a fram
   closers.push(() => engine.stop(), () => server.close());
   const client = await connect(server);
   await client.call('auth', { token: TOKEN });
-  await expect(
-    client.command({ type: 'attachment.add', name: 'x', mimeType: 'text/plain', data: Buffer.alloc(201).toString('base64') }),
-  ).rejects.toMatchObject({ code: 'rejected', message: /at most 200 bytes; this one has 201/ });
-  expect(decoded).toEqual([]);
-  // Within what the server takes, the engine decides by the kind.
+  // The limit of the type it says it is, image or file, before anything is decoded.
   await expect(
     client.command({ type: 'attachment.add', name: 'x', mimeType: 'image/png', data: Buffer.alloc(150).toString('base64') }),
-  ).rejects.toMatchObject({ code: 'rejected', message: /an image may have at most 100 bytes/ });
-  expect(decoded).toEqual([150]);
+  ).rejects.toMatchObject({ code: 'rejected', message: /type image\/png may have at most 100 bytes; this one has 150/ });
+  await expect(
+    client.command({ type: 'attachment.add', name: 'x', mimeType: 'IMAGE/PNG; x=y', data: Buffer.alloc(101).toString('base64') }),
+  ).rejects.toMatchObject({ code: 'rejected', message: /at most 100 bytes; this one has 101/ });
+  await expect(
+    client.command({ type: 'attachment.add', name: 'x', mimeType: 'not a type', data: 'AAAA' }),
+  ).rejects.toMatchObject({ code: 'rejected', message: /is not a MIME type/ });
+  expect(decoded).toEqual([]);
   expect(await client.command({ type: 'attachment.add', name: 'x', mimeType: 'text/plain', data: Buffer.alloc(200).toString('base64') })).toMatchObject({
     attachment: { size: 200 },
   });
+  expect(decoded).toEqual([200]);
   // A frame larger than the server takes is never read: the connection closes.
   client.command({ type: 'attachment.add', name: 'x', mimeType: 'text/plain', data: 'A'.repeat(70 * 1024) }).catch(() => {});
   expect(await client.closed).toBe(1009);
 });
 
 test('attachments: the default frame limit fits the largest attachment in base64', async () => {
-  const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')), attachments: { maxImageBytes: 1024, maxFileBytes: 24 * 1024 * 1024 } });
+  const engine = new Engine({ workDir: scratch(), attachments: { maxImageBytes: 1024, maxFileBytes: 24 * 1024 * 1024 } });
   const server = await startServer(engine, { token: TOKEN, adapters: {} });
   closers.push(() => engine.stop(), () => server.close());
   const client = await connect(server);

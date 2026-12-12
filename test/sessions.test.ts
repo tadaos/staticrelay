@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,9 +24,17 @@ const adapters: Record<string, () => AgentAdapter> = {
 };
 
 const engines: Engine[] = [];
+/** Folders a test makes with `scratch`, removed once its engines stopped. */
+const scratched: string[] = [];
 afterEach(async () => {
   for (const engine of engines.splice(0)) await engine.stop();
+  for (const dir of scratched.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 });
+function scratch(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  scratched.push(dir);
+  return dir;
+}
 
 async function setup(kind: string, approvals = false) {
   const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')), approvals });
@@ -1274,9 +1282,9 @@ describe.each(['claude', 'codex'])('%s: attachments', (kind) => {
 
   /** An engine whose agent's CLI logs the input of every message it gets. */
   async function logged() {
-    const log = join(mkdtempSync(join(tmpdir(), 'strelay-')), 'input.jsonl');
+    const log = join(scratch(), 'input.jsonl');
     const args = [fixture(kind === 'claude' ? 'fake-claude.mjs' : 'fake-codex.mjs'), `--input-log=${log}`];
-    const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')) });
+    const engine = new Engine({ workDir: scratch() });
     engines.push(engine);
     await engine.start();
     engine.addAgent({
@@ -1354,7 +1362,7 @@ describe.each(['claude', 'codex'])('%s: attachments', (kind) => {
 });
 
 test('claude: an attachment that cannot be read fails the turn instead of rejecting', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  const dir = scratch();
   const session = adapters.claude!().open({
     agent: 'a',
     cwd: dir,
@@ -1368,7 +1376,13 @@ test('claude: an attachment that cannot be read fails the turn instead of reject
     const result = await session.runTurn('pid', () => {}, [missing]);
     expect(result).toMatchObject({ isError: true, failure: { kind: 'unknown' } });
     expect(result.text).toMatch(/could not read an attachment/);
+    // Into a turn that takes messages: the steer is refused for the attachment, not for want of a turn.
+    const texts: string[] = [];
+    const running = session.runTurn('steer-wait', (event) => event.type === 'text' && texts.push(event.text));
+    await waitFor(() => texts.includes('waiting'));
     expect(await session.steer!('pid', '1', [missing])).toBe(false);
+    expect(await session.steer!('pid', '2')).toBe(true);
+    expect((await running).text).toBe('got: pid');
   } finally {
     session.close();
     await session.exited;
@@ -1376,8 +1390,8 @@ test('claude: an attachment that cannot be read fails the turn instead of reject
 });
 
 test('codex: a server that refuses image inputs fails that message, and the next ones send images as paths', async () => {
-  const log = join(mkdtempSync(join(tmpdir(), 'strelay-')), 'input.jsonl');
-  const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')) });
+  const log = join(scratch(), 'input.jsonl');
+  const engine = new Engine({ workDir: scratch() });
   engines.push(engine);
   await engine.start();
   engine.addAgent({
@@ -1394,14 +1408,14 @@ test('codex: a server that refuses image inputs fails that message, and the next
 });
 
 test.each(['claude', 'codex'])('%s: one adapter in two engines sends each its own attachments', async (kind) => {
-  const log = join(mkdtempSync(join(tmpdir(), 'strelay-')), 'input.jsonl');
+  const log = join(scratch(), 'input.jsonl');
   const args = [fixture(kind === 'claude' ? 'fake-claude.mjs' : 'fake-codex.mjs'), `--input-log=${log}`];
   const adapter = kind === 'claude' ? new ClaudeAdapter(process.execPath, args) : new CodexAdapter(process.execPath, args, false);
   // Told apart by their size.
   const pngOf = (n: number) => new Uint8Array([...Buffer.from('89504e470d0a1a0a', 'hex'), ...new Uint8Array(n)]);
   const sent: string[] = [];
   for (const n of [1, 2]) {
-    const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')) });
+    const engine = new Engine({ workDir: scratch() });
     engines.push(engine);
     await engine.start();
     engine.addAgent({ name: 'a', adapter });
