@@ -20,12 +20,19 @@
 //                runs one item of each tool kind, updates the plan, reports a model
 //                reroute and two token counts
 //   late-usage   reports the tokens of the previous turn after it ended, then answers "ok"
+//   spend        spends 100 tokens in and 10 out, then answers "ok"
+//   resend       sends the thread's counts again with nothing spent, as a quota update
+//                does, then spends 20 in and 2 out and answers "ok"
+//   spend-hang   spends 7 in and 1 out, then never ends by itself
+// With `--state <file>` the counts are kept in that file, and a resumed thread
+// starts from them, as Codex restores them from the thread's record.
 // Token counts are thread-wide totals that grow across turns, as Codex's do.
 // Started with `--mute-initialize` it never answers `initialize`; with
 // `--slow-compact` a compaction only ends when interrupted.
 // A turn that follows an interrupted one first replays a late event of the old
 // turn, which the client must ignore. `turn/interrupt` for a turn other than the
 // running one is refused and changes nothing.
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -39,15 +46,20 @@ const say = (turnId, text) =>
 const complete = (turnId, status = 'completed') =>
   send({ method: 'turn/completed', params: { turn: { id: turnId, status, error: null } } });
 const COUNTS = ['totalTokens', 'inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens', 'outputTokens', 'reasoningOutputTokens'];
-const total = Object.fromEntries(COUNTS.map((key) => [key, 0]));
-/** Reports `spent` as the newest response of `turnId`, on top of the thread's total. */
-const tokens = (turnId, spent) => {
-  const last = Object.fromEntries(COUNTS.map((key) => [key, spent[key] ?? 0]));
-  for (const key of COUNTS) total[key] += last[key];
+const stateFile = process.argv.includes('--state') ? process.argv[process.argv.indexOf('--state') + 1] : undefined;
+let total = Object.fromEntries(COUNTS.map((key) => [key, 0]));
+let lastSpent = { ...total };
+const usageUpdate = (turnId) =>
   send({
     method: 'thread/tokenUsage/updated',
-    params: { threadId, turnId, tokenUsage: { last, total: { ...total }, modelContextWindow: 100000 } },
+    params: { threadId, turnId, tokenUsage: { last: { ...lastSpent }, total: { ...total }, modelContextWindow: 100000 } },
   });
+/** Reports `spent` as the newest response of `turnId`, on top of the thread's total. */
+const tokens = (turnId, spent) => {
+  lastSpent = Object.fromEntries(COUNTS.map((key) => [key, spent[key] ?? 0]));
+  for (const key of COUNTS) total[key] += lastSpent[key];
+  if (stateFile) writeFileSync(stateFile, JSON.stringify({ total, lastSpent }));
+  usageUpdate(turnId);
 };
 const started = (turnId, item) => send({ method: 'item/started', params: { turnId, item } });
 const finished = (turnId, item) => send({ method: 'item/completed', params: { turnId, item } });
@@ -81,6 +93,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         send({ id: message.id, error: { code: -32600, message: 'no rollout found for thread id missing' } });
         break;
       }
+      if (stateFile && existsSync(stateFile)) ({ total, lastSpent } = JSON.parse(readFileSync(stateFile, 'utf8')));
       send({ id: message.id, result: { thread: { id: message.params.threadId } } });
       break;
     case 'turn/interrupt':
@@ -162,6 +175,17 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         say(turnId, 'Hello');
         tokens(turnId, { totalTokens: 55, inputTokens: 50, cachedInputTokens: 40, cacheWriteInputTokens: 5, outputTokens: 5 });
         complete(turnId);
+      } else if (action === 'spend') {
+        tokens(turnId, { totalTokens: 110, inputTokens: 100, outputTokens: 10 });
+        say(turnId, 'ok');
+        complete(turnId);
+      } else if (action === 'resend') {
+        usageUpdate(turnId);
+        tokens(turnId, { totalTokens: 22, inputTokens: 20, outputTokens: 2 });
+        say(turnId, 'ok');
+        complete(turnId);
+      } else if (action === 'spend-hang') {
+        tokens(turnId, { totalTokens: 8, inputTokens: 7, outputTokens: 1 });
       } else if (action === 'late-usage') {
         tokens(`turn-${turns - 1}`, { totalTokens: 1000, inputTokens: 900, outputTokens: 100 });
         say(turnId, 'ok');

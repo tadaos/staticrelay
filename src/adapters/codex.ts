@@ -187,14 +187,18 @@ interface TokenBreakdown {
 const COUNTS = ['inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens', 'outputTokens', 'reasoningOutputTokens'] as const;
 
 /**
- * What the thread spent since `before`, both thread-wide totals. Without a total
- * to compare with (first report of the process) or with one that went down,
- * `last`, the newest model response, is what there is.
+ * What the thread spent since `before`, both thread-wide totals; undefined if a
+ * count went down (the totals were restored from elsewhere): then it only moves
+ * the mark. Codex sends the same totals again without a new model response (a
+ * quota update, a compaction), and restores them on resume, so only their
+ * growth is spending; `last` would count a repeat twice.
  */
-function spentSince(before: TokenBreakdown | undefined, now: TokenBreakdown, last: TokenBreakdown): TokenBreakdown {
-  if (!before || COUNTS.some((key) => (now[key] ?? 0) < (before[key] ?? 0))) return last;
+function grownSince(before: TokenBreakdown, now: TokenBreakdown): TokenBreakdown | undefined {
+  if (COUNTS.some((key) => (now[key] ?? 0) < (before[key] ?? 0))) return undefined;
   return Object.fromEntries(COUNTS.map((key) => [key, (now[key] ?? 0) - (before[key] ?? 0)]));
 }
+
+const NOTHING_SPENT: TokenBreakdown = Object.fromEntries(COUNTS.map((key) => [key, 0]));
 
 function addUsage(sum: TokenUsage | undefined, spent: TokenBreakdown): TokenUsage {
   return {
@@ -323,6 +327,12 @@ export class CodexAdapter implements AgentAdapter {
   private readonly command: string;
   private readonly args: string[];
   private readonly shell: boolean;
+  /**
+   * Last thread-wide token total seen per thread, kept across processes: a
+   * process that resumes the thread restores the same totals and may send them
+   * again before it spends anything.
+   */
+  private readonly tokenTotals = new Map<string, TokenBreakdown>();
 
   constructor(command = 'codex', args = ['app-server'], shell?: boolean) {
     const shim =
@@ -366,8 +376,6 @@ export class CodexAdapter implements AgentAdapter {
     }
     /** Latest quota report of the server. */
     let rateLimits: RateLimits | undefined;
-    /** Thread-wide token total last reported; a turn spends what it grows by. */
-    let tokenTotal: TokenBreakdown | undefined;
     let turn: Turn | undefined;
     /** Turns already settled here; Codex may still send events for them. */
     const stale = new Set<string>();
@@ -539,10 +547,15 @@ export class CodexAdapter implements AgentAdapter {
               context: { usedTokens: usage.last.totalTokens, maxTokens: usage.modelContextWindow ?? undefined },
             });
           }
-          if (usage?.total && usage.last) {
-            // A late report of an earlier turn only moves the mark.
-            if (current) current.usage = addUsage(current.usage, spentSince(tokenTotal, usage.total, usage.last));
-            tokenTotal = usage.total;
+          const threadId = typeof params.threadId === 'string' ? params.threadId : sessionId;
+          if (usage?.total && threadId) {
+            // Without a mark (a thread resumed in another run of the engine), the
+            // first count only sets it: it may be the restored totals sent again.
+            const before = this.tokenTotals.get(threadId);
+            const spent = before && grownSince(before, usage.total);
+            // A late count of an earlier turn only moves the mark.
+            if (current && spent) current.usage = addUsage(current.usage, spent);
+            this.tokenTotals.set(threadId, usage.total);
           }
           return;
         }
@@ -737,7 +750,10 @@ export class CodexAdapter implements AgentAdapter {
         effort: options.effort ?? (typeof opened.reasoningEffort === 'string' ? opened.reasoningEffort : undefined),
         permissionMode: `${sandbox}, ${approvalPolicy}`,
       });
-      return (opened.thread as { id: string }).id;
+      const id = (opened.thread as { id: string }).id;
+      // A new thread has spent nothing yet: its first count is all spending.
+      if (!sessionId) this.tokenTotals.set(id, NOTHING_SPENT);
+      return id;
     };
     const thread = start();
     // Reported by the turn that awaits it; a server without a thread is of no use.

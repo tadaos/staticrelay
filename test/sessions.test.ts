@@ -546,3 +546,70 @@ test.each(['cut', 'cut-thinking'])('claude: a block an interrupt cut short is no
   expect(itemEvents(events)).toEqual([]);
   expect(engine.snapshot().items).toEqual([]);
 });
+
+describe('codex: tokens of a turn', () => {
+  /** A Codex whose counts survive its process, kept in a file, as the real one restores them on resume. */
+  const counted = (state: string) => new CodexAdapter(process.execPath, [fixture('fake-codex.mjs'), '--state', state], false);
+  const stateFile = () => join(mkdtempSync(join(tmpdir(), 'strelay-')), 'counts.json');
+
+  async function withAgent(adapter: AgentAdapter, sessionId?: string) {
+    const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')), interruptGraceMs: 60_000 });
+    engines.push(engine);
+    await engine.start();
+    engine.addAgent({ name: 'a', adapter, sessionId });
+    const events: EngineEvent[] = [];
+    engine.on((event) => events.push(event));
+    return { engine, usage: () => turnsEnded(events).at(-1)?.usage };
+  }
+
+  test('the first turn of a new thread counts everything it spent', async () => {
+    const { engine, usage } = await withAgent(counted(stateFile()));
+    await engine.ask(USER, 'a', 'spend');
+    expect(usage()).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+  });
+
+  test('a reopened process that sends the restored counts again does not charge them to the next turn', async () => {
+    const adapter = counted(stateFile());
+    const { engine, usage } = await withAgent(adapter);
+    await engine.ask(USER, 'a', 'spend');
+    // Closes the process; the next turn resumes the thread in a new one.
+    expect(engine.updateAgent('a', { options: { effort: 'low' } })).toBe(true);
+    await engine.ask(USER, 'a', 'resend');
+    expect(usage()).toMatchObject({ inputTokens: 20, outputTokens: 2 });
+  });
+
+  test('after a restart of the engine the restored counts set the mark and are not charged', async () => {
+    const state = stateFile();
+    const first = await withAgent(counted(state));
+    await first.engine.ask(USER, 'a', 'spend');
+    await first.engine.stop();
+
+    const again = await withAgent(counted(state), 'thread-1');
+    await again.engine.ask(USER, 'a', 'resend');
+    expect(again.usage()).toMatchObject({ inputTokens: 20, outputTokens: 2 });
+  });
+
+  test('after a restart, a first count with no mark is not charged rather than charged wrongly', async () => {
+    const state = stateFile();
+    const first = await withAgent(counted(state));
+    await first.engine.ask(USER, 'a', 'spend');
+    await first.engine.stop();
+
+    const again = await withAgent(counted(state), 'thread-1');
+    await again.engine.ask(USER, 'a', 'spend');
+    expect(again.usage()).toBeUndefined();
+    await again.engine.ask(USER, 'a', 'spend');
+    expect(again.usage()).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+  });
+
+  test('an interrupted turn keeps what it spent before the interrupt', async () => {
+    const { engine, usage } = await withAgent(counted(stateFile()));
+    await engine.ask(USER, 'a', 'spend');
+    const stopped = expect(engine.ask(USER, 'a', 'spend-hang')).rejects.toThrow(/interrupted/);
+    await waitFor(() => engine.snapshot().agents[0]!.busy);
+    await new Promise((res) => setTimeout(res, 50)); // Let the count arrive.
+    engine.interrupt('a');
+    await stopped;
+    expect(usage()).toMatchObject({ inputTokens: 7, outputTokens: 1 });
+  });
+});
