@@ -82,6 +82,12 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   );
   const welcome: Methods['auth']['result'] = { ok: true, protocol: PROTOCOL_VERSION, version: VERSION, adapters: capabilities };
 
+  /** A field a client must give as a non-empty string. */
+  const text = (value: unknown, field: string): string => {
+    if (typeof value !== 'string' || !value) throw new Refusal('bad_request', `${field} must be a non-empty string`);
+    return value;
+  };
+
   const notQueued = (id: number) =>
     new Refusal('already_settled', `message ${id} is not queued: it started, ended, or is going into a running turn`);
 
@@ -144,6 +150,42 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
           throw new Refusal('rejected', `"${command.agent}" is unknown or in the middle of a turn`);
         }
         return { type: command.type };
+      case 'session.switch':
+        engine.switchSession(text(command.agent, 'agent'), text(command.sessionId, 'sessionId'));
+        return { type: command.type };
+      case 'session.forget':
+        engine.forgetSession(text(command.agent, 'agent'), text(command.sessionId, 'sessionId'));
+        return { type: command.type };
+      case 'session.rename':
+        engine.renameSession(text(command.agent, 'agent'), text(command.sessionId, 'sessionId'), text(command.title, 'title'));
+        return { type: command.type };
+      case 'agent.restore': {
+        const name = text(command.name, 'name');
+        const known = engine.agentRecord(name);
+        if (!known) throw new Refusal('rejected', `unknown agent "${name}"`);
+        const make = Object.hasOwn(options.adapters, known.adapter) ? options.adapters[known.adapter] : undefined;
+        if (!make) throw new Refusal('rejected', `${name} ran on the adapter "${known.adapter}", which this server does not have`);
+        engine.restoreAgent(name, make());
+        return { type: command.type };
+      }
+      case 'agent.fork': {
+        const from = text(command.from, 'from');
+        if (typeof command.agent !== 'object' || command.agent === null) {
+          throw new Refusal('bad_request', 'agent.fork needs an agent with at least a name');
+        }
+        const { adapter, cwd, ...spec } = command.agent;
+        const source = engine.agentRecord(from);
+        const kind = adapter ?? source?.adapter;
+        const make = kind !== undefined && Object.hasOwn(options.adapters, kind) ? options.adapters[kind] : undefined;
+        if (adapter !== undefined && !make) throw new Refusal('rejected', `unknown adapter "${adapter}"`);
+        engine.forkAgent(from, {
+          ...spec,
+          name: text(spec.name, 'agent.name'),
+          ...(make ? { adapter: make() } : {}),
+          ...(cwd !== undefined ? { cwd: resolve(options.baseDir ?? '.', text(cwd, 'agent.cwd')) } : {}),
+        });
+        return { type: command.type };
+      }
       default:
         throw new Refusal('bad_request', `unknown command "${(command as { type?: unknown }).type}"`);
     }
