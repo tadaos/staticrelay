@@ -293,14 +293,15 @@ describe('codex: modes', () => {
     expect(record(engine).capabilities?.modes).toEqual(['approval-required', 'auto-accept-edits', 'full-access']);
     expect(record(engine).status).toMatchObject({ mode: 'approval-required', permissionMode: 'read-only, untrusted' });
 
-    // Both refused in one turn/start, one after the other: the turn fails (it was to be a plan), the
-    // record says the truth right away, and the next message runs.
+    // Both refused in one turn/start, one after the other: the turn fails (it was to be a plan) and
+    // the record says the truth right away; out of plan mode, the floor runs.
     const both = await setup({ adapter: codex('--no-reviewer=turn', '--no-plan'), mode: 'auto', interaction: 'plan' });
-    await expect(both.engine.ask(USER, 'a', 'pid')).rejects.toThrow(/collaborationMode/);
+    await expect(both.engine.ask(USER, 'a', 'pid')).rejects.toThrow(/no plan mode/);
     expect(record(both.engine)).toMatchObject({
       capabilities: { planMode: false, modes: ['approval-required', 'auto-accept-edits', 'full-access'] },
-      status: { mode: 'approval-required', interaction: 'default' },
+      status: { mode: 'approval-required', interaction: 'plan' },
     });
+    expect(both.engine.updateAgent('a', { interaction: 'default' })).toBe(true);
     expect(JSON.parse(await both.engine.ask(USER, 'a', 'policy'))).toEqual(floor);
 
     // Refused in thread/resume: not a lost conversation, the session opens at the floor.
@@ -309,15 +310,25 @@ describe('codex: modes', () => {
     expect(resumed.engine.sessions()).toEqual({ a: 'thread-9' });
     expect(record(resumed.engine).capabilities?.modes).not.toContain('auto');
 
-    // Refused plan mode: that turn fails rather than carry out what was to be planned; the next runs out of plan mode.
-    const other = await setup({ adapter: codex('--no-plan'), interaction: 'plan' });
-    await expect(other.engine.ask(USER, 'a', 'pid')).rejects.toThrow(/collaborationMode/);
-    expect(record(other.engine).capabilities?.planMode).toBe(false);
-    expect(record(other.engine)).toMatchObject({ interaction: 'plan', status: { interaction: 'default' } });
-    const next = await other.engine.ask(USER, 'a', 'pid');
-    expect(next).toMatch(/^\d+$/);
-    // Same process: no reopening was needed.
-    expect(await other.engine.ask(USER, 'a', 'pid')).toBe(next);
+  });
+
+  test('a plan the CLI refuses never turns into carrying out: every turn fails until interaction leaves plan', async () => {
+    for (const adapter of [codex('--no-plan'), claude('--refuse-mode=plan')]) {
+      const { engine, events } = await setup({ adapter, mode: 'full-access', interaction: 'plan' });
+      for (let i = 0; i < 2; i++) {
+        await expect(engine.ask(USER, 'a', 'mode')).rejects.toThrow(/no plan mode.*agent\.update/);
+        expect(turnsEnded(events).at(-1)!.failure).toEqual({ kind: 'permission', sessionReusable: true });
+      }
+      expect(record(engine)).toMatchObject({ interaction: 'plan', capabilities: { planMode: false }, status: { interaction: 'plan' } });
+      // Nothing ran: no answer of the agent in any turn.
+      expect(items(events).filter((item) => item.event.type === 'text')).toEqual([]);
+      // Asked for by the user, it runs with the access the mode gives.
+      expect(engine.updateAgent('a', { interaction: 'default' })).toBe(true);
+      const answer = await engine.ask(USER, 'a', adapter instanceof ClaudeAdapter ? 'mode' : 'policy');
+      expect(adapter instanceof ClaudeAdapter ? answer : JSON.parse(answer).sandboxPolicy).toEqual(
+        adapter instanceof ClaudeAdapter ? 'bypassPermissions' : { type: 'dangerFullAccess' },
+      );
+    }
   });
 });
 
@@ -418,7 +429,7 @@ describe("the engine's own MCP server", () => {
 describe('engine: modes', () => {
   test('a run mode the adapter does not offer runs as approval-required', async () => {
     const { adapter, opens } = recorder({ modes: ['approval-required', 'full-access'], planMode: false });
-    const { engine } = await setup({ adapter, mode: 'auto', interaction: 'plan' });
+    const { engine } = await setup({ adapter, mode: 'auto', interaction: 'default' });
     await engine.ask(USER, 'a', 'hi');
     expect(opens[0]).toMatchObject({ mode: 'approval-required' });
     // No plan mode to switch: no interaction mode either.
@@ -427,6 +438,13 @@ describe('engine: modes', () => {
     await engine.ask(USER, 'a', 'hi');
     expect(opens[1]!.mode).toBe('full-access');
     expect(opens[1]!.interaction).toBeUndefined();
+  });
+
+  test('an agent asked to plan on an adapter without plan mode runs nothing', async () => {
+    const { adapter, opens } = recorder({ modes: ['full-access'] });
+    const { engine } = await setup({ adapter, mode: 'full-access', interaction: 'plan' });
+    await expect(engine.ask(USER, 'a', 'hi')).rejects.toThrow(/no plan mode/);
+    expect(opens).toEqual([]);
   });
 
   test('approval-required is the floor: an empty list of modes does not let the options decide', async () => {
@@ -534,4 +552,15 @@ test("claude: the MCP file with the session's secret is one per session, and goe
   expect(second.filter((file) => file.startsWith('mcp-a-'))).not.toEqual(first.filter((file) => file.startsWith('mcp-a-')));
   await engine.stop();
   expect(files()).toEqual([]);
+});
+
+test('claude: the MCP file goes also when the process cannot even start', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  const engine = new Engine({ workDir });
+  engines.push(engine);
+  await engine.start();
+  engine.addAgent({ name: 'a', adapter: claude(), model: 'bad\u0000model' });
+  await expect(engine.ask(USER, 'a', 'pid')).rejects.toThrow();
+  await engine.stop();
+  expect(readdirSync(workDir).filter((file) => file.startsWith('mcp-'))).toEqual([]);
 });

@@ -1,4 +1,5 @@
 import {
+  PLANLESS,
   RUN_MODES,
   type AdapterCapabilities,
   type AdapterEvent,
@@ -934,7 +935,8 @@ export class CodexAdapter implements AgentAdapter {
     const experimental = input.interaction !== undefined;
     /** Whether turns state `collaborationMode`: until Codex refuses it. */
     let collaborating = experimental;
-    const planning = () => collaborating && input.interaction === 'plan';
+    // Asked to plan: so it stays, with nothing carried out, also once Codex refused plan mode.
+    const planning = () => input.interaction === 'plan';
     // In plan mode nothing may be carried out, whatever the run mode.
     const sandbox = () => (planning() ? 'read-only' : ((mode && POLICIES[mode].sandbox) ?? options.sandbox ?? 'read-only'));
     // A mode keeps its policy without a host too: what it would ask is then declined.
@@ -1117,7 +1119,8 @@ export class CodexAdapter implements AgentAdapter {
 
     return {
       get alive() {
-        return alive;
+        // The process may have exited before its output closed (a descendant holds it).
+        return alive && child.running;
       },
       runTurn(prompt, onEvent) {
         const params = (threadId: string) => {
@@ -1150,7 +1153,10 @@ export class CodexAdapter implements AgentAdapter {
             }
             // Without plan mode, this turn fails rather than carry out what was only to be planned;
             // the next ones run out of plan mode, as the agent's status then says.
-            if (refusedPlan(error)) dropPlan();
+            if (refusedPlan(error)) {
+              dropPlan();
+              throw new RequestFailure(PLANLESS, { kind: 'permission', sessionReusable: true });
+            }
             throw error;
           });
         return run(onEvent, '', attempt);

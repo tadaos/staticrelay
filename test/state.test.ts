@@ -718,3 +718,20 @@ test('an agent added again with other modes forgets what its last session said o
   expect(other.snapshot().agents[0]!.status).toMatchObject({ mode: 'approval-required' });
 });
 
+
+test('records and events of a type the contract does not know are left out of the snapshot and of the catch-up', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const first = open({ dbPath });
+  first.addAgent({ name: 'a', adapter: keyed() });
+  await first.stop();
+  // As a build of task 13 before its fourth review left them.
+  const db = new DatabaseSync(dbPath);
+  const data = JSON.stringify({ agent: 'a', sessionId: 's-1', allowed: [{ tool: 'Bash', input: { command: 'ls' } }] });
+  db.prepare("INSERT INTO records (type, id, data) VALUES ('allowed', 'a', ?)").run(data);
+  db.prepare("INSERT INTO events (ts, type, data) VALUES (0, 'allowed', ?)").run(data);
+  db.close();
+  const engine = open({ dbPath });
+  expect(engine.eventsAfter(0)!.map((event) => event.type)).not.toContain('allowed');
+  expect(engine.eventsAfter(0)!.length).toBeGreaterThan(0);
+  expect(Object.keys(engine.snapshot())).not.toContain('allowed');
+});

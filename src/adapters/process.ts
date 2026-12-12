@@ -29,6 +29,11 @@ export interface JsonlProcess {
   /** Kills the child and everything it started. */
   kill(): void;
   readonly pid: number | undefined;
+  /**
+   * False once the child exited (or could not start), even while its output is
+   * still open: a descendant may hold it, and `closed` then comes later.
+   */
+  readonly running: boolean;
   /** Settles when the child exits; rejects if it could not start or was aborted. */
   readonly closed: Promise<{ code: number | null; stderr: string }>;
 }
@@ -50,6 +55,10 @@ export function openJsonl(options: JsonlOptions): JsonlProcess {
     // through the Windows shell: `codex app-server` started that way never answers.
     detached: !(options.shell && process.platform === 'win32'),
   });
+
+  let running = true;
+  child.on('exit', () => (running = false));
+  child.on('error', () => (running = false));
 
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
@@ -114,6 +123,9 @@ export function openJsonl(options: JsonlOptions): JsonlProcess {
     end: (text) => void child.stdin.end(text),
     kill,
     pid: child.pid,
+    get running() {
+      return running;
+    },
     closed,
   };
 }

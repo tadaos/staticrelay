@@ -6,6 +6,7 @@ import { Store, type Migration } from './store.ts';
 import {
   AgentFailure,
   INTERACTION_MODES,
+  PLANLESS,
   RUN_MODES,
   USER,
   type AdapterCapabilities,
@@ -76,6 +77,15 @@ export interface EngineOptions {
    * saved (`failure`). The host should end too: nothing more can be done with it.
    */
   onFailure?: (failure: StateFailure) => void;
+}
+
+/** A turn the engine ends itself, before the agent's process hears of it. */
+class TurnRefusal extends Error {
+  readonly result: TurnResult;
+  constructor(result: TurnResult) {
+    super(result.text);
+    this.result = result;
+  }
 }
 
 /** What `onUserAsk` gets to reach the user on behalf of the session that asked. */
@@ -1378,6 +1388,10 @@ export class Engine {
       if (current.interrupting || abandonedWith) throw new Error('interrupted');
       // Its start could not be saved: the engine is shutting down, so do not open the agent's process.
       if (this.stopped) throw new Error(this.stoppedReason());
+      // Asked to plan, with no plan mode to plan in: it runs nothing, rather than carry the message out.
+      if (agent.record.interaction === 'plan' && !agent.record.capabilities?.planMode) {
+        throw new TurnRefusal({ text: PLANLESS, isError: true, failure: { kind: 'permission', sessionReusable: true } });
+      }
       const session = this.sessionFor(agent);
       // Opening may have taken a while, or ended in a stop: the turn runs only if it still may.
       if (abandonedWith || this.gone(agent)) {
@@ -1440,7 +1454,10 @@ export class Engine {
         await Promise.race([Promise.all([...current.steers.values()].map((steer) => steer.outcome)), abandoned]);
       }
     } catch (error) {
-      result = { text: error instanceof Error ? error.message : String(error), isError: true };
+      result =
+        error instanceof TurnRefusal
+          ? error.result
+          : { text: error instanceof Error ? error.message : String(error), isError: true };
     } finally {
       // Abandoned: that is how the turn ends, but what the agent reported spending still counts.
       if (abandonedWith) result = { ...abandonedWith, costUsd: settledWith?.costUsd, usage: settledWith?.usage };
@@ -1571,24 +1588,33 @@ export class Engine {
     agent.context = context;
     this.secrets.set(context.secret, context);
     const live = () => this.live(context);
-    agent.session = spec.adapter.open({
-      agent: spec.name,
-      sessionId: agent.record.sessionId,
-      cwd: resolve(spec.cwd ?? '.'),
-      model: spec.model,
-      ...modes,
-      instructions,
-      mcp: { name: RELAY, url: this.bridge?.urlFor(context.secret) ?? '' },
-      requestApproval: this.options.approvals
-        ? (tool, input, options) => this.askApproval(context, tool, input, options)
-        : undefined,
-      requestUserInput: this.options.approvals ? (questions, options) => this.askUser(context, questions, options) : undefined,
-      onStatus: (status) => live() && this.setStatus(agent, status),
-      onCommands: (commands) => live() && this.setCommands(agent, commands),
-      onCapabilities: (capabilities) => live() && this.setCapabilities(agent, capabilities),
-      workDir: this.options.workDir,
-      options: spec.options ?? {},
-    });
+    let opened: AgentSession;
+    try {
+      opened = spec.adapter.open({
+        agent: spec.name,
+        sessionId: agent.record.sessionId,
+        cwd: resolve(spec.cwd ?? '.'),
+        model: spec.model,
+        ...modes,
+        instructions,
+        mcp: { name: RELAY, url: this.bridge?.urlFor(context.secret) ?? '' },
+        requestApproval: this.options.approvals
+          ? (tool, input, options) => this.askApproval(context, tool, input, options)
+          : undefined,
+        requestUserInput: this.options.approvals ? (questions, options) => this.askUser(context, questions, options) : undefined,
+        onStatus: (status) => live() && this.setStatus(agent, status),
+        onCommands: (commands) => live() && this.setCommands(agent, commands),
+        onCapabilities: (capabilities) => live() && this.setCapabilities(agent, capabilities),
+        workDir: this.options.workDir,
+        options: spec.options ?? {},
+      });
+    } catch (error) {
+      // It could not open: nothing of this session may stay usable.
+      this.secrets.delete(context.secret);
+      agent.context = undefined;
+      throw error;
+    }
+    agent.session = opened;
     context.session = agent.session;
     return agent.session;
   }
