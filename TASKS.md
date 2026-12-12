@@ -844,6 +844,16 @@ Do merge da tarefa 13: `Store` só entrega aos clientes os tipos de registro do 
 
 Não verificado de verdade nesta rodada: tudo só com adaptadores e CLIs falsas; em especial, a espera pelo processo antigo com Claude e Codex reais, e o sinal de trabalho num turno real que falha depois de produzir itens (o uso conta, como deve).
 
+*Correções da terceira revisão (2026-12-12),* sobre `256f887`, sem novo merge da tarefa 13. Cada achado tem teste que falha no código anterior (bloco "what the third review of task 14 found" e os testes 1, 2, 5 e 5b de "what the second review…" em `test/engine.test.ts`, mais dois de `test/sessions.test.ts` com as CLIs falsas, em prazo de graça 0):
+
+1. **O prazo não libera nada sozinho.** O motor guarda, por nome de agente, a última sessão aberta enquanto o processo dela não é visto saindo (`exited`). Para abrir outra: espera o prazo de graça; vencido, chama `close()` de novo (mata a árvore) e espera até `EXIT_CAP_MS` (5 s, fixo; um gancho `@internal` o troca nos testes). Saída confirmada, a sessão abre; senão o turno falha como `transport` ("the previous process of … did not end"), e a fila não fica presa (a mensagem seguinte tenta de novo, já sem o prazo de graça). `stop()` mata e espera, até o teto, todos os processos que ainda não saíram. Um adaptador sem `exited` segue como antes (README, "Escrever um adaptador").
+2. **Temporizadores.** A espera usa temporizadores que seguram o Node (sem `unref`) e são limpos assim que a espera acaba, para não atrasar a saída de quem já não espera nada. Teste com um processo filho usando o motor como biblioteca (`test/fixtures/exit-wait.ts`): antes saía com código 13 no meio do `ask`. O único outro `unref` do motor é o do fechamento por ociosidade, de que nenhuma promessa depende; ficou.
+3. **Sinal de trabalho por conversa.** O turno guarda em que conversa o CLI mostrou trabalho (`workedIn`): a corrente quando o item foi emitido (um item anterior à primeira conversa conhecida vale para ela), ou, no fim com resposta, a conversa em que o turno terminou. Só essa conversa ganha uso e título.
+4. **Ordem do título.** A lista das mensagens entregues é montada na ordem dos eventos `steered` no fluxo do turno (com a conversa corrente de cada uma), não na das confirmações de `steer`. As que entraram sem evento (o turno acabou antes) vão no fim, na conversa em que o turno terminou.
+5. **Qualquer fim de sessão.** A espera do item 1 vale para a sessão anterior com o mesmo nome terminada por qualquer caminho, pois o registro é feito ao abrir a sessão, não ao fechá-la. Teste com um adaptador que encerra o próprio processo no meio do turno (5b).
+
+Não verificado de verdade: tudo com adaptadores e CLIs falsas; em especial, o caso da tarefa 13 (Claude real saindo do plano sem autorização) e um processo real que não sai depois de morto.
+
 ---
 
 ## Pendências do staticCore
