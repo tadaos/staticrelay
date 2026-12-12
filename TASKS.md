@@ -258,8 +258,8 @@ Ao terminar uma tarefa: marque-a como feita aqui, atualize o `README.md` se o co
 
 1. **Especificação.** Quem coordena consulta o T3 (clone raso, veja "Referência: T3 Code" acima) e os protocolos dos CLIs, e escreve nesta seção o "O que fazer" e o "Pronto quando" da tarefa.
 2. **Implementação.** Um agente implementa num worktree e numa branch próprios (`tarefa-N-…`), com testes, `README.md` atualizado e as notas "Feita em" aqui. `npm run typecheck` e `npm test` têm de passar.
-3. **Revisão.** Abre-se um PR; outro agente, de outro modelo, revisa contra a especificação e as invariantes do `AGENTS.md`. Os achados voltam a quem implementou até não sobrar nenhum que importe.
-4. **Merge.** Com revisão, `typecheck` e `test` em ordem, o PR entra na `main`. Mudou o contrato? Sobe o número do meio da versão e acrescenta uma linha em "Pendências do staticCore".
+3. **Revisão.** Outro agente, de outro modelo, revisa o diff da branch contra a `main`, a especificação e as invariantes do `AGENTS.md`. Os achados voltam a quem implementou até não sobrar nenhum que importe. Não há PR: a máquina não tem credencial do GitHub para abri-los, só o push por SSH.
+4. **Merge.** Com revisão, `typecheck` e `test` em ordem, a branch entra na `main` e a `main` é enviada. Mudou o contrato? Sobe o número do meio da versão e acrescenta uma linha em "Pendências do staticCore".
 
 Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificação com agentes reais segue o `AGENTS.md`: tarefas pequenas, `haiku` no Claude, e o relato diz o que foi e o que não foi conferido.
 
