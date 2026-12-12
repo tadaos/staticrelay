@@ -274,8 +274,8 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 | 13 | Modos de execução e de interação unificados | 9 | **feita** (2026-12-12) |
 | 14 | Conversas: histórico por agente, título, arquivo e bifurcação | 9 | **feita** (2026-12-12) |
 | 15 | Delegação pelo agente: criar agentes, tarefas com resultado, cancelar e acordar | 12, 14 | em andamento |
-| 16 | Catálogo de modelos e opções; troca de provedor com a conversa | 14, 17 | pendente |
-| 17 | Transferência de contexto entre conversas | 14 | pendente |
+| 16 | Catálogo de modelos e opções | 14 | em andamento |
+| 17 | Transferência de contexto entre conversas; troca de adaptador com a conversa | 14, 16 | pendente |
 | 18 | Projetos, worktrees e checkpoints | 14 | pendente |
 | 19 | Pedidos novos: segredos e saída estruturada | 9 | em andamento |
 | 20 | Segundo plano: agendamento, compactação automática e continuação após reinício | 12 | pendente |
@@ -293,8 +293,8 @@ O que cada uma cobre, em uma linha. A especificação completa é escrita quando
 - **13.** Um conjunto só de modos de execução (pedir aprovação, aceitar edições, automático, acesso total) traduzido para cada CLI, sem imitar o que o CLI não garante; troca no meio da conversa; modo de plano também no Codex.
 - **14.** Um agente guarda as conversas anteriores e pode voltar a uma; título (dado ou gerado), arquivar e desarquivar; bifurcar um agente a partir da conversa de outro.
 - **15.** Ferramentas para o agente criar outro agente com uma tarefa, consultar e cancelar a tarefa, e ser acordado com o resultado; interromper um par; limites de profundidade e de quantidade; pedidos do filho visíveis a quem responde.
-- **16.** Lista de modelos e opções de cada adaptador, consultável por clientes e agentes; trocar o adaptador de um agente levando a conversa (usa a 17).
-- **17.** Levar o contexto de uma conversa para outra: cópia portátil (resumo e transcrição) quando o CLI não bifurca, e a volta do resultado.
+- **16.** Lista de modelos e opções de cada adaptador, consultável por clientes e agentes.
+- **17.** Levar o contexto de uma conversa para outra: cópia portátil (resumo e transcrição) quando o CLI não bifurca, e a volta do resultado. Com isso, trocar o adaptador de um agente levando a conversa (estava na 16).
 - **18.** Registro de projetos num servidor só; worktree por agente (criar a partir de uma base, mover um agente, limpar); checkpoint do estado dos arquivos a cada turno em refs ocultas do git, diff por turno e volta a um checkpoint.
 - **19.** Pedido de segredo com campo privado, entregue ao agente sem passar pelo log; mensagem com esquema de saída, cuja resposta é JSON validado.
 - **20.** Mensagens agendadas (uma vez ou recorrentes) que rodam sem cliente ligado; compactação automática e por ociosidade; aviso de trabalho que o agente deixou rodando; retomar sozinho o turno cortado por um reinício.
@@ -997,6 +997,54 @@ Descartado por decisão da coordenação: um `close()` de adaptador que chama `s
 - `test/server.test.ts`: `task.start`, `task.cancel`, `turn.interrupt { tasks }`.
 - Teste da ponte: as três ferramentas, a identificação de quem chama pela URL, e a recusa de `task_status` e `task_cancel` para tarefa de outro agente.
 - Verificação com agentes reais (tarefas pequenas, `haiku`): um agente Claude delega uma conta a um filho, continua, e usa o resultado quando ele chega; o mesmo com um agente Codex delegando; `task_cancel` para um filho que está num `sleep`. Diga o que foi e o que não foi conferido.
+- `npm run typecheck`, `npm test` e `npm run build` passam.
+
+---
+
+## 16. Catálogo de modelos e opções
+
+**Problema.** O modelo de um agente é um texto livre, "no nome que o CLI aceita". Um cliente não tem como oferecer uma lista, saber que esforços de raciocínio cada modelo aceita, nem avisar que um nome não existe antes de o turno falhar. Um agente que delega a um filho (tarefa 15) escolhe o `model` no escuro.
+
+**No T3** (commit c7c6075; levantamento em `notes/levantamento-t3.md`, seção 7). `orchestrator_capabilities` lista provedores, modelos e opções para os agentes; o catálogo vem de um manifesto embutido mais o que cada provedor anuncia depois de abrir uma sessão ("lazy config advertisement"). A regra de `docs/internals/03_providers.md` é que as sondas de fundo são passivas: nunca abrem uma sessão que sobe servidores MCP, roda hooks ou inicia login; sondas mais pesadas só a pedido. Não copiamos: o manifesto embutido e baixado, faixas de versão de CLI, instâncias de provedor, a troca de provedor (foi para a tarefa 17).
+
+**Levantado nos CLIs** (Claude Code 2.1.346 e Codex 0.175.0; `sondas/achados.md`, item 8).
+- Claude: a resposta ao `control_request` `initialize` traz `models[]`, cada um com `value`, `resolvedModel`, `displayName`, `description`, `supportsEffort`, `supportedEffortLevels`, `supportsAdaptiveThinking`, `supportsFastMode`, `supportsAutoMode` e `supportsThinkingOff`. Vem antes de qualquer turno e não gasta tokens.
+- Codex: `model/list` devolve os modelos com `supportedReasoningEfforts` por modelo (alguns têm `ultra`), e há modelos ocultos.
+- A conferir antes de implementar: os campos exatos de `model/list` nos tipos gerados (id, nome, descrição, padrão, oculto), e se o Claude e o Codex dizem qual é o modelo padrão.
+
+**O que fazer.**
+
+*O catálogo*
+- `AgentModel = { id, name?, description?, efforts?: string[], default?: boolean }` em `src/types.ts`: `id` é o que se passa em `model`; `efforts` são os valores aceitos em `options.effort` para esse modelo, quando o CLI diz.
+- `SessionInput` ganha `onModels?(models)`, nos moldes de `onCommands`: a sessão informa o catálogo quando o CLI o anuncia. Capacidade nova `models`.
+- Registro novo `models`, um por tipo de adaptador (`{ adapter, models, updatedAt }`): o catálogo é do CLI instalado, não do agente. É regravado só quando a lista muda. `Snapshot.models`, evento `models`.
+- Um agente novo de um adaptador que já tem catálogo não precisa esperar o primeiro turno: o catálogo já está no estado.
+
+*Atualizar sem agente*
+- `AgentAdapter` ganha `listModels?(options)`: sobe o CLI só para ler o catálogo e o encerra, sem turno e sem gastar tokens. A sonda é passiva: no Claude, sem os servidores MCP do usuário (`--strict-mcp-config`) e sem prompt, só o `initialize`; no Codex, `initialize` e `model/list`, sem `thread/start`. Tem prazo curto (o de `initialize`), nunca fica pendurada, e mata o processo em todo caminho.
+- `engine.refreshModels(adapter)` e o comando `models.refresh { adapter }` chamam essa sonda e gravam o resultado. Só a pedido: o motor nunca sonda sozinho, nem na subida. Duas chamadas ao mesmo tempo para o mesmo adaptador compartilham a mesma sonda.
+- No servidor, o adaptador é o nome registrado (`claude`, `codex`); adaptador desconhecido, ou sem `listModels`, é recusado.
+
+*Para os agentes*
+- Ferramenta nova na ponte: `list_models`, que devolve o catálogo do adaptador do próprio agente (o que estiver no estado; não dispara sonda). É o que um agente consulta antes de escolher o `model` de um filho em `delegate`.
+- As instruções do motor mencionam a ferramenta junto de `delegate`.
+
+*Conferência do modelo*
+- `agent.add`, `agent.update` e `delegate` não passam a recusar um `model` que não está no catálogo: o catálogo pode estar velho, e o CLI é quem decide. Mas o `status` do agente ganha `modelKnown: boolean` quando há catálogo, para o cliente avisar.
+- `options.effort` que o catálogo diz que o modelo não aceita: idem, só o aviso (`effortKnown`).
+
+*Contrato.* `AgentModel`, o registro e o evento `models`, `Snapshot.models`, o comando `models.refresh`, a capacidade `models`, os dois campos de `status`. Versão 0.11.0. `PROTOCOL_VERSION` não sobe. Uma linha em "Pendências do staticCore".
+
+*CLI.* `strelay models <adaptador>`: roda a sonda e imprime a lista.
+
+**Fora do escopo.** Trocar o adaptador de um agente (tarefa 17); manifesto de modelos embutido; preços; modelos ocultos do Codex; opções além do esforço (modo rápido, raciocínio adaptativo) como campos próprios.
+
+**Pronto quando.**
+- CLIs falsas e testes em `test/sessions.test.ts` e `test/codex.test.ts` (ou arquivo novo): o catálogo informado pela sessão; a sonda sem turno (o que é enviado ao CLI, o prazo, o processo morto em todo caminho, inclusive quando o CLI não responde ou responde lixo); dois pedidos simultâneos.
+- Motor e estado: o registro por adaptador, regravado só quando muda, sobrevive a um reinício; `modelKnown` e `effortKnown`; agente novo vê o catálogo existente.
+- Ponte: `list_models` devolve o catálogo do adaptador de quem chamou.
+- Servidor: `models.refresh`, as recusas, `Snapshot.models`.
+- Verificação com os CLIs reais: a sonda nos dois, sem gastar tokens (confira que nenhum turno rodou), e a lista conferida com `claude` e `codex` à mão. Diga o que foi e o que não foi conferido.
 - `npm run typecheck`, `npm test` e `npm run build` passam.
 
 ---
