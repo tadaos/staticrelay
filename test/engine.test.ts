@@ -5,13 +5,15 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test, vi } from 'vitest';
 import type { BridgeCaller } from '../src/bridge.ts';
-import { Engine, MAX_CONVERSATIONS } from '../src/engine.ts';
+import { Engine, MAX_CONVERSATIONS, WAKE_RESULT_BYTES } from '../src/engine.ts';
+import { createRenderer } from '../src/render.ts';
 import {
   type AdapterCapabilities,
   type TaskRecord,
   AgentFailure,
   USER,
   type AgentAdapter,
+  type AgentSession,
   type EngineEvent,
   type SessionInput,
   type TurnResult,
@@ -2984,9 +2986,18 @@ describe('delegation: tasks, children and wake-ups (task 15)', () => {
   function tasky(
     engine: Engine,
     script: (turn: Turn) => Promise<string | TurnResult>,
-    options: { steer?: boolean | 'refuse'; capabilities?: AdapterCapabilities; checkSpec?: AgentAdapter['checkSpec'] } = {},
+    options: {
+      steer?: boolean | 'refuse';
+      capabilities?: AdapterCapabilities;
+      checkSpec?: AgentAdapter['checkSpec'];
+      /** Sessions have `exited`: for these agents only `exits[i]()` settles it; for others, `close()`. */
+      exits?: string[];
+      runCommand?: AgentSession['runCommand'];
+    } = {},
   ) {
     const opens: SessionInput[] = [];
+    const exits: Array<() => void> = [];
+    const held = new Set(options.exits ?? []);
     const adapter: AgentAdapter = {
       kind: 'fake',
       capabilities: { ...options.capabilities, ...(options.steer ? { steer: true } : {}) },
@@ -2994,8 +3005,13 @@ describe('delegation: tasks, children and wake-ups (task 15)', () => {
       open(input) {
         opens.push(input);
         let running: { stop(): void; take(text: string, id: string): void } | undefined;
+        let exit!: () => void;
+        const exited = new Promise<void>((res) => (exit = res));
+        if (held.has(input.agent)) exits.push(exit);
         const session = {
           alive: true,
+          ...(options.exits ? { exited } : {}),
+          ...(options.runCommand ? { runCommand: options.runCommand } : {}),
           async runTurn(prompt: string, onEvent: (event: AdapterEvent) => void): Promise<TurnResult> {
             onEvent({ type: 'session', sessionId: `s-${input.agent}` });
             let stop!: () => void;
@@ -3047,12 +3063,13 @@ describe('delegation: tasks, children and wake-ups (task 15)', () => {
           close() {
             session.alive = false;
             running?.stop();
+            if (!held.has(input.agent)) exit();
           },
         };
         return session;
       },
     };
-    return { adapter, opens };
+    return { adapter, opens, exits };
   }
 
   const tasksOf = (engine: Engine) => engine.snapshot().tasks;
@@ -3258,17 +3275,18 @@ describe('delegation: tasks, children and wake-ups (task 15)', () => {
     engine.addAgent({ name: 'a', adapter, mode: 'auto', interaction: 'plan', options: { effort: 'high' } });
     await engine.ask(USER, 'a', 'go');
     await engine.idle();
+    // Made while its parent's session still ran in `auto`; the parent's next session runs as the floor, and so does the child.
     const child = engine.agentRecord('a-1')!;
-    expect(child).toMatchObject({ mode: 'auto', interaction: 'plan', options: { effort: 'high' } });
+    expect(child).toMatchObject({ mode: 'approval-required', interaction: 'plan', options: { effort: 'high' } });
     expect(child.capabilities!.modes).toEqual(['approval-required', 'auto-accept-edits']);
-    // `auto` is not offered to it either: it runs as the floor, in plan, as its parent did.
     const opened = opens.find((input) => input.agent === 'a-1')!;
     expect([opened.mode, opened.interaction]).toEqual(['approval-required', 'plan']);
     expect(opens.find((input) => input.agent === 'a')!.mode).toBe('auto');
-    expect(checked).toEqual([
-      { mode: 'auto', interaction: 'plan', options: { effort: 'high' } },
-      { mode: 'auto', interaction: 'plan', options: { effort: 'high' } },
-    ]);
+    // Checked as the parent was added, as the child was made, and before each of the child's sessions opens.
+    expect(checked[0]).toEqual({ mode: 'auto', interaction: 'plan', options: { effort: 'high' } });
+    expect(checked[1]).toEqual({ mode: 'auto', interaction: 'plan', options: { effort: 'high' } });
+    expect(checked.length).toBeGreaterThan(2);
+    expect(checked.every((spec) => JSON.stringify((spec as { options: unknown }).options) === '{"effort":"high"}')).toBe(true);
     await engine.stop();
   });
 
@@ -3291,7 +3309,8 @@ describe('delegation: tasks, children and wake-ups (task 15)', () => {
     expect(engine.updateAgent('a', { mode: 'approval-required' })).toBe(true);
     await engine.ask(USER, 'a-1', 'again');
     expect(childOpens().map((input) => input.mode)).toEqual(['full-access', 'approval-required']);
-    expect(engine.agentRecord('a-1')).toMatchObject({ mode: 'full-access', status: { mode: 'approval-required' } });
+    // Its record says what it runs with: its parent's.
+    expect(engine.agentRecord('a-1')).toMatchObject({ mode: 'approval-required', status: { mode: 'approval-required' } });
     expect(engine.updateAgent('a', { interaction: 'plan' })).toBe(true);
     await engine.ask(USER, 'a-1', 'again');
     expect(childOpens().at(-1)).toMatchObject({ mode: 'approval-required', interaction: 'plan' });
@@ -3315,11 +3334,13 @@ describe('delegation: tasks, children and wake-ups (task 15)', () => {
     await engine.stop();
   });
 
-  test('a child whose options contradict the modes it is held to runs nothing', async () => {
+  test('a child whose parent\'s options contradict the mode in effect for the parent runs nothing', async () => {
     const engine = new Engine();
     const { adapter, opens } = tasky(
       engine,
       async (turn) => {
+        // A parent with no mode whose CLI says what it runs in.
+        if (turn.agent === 'a' && turn.body === 'say') turn.input.onStatus?.({ mode: 'approval-required' });
         if (turn.agent === 'a' && turn.body === 'make') turn.bridge().delegate({ task: 'first' });
         return 'ok';
       },
@@ -3334,18 +3355,17 @@ describe('delegation: tasks, children and wake-ups (task 15)', () => {
     await engine.ask(USER, 'a', 'make');
     await engine.idle();
     expect(engine.agentRecord('a-1')!.options).toEqual({ unsafe: true });
-    // The parent drops the option and takes a mode; the child still has the option.
-    expect(engine.updateAgent('a', { options: null, mode: 'approval-required' })).toBe(true);
+    await engine.ask(USER, 'a', 'say');
     const opened = opens.length;
     await expect(engine.ask(USER, 'a-1', 'again')).rejects.toMatchObject({
       kind: 'permission',
-      message: expect.stringContaining('runs within the modes of a (approval-required), and its options contradict them: "unsafe" contradicts a mode'),
+      message: expect.stringContaining('runs with the modes and options of a, which its adapter refuses: "unsafe" contradicts a mode'),
     });
     expect(opens).toHaveLength(opened);
-    // Fixed on the child, it runs, within the parent's mode.
-    expect(engine.updateAgent('a-1', { options: null })).toBe(true);
+    // Fixed on the parent, the child runs.
+    expect(engine.updateAgent('a', { options: null })).toBe(true);
+    expect(engine.agentRecord('a-1')!.options).toBeUndefined();
     expect(await engine.ask(USER, 'a-1', 'again')).toBe('ok');
-    expect(opens.at(-1)!.mode).toBe('approval-required');
     await engine.stop();
   });
 
@@ -4008,5 +4028,224 @@ describe('delegation: tasks, children and wake-ups (task 15)', () => {
       [true, all[1]!.id],
     ]);
     await engine.stop();
+  });
+
+  describe('what the review of task 15 found', () => {
+    const PLAN_CAPS: AdapterCapabilities = { modes: ['approval-required', 'auto-accept-edits', 'auto', 'full-access'], planMode: true };
+    const makeChild = (turn: Turn) => {
+      if (turn.body === 'make') turn.bridge().delegate({ task: 'first' });
+      return Promise.resolve('ok');
+    };
+
+    test('2. a child that left plan mode in its session goes back to plan on its next turn while its parent plans', async () => {
+      const engine = new Engine();
+      const { adapter, opens } = tasky(
+        engine,
+        async (turn) => {
+          if (turn.agent === 'a-1' && turn.body === 'leave') turn.onEvent({ type: 'interaction', interaction: 'default' });
+          return makeChild(turn);
+        },
+        { capabilities: PLAN_CAPS },
+      );
+      engine.addAgent({ name: 'a', adapter, interaction: 'plan' });
+      await engine.ask(USER, 'a', 'make');
+      await engine.idle();
+      await engine.ask(USER, 'a-1', 'leave');
+      expect(engine.agentRecord('a-1')!.status!.interaction).toBe('default');
+      await engine.ask(USER, 'a-1', 'again');
+      const child = opens.filter((input) => input.agent === 'a-1');
+      expect(child.map((input) => input.interaction)).toEqual(['plan', 'plan']);
+      await engine.stop();
+    });
+
+    test('3. the checks of the modes run after the wait for an earlier process, right before the session opens', async () => {
+      const engine = new Engine({ interruptGraceMs: 60_000, exitCapMs: 10 });
+      const { adapter, opens, exits } = tasky(engine, makeChild, { exits: ['a-1'] });
+      engine.addAgent({ name: 'a', adapter });
+      await engine.ask(USER, 'a', 'make');
+      await engine.idle();
+      const childOpens = () => opens.filter((input) => input.agent === 'a-1');
+      expect(childOpens()).toHaveLength(1);
+      // New instructions: the child's next turn closes its session and waits for that process.
+      engine.setPeers('a-1', ['a', 'user']);
+      const asked = engine.ask(USER, 'a-1', 'work').catch((error: AgentFailure) => error);
+      await vi.waitFor(() => expect(engine.agentRecord('a-1')!.busy).toBe(true));
+      // Meanwhile the parent is set to plan, and its CLI has no plan mode.
+      expect(engine.updateAgent('a', { interaction: 'plan' })).toBe(true);
+      exits[0]!();
+      const outcome = await asked;
+      expect(outcome).toMatchObject({ kind: 'permission', message: expect.stringContaining('no plan mode') });
+      expect(childOpens()).toHaveLength(1);
+      await engine.stop();
+    });
+
+    test('4. a child takes its modes and options from its parent as they are now; agent.update on a child changes only model and role', async () => {
+      const engine = new Engine();
+      const { adapter, opens } = tasky(
+        engine,
+        async (turn) => {
+          if (turn.agent === 'a' && turn.body === 'downgrade') {
+            // The parent's session finds its CLI without `auto`.
+            turn.input.onCapabilities?.({ modes: ['approval-required', 'auto-accept-edits', 'full-access'] });
+            turn.input.onStatus?.({ mode: 'approval-required' });
+          }
+          return makeChild(turn);
+        },
+        { capabilities: PLAN_CAPS },
+      );
+      engine.addAgent({ name: 'a', adapter, mode: 'auto', options: { k: 1 } });
+      await engine.ask(USER, 'a', 'make');
+      await engine.idle();
+      await engine.ask(USER, 'a', 'downgrade');
+      const child = () => opens.filter((input) => input.agent === 'a-1');
+      await engine.ask(USER, 'a-1', 'again');
+      expect(child().at(-1)!.mode).toBe('approval-required');
+      expect(engine.updateAgent('a', { options: { k: 2 } })).toBe(true);
+      await engine.ask(USER, 'a-1', 'again');
+      expect(child().at(-1)!.options).toEqual({ k: 2 });
+      expect(engine.agentRecord('a-1')!.options).toEqual({ k: 2 });
+      for (const change of [{ mode: 'full-access' as const }, { interaction: 'default' as const }, { options: { k: 3 } }]) {
+        expect(() => engine.updateAgent('a-1', change)).toThrow(/child of a.*change .* on a/);
+      }
+      expect(engine.updateAgent('a-1', { model: 'other', role: 'new role' })).toBe(true);
+      await engine.stop();
+    });
+
+    test('5. tasks and their results are made by the engine only', async () => {
+      const engine = new Engine();
+      const { adapter } = tasky(engine, async () => 'ok');
+      engine.addAgent({ name: 'a', adapter });
+      for (const kind of ['task', 'task_result'] as const) {
+        expect(() => engine.submit('a', 'x', kind as never)).toThrow(`not "${kind}"`);
+        await expect(engine.dispatch('a', 'x', { kind: kind as never })).rejects.toThrow(`not "${kind}"`);
+      }
+      expect(engine.snapshot().messages).toEqual([]);
+      await engine.stop();
+    });
+
+    test('7. task_cancel decides at once, also while the turn waits for an earlier process to end', async () => {
+      const engine = new Engine({ interruptGraceMs: 60_000, exitCapMs: 10 });
+      const { adapter, exits } = tasky(engine, makeChild, { exits: ['a-1'] });
+      engine.addAgent({ name: 'a', adapter });
+      await engine.ask(USER, 'a', 'make');
+      await engine.idle();
+      // New instructions: the child's next turn waits for the process of its session to end.
+      engine.setPeers('a-1', ['a', 'user']);
+      const task = engine.delegate('a-1', 'work');
+      await vi.waitFor(() => expect(engine.agentRecord('a-1')!.busy).toBe(true));
+      let settled: TaskRecord | undefined;
+      void engine.cancelTask(task.id).then((record) => (settled = record));
+      await handedOut();
+      expect(settled).toMatchObject({ id: task.id, status: 'cancelled' });
+      exits[0]!();
+      await engine.idle();
+      expect(taskOf(engine, task.id).status).toBe('cancelled');
+      await engine.stop();
+    });
+
+    test('8. a child keeps its parent through any re-adding, and does not come back without it', async () => {
+      const engine = new Engine();
+      const first = tasky(engine, async (turn) => {
+        if (turn.agent === 'a' && turn.body === 'make') turn.bridge().delegate({ task: 'x' });
+        if (turn.agent === 'a-1' && turn.body === 'x') turn.bridge().delegate({ task: 'y' });
+        return 'ok';
+      });
+      const other = { ...tasky(engine, async () => 'ok').adapter, kind: 'other' };
+      engine.addAgent({ name: 'a', adapter: first.adapter });
+      await engine.ask(USER, 'a', 'make');
+      await engine.idle();
+      expect(engine.agentRecord('a-1-1')!.parent).toBe('a-1');
+      // Added again with another adapter, a-1 is still a's child.
+      engine.removeAgent('a-1');
+      engine.addAgent({ name: 'a-1', adapter: other });
+      expect(engine.agentRecord('a-1')!.parent).toBe('a');
+      engine.restoreAgent('a-1-1', first.adapter);
+      // Removing a takes every level, found by the records.
+      engine.removeAgent('a');
+      expect([engine.hasAgent('a-1'), engine.hasAgent('a-1-1')]).toEqual([false, false]);
+      // Without its parent, a child does not come back.
+      expect(() => engine.restoreAgent('a-1', other)).toThrow(/created by a, which is not in the engine/);
+      expect(() => engine.addAgent({ name: 'a-1-1', adapter: first.adapter })).toThrow(/created by a-1/);
+      await engine.stop();
+    });
+
+    test('9. a task never runs as a command of the CLI', async () => {
+      const engine = new Engine();
+      const prompts: string[] = [];
+      let commands = 0;
+      const { adapter } = tasky(
+        engine,
+        async (turn) => {
+          prompts.push(turn.prompt);
+          return 'answered';
+        },
+        { runCommand: () => (commands++, Promise.resolve({ text: 'compacted', isError: false })) },
+      );
+      engine.addAgent({ name: 'a', adapter });
+      const task = engine.delegate('a', '/compact');
+      await engine.idle();
+      expect(commands).toBe(0);
+      expect(prompts).toEqual(['[relay from=user kind=task]\n/compact']);
+      expect(taskOf(engine, task.id).result).toBe('answered');
+      // The user's own message still runs it.
+      await engine.ask(USER, 'a', '/compact');
+      expect(commands).toBe(1);
+      await engine.stop();
+    });
+
+    test('10. a generated name keeps to the limit of a given one, and does not collide', async () => {
+      const engine = new Engine();
+      const parent = 'p'.repeat(64);
+      const names: string[] = [];
+      const { adapter } = tasky(engine, async (turn) => {
+        if (turn.agent === parent && turn.body === 'make') {
+          for (let i = 0; i < 2; i++) names.push(turn.bridge().delegate({ task: 'x' }).agent);
+        }
+        return 'ok';
+      });
+      engine.addAgent({ name: parent, adapter });
+      await engine.ask(USER, parent, 'make');
+      await engine.idle();
+      expect(names).toEqual([`${'p'.repeat(62)}-1`, `${'p'.repeat(62)}-2`]);
+      await engine.stop();
+    });
+
+    test('11. a wake-up carries at most 16 KiB of each result; the task keeps it whole', async () => {
+      const engine = new Engine();
+      const big = 'é'.repeat(256 * 1024);
+      const prompts: string[] = [];
+      const { adapter } = tasky(engine, async (turn) => {
+        if (turn.agent !== 'a') return big;
+        if (turn.prompt.includes('kind=task_result')) {
+          prompts.push(turn.body);
+          return 'seen';
+        }
+        const both = Promise.all([taskEnded(engine, 1), taskEnded(engine, 2)]);
+        turn.bridge().delegate({ task: 'one' });
+        turn.bridge().delegate({ task: 'two' });
+        await both;
+        return 'delegated';
+      });
+      engine.addAgent({ name: 'a', adapter });
+      await engine.ask(USER, 'a', 'go');
+      await engine.idle();
+      expect(prompts).toHaveLength(1);
+      expect(Buffer.byteLength(prompts[0]!)).toBeLessThan(2 * WAKE_RESULT_BYTES + 2048);
+      expect(prompts[0]).toContain('[cut at 16 KiB: task_status 1 gives the whole result]');
+      expect(prompts[0]).toContain('[cut at 16 KiB: task_status 2 gives the whole result]');
+      expect(prompts[0]).not.toContain('�');
+      expect(taskOf(engine, 1).result).toBe(big);
+      await engine.stop();
+    });
+
+    test('11. the terminal shows a task as it starts and as it ends, once, keeping nothing of it after', () => {
+      const render = createRenderer();
+      const task: TaskRecord = { id: 1, from: 'a', to: 'b', messageId: 1, text: 'sum', status: 'running', createdAt: 0, delivered: false };
+      const at = (seq: number, record: TaskRecord) => render({ seq, ts: 0, type: 'task', record });
+      expect(at(1, task)).toMatch(/tarefa 1\] a → b: sum/);
+      expect(at(2, { ...task, text: 'sum!' })).toBeUndefined();
+      expect(at(3, { ...task, status: 'completed', result: '5', wake: 9 })).toMatch(/tarefa 1\] concluida: 5/);
+      expect(at(4, { ...task, status: 'completed', result: '5', wake: 9, delivered: true })).toBeUndefined();
+    });
   });
 });

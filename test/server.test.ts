@@ -911,3 +911,15 @@ test('task.start, task.cancel and turn.interrupt with tasks', async () => {
   expect(engine.snapshot().tasks.map((task) => task.status)).toEqual(['completed', 'cancelled', 'cancelled']);
   expect(engine.snapshot().messages.filter((message) => message.kind === 'task_result')).toEqual([]);
 });
+
+test('message.send refuses the kinds only the engine makes', async () => {
+  const { server, engine } = await serve();
+  const client = await connect(server);
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'asker' } });
+  for (const kind of ['task', 'task_result']) {
+    await expect(
+      client.command({ type: 'message.send', to: 'a', text: 'x', kind } as unknown as Command),
+    ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining(`not "${kind}"`) });
+  }
+  expect(engine.snapshot().messages).toEqual([]);
+});

@@ -1069,4 +1069,80 @@ describe('tasks across runs (task 15)', () => {
     expect(after.recovered.turns.map((turn) => turn.agent)).toContain('b');
     expect(after.snapshot().messages.filter((message) => message.kind === 'task_result')).toEqual([]);
   });
+
+  describe('what the review of task 15 found', () => {
+    test('1. a delegation whose turn could not be recorded as started throws the failure', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      engine.addAgent({ name: 'b', adapter: delegating(() => engine) });
+      failWrites(dbPath, `NEW.type = 'turn'`);
+      expect(() => engine.delegate('b', 'sum')).toThrow(StateFailure);
+    });
+
+    test('1. cancelling a task whose cancel could not be written rejects with the failure, and nothing says cancelled', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      const adapter = delegating(() => engine);
+      engine.addAgent({ name: 'b', adapter });
+      const busy = engine.ask(USER, 'b', 'hang').catch(() => {});
+      const task = engine.delegate('b', 'sum');
+      const healed = failWrites(dbPath, `NEW.type = 'task' AND json_extract(NEW.data, '$.status') = 'cancelled'`);
+      await expect(engine.cancelTask(task.id)).rejects.toBeInstanceOf(StateFailure);
+      await engine.stop();
+      await busy;
+      healed();
+      const after = open({ dbPath });
+      expect(after.recovered.tasks.map((record) => [record.id, record.status])).toEqual([[task.id, 'interrupted']]);
+      expect(after.snapshot().messages.find((message) => message.id === task.messageId)!.status).toBe('dropped');
+    });
+
+    test('6. an interrupt with tasks is one write: if it fails, neither the hold nor any cancel stays', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      const adapter = delegating(() => engine);
+      engine.addAgent({ name: 'a', adapter });
+      engine.addAgent({ name: 'b', adapter });
+      const busy = engine.ask(USER, 'b', 'hang').catch(() => {});
+      // a's turn hands two tasks to b, which is busy, and then hangs.
+      const internal = engine as unknown as { agents: Map<string, { current?: unknown }> };
+      const turn = engine.ask(USER, 'a', 'to b two').catch(() => {});
+      await turn;
+      const first = engine.ask(USER, 'a', 'hang').catch(() => {});
+      await new Promise((res) => setTimeout(res, 20));
+      expect(internal.agents.get('a')!.current).toBeDefined();
+      // Two queued tasks of the running turn of a.
+      const caller = bridgeOf(engine, 'a');
+      caller.delegate({ task: 'one', agent: 'b' });
+      caller.delegate({ task: 'two', agent: 'b' });
+      const [, one, two] = engine.snapshot().tasks;
+      failWrites(dbPath, `NEW.type = 'task' AND json_extract(NEW.data, '$.id') = ${two!.id} AND json_extract(NEW.data, '$.status') = 'cancelled'`);
+      expect(() => engine.interrupt('a', { hold: true, tasks: true })).toThrow(StateFailure);
+      await engine.stop();
+      await Promise.all([busy, first]);
+      const db = new DatabaseSync(dbPath);
+      const stored = (type: string, id: string) =>
+        JSON.parse((db.prepare('SELECT data FROM records WHERE type = ? AND id = ?').get(type, id) as { data: string }).data);
+      expect(stored('agent', 'a').held).toBeUndefined();
+      expect([stored('task', String(one!.id)).status, stored('task', String(two!.id)).status]).toEqual(['running', 'running']);
+      db.close();
+    });
+
+    test('6. removing an agent and its children is one write', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      engine.addAgent({ name: 'a', adapter: delegating(() => engine) });
+      await engine.ask(USER, 'a', 'delegate x');
+      await engine.idle();
+      failWrites(dbPath, `NEW.type = 'agent' AND NEW.id = 'a-1' AND json_extract(NEW.data, '$.removed') = 1`);
+      expect(() => engine.removeAgent('a')).toThrow(StateFailure);
+      await engine.stop();
+      const db = new DatabaseSync(dbPath);
+      const removed = db
+        .prepare("SELECT id FROM records WHERE type = 'agent' AND json_extract(data, '$.removed') = 1")
+        .all()
+        .map((row) => row.id);
+      db.close();
+      expect(removed).toEqual([]);
+    });
+  });
 });
