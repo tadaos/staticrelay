@@ -4,12 +4,12 @@ Motor que liga agentes de CLI (Claude Code e Codex) entre si por protocolo estru
 
 Cada agente roda como um processo sem terminal, dirigido pelo protocolo do próprio CLI. O motor entrega as mensagens, espera as respostas, repassa pedidos de aprovação, guarda o estado e expõe tudo isso por uma biblioteca, uma CLI e um servidor WebSocket local.
 
-- **Agentes conversam por duas ferramentas:** `ask` (pergunta e espera a resposta) e `send` (avisa e segue em frente).
+- **Agentes conversam por ferramentas:** `ask` (pergunta e espera a resposta), `send` (avisa e segue em frente) e `delegate` (entrega uma tarefa, a um par ou a um ajudante criado para ela, segue trabalhando e é acordado com o resultado).
 - **O host decide o que é sensível:** toda ferramenta não pré-aprovada vira um pedido que alguém aceita, recusa ou cancela.
 - **Nada se perde numa queda:** o estado fica em SQLite, e as conversas continuam depois de um reinício.
 - **Qualquer interface se liga:** o servidor manda uma fotografia do estado e depois os eventos, com retomada por cursor.
 
-Versão 0.2.0. Testado só no Windows 11; os caminhos para Linux e macOS existem no código, mas nunca rodaram.
+Versão 0.8.0. Testado só no Windows 11; os caminhos para Linux e macOS existem no código, mas nunca rodaram.
 
 ## Requisitos
 
@@ -93,7 +93,8 @@ O `node:sqlite` ainda emite um aviso de recurso experimental. A CLI o silencia; 
 ## Conceitos
 
 - **Turno:** uma mensagem entra, uma resposta final sai. Cada agente roda um turno por vez; o que chega no meio espera na fila, a menos que o usuário a mande para dentro do turno em andamento (veja [Fila e mensagem no meio do turno](#fila-e-mensagem-no-meio-do-turno)).
-- **`ask` e `send`:** as únicas formas de um agente falar com outro. O motor as entrega como ferramentas MCP (`ask`, `send`, `list_agents`) por um servidor local; quem chama é identificado pela URL, não pelo que o modelo diz.
+- **`ask` e `send`:** as formas de um agente falar com outro. O motor as entrega como ferramentas MCP (`ask`, `send`, `list_agents`, e as de tarefa abaixo) por um servidor local; quem chama é identificado pela URL, não pelo que o modelo diz.
+- **Tarefa:** um trabalho que um agente (ou o usuário) entrega a outro sem ficar esperando: `delegate` volta na hora, e o resultado chega depois a quem delegou, numa mensagem do motor. Sem destino, `delegate` cria um **agente filho** para a tarefa. Veja [Tarefas e agentes filhos](#tarefas-e-agentes-filhos).
 - **Usuário:** o pseudoagente `user`. Um `send` para ele vira uma mensagem entregue; um `ask` para ele só funciona se o host responder (`onUserAsk`, ou um pedido de pergunta no modo servidor).
 - **Pares:** `peers` limita com quem um agente pode falar. Sem `peers`, ele alcança todos.
 - **Sessão viva:** o processo de cada agente fica de pé entre os turnos, então só o primeiro turno paga o arranque. Ele é fechado depois de 10 minutos sem turno e reaberto na mensagem seguinte; se morrer, o motor abre outro. Em todos os casos a conversa continua pelo id de sessão. Um agente nunca tem dois processos ao mesmo tempo. Uma sessão nova com o mesmo nome (inclusive a de um agente restaurado ou adicionado de novo) só abre depois de confirmada a saída do processo da anterior, termine ela como terminar: fechada pelo motor (remoção, troca de conversa, `agent.update`), encerrada pelo próprio adaptador, ou com o processo morto sozinho. A mensagem espera na fila enquanto isso, e `idle()` conta essa espera. Passado o prazo de graça da interrupção (10 s), o motor mata a árvore do processo antigo e espera mais até 5 s; se nem assim ele sair, a mensagem não abre sessão: o turno falha como `transport`, dizendo que o processo anterior do agente não encerrou (a seguinte tenta de novo). `stop()` abandona na hora qualquer espera dessas (a mensagem que esperava é descartada, como o resto da fila), mata de uma vez todos os processos ainda vivos e espera a saída de todos juntos, com um teto só de 5 s contado do começo do `stop()`. Depois que `stop()` resolve, não sobra temporizador do motor segurando o Node. Se um processo não sair nem depois desse teto, `stop()` resolve mesmo assim e ele pode continuar vivo (e segurar o programa, se for filho dele): o motor já tentou matá-lo e não tem mais o que fazer.
@@ -139,6 +140,8 @@ O arquivo usado por `strelay run` e `strelay serve`:
 | `interaction` | `plan` para só propor planos; `default` para executar. Padrão: as opções do adaptador decidem. |
 | `options` | Opções do adaptador (abaixo). |
 
+No topo do arquivo, `maxTurns`, `turnTimeoutMs`, `maxDepth` e `maxChildren` valem como as opções do motor de mesmo nome (abaixo).
+
 **Opções do Claude**
 
 | Opção | Efeito |
@@ -168,7 +171,9 @@ O arquivo usado por `strelay run` e `strelay serve`:
 | `approvals` | `false` | O host responde pedidos de aprovação e perguntas. Sem isso, o que não está pré-aprovado é negado. |
 | `dbPath` | em memória | Arquivo SQLite do estado. |
 | `workDir` | `.relay` | Pasta de rascunho dos adaptadores. |
-| `maxTurns` | 40 | Turnos permitidos depois de cada mensagem do usuário. |
+| `maxTurns` | 40 | Turnos permitidos depois de cada mensagem do usuário (os de tarefas e despertares inclusive). |
+| `maxDepth` | 3 | Profundidade máxima de agentes criados por `delegate`: um agente que ninguém criou está na 0, seus filhos na 1. |
+| `maxChildren` | 8 | Filhos que um agente pode ter ao mesmo tempo (os removidos não contam). |
 | `turnTimeoutMs` | 30 min | Tempo-limite de um turno. |
 | `interruptGraceMs` | 10 s | Quanto um turno interrompido pode demorar a parar antes de o processo ser morto. |
 | `idleCloseMs` | 10 min | Ociosidade depois da qual o processo do agente é fechado. |
@@ -233,7 +238,7 @@ Dois eixos, os mesmos para todo CLI, escolhidos por agente (`mode` e `interactio
   - No Codex, a recusa vem do `initialize` (sem API experimental) ou do `turn/start` (sem `collaborationMode`). Um agente em `default` não falha por isso: o pedido é repetido sem o que o Codex recusou.
   - No Claude, um agente em plano sobe com `--permission-mode plan` e nunca com `--allow-dangerously-skip-permissions` nem `--dangerously-skip-permissions`, qualquer que seja o `mode`; o prompt é escrito na hora. O adaptador acompanha cada anúncio de modo do CLI (resposta ao `initialize`, linha `init`, linhas de status) da conversa corrente, a que só muda por uma linha do turno em andamento: a `init`, o `conversation_reset` do `/clear` ou o `result` dele (uma linha de status nunca a troca, nem uma que chega entre turnos; um anúncio com outro `session_id`, conhecido ou não, é ignorado): se, durante um turno e sem um `ExitPlanMode` aceito, ele diz outro modo que não `plan`, o turno termina na hora com aquela falha e o processo é fechado (a árvore inteira, como num `close()`); nada mais dele é lido nem respondido, então nenhum pedido de permissão dele chega ao host e nenhum `allow` sai. A conversa continua retomável. Um anúncio fora de um turno só atualiza o status. Os pedidos de um turno que o adaptador encerrou (resultado, falha, saída do plano, processo morto) são retirados na hora: expiram, e `resolveApproval`/`answerQuestion` deles devolvem `false`. Nos dois adaptadores, uma resposta só vai ao CLI se, no instante de escrever, a sessão está aberta e o turno do pedido ainda é o que está rodando (no Codex, senão, vai a recusa do tipo do pedido); e um pedido que chega sem turno em andamento (antes do primeiro, depois do fim, entre turnos) é recusado pelo adaptador sem chegar ao host. Entre o prompt e esse anúncio, a defesa é a do próprio CLI: fora do plano e sem os argumentos de acesso total, ele pergunta antes de escrever.
   - As correções de capacidade valem por execução do motor: um agente recriado depois de um reinício volta a declarar o que o adaptador declara (o CLI pode ter sido atualizado) e a recusa é redescoberta na primeira tentativa. Com o registro em `plan`, o Codex continua com sandbox `readOnly` e o Claude sobe em `plan`.
-- **Quem pergunta.** Os modos que perguntam dependem de o host responder pedidos (`approvals: true`). Sem isso, o que seria perguntado é negado, e o modo não muda por baixo. As ferramentas do motor (`ask`, `send`, `list_agents`) não perguntam em modo nenhum.
+- **Quem pergunta.** Os modos que perguntam dependem de o host responder pedidos (`approvals: true`). Sem isso, o que seria perguntado é negado, e o modo não muda por baixo. As ferramentas do motor (`ask`, `send`, `list_agents`, `delegate`, `task_status`, `task_cancel`) não perguntam em modo nenhum.
 - **Troca.** `agent.update { mode, interaction }` (ou `engine.updateAgent`) vale a partir do próximo turno: o processo do agente é reaberto e continua a conversa. No meio de um turno a troca é recusada.
 - **`auto`.** No Claude, quem decide é o classificador do CLI; no Codex, um revisor dele (`approvalsReviewer: "auto_review"`) responde às escaladas no lugar do usuário. O que cada um barra não foi levantado.
 - **Configurações do usuário.** Os arquivos de settings do próprio Claude Code (do usuário, do projeto, gerenciados) podem pré-aprovar ferramentas (`permissions.allow`) ou responder pedidos por ganchos. O motor não os vê nem os limita: um modo nunca é mais restrito do que essas configurações deixam. O mesmo vale para o `config.toml` do Codex naquilo que os parâmetros de cada turno não substituem.
@@ -275,6 +280,44 @@ Só mensagens do usuário entram no meio do turno; `ask` e `send` entre agentes 
 **Claude.** A mensagem vai ao stdin com um `uuid`, e o CLI conta o que acontece com ela em linhas `command_lifecycle`; o adaptador a dá como aceita quando sai o estado `queued`, e como lida (o ponto do item) no estado `started`. O CLI a lê depois da ferramenta que está rodando. Se o turno chega ao fim antes de ela ser lida, o CLI a roda logo em seguida, como um turno dele: o adaptador trata esse turno como continuação do mesmo, e o turno só fecha quando chega o `result` que a responde (pelo `user_message_uuids` ou `user_message_uuid`) ou o estado `completed` ou `cancelled` dela. É um turno só no motor, com o custo e os tokens de todas as partes (também quando uma delas falha ou o processo morre) e a resposta da última; mas uma parte interrompida ou com erro decide o desfecho, e uma parte posterior não o melhora. A interrupção leva `cancel_queued`, que descarta o que ainda não foi lido; sem isso o CLI rodaria a mensagem depois de parar. Exige um CLI que anuncie `msg_lifecycle_v1` e `interrupt_cancel_queued_v1` na linha `init`; com um mais antigo, a sessão corrige `capabilities.steer` do agente para `false` e a mensagem vai para a fila.
 
 **Codex.** `turn/steer` com o id do turno em andamento; o Codex põe a mensagem no turno como um item `userMessage` com o `clientId` que mandamos, e só esse item confirma a entrega (e marca o ponto do item `message`), venha a resposta ao pedido antes, depois ou nunca; uma resposta de sucesso sem ele não confirma nada. Se o turno já acabou, ele recusa, e a mensagem vai para a fila; um turno que termina sem esse item também não a recebeu. Terminado o turno, nada do steer fica esperando: nem o registro, nem o prazo do pedido.
+
+## Tarefas e agentes filhos
+
+Um agente entrega trabalho a outro e segue com o seu: o resultado chega sozinho quando o trabalho termina. As três ferramentas a mais da ponte agem, como `ask` e `send`, pela sessão que chamou (a URL), nunca por um nome nos argumentos; a chamada de uma sessão que já não é a viva é recusada.
+
+| Ferramenta | O que faz |
+|---|---|
+| `delegate { task, agent?, name?, role?, model? }` | Entrega `task` e volta na hora com `{ taskId, agent, next }`; `next` diz ao agente que o resultado chega sozinho e que não é para ficar consultando. Com `agent`, a um par que ele alcança (a regra de `peers` de `ask` e `send`). Sem `agent`, cria um filho para a tarefa. Só dentro de um turno, e não num turno que está acabando ou sendo parado. |
+| `task_status { taskId }` | O registro da tarefa. Só das que o próprio agente delegou. |
+| `task_cancel { taskId }` | Para a tarefa e devolve o registro como ela terminou: na fila, a mensagem é cancelada; rodando, o turno é interrompido e as tarefas que esse turno delegou são canceladas também, em profundidade. Só das que o próprio agente delegou. |
+
+**A tarefa.** O registro `task { id, from, to, messageId, text, status, result?, failure?, createdAt, endedAt?, delivered, turn?, child?, wake? }`. Ela é um turno comum de `to`, começado por uma mensagem de `kind: "task"` de `from`, e termina quando esse turno termina: `completed` com a resposta em `result`; `failed` ou `interrupted` com a explicação em `result` (a mesma que um `ask` daria) e a classe em `failure`; `cancelled` quando foi parada. `turn` é o turno de `from` em que foi delegada (ausente quando foi o usuário). Uma tarefa não deixa ninguém esperando: a proteção contra ciclo de `ask` não entra. `maxTurns` conta os turnos de tarefas e de despertares como os outros.
+
+Toda tarefa termina, por qualquer caminho: mensagem descartada da fila (a parada do motor, a remoção de quem executa), turno abandonado (tempo-limite, remoção, parada), processo morto. Parada pelo motor, ela termina `interrupted`; depois de um pedido de cancelamento, um fim sem resposta conta como `cancelled`. Uma tarefa tem um desfecho só, mesmo cancelada no instante em que termina.
+
+**O despertar.** Quando a tarefa termina, o motor manda a quem delegou uma mensagem `kind: "task_result"` (de `from` igual a quem executou a primeira das tarefas nela), com o campo `tasks` (os ids) e um texto para o agente ler: a tarefa, o que foi pedido em uma linha e o resultado ou a explicação da falha. A tarefa ganha `wake`, o id dessa mensagem.
+
+- Se já há uma mensagem dessas na fila de quem delegou que ainda não começou, o resultado novo entra nela: vários resultados com o agente ocupado viram um despertar só.
+- Se quem delegou está no meio de um turno e o adaptador tem `steer`, o despertar entra nesse turno (é a exceção à regra de que só o usuário direciona); senão espera na fila. Valem as regras do `steer` (veja [Fila e mensagem no meio do turno](#fila-e-mensagem-no-meio-do-turno)): uma recusa certa volta à fila, e uma entrega incerta conta como feita.
+- `delivered` vira `true` quando a mensagem que leva o resultado começa um turno ou entra num.
+- Não há despertar quando quem delegou é o usuário, foi removido, ou é outro agente com o mesmo nome (removido e adicionado de novo, ou de outra execução): o resultado fica no registro. Também não há quando a tarefa foi cancelada pelo próprio agente que a delegou (ele recebe o desfecho na resposta de `task_cancel`) ou junto com o turno que a delegou (em cascata). Cancelada pelo usuário (`task.cancel` ou `message.cancel`), o agente é acordado com o desfecho.
+- Uma tarefa pertence ao objeto do agente que a delegou: um agente removido e adicionado de novo com o mesmo nome não consulta nem cancela as tarefas do anterior.
+
+**Agentes filhos.** `delegate` sem `agent` cria um agente com:
+
+- o mesmo adaptador e a mesma pasta de trabalho do pai; `mode`, `interaction` e as opções do adaptador copiados do pai, e as capacidades como o registro do pai as tem (inclusive o que a sessão do pai descobriu faltar). Um filho nunca é criado com modo mais amplo que o do pai, e um filho de um agente em plano está em plano. A conferência de opções (`checkSpec`) roda nele como em qualquer `agent.add`. O agente escolhe só `name`, `role` e `model`, conferidos: o modelo é um nome (letras, números e `.:/@[]_-`, sem espaço, sem começar por `-`); o nome segue a regra dos nomes, tem até 64 caracteres e não pode ser de um agente que o motor conhece (seria aquele agente, com a conversa dele); o papel tem até 2000 caracteres;
+- o nome `name`, ou `<pai>-<n>` com o primeiro `n` cujo nome o motor ainda não conhece;
+- `parent` no registro e `peers: [pai]`: só fala com o pai. Se o pai tem uma lista de `peers`, o filho entra nela.
+
+Tudo isso vai numa gravação só: o filho, a mensagem e a tarefa (e a lista nova do pai). Um filho é um agente como os outros: passa pela espera do processo anterior do mesmo nome, ganha o seu histórico de conversas, e o cliente pode removê-lo, mudar seus pares e falar com ele. Remover o pai remove os filhos (e os filhos deles), e as tarefas deles terminam como as de qualquer agente removido. Um filho adicionado de novo pelo nome (um `agent.restore`, ou o `strelay serve` recriando os agentes depois de um reinício) continua filho do mesmo pai. Depois de criado, o filho continua preso aos modos de quem está acima dele: se o pai (ou um agente acima dele) passa a pedir um modo mais estreito, ou plano, o filho roda nele a partir do turno seguinte (a sessão aberta é trocada). O registro do filho guarda o que ele mesmo pede; `status.mode` e `status.interaction` dizem o que vale. Se as opções do filho contradizem esses modos (a conferência de `checkSpec`), o turno dele é recusado como `permission` até o filho ser corrigido com `agent.update`; com o pai em plano e um CLI sem modo de plano, os turnos do filho são recusados como os do pai.
+
+**Limites.** `maxDepth` (padrão 3) e `maxChildren` (padrão 8), opções do motor (e do config da CLI). Passado um deles, `delegate` é recusado com a explicação. Contam os agentes que estão no motor (um filho removido não conta) e valem depois de um reinício, pelo `parent` dos registros. Uma tarefa a um par não cria filho e não conta.
+
+**Aprovações e perguntas do filho** vão ao host, como as de qualquer agente: o pai não as responde. O registro do pedido diz o agente.
+
+**O usuário também delega:** `engine.delegate(para, texto)` (`task.start` no servidor) cria uma tarefa de `from: "user"`, que solta uma fila retida como qualquer mensagem do usuário; `engine.cancelTask(id)` (`task.cancel`) para qualquer tarefa e resolve com o registro como ela terminou. `engine.interrupt(agente, { tasks: true })` (`turn.interrupt { tasks: true }`) interrompe o turno e cancela o que ele delegou. `engine.stop()` termina todas as tarefas.
+
+**Depois de uma queda**, a tarefa que não tinha terminado vira `interrupted`, sem despertar (o motor não reenvia nada sozinho); `engine.recovered.tasks` as lista.
 
 ## Falhas
 
@@ -354,7 +397,7 @@ Cada conversa de um agente tem um registro `conversation`: `{ id, agent, adapter
 
 ## Estado e eventos
 
-Tudo o que o motor sabe são registros de sete tipos:
+Tudo o que o motor sabe são registros de oito tipos:
 
 | Tipo | O que é | Estados |
 |---|---|---|
@@ -365,12 +408,13 @@ Tudo o que o motor sabe são registros de sete tipos:
 | `item` | Algo que o agente disse ou fez num turno: texto, raciocínio, ferramenta, resultado ou aviso (veja [Itens](#itens-e-texto-parcial)). | não muda |
 | `commands` | Os comandos que um agente aceita. | trocado quando a lista muda |
 | `conversation` | Uma conversa de um agente (veja [Conversas](#conversas)). | `forgotten` |
+| `task` | Uma tarefa entregue a um agente (veja [Tarefas](#tarefas-e-agentes-filhos)). | `running` → `completed`, `failed`, `interrupted` ou `cancelled`; `delivered` |
 
 - **Evento:** cada mudança gera `{ seq, ts, type, record }` com o registro inteiro depois da mudança, gravado na mesma transação. Aplicar o mesmo evento duas vezes não causa dano.
 - **Ordem:** `seq` cresce de um em um no motor inteiro, inclusive entre reinícios, e os ouvintes (`engine.on`) recebem nessa ordem.
 - **Quando chegam:** os eventos chegam aos ouvintes depois da operação que os causou, não de dentro dela (quando o trabalho síncrono em curso termina). Um ouvinte pode chamar o motor de volta (`stop`, `interrupt`, `removeAgent`, `submit`…) sem pegá-lo pela metade. `stop()` entrega o que ainda esperava antes de resolver; depois dele não chega mais nada. Os pedaços de texto (`onDelta`) seguem a mesma regra.
 - **Sincronização:** `engine.snapshot()` devolve o estado e o `seq` em que ele está; `engine.eventsAfter(seq)` devolve o que um cliente perdeu, ou `undefined` se o log já foi podado além desse ponto. `engine.pruneEvents(n)` mantém só os `n` últimos eventos, sem tocar nos registros.
-- **Recuperação:** ao abrir um arquivo que uma execução anterior deixou no meio, os turnos em andamento viram `interrupted`, os pedidos pendentes viram `expired` e as mensagens na fila viram `dropped` (e nenhum agente fica `held`). Os ids de sessão ficam, então um agente adicionado com o mesmo nome continua a conversa. `engine.recovered` lista o que foi fechado. O motor não reenvia nada sozinho.
+- **Recuperação:** ao abrir um arquivo que uma execução anterior deixou no meio, os turnos em andamento viram `interrupted`, os pedidos pendentes viram `expired`, as mensagens na fila viram `dropped` (e nenhum agente fica `held`) e as tarefas que não tinham terminado viram `interrupted`, sem despertar ninguém. Os ids de sessão ficam, então um agente adicionado com o mesmo nome continua a conversa. `engine.recovered` lista o que foi fechado. O motor não reenvia nada sozinho.
 - **Histórico de um arquivo antigo:** um arquivo gravado antes da 0.7.0 não tem registros de conversa. Ao abrir, cada agente que está numa conversa e não tem o registro dela ganha um, com as datas e o título tirados dos turnos que rodaram nela. Não é uma migração (o formato não mudou, e o arquivo continua abrindo numa versão anterior); abrir de novo não acrescenta nada.
 
 **Versão do esquema.** O arquivo de estado guarda a versão do seu formato numa tabela `meta`. Ao abrir:
@@ -448,7 +492,9 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 | `message.move { messageId, before }` | Põe uma mensagem da fila antes de outra da mesma fila, ou no fim com `null`. |
 | `request.resolve { requestId, decision }` | Decide uma aprovação. |
 | `request.answer { requestId, answers }` | Responde uma pergunta; `answers: null` quando não vai responder. |
-| `turn.interrupt { agent?, hold? }` | Interrompe o turno de um agente, ou todos. Com `hold`, a fila do agente fica retida. |
+| `turn.interrupt { agent?, hold?, tasks? }` | Interrompe o turno de um agente, ou todos. Com `hold`, a fila do agente fica retida. Com `tasks`, cancela também as tarefas que o turno delegou, em cascata. |
+| `task.start { to, text }` | O usuário entrega uma tarefa a um agente. A resposta é `{ taskId, messageId }`; o resultado fica no registro `task`. |
+| `task.cancel { taskId }` | Para uma tarefa. A resposta chega quando ela terminou: `{ task }`, como terminou. |
 | `agent.resume { name }` | Solta a fila retida de um agente. |
 | `agent.add { agent }` | Cria um agente; `agent` tem os campos do config, `mode` e `interaction` inclusive. |
 | `agent.remove { name }` | Remove um agente; a conversa fica guardada. |
@@ -522,6 +568,7 @@ Implemente `AgentAdapter` (em `src/types.ts`):
 - Os eventos estão em [Itens e texto parcial](#itens-e-texto-parcial). Um bloco que chega em pedaços leva um `id` nos `delta` e no `text` ou `reasoning` final; ponha `detail` nas ferramentas que reconhecer.
 - `interrupt()` pede ao turno que pare; `runTurn` então resolve com `interrupted: true`. O que foi entregue por `steer` e o agente ainda não leu é descartado.
 - `steer(texto, id)` é opcional (capacidade `steer`): entrega o texto ao turno em andamento e resolve com `true` quando o CLI o aceitou, `false` só quando o texto não foi escrito ou o CLI o recusou. Se o processo morre ou a sessão fecha depois de escrito, sem resposta, resolve `true`: entrega incerta conta como feita. Nunca rejeita. Onde o agente lê o texto, emita `{ type: 'steered', id }` com o mesmo `id`; o motor grava ali o item `message`. Um texto aceito é respondido pelo resultado daquele turno: `runTurn` não resolve antes de o CLI terminar com ele (se o CLI o rodar depois do fim, o turno continua até ele). O motor espera a resposta de cada `steer` antes de fechar o turno.
+- O motor também usa `steer` para pôr o resultado de uma tarefa no turno em andamento de quem a delegou (veja [Tarefas](#tarefas-e-agentes-filhos)); o texto é uma mensagem como outra.
 - `input.onCapabilities(parcial)` corrige, para este agente, o que o adaptador declarou, quando a sessão descobre que o CLI não oferece algo (ou oferece).
 - Um mesmo objeto adaptador pode servir vários agentes (`agent.fork` sem `adapter` usa o da origem, e uma biblioteca pode passar o mesmo a vários `addAgent`). O que ele guarda entre processos é por agente (`input.agent`) ou por conversa, nunca do adaptador inteiro: o Claude guarda por agente o que a linha `init` disse dos comandos; o Codex, por thread, os totais de tokens.
 - `close()` encerra o processo. `alive` vira `false` quando ele morre, e o motor abre outra sessão. `exited` (opcional) resolve quando o processo saiu, por qualquer caminho: o motor não abre outra sessão do mesmo agente antes disso (passado o prazo de graça, chama `close()` de novo para matar a árvore e espera mais um pouco; sem saída, o turno falha). `openJsonl` dá esse sinal em `exited`. Um adaptador sem `exited` não tem o que esperar: o motor abre a sessão seguinte na hora, como antes, e a garantia de um processo por agente não vale para ele.
@@ -546,7 +593,8 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 | `submit(para, texto, tipo?, modo?)` | Mensagem do usuário sem esperar; a resposta vem pelos eventos. |
 | `dispatch(para, texto, { kind?, mode? })` | Como `submit`, resolvendo com `{ message, delivery }` quando se sabe como ela foi entregue. |
 | `editMessage(id, texto)` / `cancelMessage(id)` / `moveMessage(id, antes)` | Mexem na fila; `false` se a mensagem não está mais nela. |
-| `interrupt(nome?, { hold? })` | Interrompe turnos; devolve quantos. Com `hold`, retém a fila. |
+| `interrupt(nome?, { hold?, tasks? })` | Interrompe turnos; devolve quantos. Com `hold`, retém a fila; com `tasks`, cancela o que os turnos delegaram. |
+| `delegate(para, texto)` / `cancelTask(id)` | O usuário entrega uma tarefa (devolve o registro) e para uma (resolve com o registro como terminou); veja [Tarefas](#tarefas-e-agentes-filhos). |
 | `resume(nome)` | Solta a fila retida. |
 | `resolveApproval(id, decisão)` / `answerQuestion(id, respostas)` | Respondem pedidos; `false` se já estavam resolvidos. |
 | `resetSession(nome)` | O próximo turno começa uma conversa nova; a atual fica no histórico. |
@@ -577,7 +625,7 @@ O Node 24 roda os `.ts` da fonte sem build; o `dist/` existe só para o pacote, 
 |---|---|
 | `src/engine.ts` | O núcleo: filas, turnos, pedidos, recuperação. |
 | `src/store.ts` | Registros e log de eventos em SQLite. |
-| `src/bridge.ts` | Servidor MCP local com `ask`, `send` e `list_agents`. |
+| `src/bridge.ts` | Servidor MCP local com `ask`, `send`, `list_agents`, `delegate`, `task_status` e `task_cancel`. |
 | `src/adapters/` | Claude, Codex e o utilitário de processo. |
 | `src/server.ts`, `src/protocol.ts` | Servidor WebSocket e o seu contrato. |
 | `src/cli.ts` | `strelay run` e `strelay serve`. |
