@@ -273,7 +273,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 | 12 | Fila editável e mensagem no meio do turno | 9 | **feita** (2026-12-12) |
 | 13 | Modos de execução e de interação unificados | 9 | **feita** (2026-12-12) |
 | 14 | Conversas: histórico por agente, título, arquivo e bifurcação | 9 | **feita** (2026-12-12) |
-| 15 | Delegação pelo agente: criar agentes, tarefas com resultado, cancelar e acordar | 12, 14 | pendente |
+| 15 | Delegação pelo agente: criar agentes, tarefas com resultado, cancelar e acordar | 12, 14 | em andamento |
 | 16 | Catálogo de modelos e opções; troca de provedor com a conversa | 14, 17 | pendente |
 | 17 | Transferência de contexto entre conversas | 14 | pendente |
 | 18 | Projetos, worktrees e checkpoints | 14 | pendente |
@@ -900,6 +900,61 @@ O `setImmediate` do cancelamento de uma aprovação, fora do registro de tempori
 2. **Uma espera por tentativa de abrir.** Quando a fila espera o processo anterior por uma mensagem e desiste, a mensagem segue ao turno marcada com essa desistência (`gaveUp`), e o turno falha na hora como `transport`, sem matar e esperar de novo. A mensagem seguinte é outra tentativa: espera uma vez (morte e teto, já sem a graça). O teste conta os `close()`: 2 para a primeira mensagem (o fechamento e a morte depois da graça), 3 depois da segunda.
 
 Descartado por decisão da coordenação: um `close()` de adaptador que chama `stop()` do motor faz o motor entrar em `close()` de novo na mesma pilha. Não é cenário suportado (o adaptador não conhece o motor); a regra foi escrita no `AGENTS.md` ("Regras que o código mantém", adaptadores) e no README ("Escrever um adaptador"). O teste da quinta revisão com esse adaptador ficou como estava.
+
+---
+
+## 15. Delegação pelo agente: tarefas com resultado, criar agentes, cancelar e acordar
+
+**Problema.** Um agente só fala com quem o cliente já criou, e de dois jeitos: `ask`, que o deixa parado até a resposta, e `send`, que não traz resposta nenhuma. Ele não consegue entregar um trabalho a outro agente, seguir com o seu e ser avisado quando o resultado chegar; não consegue criar um ajudante; e não consegue parar o que delegou.
+
+**No T3** (commit c7c6075; levantamento em `notes/levantamento-t3.md`, seção 4). `delegate_task` cria uma thread filha de verdade, com modo nunca mais amplo que o do pai, e devolve na hora um `taskId`; o resultado inclui um campo `next` que diz ao agente para não ficar consultando. Quando o filho termina, o servidor põe na fila do pai uma mensagem de despertar com o resultado; vários filhos que terminam enquanto o pai está ocupado são juntados num despertar só (`planDelegatedCompletionDelivery` em `Orchestrator.ts`). Se o pai ainda está no turno e o provedor aceita mensagem no meio do turno sem cancelar ferramentas, o despertar entra no turno. `task_status` lê e `task_cancel` para a tarefa e as que estão abaixo dela. Uma pergunta do filho acorda o pai; aprovações ficam com o usuário. O T3 não tem limite de profundidade nem de quantidade. Não copiamos: gerações e estados de entrega (`pending`, `claimed`, `acknowledged`), espera bloqueante de 45 s, filho em outro ambiente, o segundo registro MCP do Codex.
+
+**O que fazer.**
+
+*Tarefa*
+- Registro novo `task`: `{ id, from, to, messageId, text, status: 'running' | 'completed' | 'failed' | 'interrupted' | 'cancelled', result?, failure?, createdAt, endedAt?, delivered }`. `from` é quem delegou, `to` é quem executa, `messageId` é a mensagem que leva a tarefa. `delivered` diz se o resultado já foi entregue a quem delegou.
+- A tarefa roda como um turno comum de `to`, iniciado por uma mensagem de `from` (nova variante de `MessageKind`: `task`). Ela termina quando esse turno termina: resposta em `result`, ou a classe da falha em `failure`.
+
+*Ferramentas novas na ponte* (`src/bridge.ts`)
+- `delegate { task, agent?, name?, role?, model? }`: entrega `task` e volta na hora com `{ taskId, agent }` e uma frase dizendo que o resultado chega sozinho, numa mensagem, e que não é para ficar consultando.
+  - Com `agent`: um par existente (vale a mesma regra de `peers` de `ask` e `send`).
+  - Sem `agent`: cria um agente filho e entrega a ele. O filho usa o mesmo adaptador e a mesma pasta de trabalho de quem delegou; `model` é opcional; o nome é `name` ou `<pai>-<n>`. O filho só fala com o pai; o pai passa a poder falar com ele.
+- `task_status { taskId }`: o registro da tarefa (estado, resultado ou falha). Só tarefas que o próprio agente delegou.
+- `task_cancel { taskId }`: para a tarefa. Se ainda está na fila, a mensagem é cancelada; se está rodando, o turno é interrompido, e as tarefas que esse turno delegou são canceladas também, em cascata. Devolve o estado final.
+- As instruções que o motor acrescenta ao prompt do agente explicam as três, ao lado de `ask` e `send`.
+- Como `ask` e `send`, as três agem pelo contexto da sessão que chamou (o segredo da ponte, tarefa 13), nunca por um nome passado como argumento. Uma chamada de uma sessão que não é mais a viva é recusada.
+- Um agente filho é um agente como os outros: passa pela conferência de opções e de modo (`checkSpec`), pela espera do processo anterior do mesmo nome (tarefa 14) e ganha o seu registro de conversa.
+
+*Limites e permissões*
+- Um filho nunca tem modo mais amplo que o do pai: herda `mode` e `interaction` do pai (tarefa 13). Sem `mode` no pai, herda as opções do adaptador.
+- `maxDepth` (padrão 3) e `maxChildren` por agente (padrão 8), opções do motor. Passou do limite, `delegate` é recusado com a explicação. `maxTurns` continua contando os turnos que se seguem a uma mensagem do usuário, tarefas inclusive.
+- Um agente filho é criado pelo motor e marcado no registro (`parent`). Remover o pai remove os filhos. O cliente pode removê-los, mudar seus pares e falar com eles como com qualquer agente.
+- Aprovações e perguntas do filho vão ao host, como as de qualquer agente; o pai não as responde. O registro do pedido já diz de que agente veio.
+
+*Acordar quem delegou*
+- Quando a tarefa termina, o motor manda a `from` uma mensagem (`kind: 'task_result'`, `from` igual a `to`) com o resultado ou a falha, e um campo `tasks` com os ids. O texto é feito para o agente ler: qual tarefa, o que foi pedido em uma linha, e o resultado.
+- Se já há uma mensagem dessas na fila de `from` que ainda não começou, o resultado novo entra nela (um despertar só para vários resultados), em vez de criar outra.
+- Com `from` no meio de um turno e adaptador que aceita mensagem no meio do turno (capacidade `steer`), o despertar entra no turno; senão espera na fila. Esta é a exceção à regra da tarefa 12 de que só o usuário direciona.
+- `delivered` vira `true` quando a mensagem que leva o resultado começa (ou entra no turno).
+- Se `from` foi removido, ou é o usuário, não há despertar: o resultado fica no registro.
+- A proteção contra ciclo de `ask` não muda: uma tarefa não deixa ninguém esperando.
+
+*Host*
+- O usuário também delega: `task.start { to, text }` e `task.cancel { taskId }` no servidor (`engine.delegate`, `engine.cancelTask`). `Snapshot.tasks`, evento `task`.
+- `turn.interrupt` ganha `tasks?: boolean`: interrompe também as tarefas que o turno delegou. `engine.stop()` encerra todas.
+- Recuperação depois de uma queda: tarefa em andamento vira `interrupted`, sem despertar (o motor não reenvia nada sozinho); `engine.recovered` a lista.
+
+*Documentação.* `README.md` (conceitos, ferramentas dos agentes, comandos, API) e as notas aqui. Versão 0.8.0. `PROTOCOL_VERSION` não sobe. Uma linha em "Pendências do staticCore".
+
+**Fora do escopo.** Filho em adaptador diferente do pai (depende do catálogo da tarefa 16); espera bloqueante por uma tarefa (`ask` já é isso); o pai responder perguntas do filho; worktree por filho (tarefa 18); subagentes nativos do CLI como tarefas.
+
+**Pronto quando.**
+- `test/engine.test.ts`, com adaptador falso: delegar a um par e a um filho novo; o resultado chega como mensagem e acorda quem delegou; dois resultados com o pai ocupado viram um despertar só; despertar entra no turno quando o adaptador aceita; falha e interrupção do filho chegam como falha explicada; `task_cancel` na fila, rodando e em cascata; limites de profundidade e de filhos; modo herdado; remover o pai remove os filhos; nada disso deixa tarefa sem fim quando o motor para, o agente é removido ou o turno é abandonado.
+- `test/state.test.ts`: tarefas sobrevivem a um reinício; a que estava rodando vira `interrupted`.
+- `test/server.test.ts`: `task.start`, `task.cancel`, `turn.interrupt { tasks }`.
+- Teste da ponte: as três ferramentas, a identificação de quem chama pela URL, e a recusa de `task_status` e `task_cancel` para tarefa de outro agente.
+- Verificação com agentes reais (tarefas pequenas, `haiku`): um agente Claude delega uma conta a um filho, continua, e usa o resultado quando ele chega; o mesmo com um agente Codex delegando; `task_cancel` para um filho que está num `sleep`. Diga o que foi e o que não foi conferido.
+- `npm run typecheck`, `npm test` e `npm run build` passam.
 
 ---
 
