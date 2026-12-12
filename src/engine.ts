@@ -451,6 +451,8 @@ export class Engine {
   private readonly waitingExit = new Set<AgentState>();
   /** Every timer the engine has pending: `stop()` leaves none behind. */
   private readonly timers = new Set<NodeJS.Timeout>();
+  /** The same for the `setImmediate` callbacks pending. */
+  private readonly immediates = new Set<NodeJS.Immediate>();
   /**
    * Waits for an earlier process under way, told when `stop()` begins: each gives
    * up then. A wait takes itself out when it ends, so nothing of it stays behind.
@@ -736,6 +738,8 @@ export class Engine {
     }
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
+    for (const immediate of this.immediates) clearImmediate(immediate);
+    this.immediates.clear();
   }
 
   /** `setTimeout`, kept where `stop()` can clear it. */
@@ -1269,10 +1273,12 @@ export class Engine {
 
     if (to === USER) {
       this.commit({ type: 'message', record: this.message(from, to, 'ask', text, 'delivered') });
-      // Questions go to the user for the session that asked (or, from the host, the agent's live one).
+      // Questions go to the user for the session that asked (or, from the host, the agent's live one),
+      // within the turn the ask came in: once that turn is over, they are refused, never put in another.
       const session = context ?? this.agents.get(from)?.context;
+      const asking = session?.agent.current ?? null;
       return this.options.onUserAsk!(from, text, {
-        askUser: (questions) => (session ? this.askUser(session, questions) : Promise.resolve(undefined)),
+        askUser: (questions) => (session ? this.askUser(session, questions, {}, asking) : Promise.resolve(undefined)),
       });
     }
 
@@ -1915,8 +1921,20 @@ export class Engine {
     this.commit({ type: 'request', record: { ...pending.record, status: 'resolved', decision } });
     pending.settle(decision);
     // After the adapter has passed the refusal on: some runtimes stop the turn
-    // on it by themselves, and the interrupt is then only a fallback.
-    if (decision.type === 'cancel') setImmediate(() => this.interrupt(agent));
+    // on it by themselves, and the interrupt is then only a fallback. Kept where
+    // `stop()` can clear it, as the timers are. Only for the turn the request was
+    // in, while it runs: a turn that began meanwhile is not the one refused.
+    if (decision.type === 'cancel') {
+      const state = context.agent;
+      const turn = pending.record.turn;
+      const immediate = setImmediate(() => {
+        this.immediates.delete(immediate);
+        const current = state.current;
+        if (this.agents.get(agent) !== state || current?.turn !== turn || current.ending) return;
+        this.interrupt(agent);
+      });
+      this.immediates.add(immediate);
+    }
     return true;
   }
 
@@ -1924,9 +1942,11 @@ export class Engine {
     context: SessionContext,
     questions: UserQuestion[],
     options: RequestOptions = {},
+    /** The turn the questions belong to (null: none); by default, the one running. */
+    within: CurrentTurn | null = context.agent.current ?? null,
   ): Promise<UserAnswers | undefined> {
     const current = context.agent.current;
-    if (!this.live(context) || !current || options.signal?.aborted) return Promise.resolve(undefined);
+    if (!this.live(context) || !current || current !== within || options.signal?.aborted) return Promise.resolve(undefined);
     const record: RequestRecord = {
       id: this.nextRequestId++,
       ts: Date.now(),

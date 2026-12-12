@@ -55,7 +55,9 @@
 // turn in the same write. --ask-then-leave: in plan mode a turn asks to write a file and, 50 ms
 // later, reports "default". /clear reports the reset (`conversation_reset`) with the new id, unless
 // started with --no-reset-line (the new id then comes only in the result). --late-old-result: 30 ms
-// after /clear ended, a result of the old conversation comes. --new-default: once the conversation
+// after /clear ended, a result of the old conversation comes, naming the message of the turn before
+// /clear; with --late-old-result=before-init or =after-init it comes instead in the same write as the
+// init line of the next turn, before or after it. --new-default: once the conversation
 // changed, every turn reports "default" for it. --response-log=<file>: every answer to a request of
 // the CLI is appended to <file>. bypassPermissions by setMode needs
 // --allow-dangerously-skip-permissions, as in the real CLI.
@@ -115,11 +117,18 @@ const usage = {
   output_tokens: 20,
   output_tokens_details: { thinking_tokens: 5 },
 };
+/** The messages the last result answered. */
+let answered = [];
+/** A result of the old conversation, held for the next turn's init line (--late-old-result=…-init). */
+let lateResult;
+const lateOrder = process.argv.find((arg) => arg.startsWith('--late-old-result='))?.slice(18);
+const naming = (uuids) =>
+  !lifecycle || resultUuids === 'none' ? {} : resultUuids === 'singular' ? { user_message_uuid: uuids[0] } : { user_message_uuids: uuids };
 const result = (fields) => {
   cost += 0.01;
   const uuids = current ? [current.uuid, ...current.taken].filter(Boolean) : [];
-  const named = !lifecycle || resultUuids === 'none' ? {} : resultUuids === 'singular' ? { user_message_uuid: uuids[0] } : { user_message_uuids: uuids };
-  send({ type: 'result', session_id, total_cost_usd: cost, usage, ...named, ...fields });
+  answered = uuids;
+  send({ type: 'result', session_id, total_cost_usd: cost, usage, ...naming(uuids), ...fields });
   for (const uuid of uuids) stage(uuid, 'completed');
   current = undefined;
   // What was written during the turn and not taken in runs next, as a turn of its own.
@@ -295,6 +304,10 @@ function turn(message) {
   if (process.argv.includes('--stale-status') && session_id !== 'session-1') {
     send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id: 'session-1' });
   }
+  const late = lateResult;
+  lateResult = undefined;
+  if (late) burst = [];
+  if (late && lateOrder === 'before-init') send(late);
   send({
     type: 'system',
     subtype: 'init',
@@ -306,6 +319,11 @@ function turn(message) {
     terminal_slash_commands: ['doctor'],
     ...(lifecycle ? { capabilities: ['msg_lifecycle_v1', 'interrupt_cancel_queued_v1'] } : {}),
   });
+  if (late) {
+    if (lateOrder === 'after-init') send(late);
+    process.stdout.write(burst.join(''));
+    burst = undefined;
+  }
   if (process.argv.includes('--ask-then-leave') && permissionMode === 'plan' && !prompt.startsWith('/')) {
     send({ type: 'control_request', request_id: 'perm-write', request: { subtype: 'can_use_tool', tool_name: 'Write', input: { file_path: 'x', content: 'y' }, permission_suggestions: [] } });
     setTimeout(() => send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id }), 50);
@@ -325,9 +343,9 @@ function turn(message) {
   if (prompt === '/clear') {
     session_id = 'session-2';
     if (!process.argv.includes('--no-reset-line')) send({ type: 'conversation_reset', session_id });
-    if (process.argv.includes('--late-old-result')) {
-      setTimeout(() => send({ type: 'result', subtype: 'success', is_error: false, result: 'old', session_id: 'session-1', total_cost_usd: cost }), 30);
-    }
+    const old = { type: 'result', subtype: 'success', is_error: false, result: 'old', session_id: 'session-1', total_cost_usd: cost, ...naming(answered) };
+    if (lateOrder) lateResult = old;
+    else if (process.argv.includes('--late-old-result')) setTimeout(() => send({ ...old, total_cost_usd: cost }), 30);
     cost = 0;
     turns = 0;
     return result({ subtype: 'success', is_error: false, result: '' });

@@ -269,7 +269,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 |---|---|---|---|
 | 9 | Versão do protocolo, versão do esquema e capacidades declaradas | — | **feita** (2026-12-12) |
 | 10 | Itens ricos: raciocínio, texto parcial, tipos de item e uso de tokens | 9 | **feita** (2026-12-12) |
-| 11 | Anexos e imagens nas mensagens | 10 | pendente |
+| 11 | Anexos e imagens nas mensagens | 10 | em andamento |
 | 12 | Fila editável e mensagem no meio do turno | 9 | **feita** (2026-12-12) |
 | 13 | Modos de execução e de interação unificados | 9 | **feita** (2026-12-12) |
 | 14 | Conversas: histórico por agente, título, arquivo e bifurcação | 9 | **feita** (2026-12-12) |
@@ -282,7 +282,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 | 21 | Servidores MCP e ferramentas por agente | 9 | pendente |
 | 22 | Mais provedores: adaptador ACP | 9, 13 | pendente |
 | 23 | Acesso por rede: autenticação por pareamento e permissões por cliente | 9 | pendente |
-| 24 | Endurecimento: defeitos anteriores achados nas revisões | 14 | pendente |
+| 24 | Endurecimento: defeitos anteriores achados nas revisões | 14 | **feita** (2026-12-12) |
 
 O que cada uma cobre, em uma linha. A especificação completa é escrita quando a tarefa começa.
 
@@ -494,6 +494,49 @@ Não verificado depois da terceira revisão: nada com agentes reais.
 - *Contagens intercaladas cobravam a mais.* Regra final em "Tokens no Codex", com teste dos dois cenários (50/5 e 20/2) e uma propriedade: 200 sequências embaralhadas de contagens de três turnos, com repetições, em que a soma cobrada é sempre o crescimento do total.
 
 Não verificado depois da quarta revisão: nada com agentes reais.
+
+---
+
+## 11. Anexos e imagens nas mensagens
+
+**Problema.** Uma mensagem é só texto. O usuário não consegue mandar uma imagem ou um arquivo a um agente, e um cliente que quer isso tem de gravar o arquivo em algum lugar e escrever o caminho no texto, torcendo para o agente poder lê-lo.
+
+**No T3** (commit c7c6075; levantamento em `notes/levantamento-t3.md`, seção 5). `ChatAttachment` (`packages/contracts/src/chatAttachment.ts`) é uma união de `image` (gif, jpeg, png, webp; até 10 MiB cada) e `file` (até 50 MiB), com limite de 100 anexos por envio. Os anexos ficam numa pasta do servidor, fora da árvore do projeto (regra de `docs/internals/03_providers.md`: nunca copiar um envio para dentro do projeto para contornar o sandbox ou as aprovações do provedor). No Claude, imagens e PDFs vão como blocos de conteúdo em base64 na mensagem `user`, com um orçamento por sessão (28 MiB e 100 páginas); os outros arquivos viram texto com o caminho. No Codex, imagens vão como item de entrada de imagem local, e arquivos como caminho no texto. Não copiamos: o upload em duas etapas com reivindicação (`AttachmentClaims`), anexos em respostas a perguntas, áudio, o orçamento por sessão persistido.
+
+**A levantar nos CLIs antes de implementar** (anote aqui o que achar e em que versão).
+- Claude Code, modo `stream-json`: uma mensagem `user` com bloco `image` (`source` em base64) e com bloco `document` (PDF); os limites que o CLI aplica; o que acontece com um tipo não aceito; se uma mensagem direcionada (`steer`) aceita blocos.
+- Codex: os itens de entrada `localImage` e `image` de `UserInput` em `turn/start` e em `turn/steer` (os tipos gerados já mostram os dois); o que acontece com um caminho fora do sandbox; se há item para arquivo que não é imagem.
+
+**O que fazer.**
+
+*Guardar*
+- `Attachment = { id, kind: 'image' | 'file', name, mimeType, size }`. O conteúdo fica num arquivo numa pasta de anexos do motor (`<workDir>/attachments/<id>`, com `workDir` sendo a pasta de rascunho do motor), nunca dentro da pasta de trabalho de um agente por decisão do motor.
+- Entrada: `engine.addAttachment({ name, mimeType, data })` (`data` é um `Uint8Array`) devolve o `Attachment`. No servidor, `attachment.add { name, mimeType, data }` com `data` em base64 no quadro JSON. Limites, opções do motor com estes padrões: 10 MiB por imagem, 20 MiB por arquivo, 10 anexos por mensagem; o quadro WebSocket aceito cresce o necessário para caber um anexo no limite. Tipos de imagem aceitos: gif, jpeg, png e webp.
+- Um anexo que nenhuma mensagem usou é apagado depois de uma hora, e na subida do motor. Um anexo usado vive enquanto a mensagem existir no estado; apagar conteúdo de anexos antigos fica fora do escopo.
+- O `id` é gerado pelo motor (aleatório); o nome que o cliente dá é só rótulo: nunca vira caminho.
+
+*Mandar*
+- `message.send`, `engine.submit`, `engine.ask` e `engine.dispatch` (só mensagens do usuário) ganham `attachments?: string[]`, os ids. O registro da mensagem leva os `Attachment` (sem o conteúdo). Id desconhecido, de outro motor ou já apagado: a mensagem é recusada.
+- `runTurn` e `steer` passam a receber os anexos junto do texto (acrescente um parâmetro ou um objeto; escolha o que muda menos a interface e documente em "Escrever um adaptador"). Capacidade nova `attachments: { images: boolean, files: boolean, steer: boolean }`.
+- Claude: imagens como blocos `image` em base64; PDF como bloco `document`, se o CLI aceitar; os outros arquivos como caminho absoluto no texto, numa linha que o motor acrescenta.
+- Codex: imagens como `localImage` com o caminho do arquivo de anexo; os outros arquivos como caminho no texto.
+- Quando o adaptador não declara a capacidade para o tipo, ou para `steer`, a mensagem não é recusada: o anexo vai como caminho no texto, e uma mensagem direcionada com anexo que o adaptador não aceita no meio do turno vira fila. O registro da mensagem diz como cada anexo foi entregue (`inline` ou `path`).
+- Um agente que roda em sandbox (Codex `readOnly` ou `workspaceWrite`, Claude fora de `full-access`) pode não conseguir ler um caminho fora da pasta de trabalho: é o comportamento certo. O motor não copia o anexo para dentro da pasta de trabalho nem muda permissão; o README diz isso.
+
+*Ler*
+- `engine.readAttachment(id)` e o comando `attachment.read { id }` (devolve base64), para um cliente mostrar o anexo de uma mensagem antiga.
+- Mensagens entre agentes (`ask`, `send`, tarefas) continuam só texto.
+
+*Contrato.* `MessageRecord.attachments`; comandos `attachment.add` e `attachment.read`; a capacidade nova. Versão 0.9.0 (a 0.8.0 é a da tarefa 15, em revisão). `PROTOCOL_VERSION` não sobe. Uma linha em "Pendências do staticCore".
+
+**Fora do escopo.** Anexos em respostas a perguntas e em mensagens entre agentes; áudio; anexos produzidos pelo agente (imagens geradas); upload em pedaços; apagar anexos antigos; orçamento de anexos por conversa.
+
+**Pronto quando.**
+- `test/engine.test.ts` e `test/state.test.ts`, com adaptador falso: adicionar, limites (tamanho, quantidade, tipo), id desconhecido, anexo não usado apagado depois do prazo e na subida, anexo usado sobrevivendo a um reinício, o nome do cliente nunca usado como caminho (nomes com `..`, barras, caracteres reservados do Windows), entrega `inline` e `path` conforme a capacidade, mensagem direcionada com anexo virando fila.
+- CLIs falsas e testes em `test/sessions.test.ts` e `test/codex.test.ts`: os blocos e itens enviados, imagem e arquivo, por turno novo e por `steer`.
+- `test/server.test.ts`: `attachment.add`, `attachment.read`, `message.send` com anexos, o limite do quadro.
+- Verificação com agentes reais (tarefas pequenas, `haiku`): nos dois CLIs, uma imagem pequena com uma palavra escrita é descrita certo. Diga o que foi e o que não foi conferido.
+- `npm run typecheck`, `npm test` e `npm run build` passam.
 
 ---
 
@@ -1002,8 +1045,19 @@ Descartado por decisão da coordenação: um `close()` de adaptador que chama `s
 - **Claude: um `result` atrasado encerra o turno seguinte e restaura a conversa antiga.** Começando um turno logo depois de `/clear`, o `result` atrasado da conversa anterior é tomado como o do turno novo: o turno devolve a resposta velha e o id volta ao antigo (`src/adapters/claude.ts` ~698 e ~886). O adaptador trata todo `result` que chega com turno em andamento como desse turno; falta um critério que distinga o atrasado (por exemplo, pelos `user_message_uuids` que o `result` traz, já usados na tarefa 12).
 - **Motor: uma pergunta da ponte pode ser registrada no turno seguinte.** Com `onUserAsk` pausado até o próximo turno da mesma sessão começar, o registro do pedido leva o id do segundo turno (`src/engine.ts` ~757 e ~1103). O pedido tem de ficar preso ao turno em que a ferramenta `ask` foi chamada, ou expirar com ele.
 - **Motor: o `setImmediate` do cancelamento de uma aprovação fica fora do registro de temporizadores** (achado na quinta revisão da tarefa 14, sobre `c3019cc`; `src/engine.ts`, em `resolveApproval`). A decisão `cancel` agenda `setImmediate(() => this.interrupt(agente))` para depois de o adaptador passar a recusa adiante. Se `stop()` vem logo depois, o callback roda um ciclo depois de `stop()` resolver; não chama o adaptador (o motor está parado e o agente não tem turno), mas é trabalho do motor depois do fim. Deixado para cá: trocar por um temporizador do registro muda a ordem em relação ao I/O, e a garantia de "nada depois do `stop()`" pede guardar e cancelar o `Immediate` como os temporizadores.
+- **Motor: a interrupção agendada por `cancel` pode atingir o turno seguinte do mesmo agente** (achado na revisão da tarefa 24, sobre 166153b; anterior a ela, `src/engine.ts`, em `resolveApproval`). O `Immediate` chamava `interrupt(agente)`, que interrompe o turno corrente, qualquer que seja. Com um adaptador que encerra o turno ao receber a recusa (como o Claude faz com `interrupt`) e uma mensagem na fila, o turno seguinte começa antes de o `Immediate` rodar e é ele que recebe a interrupção.
 
 **Pronto quando.** Cada item tem um teste que falha antes da correção, e `npm run typecheck`, `npm test` e `npm run build` passam.
+
+**Feita em 2026-12-12.** Os cinco itens se reproduziam na `main` de 38482c2; cada um tem teste em `test/hardening.test.ts` que falhava antes da correção (conferido rodando os testes novos sobre o código antigo) e passa depois. Não muda o contrato: versão 0.7.0, `PROTOCOL_VERSION` igual.
+- *Codex, aprovação depois de `close()`.* `close()` marca a sessão como não viva antes de matar o processo, e a leitura de um pedido do CLI não responde nada com a sessão fechada (nem a recusa imediata); a função única de resposta já conferia `alive`, que agora cobre o fechamento, como o `shut` do Claude. Testes: aprovar (`accept` e `decline`) e chamar `engine.stop()` no mesmo ouvinte, e, direto no adaptador, o host decidir depois de chamar `close()`; a CLI falsa ganhou `--answer-log=<arquivo>` para todas as respostas (antes só as dos pedidos a partir de 1000).
+- *Codex, pedido depois de `turn/completed` com a resposta a `turn/start` pendente.* Um pedido que chega com o turno ainda não confirmado e com um `turn/completed` já guardado entre os eventos adiantados é recusado sem ir ao host se nomeia o turno que terminou ou não nomeia turno (forma antiga, elicitação com `turnId: null`). Não se sabe ainda se o turno que terminou é o corrente; se for, o pedido não pode ser dele; se for outro (um `/goal`), um pedido sem `turnId` pode ser do corrente e é recusado assim mesmo. Esse é o limite escolhido: reter o pedido até a resposta poderia travar o Codex, que pode esperar a resposta ao pedido para responder `turn/start` (tarefa 13), e uma recusa nunca concede nada. Um pedido que nomeia outro turno, ou que chega antes de qualquer `turn/completed`, segue a regra da tarefa 13 (vai ao host como não confirmado). CLI falsa: `unanswered-done-then-legacy`, `unanswered-done-then-req` (pedido depois do fim, na mesma escrita) e `unanswered-legacy-then-done` (pedido antes do fim, na mesma escrita: vai ao host com `turnUnconfirmed` e expira quando a resposta chega e o turno termina).
+- *Claude, `result` atrasado.* Levantado no Claude Code 2.1.346 com uma sonda (`haiku`, prompts de uma palavra): todo `result` traz `user_message_uuid` e `user_message_uuids` com o `uuid` da mensagem que respondeu, inclusive o do `/clear` (que vem com `local_command` e já com o `session_id` novo); o `result` não traz outro campo que diga a mensagem (`uuid` é o da própria linha; `session_id` não serve, porque o `result` do `/clear` também traz um id diferente do corrente). O turno do adaptador guarda o `uuid` do prompt; um `result` que nomeia mensagens e nenhuma é do turno (o prompt ou uma mensagem direcionada a ele) é ignorado inteiro, antes da troca de conversa: não encerra o turno nem muda o `sessionId`. O custo dele fica no total acumulado do CLI e entra na diferença do `result` seguinte. Limite: um `result` sem nomes (CLI antigo, ou sem `msg_lifecycle_v1`) não dá para distinguir e continua contando como do turno. A CLI falsa manda o `result` atrasado com o uuid do turno anterior ao `/clear`, 30 ms depois (`--late-old-result`) ou na mesma escrita que o `init` do turno seguinte, antes ou depois dele (`--late-old-result=before-init|after-init`). Conferido de verdade, pelo motor com o Claude real (`haiku`): um turno, `/clear` com um turno já na fila atrás dele, e mais um; os três turnos responderam o que deviam e na conversa nova. O cenário do `result` atrasado em si não foi reproduzido no CLI real: não há como provocá-lo à vontade.
+- *Motor, pergunta da ponte no turno seguinte.* O `ask` ao usuário guarda o turno em curso da sessão quando é chamado, e `askUser` só abre o pedido se esse ainda é o turno da sessão; senão resolve com `undefined`, sem registro. O caminho de `requestUserInput` do adaptador continua usando o turno corrente. Teste: `onUserAsk` pausado até o turno seguinte da mesma sessão começar; e um que mostra que a pergunta dentro do turno continua registrada nele.
+- *Motor, `setImmediate` do `cancel`.* O `Immediate` da interrupção que segue uma recusa `cancel` entra num registro próprio, ao lado dos temporizadores, e `stop()` o cancela no fim, junto com eles. A ordem não muda: ainda é `setImmediate`, depois de a recusa ser entregue ao adaptador. Testes: nada chama `interrupt` depois de `stop()` resolver (o teste marca a resolução no próprio `then` do `stop()`, não quando volta a rodar); e, sem `stop()`, o adaptador recebe a decisão antes da interrupção.
+- *Revisão.* A primeira versão do item do Codex tomava qualquer `turn/completed` entre os adiantados como o possível fim do turno corrente, e recusava um pedido legítimo sem `turnId` quando a fila trazia o fim atrasado de um turno já encerrado e conhecido (em `stale`) ou o de outra thread (na `main`, esses pedidos chegavam ao host). Agora só conta o `turn/completed` desta thread de um turno que o adaptador ainda não classifica (o caso do `/goal`). CLI falsa: `stale-then-legacy` e `foreign-then-legacy` (o pedido chega ao host e é aprovado) e `goal-then-legacy` (continua recusado).
+- *Motor, interrupção do `cancel` no turno seguinte* (acrescentado à lista na revisão). O `Immediate` guarda o turno do pedido e só interrompe se ele ainda é o turno corrente do agente, do mesmo agente, e não está terminando; senão não faz nada. Teste: adaptador que encerra o turno ao receber a recusa, com uma mensagem na fila; o turno seguinte começa e não é interrompido.
+- Nenhum outro defeito do mesmo tipo apareceu nos trechos mexidos.
 
 ---
 
