@@ -234,6 +234,8 @@ interface AgentState {
   session?: AgentSession;
   /** Instructions the session was opened with; a change means reopening. */
   sessionInstructions?: string;
+  /** What the agents above it allowed when the session was opened (`limitsAbove`, as JSON); a change means reopening. */
+  sessionLimits?: string;
   idleTimer?: NodeJS.Timeout;
   /** The command list last stored, as JSON, to store it again only when it changes. */
   commands?: string;
@@ -332,6 +334,9 @@ interface TaskOutcome {
   result: string;
   failure?: TaskRecord['failure'];
 }
+
+/** Whether run mode `a` lets the agent do less than `b`. */
+const narrower = (a: RunMode, b: RunMode) => RUN_MODES.indexOf(a) < RUN_MODES.indexOf(b);
 
 /** Longest name of a child an agent names, and of its role. */
 const MAX_NAME_LENGTH = 64;
@@ -1079,11 +1084,44 @@ export class Engine {
    * plan mode gets no interaction mode either: it has nothing to switch.
    */
   private modesFor(agent: AgentState): { mode?: RunMode; interaction?: InteractionMode } {
-    const { mode, interaction, capabilities } = agent.record;
+    const { mode, interaction } = this.modesAsked(agent);
+    const { capabilities } = agent.record;
     const offered = capabilities?.modes;
     return {
       mode: mode === undefined || offered === undefined ? undefined : offered.includes(mode) ? mode : 'approval-required',
       interaction: capabilities?.planMode ? interaction : undefined,
+    };
+  }
+
+  /**
+   * What the agents above `agent` (its parent, and theirs) allow at most, as
+   * their records say now: the narrowest run mode any of them asks for, and
+   * plan if any of them plans. Nothing for an agent nobody created.
+   */
+  private limitsAbove(agent: AgentState): { mode?: RunMode; plan?: boolean } {
+    const limits: { mode?: RunMode; plan?: boolean } = {};
+    const seen = new Set<string>([agent.spec.name]);
+    for (let at = agent.record.parent; at !== undefined && !seen.has(at); ) {
+      seen.add(at);
+      const above = this.agentRecord(at);
+      if (!above) break;
+      if (above.mode !== undefined && (limits.mode === undefined || narrower(above.mode, limits.mode))) limits.mode = above.mode;
+      if (above.interaction === 'plan') limits.plan = true;
+      at = above.parent;
+    }
+    return limits;
+  }
+
+  /**
+   * The modes `agent` runs with as asked for: its own, but a child never wider
+   * than the agents above it, also when theirs changed after it was made.
+   */
+  private modesAsked(agent: AgentState): { mode?: RunMode; interaction?: InteractionMode } {
+    const { mode, interaction } = agent.record;
+    const limits = this.limitsAbove(agent);
+    return {
+      mode: limits.mode !== undefined && (mode === undefined || narrower(limits.mode, mode)) ? limits.mode : mode,
+      interaction: limits.plan ? 'plan' : interaction,
     };
   }
 
@@ -2248,12 +2286,25 @@ export class Engine {
           failure: { kind: 'unknown', sessionReusable: false },
         });
       }
+      const asked = this.modesAsked(agent);
       // Asked to plan, with no plan mode to plan in: it runs nothing, rather than carry the message out.
-      if (agent.record.interaction === 'plan' && !agent.record.capabilities?.planMode) {
+      if (asked.interaction === 'plan' && !agent.record.capabilities?.planMode) {
         throw new TurnRefusal({ text: PLANLESS, isError: true, failure: { kind: 'permission', sessionReusable: true } });
       }
+      // A child held within modes narrower than its own: its options must not contradict them either.
+      if (asked.mode !== agent.record.mode || asked.interaction !== agent.record.interaction) {
+        try {
+          spec.adapter.checkSpec?.({ ...asked, options: spec.options ?? {}, mcpName: RELAY });
+        } catch (error) {
+          throw new TurnRefusal({
+            text: `${spec.name} runs within the modes of ${agent.record.parent} (${[asked.mode, asked.interaction].filter(Boolean).join(', ')}), and its options contradict them: ${error instanceof Error ? error.message : String(error)}. Change them with agent.update`,
+            isError: true,
+            failure: { kind: 'permission', sessionReusable: true },
+          });
+        }
+      }
       // A session that cannot serve this turn is closed first, and the next opens only once its process is gone.
-      if (agent.session && (!agent.session.alive || agent.sessionInstructions !== this.instructions(spec))) {
+      if (agent.session && (!agent.session.alive || !this.sessionServes(agent))) {
         this.closeSession(agent);
       }
       const earlier = this.pendingExit(agent);
@@ -2566,20 +2617,29 @@ export class Engine {
     this.commit(...this.putConversations([{ ...target, title: text }]));
   }
 
+  /** Whether the open session was opened as the agent is now: its instructions, and the modes of the agents above it. */
+  private sessionServes(agent: AgentState): boolean {
+    return (
+      agent.sessionInstructions === this.instructions(agent.spec) &&
+      agent.sessionLimits === JSON.stringify(this.limitsAbove(agent))
+    );
+  }
+
   /** The agent's live session, opened (or reopened after a death) on demand. */
   private sessionFor(agent: AgentState): AgentSession {
     const { spec } = agent;
-    const instructions = this.instructions(spec);
-    if (agent.session && (!agent.session.alive || agent.sessionInstructions !== instructions)) {
+    if (agent.session && (!agent.session.alive || !this.sessionServes(agent))) {
       this.closeSession(agent);
     }
+    const instructions = this.instructions(spec);
     agent.sessionInstructions = instructions;
+    agent.sessionLimits = JSON.stringify(this.limitsAbove(agent));
     if (agent.session) return agent.session;
     const modes = this.modesFor(agent);
     // What an earlier session said of its modes does not hold for this one; the adapter may say better.
     this.setStatus(agent, {
       mode: modes.mode,
-      interaction: modes.interaction ?? (agent.record.interaction === undefined ? undefined : 'default'),
+      interaction: modes.interaction ?? (this.modesAsked(agent).interaction === undefined ? undefined : 'default'),
     });
     // Every session starts with nothing accepted, also one that resumes the same conversation.
     const context: SessionContext = {

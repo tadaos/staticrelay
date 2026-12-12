@@ -3272,6 +3272,83 @@ describe('delegation: tasks, children and wake-ups (task 15)', () => {
     await engine.stop();
   });
 
+  test('a child never runs wider than the agents above it, also once they were narrowed after it was made', async () => {
+    const engine = new Engine();
+    const script = async (turn: Turn) => {
+      if (turn.agent === 'a' && turn.body === 'make') turn.bridge().delegate({ task: 'first' });
+      return 'ok';
+    };
+    const planning = tasky(engine, script, {
+      capabilities: { modes: ['approval-required', 'auto-accept-edits', 'auto', 'full-access'], planMode: true },
+    });
+    engine.addAgent({ name: 'a', adapter: planning.adapter, mode: 'full-access' });
+    await engine.ask(USER, 'a', 'make');
+    await engine.idle();
+    const childOpens = () => planning.opens.filter((input) => input.agent === 'a-1');
+    expect(childOpens().map((input) => [input.mode, input.interaction])).toEqual([['full-access', undefined]]);
+
+    // Narrowed after the child was made: the child's next turn opens a new session within the parent's modes.
+    expect(engine.updateAgent('a', { mode: 'approval-required' })).toBe(true);
+    await engine.ask(USER, 'a-1', 'again');
+    expect(childOpens().map((input) => input.mode)).toEqual(['full-access', 'approval-required']);
+    expect(engine.agentRecord('a-1')).toMatchObject({ mode: 'full-access', status: { mode: 'approval-required' } });
+    expect(engine.updateAgent('a', { interaction: 'plan' })).toBe(true);
+    await engine.ask(USER, 'a-1', 'again');
+    expect(childOpens().at(-1)).toMatchObject({ mode: 'approval-required', interaction: 'plan' });
+    // Unchanged above, the session goes on.
+    await engine.ask(USER, 'a-1', 'again');
+    expect(childOpens()).toHaveLength(3);
+
+    // A parent set to plan whose CLI has no plan mode: its child carries nothing out either.
+    const planless = tasky(engine, async (turn) => {
+      if (turn.agent === 'c' && turn.body === 'make') turn.bridge().delegate({ task: 'x' });
+      return 'ok';
+    });
+    engine.addAgent({ name: 'c', adapter: planless.adapter });
+    await engine.ask(USER, 'c', 'make');
+    await engine.idle();
+    expect(engine.updateAgent('c', { interaction: 'plan' })).toBe(true);
+    await expect(engine.ask(USER, 'c-1', 'do it')).rejects.toMatchObject({
+      kind: 'permission',
+      message: expect.stringContaining('no plan mode'),
+    });
+    await engine.stop();
+  });
+
+  test('a child whose options contradict the modes it is held to runs nothing', async () => {
+    const engine = new Engine();
+    const { adapter, opens } = tasky(
+      engine,
+      async (turn) => {
+        if (turn.agent === 'a' && turn.body === 'make') turn.bridge().delegate({ task: 'first' });
+        return 'ok';
+      },
+      {
+        capabilities: { modes: ['approval-required', 'full-access'] },
+        checkSpec: ({ mode, interaction, options }) => {
+          if ((mode || interaction === 'plan') && options.unsafe) throw new Error('"unsafe" contradicts a mode');
+        },
+      },
+    );
+    engine.addAgent({ name: 'a', adapter, options: { unsafe: true } });
+    await engine.ask(USER, 'a', 'make');
+    await engine.idle();
+    expect(engine.agentRecord('a-1')!.options).toEqual({ unsafe: true });
+    // The parent drops the option and takes a mode; the child still has the option.
+    expect(engine.updateAgent('a', { options: null, mode: 'approval-required' })).toBe(true);
+    const opened = opens.length;
+    await expect(engine.ask(USER, 'a-1', 'again')).rejects.toMatchObject({
+      kind: 'permission',
+      message: expect.stringContaining('runs within the modes of a (approval-required), and its options contradict them: "unsafe" contradicts a mode'),
+    });
+    expect(opens).toHaveLength(opened);
+    // Fixed on the child, it runs, within the parent's mode.
+    expect(engine.updateAgent('a-1', { options: null })).toBe(true);
+    expect(await engine.ask(USER, 'a-1', 'again')).toBe('ok');
+    expect(opens.at(-1)!.mode).toBe('approval-required');
+    await engine.stop();
+  });
+
   test('a child whose checkSpec fails is not made, and nothing of the task stays', async () => {
     const engine = new Engine();
     let refusal = '';
