@@ -34,7 +34,9 @@ export interface JsonlProcess {
    * still open: a descendant may hold it, and `closed` then comes later.
    */
   readonly running: boolean;
-  /** Settles when the child exits; rejects if it could not start or was aborted. */
+  /** Resolves once the child is gone (exited, or could not start); never rejects. */
+  readonly exited: Promise<void>;
+  /** Settles when the child exits and its output is closed; rejects if it could not start or was aborted. */
   readonly closed: Promise<{ code: number | null; stderr: string }>;
 }
 
@@ -57,8 +59,16 @@ export function openJsonl(options: JsonlOptions): JsonlProcess {
   });
 
   let running = true;
-  child.on('exit', () => (running = false));
-  child.on('error', () => (running = false));
+  let exit!: () => void;
+  const exited = new Promise<void>((resolve) => (exit = resolve));
+  child.on('exit', () => {
+    running = false;
+    exit();
+  });
+  child.on('error', () => {
+    running = false;
+    exit();
+  });
 
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
@@ -126,6 +136,7 @@ export function openJsonl(options: JsonlOptions): JsonlProcess {
     get running() {
       return running;
     },
+    exited,
     closed,
   };
 }

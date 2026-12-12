@@ -336,6 +336,10 @@ export class Engine {
   private nextUse = 1;
   /** Live sessions by the secret of their bridge URL. */
   private readonly secrets = new Map<string, SessionContext>();
+  /** Sessions closed whose process may not be gone yet, by agent name: see `awaitExit`. */
+  private readonly closing = new Map<string, Promise<void>>();
+  /** Agents whose queue waits for one of those. */
+  private readonly waitingClose = new Set<AgentState>();
   private nextRequestId: number;
 
   constructor(options: EngineOptions = {}) {
@@ -458,42 +462,40 @@ export class Engine {
   /**
    * What puts conversation `sessionId` in the history of the agent of `record`
    * (its current one, as `record` says, in a CLI of the kind `record` says):
-   * made, or brought back if forgotten. With `used` (a message of this turn
-   * reached the CLI), marked as used now; and only then does `title` fill one
-   * that lacks it. A new one past `MAX_CONVERSATIONS` forgets the one used least
-   * recently, never the agent's current one.
+   * made, or brought back if forgotten. With `use` (the CLI worked in it in this
+   * turn), marked as used now. `title` fills one that lacks it; the caller gives
+   * it only for a message the CLI got. A new one past `MAX_CONVERSATIONS` forgets
+   * the one used least recently, never the agent's current one. A conversation
+   * made without a use has `used` 0: it ranks below every one that was used.
    */
   private conversationChanges(
     record: AgentRecord,
     sessionId: string,
-    how: { used?: boolean; title?: string; forkedFrom?: ConversationRef },
+    how: { use?: boolean; title?: string; forkedFrom?: ConversationRef },
   ): RecordChange[] {
     const now = Date.now();
-    const title = how.used ? how.title : undefined;
-    const use = how.used ? { lastUsedAt: now, used: this.nextUse++ } : {};
+    const use = how.use ? { lastUsedAt: now, used: this.nextUse++ } : {};
+    const titled = (known: ConversationRecord) => (known.title === undefined && how.title ? { title: how.title } : {});
     const known = this.conversationOf(record.name, record.adapter, sessionId);
     if (known && !known.forgotten) {
-      const next: ConversationRecord = {
-        ...known,
-        ...use,
-        ...(known.title === undefined && title ? { title } : {}),
-      };
+      const next: ConversationRecord = { ...known, ...use, ...titled(known) };
       return JSON.stringify(next) === JSON.stringify(known) ? [] : this.putConversations([next]);
     }
     let next: ConversationRecord;
     if (known) {
       const { forgotten: _forgotten, ...rest } = known;
-      next = { ...rest, lastUsedAt: now, used: this.nextUse++, ...(rest.title === undefined && title ? { title } : {}) };
+      next = { ...rest, ...use, ...titled(known) };
     } else {
       next = {
         id: this.nextConversationId++,
         agent: record.name,
         adapter: record.adapter,
         sessionId,
-        ...(title ? { title } : {}),
+        ...(how.title ? { title: how.title } : {}),
         createdAt: now,
         lastUsedAt: now,
-        used: this.nextUse++,
+        used: 0,
+        ...use,
         ...(how.forkedFrom ? { forkedFrom: how.forkedFrom } : {}),
       };
     }
@@ -504,19 +506,6 @@ export class Engine {
       .slice(0, Math.max(0, over))
       .map((other): ConversationRecord => ({ ...other, forgotten: true }));
     return this.putConversations([next, ...dropped]);
-  }
-
-  /**
-   * A message of the user reached the agent's current conversation while a turn
-   * runs (by `steer`): the conversation's title, if it has none.
-   */
-  private steeredTitle(agent: AgentState, message: MessageRecord): RecordChange[] {
-    const { sessionId } = agent.record;
-    const title = autoTitle(message);
-    if (!sessionId || !title || this.agents.get(agent.spec.name) !== agent) return [];
-    const known = this.conversationOf(agent.record.name, agent.record.adapter, sessionId);
-    if (!known || known.forgotten || known.title !== undefined) return [];
-    return this.putConversations([{ ...known, title }]);
   }
 
   /** Everything the engine knows, as of event `seq`. */
@@ -1151,8 +1140,7 @@ export class Engine {
     if (index >= 0) agent.inbox.splice(index, 1);
     message.record = { ...message.record, status: 'started', turn: current.turn, steered: true };
     current.steered.push(message);
-    // It reached the conversation: as the first message of the user there, it titles it.
-    this.commit({ type: 'message', record: message.record }, ...this.steeredTitle(agent, message.record));
+    this.commit({ type: 'message', record: message.record });
   }
 
   /**
@@ -1521,17 +1509,29 @@ export class Engine {
     if (agent.busy || this.stopped || agent.record.held || this.agents.get(agent.spec.name) !== agent) return;
     // Its turn to start comes once the running turn has said whether it took it.
     if (agent.inbox[0]?.steering) return;
-    const message = agent.inbox.shift();
-    if (!message) return;
+    if (agent.inbox.length === 0) return;
+    // A session of this name is still closing: the queue waits (and counts as work for `idle`).
+    const closing = this.closing.get(agent.spec.name);
+    if (closing) {
+      if (this.waitingClose.has(agent)) return;
+      this.waitingClose.add(agent);
+      this.running++;
+      void closing.then(() => {
+        this.waitingClose.delete(agent);
+        this.running--;
+        this.pump(agent);
+        this.wakeIfIdle();
+      });
+      return;
+    }
+    const message = agent.inbox.shift()!;
     agent.busy = true;
     this.running++;
     void this.runTurn(agent, message).finally(() => {
       agent.busy = false;
       this.running--;
       this.pump(agent);
-      if (this.running === 0) {
-        for (const wake of this.idleWaiters.splice(0)) wake();
-      }
+      this.wakeIfIdle();
     });
   }
 
@@ -1612,15 +1612,35 @@ export class Engine {
     );
 
     let result: TurnResult;
-    /** The message was handed to the adapter. */
-    let delivered = false;
     // Only the user runs the agent's own commands; from another agent the same text is a message.
     const isCommand = message.record.from === USER && /^\/\S/.test(message.record.text);
     /** What `runTurn` resolved with, also when the turn was abandoned first: its cost still counts. */
     let settledWith: TurnResult | undefined;
-    /** The first message of the user that reached the CLI in this turn, as a title. */
-    const turnTitle = () =>
-      [message.record, ...current.steered.map((steered) => steered.record)].map(autoTitle).find((title) => title !== undefined);
+    /**
+     * The CLI showed it worked on the turn's messages: an item came, or the turn
+     * answered. Not before that is the conversation used or titled: a turn refused,
+     * or whose conversation could not be resumed, leaves it as it was.
+     */
+    let worked = false;
+    /** The conversation whose use this turn stored, and how many of its messages its title was looked for in. */
+    let usedIn: string | undefined;
+    let lookedAt = 0;
+    /** Marks the agent's conversation as used and titled by this turn, once the CLI worked. */
+    const workChanges = (): RecordChange[] => {
+      const sessionId = agent.record.sessionId;
+      if (!worked || !sessionId || this.agents.get(spec.name) !== agent) return [];
+      // In the order the CLI got them: the message that started the turn, then those steered into it.
+      const delivered = [message.record, ...current.steered.map((steered) => steered.record)];
+      const fresh = usedIn !== sessionId;
+      if (!fresh && delivered.length === lookedAt) return [];
+      usedIn = sessionId;
+      lookedAt = delivered.length;
+      const title = delivered.map(autoTitle).find((text) => text !== undefined);
+      return this.conversationChanges(agent.record, sessionId, { use: fresh, title });
+    };
+    const conversationId = (sessionId: string | undefined) =>
+      sessionId === undefined ? undefined : this.conversationOf(spec.name, agent.record.adapter, sessionId)?.id;
+    if (record.sessionId) record.conversation = conversationId(record.sessionId);
     const current: CurrentTurn = (agent.current = {
       turn,
       command: false,
@@ -1631,7 +1651,11 @@ export class Engine {
       noted: new Set(),
       note: (event) => {
         if (over) return false;
-        this.commit({ type: 'item', record: { id: this.nextItemId++, ts: Date.now(), agent: spec.name, turn, event } });
+        worked = true;
+        this.commit(
+          { type: 'item', record: { id: this.nextItemId++, ts: Date.now(), agent: spec.name, turn, event } },
+          ...workChanges(),
+        );
         return true;
       },
       interrupt: () => {
@@ -1672,6 +1696,16 @@ export class Engine {
       if (agent.record.interaction === 'plan' && !agent.record.capabilities?.planMode) {
         throw new TurnRefusal({ text: PLANLESS, isError: true, failure: { kind: 'permission', sessionReusable: true } });
       }
+      // A session that cannot serve this turn is closed first, and the next opens only once its process is gone.
+      if (agent.session && (!agent.session.alive || agent.sessionInstructions !== this.instructions(spec))) {
+        this.closeSession(agent);
+      }
+      const closing = this.closing.get(spec.name);
+      if (closing) {
+        await Promise.race([closing, abandoned]);
+        if (abandonedWith || this.gone(agent)) throw new Error(this.gone(agent) ?? 'abandoned');
+        if (current.interrupting) throw new Error('interrupted');
+      }
       const session = this.sessionFor(agent);
       // Opening may have taken a while, or ended in a stop: the turn runs only if it still may.
       if (abandonedWith || this.gone(agent)) {
@@ -1699,17 +1733,11 @@ export class Engine {
           // A copy never takes the conversation it copies for its own: that one stays as it was.
           if (event.sessionId === agent.record.sessionId || event.sessionId === fork?.sessionId) return;
           agent.record = { ...unforked(agent.record), sessionId: event.sessionId };
+          const made = this.conversationChanges(agent.record, event.sessionId, { forkedFrom: fork });
           record.sessionId = event.sessionId;
+          record.conversation = conversationId(event.sessionId);
           // The turn says where it runs in the same write: a crash must not part them.
-          this.commit(
-            { type: 'agent', record: agent.record },
-            { type: 'turn', record },
-            ...this.conversationChanges(agent.record, event.sessionId, {
-              used: true,
-              title: turnTitle(),
-              forkedFrom: fork,
-            }),
-          );
+          this.commit({ type: 'agent', record: agent.record }, { type: 'turn', record }, ...made, ...workChanges());
           // Another conversation (`/clear`): what was accepted for the old one does not carry over.
           this.sessionMoved(current.context, event.sessionId);
         } else if (event.type === 'delta') {
@@ -1735,8 +1763,6 @@ export class Engine {
           current.note(event);
         }
       };
-      // From here the message is the CLI's: it counts as a use of the conversation, and may title it.
-      delivered = true;
       const command = isCommand ? session.runCommand?.(message.record.text.trim(), onEvent) : undefined;
       current.command = command !== undefined;
       const running = command ?? session.runTurn(this.frame(message), onEvent);
@@ -1795,6 +1821,16 @@ export class Engine {
     // are no longer this object's to write; `removeAgent` stored what it had.
     const superseded = this.agents.get(spec.name) !== agent;
     const sessionId = agent.record.sessionId;
+    // An answer is work on the message, even with no item before it.
+    if (!result.isError) worked = true;
+    const made =
+      superseded || !sessionId
+        ? []
+        : [...this.conversationChanges(agent.record, sessionId, { forkedFrom: moved ? fork : undefined }), ...workChanges()];
+    if (!superseded) {
+      record.sessionId = sessionId;
+      record.conversation = conversationId(sessionId);
+    }
     this.commit(
       {
         type: 'turn',
@@ -1802,25 +1838,13 @@ export class Engine {
           ...record,
           status: !failure ? 'completed' : failure.kind === 'interrupted' ? 'interrupted' : 'failed',
           endedAt: Date.now(),
-          sessionId: superseded ? record.sessionId : agent.record.sessionId,
           text: result.text,
           failure,
           costUsd: result.costUsd,
           usage: result.usage,
         },
       },
-      ...(superseded
-        ? []
-        : [
-            { type: 'agent' as const, record: agent.record },
-            ...(sessionId
-              ? this.conversationChanges(agent.record, sessionId, {
-                  used: delivered,
-                  title: turnTitle(),
-                  forkedFrom: moved ? fork : undefined,
-                })
-              : []),
-          ]),
+      ...(superseded ? [] : [{ type: 'agent' as const, record: agent.record }, ...made]),
     );
     this.sessionMoved(current.context, reported);
 
@@ -2025,6 +2049,35 @@ export class Engine {
     } catch {
       // Already gone.
     }
+    if (session?.exited) this.awaitExit(agent.spec.name, session.exited);
+  }
+
+  /**
+   * A session of agent `name` is closing: no other opens before its process is
+   * gone, or before the grace an interrupt gets (closing kills it, so by then it
+   * is). The same name, not the same object: an agent removed and added again,
+   * or restored, works on the same conversation.
+   */
+  private awaitExit(name: string, exited: Promise<void>): void {
+    let timer: NodeJS.Timeout | undefined;
+    const graced = Promise.race([
+      exited.catch(() => {}),
+      new Promise<void>((done) => {
+        timer = setTimeout(done, this.options.interruptGraceMs);
+        timer.unref();
+      }),
+    ]).finally(() => clearTimeout(timer));
+    const before = this.closing.get(name);
+    const all = before ? Promise.all([before, graced]).then(() => {}) : graced;
+    this.closing.set(name, all);
+    void all.then(() => {
+      if (this.closing.get(name) === all) this.closing.delete(name);
+    });
+  }
+
+  /** Wakes whoever waits for the engine to be idle, if it is. */
+  private wakeIfIdle(): void {
+    if (this.running === 0) for (const wake of this.idleWaiters.splice(0)) wake();
   }
 
   private frame(message: Message): string {

@@ -1159,6 +1159,7 @@ export class CodexAdapter implements AgentAdapter {
         // The process may have exited before its output closed (a descendant holds it).
         return alive && child.running;
       },
+      exited: child.exited,
       runTurn(prompt, onEvent) {
         const params = (threadId: string) => {
           // The mode stays with the thread until a turn says another: state both, every turn.

@@ -949,6 +949,7 @@ export class ClaudeAdapter implements AgentAdapter {
         // The process may have exited before its output closed (a descendant holds it).
         return alive && child.running;
       },
+      exited: child.exited,
       runTurn(prompt, onEvent) {
         if (planRefused) {
           return Promise.resolve({ sessionId, text: planRefused, isError: true, failure: { kind: 'permission', sessionReusable: true } });

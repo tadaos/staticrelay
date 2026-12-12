@@ -219,6 +219,13 @@ export interface TurnResult {
 export interface AgentSession {
   /** False once the process is gone; the engine then opens a new session. */
   readonly alive: boolean;
+  /**
+   * Resolves once the session's process is gone, after `close()` or by itself.
+   * The engine opens no other session of the same agent before then (two
+   * processes of a CLI in one conversation could corrupt it), or before
+   * `interruptGraceMs` passed. Absent: nothing to wait for.
+   */
+  readonly exited?: Promise<void>;
   /** One prompt in, one final answer out. Resolves, never rejects, on agent failure. */
   runTurn(prompt: string, onEvent: (event: AdapterEvent) => void): Promise<TurnResult>;
   /**
@@ -483,6 +490,12 @@ export interface TurnRecord {
    * soon as the CLI says it (stored with that), and the one it ended in.
    */
   sessionId?: string;
+  /**
+   * `id` of the record of that conversation (`ConversationRecord`), set with
+   * `sessionId`. Group turns and their cost by this: two kinds of CLI may give
+   * the same `sessionId` to conversations of one agent.
+   */
+  conversation?: number;
   status: 'running' | 'completed' | 'failed' | 'interrupted';
   startedAt: number;
   endedAt?: number;
