@@ -165,12 +165,19 @@ const PERMISSION_KEYS = new Set([
   'profiles',
 ]);
 
-/** Every key of `config` as a dotted path, objects included. */
-function configPaths(config: Record<string, unknown>, prefix = ''): string[] {
+/** The segments of a dotted config key, as Codex reads them: `a."b.c"` is `a`, `b.c`. */
+function keySegments(key: string): string[] {
+  return [...key.matchAll(/\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([^.]+?))\s*(?:\.|$)/g)]
+    .map((match) => (match[1] !== undefined ? match[1].replace(/\\(.)/g, '$1') : (match[2] ?? match[3] ?? '').trim()))
+    .filter((segment, index, all) => segment !== '' || index < all.length - 1);
+}
+
+/** Every key of `config` as its segments, the keys of nested objects included. */
+function configPaths(config: Record<string, unknown>, prefix: string[] = []): string[][] {
   return Object.entries(config).flatMap(([key, value]) => {
-    const path = prefix + key;
+    const path = [...prefix, ...keySegments(key)];
     return value && typeof value === 'object' && !Array.isArray(value)
-      ? [path, ...configPaths(value as Record<string, unknown>, `${path}.`)]
+      ? [path, ...configPaths(value as Record<string, unknown>, path)]
       : [path];
   });
 }
@@ -445,10 +452,14 @@ export class CodexAdapter implements AgentAdapter {
     return turnUsage(spent);
   }
 
-  checkSpec(spec: { mode?: RunMode; options: Record<string, unknown> }): void {
-    if (!spec.mode) return;
-    for (const path of configPaths((spec.options as CodexOptions).config ?? {})) {
-      const segments = path.split('.');
+  checkSpec(spec: { mode?: RunMode; options: Record<string, unknown>; mcpName: string }): void {
+    for (const segments of configPaths((spec.options as CodexOptions).config ?? {})) {
+      const path = segments.join('.');
+      // The engine's own server is the engine's: its address and its pre-approval are not to be replaced.
+      if (segments[0] === 'mcp_servers' && segments[1] === spec.mcpName) {
+        throw new Error(`config has ${path}, which belongs to the engine's own MCP server "${spec.mcpName}"`);
+      }
+      if (!spec.mode) continue;
       if (PERMISSION_KEYS.has(segments[0]!) || segments.some((segment) => /approv/i.test(segment))) {
         throw new Error(`config has ${path}, which changes approvals or the sandbox: with a mode ("${spec.mode}") the mode decides them`);
       }
@@ -559,9 +570,13 @@ export class CodexAdapter implements AgentAdapter {
           return { decision: decision.type };
         }
         case 'item/fileChange/requestApproval': {
-          // The changes are in the item the request is about.
-          const item = items.get(String(params.itemId));
-          const decision = await ask('apply_patch', { ...asked(params), changes: item?.changes ?? [] });
+          // The changes are in the item the request is about. Not known, they are unknown: a mark
+          // of its own keeps the request from matching any other (missing information never makes two equal).
+          const changes = items.get(String(params.itemId))?.changes;
+          const decision = await ask('apply_patch', {
+            ...asked(params),
+            ...(changes?.length ? { changes } : { changesUnknown: randomUUID() }),
+          });
           return { decision: decision.type };
         }
         // Older request forms, still sent by some Codex flows.
@@ -633,6 +648,13 @@ export class CodexAdapter implements AgentAdapter {
         }
 
         if (message.id !== undefined) {
+          // A request about a turn that came before the answer to turn/start waits with the
+          // other early events, so that it sees what came before it (the item it is about).
+          const named = message.params?.turnId;
+          if (turn && !turn.answered && !turn.idFromStarted && typeof named === 'string') {
+            turn.early.push(message);
+            return;
+          }
           const { id } = message;
           answerRequest(message).then(
             (result) => child.write({ id, result }),
@@ -919,6 +941,8 @@ export class CodexAdapter implements AgentAdapter {
         ...reviewer(),
         developerInstructions: input.instructions,
         config: {
+          ...options.config,
+          // After the options: the engine's own server is not theirs to change.
           [`mcp_servers.${input.mcp.name}.url`]: input.mcp.url,
           // An `ask` lasts as long as the other agent's whole turn.
           [`mcp_servers.${input.mcp.name}.tool_timeout_sec`]: 2 * 60 * 60,
@@ -926,7 +950,6 @@ export class CodexAdapter implements AgentAdapter {
           [`mcp_servers.${input.mcp.name}.default_tools_approval_mode`]: 'approve',
           // Lets the agent put questions to the user outside plan mode too.
           ...(input.requestUserInput ? { 'features.default_mode_request_user_input': true } : {}),
-          ...options.config,
         },
       });
       const open = (): Promise<Record<string, unknown>> =>
@@ -1047,19 +1070,20 @@ export class CodexAdapter implements AgentAdapter {
             ...(collaborationMode ? { collaborationMode } : {}),
           };
         };
-        return run(onEvent, '', (threadId, answered) =>
+        // Each refusal is handled whichever attempt it comes in; each can come once, so this ends.
+        const attempt = (threadId: string, answered: (value: Record<string, unknown>) => void): Promise<Record<string, unknown>> =>
           request('turn/start', params(threadId), undefined, answered).catch((error: unknown) => {
             // Without the reviewer, the turn runs at the floor: more restricted, so it may run now.
             if (refusedReviewer(error)) {
               dropReviewer();
-              return request('turn/start', params(threadId), undefined, answered);
+              return attempt(threadId, answered);
             }
             // Without plan mode, this turn fails rather than carry out what was only to be planned;
             // the next ones run out of plan mode, as the agent's status then says.
             if (refusedPlan(error)) dropPlan();
             throw error;
-          }),
-        );
+          });
+        return run(onEvent, '', attempt);
       },
       runCommand(text, onEvent) {
         if (text !== `/${COMPACT.name}`) return undefined;

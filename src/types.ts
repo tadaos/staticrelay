@@ -272,10 +272,16 @@ export interface AgentAdapter {
   readonly capabilities?: AdapterCapabilities;
   /**
    * Throws, naming what is wrong, when the options contradict the modes (an
-   * option that changes permissions next to a `mode`). Called when an agent is
-   * added or updated, before anything changes.
+   * option that changes permissions next to a `mode`) or touch the engine's own
+   * MCP server, `mcpName` (`SessionInput.mcp.name`), whatever the mode. Called
+   * when an agent is added or updated, before anything changes.
    */
-  checkSpec?(spec: { mode?: RunMode; interaction?: InteractionMode; options: Record<string, unknown> }): void;
+  checkSpec?(spec: {
+    mode?: RunMode;
+    interaction?: InteractionMode;
+    options: Record<string, unknown>;
+    mcpName: string;
+  }): void;
   open(input: SessionInput): AgentSession;
 }
 

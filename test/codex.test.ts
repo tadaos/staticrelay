@@ -156,3 +156,26 @@ test('what identifies a request is all of it: two network destinations are two r
   ]);
   await engine.stop();
 });
+
+test('a request that comes before the answer to turn/start waits for it, and a change it cannot see is never like another', async () => {
+  const engine = new Engine({ approvals: true });
+  engine.addAgent({ name: 'c', adapter: adapter() });
+  const asked: unknown[] = [];
+  engine.on((event) => {
+    const request = approvalAsked(event);
+    if (!request) return;
+    asked.push(request.input);
+    engine.resolveApproval(request.id, { type: 'acceptForSession' });
+  });
+  expect(await engine.ask(USER, 'c', 'patch-early-a.txt')).toBe('acceptForSession');
+  expect(await engine.ask(USER, 'c', 'patch-early-b.txt')).toBe('acceptForSession');
+  expect(asked.map((input) => (input as { changes: Array<{ path: string }> }).changes.map((change) => change.path))).toEqual([
+    ['a.txt'],
+    ['b.txt'],
+  ]);
+  // The item it is about was never seen: what it changes is unknown, so it is asked each time.
+  expect(await engine.ask(USER, 'c', 'patch-unknown')).toBe('acceptForSession');
+  expect(await engine.ask(USER, 'c', 'patch-unknown')).toBe('acceptForSession');
+  expect(asked).toHaveLength(4);
+  await engine.stop();
+});

@@ -85,11 +85,27 @@ export class StateFailure extends Error {
   }
 }
 
+/**
+ * One session of an agent: one `adapter.open()`. What it calls back on is
+ * bound to it, never looked up by the agent's name, and is refused once it is
+ * not the agent's live session anymore.
+ */
+interface SessionContext {
+  /** The agent object that opened it: one removed and added again under the same name is another. */
+  agent: AgentState;
+  /** Conversation the session is in; undefined until the CLI says. */
+  sessionId?: string;
+  /** What the host accepted in this conversation, by key (see `allowedKey`), oldest first. */
+  allowed: Map<string, { tool: string; input: unknown }>;
+}
+
 /** Something an agent is waiting for the host to answer. */
 type PendingRequest = {
   record: RequestRecord;
-  /** The agent that asked: one removed and added again under the same name is another. */
-  owner: AgentState;
+  /** The session that asked. */
+  context: SessionContext;
+  /** The conversation it was asked in. */
+  sessionId?: string;
 } & (
   | { kind: 'approval'; key: string; settle: (decision: ApprovalDecision) => void }
   | { kind: 'question'; settle: (answers: UserAnswers | undefined) => void }
@@ -127,6 +143,8 @@ interface CurrentTurn {
   steers: Map<string, { message: Message; outcome: Promise<Delivery>; fallBack(): void }>;
   /** Messages whose item is stored. */
   noted: Set<Message>;
+  /** The session the turn runs in, once open. */
+  context?: SessionContext;
   /** Stores an item of the turn; false once the turn is over. */
   note(event: ItemEvent): boolean;
   interrupt(): void;
@@ -151,11 +169,8 @@ interface AgentState {
   idleTimer?: NodeJS.Timeout;
   /** The command list last stored, as JSON, to store it again only when it changes. */
   commands?: string;
-  /**
-   * What the host accepted for the conversation, by key (see `allowedKey`), oldest
-   * first: asked once, not again. Stored as the agent's `allowed` record.
-   */
-  sessionAllowed: Map<string, { tool: string; input: unknown }>;
+  /** The live session's context; unset while no session is open. */
+  context?: SessionContext;
   current?: CurrentTurn;
 }
 
@@ -164,6 +179,9 @@ type DeltaListener = (delta: TextDelta) => void;
 
 const deliveryOf = (message: Message): Delivery =>
   message.record.steered ? 'steered' : message.record.status === 'started' ? 'started' : 'queued';
+
+/** Name of the engine's own MCP server, as the agents see it. Its tools need no approval. */
+const RELAY = 'relay';
 
 /** Entries kept per agent of what was accepted for its conversation; the oldest go first. */
 const KEPT_ALLOWED = 256;
@@ -420,7 +438,7 @@ export class Engine {
     if (!/^[\w-]+$/.test(spec.name)) throw new Error(`invalid agent name "${spec.name}"`);
     if (this.agents.has(spec.name)) throw new Error(`agent "${spec.name}" already exists`);
     checkModes(spec);
-    spec.adapter.checkSpec?.({ mode: spec.mode, interaction: spec.interaction, options: spec.options ?? {} });
+    spec.adapter.checkSpec?.({ mode: spec.mode, interaction: spec.interaction, options: spec.options ?? {}, mcpName: RELAY });
     // An agent known from a previous run continues its conversation.
     const known = this.store.all<AgentRecord>('agent').find((agent) => agent.name === spec.name);
     // What it said of its modes no longer holds if it now asks for others.
@@ -443,10 +461,6 @@ export class Engine {
           ? { ...known.status, mode: undefined, interaction: undefined, permissionMode: undefined }
           : known?.status,
     };
-    // What the user accepted in an earlier run holds only for the conversation it was accepted in.
-    const stored = this.store.all<AllowedRecord>('allowed').find((list) => list.agent === spec.name);
-    const same = stored?.sessionId !== undefined && stored.sessionId === record.sessionId;
-    const allowed = same ? stored.allowed : [];
     const lists = this.store.all<CommandsRecord>('commands');
     const commands = lists.find((list) => list.agent === spec.name);
     // Until a new agent lists its commands, assume those of another agent of the same CLI.
@@ -458,11 +472,11 @@ export class Engine {
       record,
       inbox: [],
       busy: false,
-      sessionAllowed: new Map(allowed.map((entry) => [allowedKey(entry.tool, entry.input), entry])),
       commands: commands && JSON.stringify(commands.commands),
     });
     this.commit({ type: 'agent', record });
-    if (stored && !same && stored.allowed.length > 0) this.saveAllowed(this.agents.get(spec.name)!);
+    // What the user accepted holds only for the conversation it was accepted in.
+    if (this.storedAllowed(spec.name)?.sessionId !== record.sessionId) this.dropAllowed(spec.name);
     if (borrowed) this.commit({ type: 'commands', record: { agent: spec.name, commands: borrowed.commands } });
   }
 
@@ -483,10 +497,24 @@ export class Engine {
     }
     // Now, not when the turn ends: an agent added under the same name meanwhile must not answer them.
     this.expireRequests(agent);
-    this.forgetAllowed(agent);
+    this.dropAllowed(name);
     if (agent.current) agent.current.abandon('agent removed'); // The turn's end records the agent too.
     else this.commit({ type: 'agent', record: agent.record });
     this.closeSession(agent);
+    return true;
+  }
+
+  /**
+   * Marks an agent the state knows from an earlier run, and that is not in the
+   * engine, as removed (its conversation stays, as with `removeAgent`): for one
+   * that could not be added again. False if there is no such agent.
+   */
+  retireAgent(name: string): boolean {
+    if (this.stopped || this.agents.has(name)) return false;
+    const known = this.store.all<AgentRecord>('agent').find((agent) => agent.name === name);
+    if (!known || known.removed) return false;
+    this.commit({ type: 'agent', record: { ...known, busy: false, removed: true } });
+    this.dropAllowed(name);
     return true;
   }
 
@@ -530,7 +558,7 @@ export class Engine {
       for (const key of Object.keys(merged)) if (merged[key] === null) delete merged[key];
       spec.options = Object.keys(merged).length ? merged : undefined;
     }
-    spec.adapter.checkSpec?.({ mode: spec.mode, interaction: spec.interaction, options: spec.options ?? {} });
+    spec.adapter.checkSpec?.({ mode: spec.mode, interaction: spec.interaction, options: spec.options ?? {}, mcpName: RELAY });
     agent.spec = spec;
     // The process was started with the old settings; the next turn starts one with the new.
     this.closeSession(agent);
@@ -592,36 +620,46 @@ export class Engine {
     this.commit({ type: 'agent', record: agent.record });
   }
 
-  /**
-   * Stores what was accepted, with the conversation it holds for. Before the
-   * conversation has an id it stays in memory, and is stored when the id comes.
-   */
-  private saveAllowed(agent: AgentState): void {
-    // An empty list holds for no conversation.
-    const sessionId = agent.sessionAllowed.size > 0 ? agent.record.sessionId : undefined;
-    if (sessionId === undefined && agent.sessionAllowed.size > 0) return;
+  /** Whether `context` is still the live session of an agent that is still here. */
+  private live(context: SessionContext): boolean {
+    const { agent } = context;
+    return !this.stopped && this.agents.get(agent.spec.name) === agent && agent.context === context;
+  }
+
+  private storedAllowed(name: string): AllowedRecord | undefined {
+    return this.store.all<AllowedRecord>('allowed').find((list) => list.agent === name);
+  }
+
+  /** Stores what a session accepted, with its conversation; one without an id keeps it to itself. */
+  private saveAllowed(context: SessionContext): void {
+    if (context.sessionId === undefined || !this.live(context)) return;
     this.commit({
       type: 'allowed',
-      record: { agent: agent.spec.name, ...(sessionId !== undefined ? { sessionId } : {}), allowed: [...agent.sessionAllowed.values()] },
+      record: { agent: context.agent.spec.name, sessionId: context.sessionId, allowed: [...context.allowed.values()] },
     });
   }
 
-  /** The conversation is over: what was accepted for it no longer holds. */
-  private forgetAllowed(agent: AgentState): void {
-    if (agent.sessionAllowed.size === 0) return;
-    agent.sessionAllowed.clear();
-    this.saveAllowed(agent);
+  /** What was stored for `name` no longer holds for any conversation. */
+  private dropAllowed(name: string): void {
+    const stored = this.storedAllowed(name);
+    if (stored && (stored.allowed.length > 0 || stored.sessionId !== undefined)) {
+      this.commit({ type: 'allowed', record: { agent: name, allowed: [] } });
+    }
   }
 
   /**
-   * The agent's conversation id went from `previous` to the one in its record:
-   * another conversation forgets what was accepted; the first id stores it.
+   * The session says it is in conversation `sessionId`. Another conversation
+   * than the one it was in starts with nothing accepted; the first id it gets
+   * stores what it accepted before.
    */
-  private conversationChanged(agent: AgentState, previous: string | undefined): void {
-    const now = agent.record.sessionId;
-    if (now === previous) return;
-    if (previous !== undefined) this.forgetAllowed(agent);
-    else if (agent.sessionAllowed.size > 0) this.saveAllowed(agent);
+  private sessionMoved(context: SessionContext | undefined, sessionId: string | undefined): void {
+    if (!context || sessionId === undefined || sessionId === context.sessionId || !this.live(context)) return;
+    const previous = context.sessionId;
+    context.sessionId = sessionId;
+    if (previous !== undefined) {
+      context.allowed.clear();
+      this.dropAllowed(context.agent.spec.name);
+    } else if (context.allowed.size > 0) this.saveAllowed(context);
   }
 
   /** What the session found its CLI does, over what the adapter declared. */
@@ -972,17 +1010,25 @@ export class Engine {
     return true;
   }
 
-  /** Called by an adapter when `agent` wants to use a tool it is not pre-approved for. */
+  /** Asks the host, for the live session of `agent`, whether it may use a tool it is not pre-approved for. */
   requestApproval(agent: string, tool: string, input: unknown): Promise<ApprovalDecision> {
-    const state = this.agents.get(agent);
+    const context = this.agents.get(agent)?.context;
+    if (!context) return Promise.resolve({ type: 'decline', message: 'no turn is running' });
+    return this.askApproval(context, tool, input);
+  }
+
+  /** What a session asks: refused once it is not the agent's live session. */
+  private askApproval(context: SessionContext, tool: string, input: unknown): Promise<ApprovalDecision> {
+    if (!this.live(context)) return Promise.resolve({ type: 'decline', message: 'the session is closed' });
+    const state = context.agent;
     // Outside a turn nothing would ever expire the request.
-    if (!state?.current) return Promise.resolve({ type: 'decline', message: 'no turn is running' });
+    if (!state.current) return Promise.resolve({ type: 'decline', message: 'no turn is running' });
     const key = allowedKey(tool, input);
-    if (state.sessionAllowed.has(key)) return Promise.resolve({ type: 'accept' });
+    if (context.allowed.has(key)) return Promise.resolve({ type: 'accept' });
     const record: RequestRecord = {
       id: this.nextRequestId++,
       ts: Date.now(),
-      agent,
+      agent: state.spec.name,
       turn: state.current.turn,
       status: 'pending',
       kind: 'approval',
@@ -990,7 +1036,7 @@ export class Engine {
       input,
     };
     return new Promise((settle) => {
-      this.requests.set(record.id, { record, owner: state, kind: 'approval', key, settle });
+      this.requests.set(record.id, { record, context, sessionId: context.sessionId, kind: 'approval', key, settle });
       this.commit({ type: 'request', record });
     });
   }
@@ -1000,20 +1046,25 @@ export class Engine {
     const pending = this.requests.get(id);
     if (pending?.kind !== 'approval' || pending.record.kind !== 'approval') return false;
     const { agent } = pending.record;
-    const state = pending.owner;
+    const { context } = pending;
     // Asked by an agent that is gone: it expired with it.
-    if (this.agents.get(agent) !== state) {
-      this.expireRequests(state);
+    if (this.agents.get(agent) !== context.agent) {
+      this.expireRequests(context.agent);
       return false;
     }
     this.requests.delete(id);
-    if (decision.type === 'acceptForSession' && !state.sessionAllowed.has(pending.key)) {
-      state.sessionAllowed.set(pending.key, { tool: pending.record.tool, input: pending.record.input });
-      for (const key of state.sessionAllowed.keys()) {
-        if (state.sessionAllowed.size <= KEPT_ALLOWED) break;
-        state.sessionAllowed.delete(key);
-      }
-      this.saveAllowed(state);
+    if (decision.type === 'acceptForSession') {
+      // Remembered only for the session and the conversation it was asked in; else it holds this once.
+      if (this.live(context) && context.sessionId === pending.sessionId) {
+        if (!context.allowed.has(pending.key)) {
+          context.allowed.set(pending.key, { tool: pending.record.tool, input: pending.record.input });
+          for (const key of context.allowed.keys()) {
+            if (context.allowed.size <= KEPT_ALLOWED) break;
+            context.allowed.delete(key);
+          }
+          this.saveAllowed(context);
+        }
+      } else decision = { type: 'accept' };
     }
     this.commit({ type: 'request', record: { ...pending.record, status: 'resolved', decision } });
     pending.settle(decision);
@@ -1023,22 +1074,26 @@ export class Engine {
     return true;
   }
 
-  /** Called by an adapter when `agent` has questions for the user. */
+  /** Puts questions of the live session of `agent` to the user. */
   requestUserInput(agent: string, questions: UserQuestion[]): Promise<UserAnswers | undefined> {
-    const owner = this.agents.get(agent);
-    const current = owner?.current;
-    if (!owner || !current) return Promise.resolve(undefined);
+    const context = this.agents.get(agent)?.context;
+    return context ? this.askUser(context, questions) : Promise.resolve(undefined);
+  }
+
+  private askUser(context: SessionContext, questions: UserQuestion[]): Promise<UserAnswers | undefined> {
+    const current = context.agent.current;
+    if (!this.live(context) || !current) return Promise.resolve(undefined);
     const record: RequestRecord = {
       id: this.nextRequestId++,
       ts: Date.now(),
-      agent,
+      agent: context.agent.spec.name,
       turn: current.turn,
       status: 'pending',
       kind: 'question',
       questions,
     };
     return new Promise((settle) => {
-      this.requests.set(record.id, { record, owner, kind: 'question', settle });
+      this.requests.set(record.id, { record, context, sessionId: context.sessionId, kind: 'question', settle });
       this.commit({ type: 'request', record });
     });
   }
@@ -1050,8 +1105,8 @@ export class Engine {
   answerQuestion(id: number, answers: UserAnswers | undefined): boolean {
     const pending = this.requests.get(id);
     if (pending?.kind !== 'question' || pending.record.kind !== 'question') return false;
-    if (this.agents.get(pending.record.agent) !== pending.owner) {
-      this.expireRequests(pending.owner);
+    if (this.agents.get(pending.record.agent) !== pending.context.agent) {
+      this.expireRequests(pending.context.agent);
       return false;
     }
     this.requests.delete(id);
@@ -1063,7 +1118,7 @@ export class Engine {
   /** Closes the requests a turn of `agent` left unanswered. */
   private expireRequests(agent: AgentState): void {
     for (const [id, pending] of this.requests) {
-      if (pending.owner !== agent) continue;
+      if (pending.context.agent !== agent) continue;
       this.requests.delete(id);
       this.commit({ type: 'request', record: { ...pending.record, status: 'expired' } });
       if (pending.kind === 'approval') pending.settle({ type: 'decline', message: 'the turn ended' });
@@ -1312,6 +1367,7 @@ export class Engine {
       }
       if (current.interrupting) throw new Error('interrupted');
       current.session = session;
+      current.context = agent.context;
       const onEvent = (event: AdapterEvent) => {
         if (over) return;
         if (event.type === 'steered') {
@@ -1327,11 +1383,10 @@ export class Engine {
         } else if (event.type === 'session') {
           // Stored at once: a crash in the middle of the turn must not lose the conversation.
           if (event.sessionId === agent.record.sessionId) return;
-          const previous = agent.record.sessionId;
           agent.record = { ...agent.record, sessionId: event.sessionId };
           this.commit({ type: 'agent', record: agent.record });
           // Another conversation (`/clear`): what was accepted for the old one does not carry over.
-          this.conversationChanged(agent, previous);
+          this.sessionMoved(current.context, event.sessionId);
         } else if (event.type === 'delta') {
           if (!event.text || ended.has(event.id) || this.deltaListeners.size === 0) return;
           const open = gathered.get(event.id);
@@ -1401,7 +1456,6 @@ export class Engine {
       agent.idleTimer.unref();
     }
 
-    const previousSession = agent.record.sessionId;
     agent.record = { ...agent.record, busy: false, sessionId: result.sessionId ?? agent.record.sessionId };
     this.commit(
       {
@@ -1419,7 +1473,7 @@ export class Engine {
       },
       { type: 'agent', record: agent.record },
     );
-    this.conversationChanged(agent, previousSession);
+    this.sessionMoved(current.context, result.sessionId);
 
     // Messages that went into the turn get its answer, as the one that started it does.
     for (const answered of [message, ...current.steered]) {
@@ -1469,7 +1523,7 @@ export class Engine {
       status: agent.record.status && { ...agent.record.status, context: undefined },
     };
     this.commit({ type: 'agent', record: agent.record });
-    this.forgetAllowed(agent);
+    this.dropAllowed(name);
     return true;
   }
 
@@ -1488,6 +1542,16 @@ export class Engine {
       mode: modes.mode,
       interaction: modes.interaction ?? (agent.record.interaction === undefined ? undefined : 'default'),
     });
+    // What was accepted carries over only to a session that resumes the very conversation it was accepted in.
+    const stored = this.storedAllowed(spec.name);
+    const resumes = agent.record.sessionId !== undefined && stored?.sessionId === agent.record.sessionId;
+    const context: SessionContext = {
+      agent,
+      sessionId: agent.record.sessionId,
+      allowed: new Map(resumes ? stored!.allowed.map((entry) => [allowedKey(entry.tool, entry.input), entry]) : []),
+    };
+    agent.context = context;
+    const live = () => this.live(context);
     agent.session = spec.adapter.open({
       agent: spec.name,
       sessionId: agent.record.sessionId,
@@ -1495,16 +1559,12 @@ export class Engine {
       model: spec.model,
       ...modes,
       instructions,
-      mcp: { name: 'relay', url: this.bridge?.urlFor(spec.name) ?? '' },
-      requestApproval: this.options.approvals
-        ? (tool, input) => this.requestApproval(spec.name, tool, input)
-        : undefined,
-      requestUserInput: this.options.approvals
-        ? (questions) => this.requestUserInput(spec.name, questions)
-        : undefined,
-      onStatus: (status) => this.setStatus(agent, status),
-      onCommands: (commands) => this.setCommands(agent, commands),
-      onCapabilities: (capabilities) => this.setCapabilities(agent, capabilities),
+      mcp: { name: RELAY, url: this.bridge?.urlFor(spec.name) ?? '' },
+      requestApproval: this.options.approvals ? (tool, input) => this.askApproval(context, tool, input) : undefined,
+      requestUserInput: this.options.approvals ? (questions) => this.askUser(context, questions) : undefined,
+      onStatus: (status) => live() && this.setStatus(agent, status),
+      onCommands: (commands) => live() && this.setCommands(agent, commands),
+      onCapabilities: (capabilities) => live() && this.setCapabilities(agent, capabilities),
       workDir: this.options.workDir,
       options: spec.options ?? {},
     });
@@ -1515,6 +1575,8 @@ export class Engine {
     clearTimeout(agent.idleTimer);
     const session = agent.session;
     agent.session = undefined;
+    // What the closed session calls back on from now on is refused.
+    agent.context = undefined;
     try {
       session?.close();
     } catch {

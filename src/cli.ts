@@ -301,27 +301,37 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
   // Agents of the config first, then the ones clients created in earlier runs.
   const stored = engine.snapshot().agents.filter((agent) => !agent.removed);
   const definitions = [
-    ...config.agents,
-    ...stored.filter((agent) => !config.agents.some((given) => given.name === agent.name)),
+    ...config.agents.map((agent) => ({ agent, restored: false })),
+    ...stored
+      .filter((agent) => !config.agents.some((given) => given.name === agent.name))
+      .map((agent) => ({ agent, restored: true })),
   ];
-  for (const agent of definitions) {
+  for (const { agent, restored } of definitions) {
     const make = Object.hasOwn(adapters, agent.adapter) ? adapters[agent.adapter] : undefined;
     if (!make) {
       console.error(`  agente ${agent.name} ignorado: adaptador desconhecido "${agent.adapter}"`);
       continue;
     }
     const { name, role, model, peers, mode, interaction, options } = agent;
-    engine.addAgent({
-      name,
-      role,
-      model,
-      peers,
-      mode,
-      interaction,
-      options,
-      adapter: make(),
-      cwd: resolve(baseDir, agent.cwd ?? '.'),
-    });
+    try {
+      engine.addAgent({
+        name,
+        role,
+        model,
+        peers,
+        mode,
+        interaction,
+        options,
+        adapter: make(),
+        cwd: resolve(baseDir, agent.cwd ?? '.'),
+      });
+    } catch (error) {
+      // An agent of the config is the user's input: its error stops the start. One of an earlier
+      // run that no longer passes is left out, removed, and the others go on.
+      if (!restored) throw error;
+      console.error(`  agente ${name} nao recriado: ${error instanceof Error ? error.message : String(error)}`);
+      engine.retireAgent(name);
+    }
   }
   engine.on((event) => {
     const line = render(event);

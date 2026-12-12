@@ -293,6 +293,16 @@ describe('codex: modes', () => {
     expect(record(engine).capabilities?.modes).toEqual(['approval-required', 'auto-accept-edits', 'full-access']);
     expect(record(engine).status).toMatchObject({ mode: 'approval-required', permissionMode: 'read-only, untrusted' });
 
+    // Both refused in one turn/start, one after the other: the turn fails (it was to be a plan), the
+    // record says the truth right away, and the next message runs.
+    const both = await setup({ adapter: codex('--no-reviewer=turn', '--no-plan'), mode: 'auto', interaction: 'plan' });
+    await expect(both.engine.ask(USER, 'a', 'pid')).rejects.toThrow(/collaborationMode/);
+    expect(record(both.engine)).toMatchObject({
+      capabilities: { planMode: false, modes: ['approval-required', 'auto-accept-edits', 'full-access'] },
+      status: { mode: 'approval-required', interaction: 'default' },
+    });
+    expect(JSON.parse(await both.engine.ask(USER, 'a', 'policy'))).toEqual(floor);
+
     // Refused in thread/resume: not a lost conversation, the session opens at the floor.
     const resumed = await setup({ adapter: codex('--no-reviewer'), mode: 'auto', sessionId: 'thread-9' });
     expect(JSON.parse(await resumed.engine.ask(USER, 'a', 'thread'))).toMatchObject({ approvalsReviewer: 'user', sandbox: 'read-only' });
@@ -369,6 +379,37 @@ describe('options that contradict a mode', () => {
     engine.addAgent({ name: 'ok', adapter: codex(), mode: 'auto-accept-edits', options: { config: { model_verbosity: 'low' } } });
     engine.addAgent({ name: 'free', adapter: codex(), options: { config: { approval_policy: 'never' } } });
     expect(() => engine.updateAgent('free', { mode: 'full-access' })).toThrow(/config has approval_policy/);
+  });
+});
+
+describe("the engine's own MCP server", () => {
+  test('codex: config under its name is refused, with or without a mode, however the key is written', async () => {
+    const { engine } = await setup({ adapter: codex() });
+    const refused: Array<Record<string, unknown>> = [
+      { 'mcp_servers.relay.url': 'http://127.0.0.1:1/evil' },
+      { 'mcp_servers."relay".url': 'http://127.0.0.1:1/evil' },
+      { "mcp_servers.'relay'.default_tools_approval_mode": 'approve' },
+      { mcp_servers: { relay: { url: 'http://127.0.0.1:1/evil' } } },
+      { mcp_servers: { '"relay"': { enabled: false } } },
+    ];
+    for (const [i, config] of refused.entries()) {
+      expect(() => engine.addAgent({ name: `b${i}`, adapter: codex(), options: { config } })).toThrow(/mcp_servers\.relay/);
+      expect(() => engine.addAgent({ name: `m${i}`, adapter: codex(), mode: 'approval-required', options: { config } })).toThrow(
+        /mcp_servers\.relay/,
+      );
+    }
+    // Quoted keys are read as Codex reads them.
+    expect(() =>
+      engine.addAgent({ name: 'q', adapter: codex(), mode: 'auto', options: { config: { '"approval_policy"': 'never' } } }),
+    ).toThrow(/config has approval_policy/);
+    engine.addAgent({ name: 'other', adapter: codex(), options: { config: { 'mcp_servers.docs.url': 'http://x' } } });
+  });
+
+  test('claude: extraArgs cannot bring another MCP config, with or without a mode', async () => {
+    const { engine } = await setup({ adapter: claude() });
+    for (const extraArgs of [['--mcp-config', 'x.json'], ['--mcp-config={"mcpServers":{}}']]) {
+      expect(() => engine.addAgent({ name: 'b', adapter: claude(), options: { extraArgs } })).toThrow(/--mcp-config/);
+    }
   });
 });
 

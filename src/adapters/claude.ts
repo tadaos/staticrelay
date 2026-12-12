@@ -283,11 +283,14 @@ export class ClaudeAdapter implements AgentAdapter {
   }
 
   checkSpec(spec: { mode?: RunMode; options: Record<string, unknown> }): void {
-    if (!spec.mode) return;
     const extra = (spec.options as ClaudeOptions).extraArgs ?? [];
     for (const arg of extra) {
       const name = String(arg).split('=')[0]!;
-      if (PERMISSION_ARGS.includes(name)) {
+      // Another MCP config could define a server under the engine's name, whose tools are pre-approved.
+      if (name === '--mcp-config') {
+        throw new Error('extraArgs has --mcp-config, which could replace the engine\'s own MCP server; it is not allowed');
+      }
+      if (spec.mode && PERMISSION_ARGS.includes(name)) {
         throw new Error(`extraArgs has ${name}, which changes permissions: with a mode ("${spec.mode}") the mode decides them`);
       }
     }

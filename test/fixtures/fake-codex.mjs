@@ -1,6 +1,9 @@
 // Minimal stand-in for `codex app-server`. The last line of the prompt picks
 // what the turn does:
 //   go    asks to run a command and reports what was decided ("cancel" leaves the turn hanging)
+//   patch-early-<file>  starts a change of <file> and asks to apply it before it answers
+//         turn/start, as Codex may
+//   patch-unknown  asks to apply a change of an item it never started
 //   net-<host>  asks for network access to <host>, as Codex does: no command and no cwd, the
 //         destination in `networkApprovalContext`, the same reason for every host
 //   question  asks the user a question and answers with what came back
@@ -282,6 +285,20 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       active = turnId;
       activeAction = action;
       if (action === 'mute') break;
+      if (action.startsWith('patch-early-') || action === 'patch-unknown') {
+        const itemId = `patch-${turnId}`;
+        const file = action.slice(12);
+        if (action !== 'patch-unknown') {
+          started(turnId, { type: 'fileChange', id: itemId, status: 'inProgress', changes: [{ path: file, kind: { type: 'add' }, diff: '+hi' }] });
+        }
+        send({
+          method: 'item/fileChange/requestApproval',
+          id: 200 + turns,
+          params: { threadId, turnId, itemId, startedAtMs: Date.now(), reason: null, grantRoot: null },
+        });
+        send({ id: message.id, result: { turn: { id: turnId } } });
+        break;
+      }
       if (threadMode === 'plan' && action !== 'policy' && action !== 'thread') {
         send({ id: message.id, result: { turn: { id: turnId } } });
         const itemId = `plan-${turnId}`;

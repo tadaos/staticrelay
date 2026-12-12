@@ -1,0 +1,72 @@
+import { spawn } from 'node:child_process';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { expect, test } from 'vitest';
+import { Store } from '../src/store.ts';
+import type { AgentRecord } from '../src/types.ts';
+
+const cli = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
+
+/** Starts `strelay serve`, waits for it to listen or exit, then closes its stdin so that it ends. */
+function serve(args: string[]): Promise<{ code: number | null; listened: boolean; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'serve', ...args, '--token-stdin'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    let listened = false;
+    child.stdout.on('data', (data: Buffer) => {
+      stdout += data.toString();
+      if (!listened && stdout.includes('"listening"')) {
+        listened = true;
+        child.stdin.end();
+      }
+    });
+    child.stderr.on('data', (data: Buffer) => (stderr += data.toString()));
+    child.on('close', (code) => resolve({ code, listened, stderr }));
+    child.stdin.write('test-token\n');
+  });
+}
+
+const agent = (record: Partial<AgentRecord> & Pick<AgentRecord, 'name' | 'adapter'>): AgentRecord => ({ busy: false, ...record });
+
+test('an agent of an earlier run that no longer passes is left out, removed, and the server starts with the others', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  const dbPath = join(dir, '.relay', 'state.db');
+  mkdirSync(join(dir, '.relay'));
+  const store = new Store(dbPath);
+  store.put([
+    { type: 'agent', record: agent({ name: 'bad', adapter: 'claude', mode: 'approval-required', sessionId: 's-1', options: { extraArgs: ['--settings', '{}'] } }) },
+    { type: 'agent', record: agent({ name: 'good', adapter: 'codex', mode: 'auto' }) },
+  ]);
+  store.close();
+
+  const run = await serve(['--dir', dir]);
+  expect(run.listened).toBe(true);
+  expect(run.code).toBe(0);
+  expect(run.stderr).toContain('agente bad nao recriado: extraArgs has --settings');
+
+  const after = new Store(dbPath);
+  const agents = after.all<AgentRecord>('agent');
+  after.close();
+  // Removed as any removal is: the conversation stays.
+  expect(agents.find((record) => record.name === 'bad')).toMatchObject({ removed: true, sessionId: 's-1' });
+  expect(agents.find((record) => record.name === 'good')?.removed).toBeUndefined();
+}, 30_000);
+
+test('an agent of the config that does not pass stops the start', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  const config = join(dir, 'config.json');
+  writeFileSync(
+    config,
+    JSON.stringify({ agents: [{ name: 'x', adapter: 'claude', mode: 'auto', options: { extraArgs: ['--settings', '{}'] } }] }),
+  );
+  const run = await serve([config]);
+  expect(run.listened).toBe(false);
+  expect(run.code).not.toBe(0);
+  expect(run.stderr).toContain('extraArgs has --settings');
+}, 30_000);
