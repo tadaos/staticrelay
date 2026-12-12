@@ -282,6 +282,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 | 21 | Servidores MCP e ferramentas por agente | 9 | pendente |
 | 22 | Mais provedores: adaptador ACP | 9, 13 | pendente |
 | 23 | Acesso por rede: autenticação por pareamento e permissões por cliente | 9 | pendente |
+| 24 | Endurecimento: defeitos anteriores achados nas revisões | 14 | pendente |
 
 O que cada uma cobre, em uma linha. A especificação completa é escrita quando a tarefa começa.
 
@@ -300,6 +301,7 @@ O que cada uma cobre, em uma linha. A especificação completa é escrita quando
 - **21.** Servidores MCP configurados por agente ou por projeto e repassados ao CLI; ligar e desligar ferramentas por agente.
 - **22.** Um adaptador para o Agent Client Protocol, que abre o motor a outros CLIs (Cursor, OpenCode, Kiro, Pi e semelhantes).
 - **23.** Servidor alcançável fora de 127.0.0.1 com pareamento, e permissões por cliente sobre os métodos.
+- **24.** Defeitos que as revisões das tarefas 9 a 14 reproduziram e que já existiam antes delas; a lista está na seção 24.
 
 Fora do roteiro, por serem da interface ou do host e não do motor: PRs, issues e CI, navegador de preview, renderização de HTML, dispositivos móveis e tema.
 
@@ -762,6 +764,20 @@ Observado: numa das rodadas completas, o teste antigo "a server that never answe
 - **Avulso: opções do construtor do Codex.** `-c` em todas as formas (`-c k=v`, `-ck=v`, `-c=k=v`, `--config k=v`, `--config=k=v`). Conferido no `codex --help` da 0.175.0, e verificado que o Codex aceita opções globais antes de `app-server` (`codex --sandbox danger-full-access app-server` respondeu ao `initialize`): com `mode` ou plano são recusadas `-s`/`--sandbox`, `-a`/`--ask-for-approval`, `-p`/`--profile` (um perfil pode trazer política e sandbox), `--dangerously-bypass-approvals-and-sandbox`, `--dangerously-bypass-hook-trust`, `--approve-for-me`, `--full-auto` e `--add-dir`, nas formas longa, com `=` e curta colada. Ficaram de fora `--enable`/`--disable` (recursos experimentais, sem relação conhecida com aprovação) e as opções de conexão remota.
 
 *Não verificado de verdade (inclusive depois das revisões):* as correções das nove revisões só com CLIs falsas (fora a sonda acima), nenhuma com agentes reais (em especial a ponte por segredo com um Claude e um Codex de verdade); as correções da revisão só com CLIs falsas, nenhuma com agentes reais; o que o `auto` dos dois barra; o Claude com um modo desligado nas configurações do usuário (só a CLI falsa com `--refuse-mode`); um Codex sem `approvalsReviewer` ou sem `collaborationMode` (só a CLI falsa); o "aceito na sessão" depois de reiniciar o motor com um CLI real (só adaptadores do teste); `strelay run`/`serve` com `mode` no config; o servidor e o staticCore com os campos novos (só o cliente de teste); se o modo de plano do Codex fica na thread depois de `thread/resume` (o adaptador manda `collaborationMode` em todo turno, então não depende disso).
+
+---
+
+## 24. Endurecimento: defeitos anteriores achados nas revisões
+
+**Problema.** As revisões das tarefas 9 a 14 reproduziram, com CLIs e adaptadores falsos, defeitos que já existiam na `main` antes da tarefa em revisão e que ela não agravou. Eles não bloquearam o merge; ficam aqui para serem corrigidos juntos. Quem revisar uma tarefa e achar outro deste tipo acrescenta à lista.
+
+**Lista** (achados na décima revisão da tarefa 13, em 2026-12-12; os números de linha são do commit b5e5d6f).
+- **Codex: uma aprovação pode ser enviada depois de `close()`.** Aprovando e chamando `engine.stop()` no mesmo callback, a CLI falsa recebe `accept` depois do fechamento (`src/adapters/codex.ts` ~777 e ~1308). No Claude isso foi fechado pela regra da tarefa 13 (toda resposta passa por uma função que confere a sessão e o turno); falta o mesmo fechamento no Codex para a sessão encerrada.
+- **Codex: um pedido do formato antigo emitido depois de `turn/completed` ainda chega ao host se a resposta a `turn/start` está pendente** (`src/adapters/codex.ts` ~759 e ~826). Com a conclusão e o pedido na mesma escrita, o host vê o pedido de um turno que já acabou; a resposta vale só para aquela ocorrência.
+- **Claude: um `result` atrasado encerra o turno seguinte e restaura a conversa antiga.** Começando um turno logo depois de `/clear`, o `result` atrasado da conversa anterior é tomado como o do turno novo: o turno devolve a resposta velha e o id volta ao antigo (`src/adapters/claude.ts` ~698 e ~886). O adaptador trata todo `result` que chega com turno em andamento como desse turno; falta um critério que distinga o atrasado (por exemplo, pelos `user_message_uuids` que o `result` traz, já usados na tarefa 12).
+- **Motor: uma pergunta da ponte pode ser registrada no turno seguinte.** Com `onUserAsk` pausado até o próximo turno da mesma sessão começar, o registro do pedido leva o id do segundo turno (`src/engine.ts` ~757 e ~1103). O pedido tem de ficar preso ao turno em que a ferramenta `ask` foi chamada, ou expirar com ele.
+
+**Pronto quando.** Cada item tem um teste que falha antes da correção, e `npm run typecheck`, `npm test` e `npm run build` passam.
 
 ---
 
