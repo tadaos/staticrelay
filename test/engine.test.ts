@@ -748,3 +748,38 @@ test.each(['stop', 'removal', 'timeout', 'interrupt grace'])(
     if (how !== 'stop') await engine.stop();
   },
 );
+
+test('with two listeners, a piece is checked again before each of them: the first may end its block or the turn', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    for (const how of ['interrupt', 'stop'] as const) {
+      const engine = new Engine();
+      const seen: string[] = [];
+      engine.on((event) => {
+        if (event.type === 'item' && 'id' in event.record.event) seen.push(`item ${event.record.event.id}`);
+      });
+      // Interrupted, the adapter finishes the open block "a" at once and ends the turn.
+      const { adapter, turn } = driven(undefined, (emit, finish) => {
+        emit({ type: 'text', text: 'A', id: 'a' });
+        finish({ text: 'interrupted', isError: true, interrupted: true });
+      });
+      engine.addAgent({ name: 'a', adapter });
+      engine.onDelta((delta) => {
+        seen.push(`first: piece ${delta.id}`);
+        if (how === 'interrupt') engine.interrupt('a');
+        else void engine.stop();
+      });
+      engine.onDelta((delta) => seen.push(`second: piece ${delta.id}`));
+      const asked = engine.ask(USER, 'a', 'go').catch(() => 'failed');
+      while (!turn.emit) await Promise.resolve();
+      turn.emit(piece('a', 'A'));
+      vi.advanceTimersByTime(50);
+      expect(await asked).toBe('failed');
+      // The second listener never sees the piece after the item of its block, nor after the stop.
+      expect(seen).toEqual(how === 'interrupt' ? ['first: piece a', 'item a'] : ['first: piece a']);
+      await engine.stop();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});

@@ -660,9 +660,16 @@ export class Engine {
     // Blocks already stored whole: a piece that comes after them is late and dropped.
     const ended = new Set<string>();
     let deltaTimer: NodeJS.Timeout | undefined;
-    const handOn = (id: string, kind: TextDelta['kind'], text: string) => {
+    /**
+     * Hands a block's pieces to each listener, checking before each call that they
+     * still count: a listener may end the turn, stop the engine, or make the
+     * adapter finish the block, whose item is then already out. `ending` is for
+     * the pieces the block's own item takes out just before it.
+     */
+    const handOn = (id: string, kind: TextDelta['kind'], text: string, ending = false) => {
       const delta: TextDelta = { agent: spec.name, turn, kind, id, text };
       for (const listener of this.deltaListeners) {
+        if (over || this.stopped || (!ending && ended.has(id))) return;
         try {
           listener(delta);
         } catch {
@@ -672,14 +679,12 @@ export class Engine {
     };
     const flushDeltas = () => {
       deltaTimer = undefined;
-      // One block at a time, each checked again just before it goes: a listener of
-      // an earlier one may end the turn, stop the engine, or make the adapter
-      // finish a later block, whose item then takes its own pieces out first.
+      // One block at a time: an item that comes in the middle (a listener made the
+      // adapter finish its block) takes its own pieces out before it is stored.
       for (const id of [...gathered.keys()]) {
         const open = gathered.get(id);
         if (!open) continue;
         gathered.delete(id);
-        if (over || this.stopped || ended.has(id)) continue;
         handOn(id, open.kind, open.text);
       }
     };
@@ -759,7 +764,7 @@ export class Engine {
                 clearTimeout(deltaTimer);
                 deltaTimer = undefined;
               }
-              handOn(event.id, open.kind, open.text);
+              handOn(event.id, open.kind, open.text, true);
             }
             // A listener that stopped the engine or the turn ends it here.
             if (over) return;
