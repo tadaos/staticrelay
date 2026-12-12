@@ -25,6 +25,9 @@
 //                does, then spends 20 in and 2 out and answers "ok"
 //   spend-hang   spends 7 in and 1 out, then never ends by itself
 //   spend-20     spends 20 in and 2 out, then answers "ok"
+//   early-count  sends turn/started and a count of 100 in, 10 out before answering
+//                turn/start, as the server may; then spends 20 in, 2 out and answers "ok"
+//   other-threads  reports counts of 70 other threads, then spends 100 in, 10 out and answers "ok"
 // `thread/start` names the thread after `config.fake_thread` when given.
 // With `--state <file>` the counts are kept in that file. A resumed thread starts
 // from them, as Codex restores them from the thread's record, and sends them again
@@ -130,6 +133,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         );
         break;
       }
+      if (action === 'early-count') {
+        send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
+        tokens(turnId, { totalTokens: 110, inputTokens: 100, outputTokens: 10 });
+        send({ id: message.id, result: { turn: { id: turnId } } });
+        tokens(turnId, { totalTokens: 22, inputTokens: 20, outputTokens: 2 });
+        say(turnId, 'ok');
+        complete(turnId);
+        break;
+      }
       if (action === 'late-start') {
         send({ method: 'turn/started', params: { threadId, turn: { id: `turn-${turns - 1}` } } });
         setTimeout(() => send({ id: message.id, result: { turn: { id: turnId } } }), 300);
@@ -184,6 +196,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         tokens(turnId, { totalTokens: 55, inputTokens: 50, cachedInputTokens: 40, cacheWriteInputTokens: 5, outputTokens: 5 });
         complete(turnId);
       } else if (action === 'spend') {
+        tokens(turnId, { totalTokens: 110, inputTokens: 100, outputTokens: 10 });
+        say(turnId, 'ok');
+        complete(turnId);
+      } else if (action === 'other-threads') {
+        for (let i = 0; i < 70; i++) {
+          const counts = { totalTokens: i, inputTokens: i, outputTokens: 0 };
+          send({ method: 'thread/tokenUsage/updated', params: { threadId: `other-${i}`, turnId: 'x', tokenUsage: { last: counts, total: counts } } });
+        }
         tokens(turnId, { totalTokens: 110, inputTokens: 100, outputTokens: 10 });
         say(turnId, 'ok');
         complete(turnId);

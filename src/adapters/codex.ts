@@ -186,30 +186,47 @@ interface TokenBreakdown {
 
 const COUNTS = ['inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens', 'outputTokens', 'reasoningOutputTokens'] as const;
 
-/**
- * What the thread spent since `before`, both thread-wide totals; undefined if a
- * count went down (the totals were restored from elsewhere): then it only moves
- * the mark. Codex sends the same totals again without a new model response (a
- * quota update, a compaction), and restores them on resume, so only their
- * growth is spending; `last` would count a repeat twice.
- */
-function grownSince(before: TokenBreakdown, now: TokenBreakdown): TokenBreakdown | undefined {
-  if (COUNTS.some((key) => (now[key] ?? 0) < (before[key] ?? 0))) return undefined;
-  return Object.fromEntries(COUNTS.map((key) => [key, (now[key] ?? 0) - (before[key] ?? 0)]));
-}
-
 const NOTHING_SPENT: TokenBreakdown = Object.fromEntries(COUNTS.map((key) => [key, 0]));
 
-function addUsage(sum: TokenUsage | undefined, spent: TokenBreakdown): TokenUsage {
+/** How much `now` is over `before`, count by count; a count that went down adds nothing. */
+function growth(before: TokenBreakdown, now: TokenBreakdown): TokenBreakdown {
+  return Object.fromEntries(COUNTS.map((key) => [key, Math.max(0, (now[key] ?? 0) - (before[key] ?? 0))]));
+}
+
+function sum(a: TokenBreakdown, b: TokenBreakdown): TokenBreakdown {
+  return Object.fromEntries(COUNTS.map((key) => [key, (a[key] ?? 0) + (b[key] ?? 0)]));
+}
+
+/** The spending of a turn, or undefined when nothing was counted (a compaction counts zero). */
+function turnUsage(spent: TokenBreakdown | undefined): TokenUsage | undefined {
+  if (!spent?.inputTokens && !spent?.outputTokens) return undefined;
   return {
     // Codex counts the cache reads and writes inside inputTokens, as TokenUsage does.
-    inputTokens: (sum?.inputTokens ?? 0) + (spent.inputTokens ?? 0),
-    outputTokens: (sum?.outputTokens ?? 0) + (spent.outputTokens ?? 0),
-    cachedInputTokens: (sum?.cachedInputTokens ?? 0) + (spent.cachedInputTokens ?? 0),
-    cacheCreationTokens: (sum?.cacheCreationTokens ?? 0) + (spent.cacheWriteInputTokens ?? 0),
-    reasoningTokens: (sum?.reasoningTokens ?? 0) + (spent.reasoningOutputTokens ?? 0),
+    inputTokens: spent.inputTokens ?? 0,
+    outputTokens: spent.outputTokens ?? 0,
+    cachedInputTokens: spent.cachedInputTokens ?? 0,
+    cacheCreationTokens: spent.cacheWriteInputTokens ?? 0,
+    reasoningTokens: spent.reasoningOutputTokens ?? 0,
   };
 }
+
+/**
+ * Token counts of a thread. Codex reports thread-wide totals, sends them again
+ * with nothing new spent (quota updates, compaction, and right after
+ * `thread/resume` with the restored totals and the id of an old turn), so a
+ * turn's spending is how much the total grew across the counts that name it:
+ * the first one grows from `lastTotal`, the total before it.
+ */
+interface ThreadCounts {
+  /** Last total seen; absent until a count says it (a thread resumed in another run of the engine). */
+  lastTotal?: TokenBreakdown;
+  /** By Codex turn id: what the turn spent so far, and the total of its last count. */
+  turns: Map<string, { spent: TokenBreakdown; total: TokenBreakdown }>;
+}
+
+/** Threads whose counts are kept, most recent last; turns kept per thread. */
+const KEPT_THREADS = 64;
+const KEPT_TURNS = 16;
 
 const STEP_STATUS: Record<string, TodoStep['status']> = {
   pending: 'pending',
@@ -328,13 +345,42 @@ export class CodexAdapter implements AgentAdapter {
   private readonly args: string[];
   private readonly shell: boolean;
   /**
-   * Last thread-wide token total seen per thread, kept across processes: a
-   * process that resumes the thread restores the same totals and may send them
-   * again before it spends anything.
+   * Token counts by Codex thread id, kept across processes and shared by every
+   * engine that uses this adapter: a process that resumes a thread sends the
+   * restored totals again before it spends anything.
    */
-  private readonly tokenTotals = new Map<string, TokenBreakdown>();
-  /** Thread of each agent, to forget the mark of one it left (a reset session). */
-  private readonly threadOf = new Map<string, string>();
+  private readonly counts = new Map<string, ThreadCounts>();
+
+  /** The counts of `threadId`, made the most recent. */
+  private countsOf(threadId: string): ThreadCounts {
+    const counts = this.counts.get(threadId) ?? { turns: new Map() };
+    this.counts.delete(threadId);
+    this.counts.set(threadId, counts);
+    if (this.counts.size > KEPT_THREADS) this.counts.delete(this.counts.keys().next().value!);
+    return counts;
+  }
+
+  private count(threadId: string, turnId: string | undefined, total: TokenBreakdown): void {
+    const counts = this.countsOf(threadId);
+    if (turnId !== undefined) {
+      const turn = counts.turns.get(turnId);
+      const before = turn?.total ?? counts.lastTotal;
+      // With nothing to compare to, the count only sets the mark.
+      const spent = before ? growth(before, total) : NOTHING_SPENT;
+      counts.turns.set(turnId, { spent: turn ? sum(turn.spent, spent) : spent, total });
+      if (counts.turns.size > KEPT_TURNS) counts.turns.delete(counts.turns.keys().next().value!);
+    }
+    counts.lastTotal = total;
+  }
+
+  /** What a turn of `threadId` spent; the record of it is let go. */
+  private spentBy(threadId: string | undefined, turnId: string | undefined): TokenUsage | undefined {
+    if (threadId === undefined || turnId === undefined) return undefined;
+    const turns = this.counts.get(threadId)?.turns;
+    const spent = turns?.get(turnId)?.spent;
+    turns?.delete(turnId);
+    return turnUsage(spent);
+  }
 
   constructor(command = 'codex', args = ['app-server'], shell?: boolean) {
     const shim =
@@ -365,8 +411,6 @@ export class CodexAdapter implements AgentAdapter {
       interruptSent?: boolean;
       lastMessage: string;
       lastError?: TurnError;
-      /** Tokens spent so far. */
-      usage?: TokenUsage;
       /** A compaction notice went out; the deprecated notification repeats the item. */
       compacted?: boolean;
       /** Web searches whose tool_use went out; one that starts without its query waits for the end. */
@@ -550,16 +594,8 @@ export class CodexAdapter implements AgentAdapter {
             });
           }
           const threadId = typeof params.threadId === 'string' ? params.threadId : sessionId;
-          if (usage?.total && threadId) {
-            // Only growth seen while Codex has the turn open is the turn's. A count
-            // before that (the restored totals, which Codex sends right after
-            // thread/resume) or of an earlier turn, or with no mark yet, only moves the mark.
-            const before = this.tokenTotals.get(threadId);
-            const spent = before && grownSince(before, usage.total);
-            const open = current?.id !== undefined && current.id === turnId;
-            if (current && open && spent) current.usage = addUsage(current.usage, spent);
-            this.tokenTotals.set(threadId, usage.total);
-          }
+          // Counted by the turn the count names, whether or not it is the one running here.
+          if (usage?.total && threadId) this.count(threadId, typeof params.turnId === 'string' ? params.turnId : undefined, usage.total);
           return;
         }
         if (!turn || !current) return;
@@ -647,7 +683,7 @@ export class CodexAdapter implements AgentAdapter {
             failure: ok || interrupted ? undefined : classify(error, rateLimits),
             interrupted: interrupted || undefined,
             // A compaction reports zeros, though the model worked: better nothing than a wrong count.
-            usage: turn.usage?.inputTokens || turn.usage?.outputTokens ? turn.usage : undefined,
+            usage: this.spentBy(sessionId, completed.id ?? turn.id),
           });
         }
       },
@@ -663,8 +699,6 @@ export class CodexAdapter implements AgentAdapter {
       method: string,
       params: unknown,
       timeoutMs = options.requestTimeoutMs ?? REQUEST_TIMEOUT_MS,
-      /** Runs as the answer is read, before any line that came after it. */
-      onAnswer?: (value: Record<string, unknown>) => void,
     ): Promise<Record<string, unknown>> => {
       if (!alive) return Promise.reject(new RequestFailure('codex app-server is not running', { kind: 'transport' }));
       const id = nextId++;
@@ -684,7 +718,6 @@ export class CodexAdapter implements AgentAdapter {
         pending.set(id, {
           resolve: (value) => {
             clearTimeout(timer);
-            onAnswer?.(value);
             resolve(value);
           },
           reject: (error) => {
@@ -758,10 +791,7 @@ export class CodexAdapter implements AgentAdapter {
       });
       const id = (opened.thread as { id: string }).id;
       // A new thread has spent nothing yet: its first count is all spending.
-      if (!sessionId) this.tokenTotals.set(id, NOTHING_SPENT);
-      const left = this.threadOf.get(input.agent);
-      if (left !== undefined && left !== id) this.tokenTotals.delete(left);
-      this.threadOf.set(input.agent, id);
+      if (!sessionId) this.countsOf(id).lastTotal = NOTHING_SPENT;
       return id;
     };
     const thread = start();
@@ -781,7 +811,7 @@ export class CodexAdapter implements AgentAdapter {
       onEvent: (event: AdapterEvent) => void,
       /** Answer of a turn in which the agent says nothing. */
       silentText: string,
-      begin: (threadId: string, answered: (value: Record<string, unknown>) => void) => Promise<Record<string, unknown>>,
+      begin: (threadId: string) => Promise<Record<string, unknown>>,
       idFromStarted = false,
     ): Promise<TurnResult> => {
       const finished = new Promise<TurnResult>((finish) => {
@@ -803,10 +833,8 @@ export class CodexAdapter implements AgentAdapter {
           sessionId = threadId;
           onEvent({ type: 'session', sessionId });
         }
-        // The id is taken as the answer is read: what comes in the same burst of output may need it.
-        await begin(threadId, (started) => {
-          if (!idFromStarted && !mine.id) mine.id = (started.turn as { id?: string } | undefined)?.id;
-        });
+        const started = await begin(threadId);
+        if (!idFromStarted) mine.id = (started.turn as { id?: string } | undefined)?.id;
         // It may have ended in the same burst of output as the answer, before its id was known.
         if (turn !== mine && mine.id) stale.add(mine.id);
         followUp(mine);
@@ -828,20 +856,15 @@ export class CodexAdapter implements AgentAdapter {
         return alive;
       },
       runTurn(prompt, onEvent) {
-        return run(onEvent, '', (threadId, answered) =>
-          request(
-            'turn/start',
-            {
+        return run(onEvent, '', (threadId) =>
+          request('turn/start', {
             threadId,
             input: [{ type: 'text', text: prompt, text_elements: [] }],
             // A resumed thread only takes a coarse mode; state the policies every turn.
             approvalPolicy,
             sandboxPolicy: sandboxPolicy(sandbox),
             ...(options.effort ? { effort: options.effort } : {}),
-            },
-            undefined,
-            answered,
-          ),
+          }),
         );
       },
       runCommand(text, onEvent) {

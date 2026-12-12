@@ -640,16 +640,35 @@ describe('codex: tokens of a turn', () => {
     expect(usage()).toMatchObject({ inputTokens: 7, outputTokens: 1 });
   });
 
-  test('the mark of a conversation the agent left is forgotten', async () => {
+  test('a count that comes before the answer to turn/start is the turn\'s too', async () => {
+    const { engine, usage } = await withAgent(counted(stateFile()));
+    await engine.ask(USER, 'a', 'early-count');
+    expect(usage()).toMatchObject({ inputTokens: 120, outputTokens: 12 });
+  });
+
+  test('two engines that share an adapter keep their threads\' counts apart', async () => {
     const adapter = counted(stateFile());
-    const marks = (adapter as unknown as { tokenTotals: Map<string, unknown> }).tokenTotals;
-    const { engine } = await withAgent(adapter);
-    expect(engine.updateAgent('a', { options: { config: { fake_thread: 'thread-a' } } })).toBe(true);
+    const one = await withAgent(adapter);
+    const two = await withAgent(adapter);
+    expect(one.engine.updateAgent('a', { options: { config: { fake_thread: 'thread-x' } } })).toBe(true);
+    expect(two.engine.updateAgent('a', { options: { config: { fake_thread: 'thread-y' } } })).toBe(true);
+    for (const { engine, usage } of [one, two, one, two]) {
+      await engine.ask(USER, 'a', 'spend');
+      expect(usage()).toMatchObject({ inputTokens: 100, outputTokens: 10 });
+    }
+  });
+
+  test('counts are kept for the 64 most recent threads only', async () => {
+    const adapter = counted(stateFile());
+    const counts = (adapter as unknown as { counts: Map<string, unknown> }).counts;
+    const { engine, usage } = await withAgent(adapter);
+    await engine.ask(USER, 'a', 'other-threads');
+    expect(counts.size).toBe(64);
+    // The 70 others pushed the agent's own thread out; it came back with its count,
+    // but with no mark to compare to: that turn is not charged rather than charged wrongly.
+    expect(counts.has('thread-1')).toBe(true);
+    expect(usage()).toBeUndefined();
     await engine.ask(USER, 'a', 'spend');
-    expect([...marks.keys()]).toEqual(['thread-a']);
-    expect(engine.resetSession('a')).toBe(true);
-    expect(engine.updateAgent('a', { options: { config: { fake_thread: 'thread-b' } } })).toBe(true);
-    await engine.ask(USER, 'a', 'spend');
-    expect([...marks.keys()]).toEqual(['thread-b']);
+    expect(usage()).toMatchObject({ inputTokens: 100, outputTokens: 10 });
   });
 });
