@@ -23,6 +23,10 @@
 //   die   exits in the middle of the turn
 //   fail-<codexErrorInfo>  fails the turn with that error (after reporting a used-up quota)
 // Resuming the thread "missing" is refused.
+// `thread/fork` of a thread makes "<thread>-fork", which comes with the totals of the thread it
+// copies (500 tokens): `thread/started` and a count of them come before the answer, or after it
+// with `--fork-late`. Forking "missing" is refused; with `--no-fork` the method is unknown.
+//   retry  says it is reconnecting (an `error` it will retry by itself), then answers "ok"
 //   mute  never answers `turn/start`
 //   policy       answers with the policies, reviewer, effort and collaboration mode sent in `turn/start`
 //   thread       answers with what `thread/start` (or `thread/resume`) set and whether `initialize`
@@ -187,6 +191,29 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       send({ id: message.id, result: { thread: { id: message.params.threadId }, model: message.params.model ?? 'fake-model', reasoningEffort: 'medium' } });
       if (restored && !process.argv.includes('--no-replay')) usageUpdate('restored-turn');
       break;
+    case 'thread/fork': {
+      if (refusesReviewer(message, false)) break;
+      if (process.argv.includes('--no-fork')) {
+        send({ id: message.id, error: { code: -32600, message: 'Invalid request: unknown variant `thread/fork`, expected one of `initialize`, `thread/start`' } });
+        break;
+      }
+      if (message.params.threadId === 'missing') {
+        send({ id: message.id, error: { code: -32600, message: 'no rollout found for thread id missing' } });
+        break;
+      }
+      const from = message.params.threadId;
+      threadId = `${from}-fork`;
+      threadSettings = { sandbox: message.params.sandbox, approvalPolicy: message.params.approvalPolicy, approvalsReviewer: message.params.approvalsReviewer, config: message.params.config, forkedFrom: from, model: message.params.model };
+      total = { ...total, totalTokens: 500, inputTokens: 450, outputTokens: 50 };
+      const notices = [
+        { method: 'thread/started', params: { thread: { id: threadId, forkedFromId: from } } },
+        { method: 'thread/tokenUsage/updated', params: { threadId, turnId: 'inherited', tokenUsage: { last: { ...lastSpent }, total: { ...total }, modelContextWindow: 100000 } } },
+      ];
+      const answer = { id: message.id, result: { thread: { id: threadId, forkedFromId: from }, model: message.params.model ?? 'fake-model', reasoningEffort: 'medium' } };
+      const burst = process.argv.includes('--fork-late') ? [answer, ...notices] : [...notices, answer];
+      process.stdout.write(burst.map((line) => `${JSON.stringify(line)}\n`).join(''));
+      break;
+    }
     case 'turn/interrupt':
       if (message.params.turnId !== running) {
         send({ id: message.id, error: { code: -32600, message: `turn ${message.params.turnId} is not running` } });
@@ -502,6 +529,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
             },
           },
         });
+        say(turnId, 'ok');
+        complete(turnId);
+      } else if (action === 'retry') {
+        send({ method: 'error', params: { error: { message: 'Reconnecting... 1/5', codexErrorInfo: 'serverOverloaded', additionalDetails: 'Selected model is at capacity.' }, willRetry: true, threadId, turnId } });
         say(turnId, 'ok');
         complete(turnId);
       } else if (action === 'pid') {

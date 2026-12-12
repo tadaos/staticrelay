@@ -56,6 +56,7 @@ interface TurnError {
   message?: string;
   /** A name, or an object whose only key is the name. */
   codexErrorInfo?: string | Record<string, unknown> | null;
+  additionalDetails?: string | null;
 }
 
 interface RateLimitWindow {
@@ -416,6 +417,7 @@ export class CodexAdapter implements AgentAdapter {
     commands: true, // only /compact
     cost: false,
     resume: true, // thread/resume
+    fork: true, // thread/fork
     reasoning: true, // reasoning items
     streaming: true, // item/agentMessage/delta, item/reasoning/*Delta
     usage: true, // thread/tokenUsage/updated
@@ -839,8 +841,12 @@ export class CodexAdapter implements AgentAdapter {
           confirmed(turn);
           followUp(turn);
         } else if (message.method === 'error') {
-          // One the server will retry by itself is not the turn's failure yet.
-          if (params.willRetry !== true) turn.lastError = (params.error as TurnError | undefined) ?? turn.lastError;
+          const error = params.error as TurnError | undefined;
+          // One the server will retry by itself is not the turn's failure yet; it only says why the turn is quiet.
+          if (params.willRetry === true) {
+            const text = [error?.message, error?.additionalDetails].filter((part) => typeof part === 'string' && part).join(' ');
+            turn.onEvent({ type: 'notice', level: 'info', code: 'retrying', text: text || 'Retrying.' });
+          } else turn.lastError = error ?? turn.lastError;
         } else if (message.method === 'turn/completed' && completed) {
           const ok = completed.status === 'completed';
           const interrupted = completed.status === 'interrupted';
@@ -1013,8 +1019,13 @@ export class CodexAdapter implements AgentAdapter {
           ...(input.requestUserInput ? { 'features.default_mode_request_user_input': true } : {}),
         },
       });
+      // A fork does not keep the model and policies of the thread it copies: they are given as for any other.
       const open = (): Promise<Record<string, unknown>> =>
-        sessionId ? request('thread/resume', { threadId: sessionId, ...settings() }) : request('thread/start', settings());
+        sessionId
+          ? request('thread/resume', { threadId: sessionId, ...settings() })
+          : input.forkFrom
+            ? request('thread/fork', { threadId: input.forkFrom, ...settings(), excludeTurns: true })
+            : request('thread/start', settings());
       const opened = await open()
         .catch((error: unknown) => {
           // A refusal of the mode is not a lost conversation: once more, without it.
@@ -1023,8 +1034,16 @@ export class CodexAdapter implements AgentAdapter {
           return open();
         })
         .catch((error: Error) => {
-          // The server answered, with a refusal: this thread cannot be continued.
-          if (!sessionId || error instanceof RequestFailure) throw error;
+          if ((!sessionId && !input.forkFrom) || error instanceof RequestFailure) throw error;
+          // The server answered, with a refusal: this thread cannot be continued, or copied.
+          if (!sessionId) {
+            // A Codex without the method: no copy can be made with it.
+            if (/unknown variant `thread\/fork`|method not found/i.test(error.message)) input.onCapabilities?.({ fork: false });
+            throw new RequestFailure(`could not fork the conversation: ${error.message}`, {
+              kind: 'transport',
+              sessionReusable: false,
+            });
+          }
           throw new RequestFailure(`could not resume the conversation: ${error.message}`, {
             kind: 'transport',
             sessionReusable: false,
@@ -1038,8 +1057,9 @@ export class CodexAdapter implements AgentAdapter {
         permissionMode: permissionMode(),
       });
       const id = (opened.thread as { id: string }).id;
-      // A new thread has spent nothing yet: its first count is all spending.
-      if (!sessionId) this.countsOf(id).lastTotal = NOTHING_SPENT;
+      // A new thread has spent nothing yet: its first count is all spending. A fork comes with the
+      // totals of the thread it copies, which it may send before or after this answer: its first count is the mark.
+      if (!sessionId && !input.forkFrom) this.countsOf(id).lastTotal = NOTHING_SPENT;
       return id;
     };
     const thread = start();

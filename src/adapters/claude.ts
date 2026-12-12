@@ -262,6 +262,7 @@ export class ClaudeAdapter implements AgentAdapter {
     commands: true,
     cost: true, // total_cost_usd of the result line
     resume: true, // --resume <session id>
+    fork: true, // --resume <session id> --fork-session
     reasoning: true, // thinking blocks, with showThinkingSummaries on
     streaming: true, // --include-partial-messages
     usage: true, // usage of the result line
@@ -344,6 +345,8 @@ export class ClaudeAdapter implements AgentAdapter {
     if (input.mode === 'full-access') args.push('--allow-dangerously-skip-permissions');
     if (options.effort) args.push('--effort', options.effort);
     if (input.sessionId) args.push('--resume', input.sessionId);
+    // A new conversation, a copy of that one; its id comes in the init line of the first turn.
+    else if (input.forkFrom) args.push('--resume', input.forkFrom, '--fork-session');
     args.push(...(options.extraArgs ?? []));
 
     interface Turn {
@@ -669,7 +672,8 @@ export class ClaudeAdapter implements AgentAdapter {
           return;
         }
 
-        if (line.session_id && line.session_id !== sessionId) {
+        // A copy being made never reports the conversation it copies as its own.
+        if (line.session_id && line.session_id !== sessionId && line.session_id !== input.forkFrom) {
           sessionId = line.session_id;
           turn?.onEvent({ type: 'session', sessionId });
         }
@@ -839,7 +843,10 @@ export class ClaudeAdapter implements AgentAdapter {
     const died = (detail: string) => {
       alive = false;
       forgetConfig();
-      fail(detail, { kind: 'transport', sessionReusable: !/No conversation found/i.test(detail) });
+      // A CLI too old to fork: neither this copy nor any other can be made with it.
+      const cannotFork = input.forkFrom !== undefined && /unknown option.*fork-session/i.test(detail);
+      if (cannotFork) input.onCapabilities?.({ fork: false });
+      fail(detail, { kind: 'transport', sessionReusable: !cannotFork && !/No conversation found/i.test(detail) });
     };
     child.closed.then(
       ({ code, stderr }) => died(`claude exited with code ${code}. ${stderr.trim()}`.trim()),

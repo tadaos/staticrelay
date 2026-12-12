@@ -6,6 +6,9 @@
 //   die     exits in the middle of the turn
 //   api-<status>  fails with that API error status (429 also reports the quota as used up)
 // Started with `--resume missing` it fails at once, as the CLI does for an unknown session.
+// With `--resume <id> --fork-session` it is in a new conversation, "<id>-fork", whose id it first
+// says in the init line of the first turn, as the CLI does; with `--leak-origin` a status line
+// naming <id> comes before that. With `--old-cli` it does not know `--fork-session` and exits.
 //   go        asks permission to run a command and reports what was decided
 //   question  asks the user a question and answers with what came back
 //   args      answers with the command line it was started with
@@ -111,6 +114,10 @@ const answer = (text) => {
   result({ subtype: 'success', is_error: false, result: text });
 };
 
+if (process.argv.includes('--fork-session') && process.argv.includes('--old-cli')) {
+  process.stderr.write("error: unknown option '--fork-session'\n");
+  process.exit(1);
+}
 if (session_id === 'missing') {
   send({
     type: 'result',
@@ -122,6 +129,8 @@ if (session_id === 'missing') {
   });
   process.exit(1);
 }
+const origin = session_id;
+if (process.argv.includes('--fork-session')) session_id = `${session_id}-fork`;
 
 createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line);
@@ -215,6 +224,7 @@ function turn(message) {
   const prompt = message.message.content[0].text;
   current = { uuid: message.uuid, action: prompt.split('\n').at(-1), taken: [] };
   turns++;
+  if (process.argv.includes('--leak-origin')) send({ type: 'system', subtype: 'status', status: null, session_id: origin });
   send({
     type: 'system',
     subtype: 'init',
