@@ -2860,3 +2860,84 @@ describe('stop(): what the fifth review of task 14 found', () => {
     expect(closes).toBe(1);
   });
 });
+
+describe('waits for an earlier process: what the sixth review of task 14 found', () => {
+  /**
+   * Adapter whose first process goes only when the test says, and whose later
+   * ones never open (the earlier one never lets them). Counts `close()` calls and
+   * what hangs on the first process's `exited`.
+   */
+  function stubborn() {
+    let exit!: () => void;
+    const exited = new Promise<void>((done) => (exit = done));
+    const counts = { opened: 0, closes: 0, registered: 0, fired: 0 };
+    const then = exited.then.bind(exited);
+    // Every continuation hung on `exited` is counted, and counted again when it runs.
+    (exited as { then: unknown }).then = (onDone?: (value: void) => unknown, onFailed?: (error: unknown) => unknown) => {
+      counts.registered++;
+      return then(
+        onDone &&
+          ((value) => {
+            counts.fired++;
+            return onDone(value);
+          }),
+        onFailed,
+      );
+    };
+    const adapter: AgentAdapter = {
+      kind: 'stubborn',
+      open() {
+        counts.opened++;
+        return {
+          alive: true,
+          exited: counts.opened === 1 ? exited : new Promise<void>(() => {}),
+          runTurn: () => Promise.resolve({ text: 'ok', isError: false }),
+          interrupt() {},
+          close() {
+            counts.closes++;
+          },
+        };
+      },
+    };
+    return { adapter, counts, exit };
+  }
+
+  test('1. the waits that ran out leave nothing hanging on the process: its exit runs one continuation', async () => {
+    const engine = new Engine({ interruptGraceMs: 5, exitCapMs: 5 });
+    const { adapter, counts, exit } = stubborn();
+    engine.addAgent({ name: 'a', adapter });
+    expect(await engine.ask(USER, 'a', 'one')).toBe('ok');
+    engine.updateAgent('a', { role: 'reopened' });
+    for (let i = 0; i < 21; i++) {
+      await expect(engine.ask(USER, 'a', `try ${i}`)).rejects.toMatchObject({ kind: 'transport' });
+    }
+    // The engine's one watch, taken as the session opened, however many waits there were.
+    expect(counts.registered).toBe(1);
+    exit();
+    await tick();
+    expect(counts.fired).toBe(1);
+    // Gone, the agent opens a new process.
+    expect(await engine.ask(USER, 'a', 'two')).toBe('ok');
+    expect(counts.opened).toBe(2);
+    await engine.stop();
+  });
+
+  test('2. the message the queue waited for in vain fails at once: one wait (one kill) per attempt to open', async () => {
+    const engine = new Engine({ interruptGraceMs: 30, exitCapMs: 10 });
+    const { adapter, counts, exit } = stubborn();
+    engine.addAgent({ name: 'a', adapter });
+    expect(await engine.ask(USER, 'a', 'one')).toBe('ok');
+    engine.updateAgent('a', { role: 'reopened' });
+    expect(counts.closes).toBe(1);
+    // The queue waits the grace, kills (close 2), waits the cap; the turn then fails without another kill.
+    await expect(engine.ask(USER, 'a', 'two')).rejects.toMatchObject({ kind: 'transport' });
+    expect(counts.closes).toBe(2);
+    // The next message is another attempt: one more wait, with its kill, and no grace again.
+    await expect(engine.ask(USER, 'a', 'three')).rejects.toMatchObject({ kind: 'transport' });
+    expect(counts.closes).toBe(3);
+    expect(counts.opened).toBe(1);
+    exit();
+    await tick();
+    await engine.stop();
+  });
+});
