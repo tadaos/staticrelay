@@ -1,4 +1,5 @@
 import type {
+  AdapterCapabilities,
   AdapterEvent,
   ApprovalDecision,
   AgentAdapter,
@@ -225,6 +226,17 @@ function toolResult(item: Item): AdapterEvent | undefined {
  */
 export class CodexAdapter implements AgentAdapter {
   readonly kind = 'codex';
+  readonly capabilities = {
+    interrupt: true, // turn/interrupt
+    approvals: true,
+    questions: true, // item/tool/requestUserInput
+    // Only the legacy request forms carry a reason; the current ones do not.
+    declineMessage: false,
+    planMode: false,
+    commands: true, // only /compact
+    cost: false,
+    resume: true, // thread/resume
+  } satisfies Required<AdapterCapabilities>;
   private readonly command: string;
   private readonly args: string[];
   private readonly shell: boolean;

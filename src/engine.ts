@@ -237,6 +237,7 @@ export class Engine {
     const record: AgentRecord = {
       name: spec.name,
       adapter: spec.adapter.kind,
+      capabilities: spec.adapter.capabilities && { ...spec.adapter.capabilities },
       role: spec.role,
       model: spec.model,
       cwd: spec.cwd,

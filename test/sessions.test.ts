@@ -151,6 +151,33 @@ describe.each(['claude', 'codex'])('%s session', (kind) => {
   });
 });
 
+test('each adapter declares what its CLI does, and the agent record carries it', async () => {
+  expect(adapters.claude!().capabilities).toEqual({
+    interrupt: true,
+    approvals: true,
+    questions: true,
+    declineMessage: true,
+    planMode: true,
+    commands: true,
+    cost: true,
+    resume: true,
+  });
+  expect(adapters.codex!().capabilities).toEqual({
+    interrupt: true,
+    approvals: true,
+    questions: true,
+    declineMessage: false,
+    planMode: false,
+    commands: true,
+    cost: false,
+    resume: true,
+  });
+  for (const kind of ['claude', 'codex']) {
+    const { engine } = await setup(kind);
+    expect(engine.snapshot().agents[0]!.capabilities).toEqual(adapters[kind]!().capabilities);
+  }
+});
+
 test('claude: a replaced process resumes the conversation and turns report their own cost', async () => {
   const { engine, ends } = await setup('claude');
   expect(await engine.ask(USER, 'a', 'resume')).toBe('none');
