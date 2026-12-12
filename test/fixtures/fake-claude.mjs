@@ -38,7 +38,13 @@
 // starts in "default", as a CLI that has it turned off. With --plan-then-default it answers
 // `initialize` in its mode and at once reports "default" in a status line, before any prompt;
 // with --no-initial-mode the answer to `initialize` names no mode; with --slow-initialize it
-// answers `initialize` 300 ms late. bypassPermissions by setMode needs
+// answers `initialize` 300 ms late.
+// --plan-status=with|after: an approved plan reports its new mode in the same write as the
+// answer, or after it (default: before). --leave-plan: a turn first reports "default" in a
+// status line and, in the same write, asks to run a command. --ack-only-interrupt: an
+// interrupt is acknowledged and nothing else (the turn goes on). --stale-status: once the
+// conversation changed (/clear), every turn first reports "default" for the earlier one.
+// --status-between: every answer is followed by a status line reporting "default". bypassPermissions by setMode needs
 // --allow-dangerously-skip-permissions, as in the real CLI.
 // With --result-uuids=singular a result names only `user_message_uuid`; with
 // --result-uuids=none it names none (the lifecycle lines still say).
@@ -108,12 +114,20 @@ const result = (fields) => {
 const stream = (event, message) => send({ type: 'stream_event', session_id, event, api_message_id: message });
 const assistant = (id, content) => send({ type: 'assistant', session_id, message: { id, model: 'fake-model', content } });
 const answer = (text) => {
+  // The status line goes out in the same write as the answer, so it is read after the turn ended.
+  const between = process.argv.includes('--status-between') && !burst;
+  if (between) burst = [];
   send({ type: 'assistant', session_id, message: { model: 'fake-model', content: [{ type: 'text', text }] } });
   send({
     type: 'rate_limit_event',
     rate_limit_info: { status: 'allowed', unifiedWindows: { five_hour: { utilization: 0.25, resetsAt: 2000000000 } } },
   });
   result({ subtype: 'success', is_error: false, result: text });
+  if (between) {
+    send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id });
+    process.stdout.write(burst.join(''));
+    burst = undefined;
+  }
 };
 
 if (session_id === 'missing') {
@@ -139,8 +153,17 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       const set = (decided.updatedPermissions ?? []).find((change) => change.type === 'setMode');
       const bypassRefused = set?.mode === 'bypassPermissions' && !process.argv.includes('--allow-dangerously-skip-permissions');
       permissionMode = set && !bypassRefused ? set.mode : 'default';
-      send({ type: 'system', subtype: 'status', status: null, permissionMode, session_id });
-      return answer(`executed in ${permissionMode}`);
+      const order = process.argv.find((arg) => arg.startsWith('--plan-status='))?.slice(14) ?? 'before';
+      const status = { type: 'system', subtype: 'status', status: null, permissionMode, session_id };
+      if (order === 'before') send(status);
+      if (order === 'with') burst = [];
+      answer(`executed in ${permissionMode}`);
+      if (order !== 'before') send(status);
+      if (order === 'with') {
+        process.stdout.write(burst.join(''));
+        burst = undefined;
+      }
+      return;
     }
     if (decided.interrupt) return result({ subtype: 'error_during_execution', is_error: true });
     if (decided.behavior === 'deny') return answer(`denied: ${decided.message}`);
@@ -171,6 +194,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     return;
   }
   if (message.type === 'control_request') {
+    if (process.argv.includes('--ack-only-interrupt')) {
+      send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response: { still_queued: [], cancelled: [] } } });
+      return;
+    }
     // An idle CLI has nothing to stop.
     if (!current) {
       send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response: { still_queued: [], cancelled: [] } } });
@@ -228,6 +255,9 @@ function turn(message) {
   const prompt = message.message.content[0].text;
   current = { uuid: message.uuid, action: prompt.split('\n').at(-1), taken: [] };
   turns++;
+  if (process.argv.includes('--stale-status') && session_id !== 'session-1') {
+    send({ type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id: 'session-1' });
+  }
   send({
     type: 'system',
     subtype: 'init',
@@ -238,6 +268,17 @@ function turn(message) {
     terminal_slash_commands: ['doctor'],
     ...(lifecycle ? { capabilities: ['msg_lifecycle_v1', 'interrupt_cancel_queued_v1'] } : {}),
   });
+  if (process.argv.includes('--leave-plan') && permissionMode === 'plan') {
+    process.stdout.write(
+      [
+        { type: 'system', subtype: 'status', status: null, permissionMode: 'default', session_id },
+        { type: 'control_request', request_id: 'perm-leave', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'touch x' }, permission_suggestions: [] } },
+      ]
+        .map((line) => `${JSON.stringify(line)}\n`)
+        .join(''),
+    );
+    return;
+  }
   if (prompt === '/clear') {
     session_id = 'session-2';
     cost = 0;

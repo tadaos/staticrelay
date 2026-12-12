@@ -465,7 +465,7 @@ export class CodexAdapter implements AgentAdapter {
     return turnUsage(spent);
   }
 
-  checkSpec(spec: { mode?: RunMode; options: Record<string, unknown>; mcpName: string }): void {
+  checkSpec(spec: { mode?: RunMode; interaction?: string; options: Record<string, unknown>; mcpName: string }): void {
     for (const segments of configPaths((spec.options as CodexOptions).config ?? {})) {
       const path = segments.join('.');
       // A whole `mcp_servers`, whatever its value, would replace the table the engine's own server is in.
@@ -476,9 +476,11 @@ export class CodexAdapter implements AgentAdapter {
       if (segments[0] === 'mcp_servers' && segments[1] === spec.mcpName) {
         throw new Error(`config has ${path}, which belongs to the engine's own MCP server "${spec.mcpName}"`);
       }
-      if (!spec.mode) continue;
+      // Plan counts as a mode: nothing may loosen what it holds back.
+      if (!spec.mode && spec.interaction !== 'plan') continue;
       if (PERMISSION_KEYS.has(segments[0]!) || segments.some((segment) => /approv/i.test(segment))) {
-        throw new Error(`config has ${path}, which changes approvals or the sandbox: with a mode ("${spec.mode}") the mode decides them`);
+        const by = spec.mode ? `a mode ("${spec.mode}")` : 'plan mode';
+        throw new Error(`config has ${path}, which changes approvals or the sandbox: with ${by} the engine decides them`);
       }
     }
   }
