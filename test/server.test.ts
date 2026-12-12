@@ -774,7 +774,10 @@ test('clients go back to, name and forget conversations, restore agents and fork
   await client.command({ type: 'session.switch', agent: 'a', sessionId: 't-1' });
   expect(await engine.ask(USER, 'a', 'go on')).toBe('t-1');
   await client.command({ type: 'session.rename', agent: 'a', sessionId: 't-1', title: 'First talk' });
-  await client.command({ type: 'session.forget', agent: 'a', sessionId: 't-2' });
+  await expect(
+    client.command({ type: 'session.forget', agent: 'a', sessionId: 't-2', adapter: 'asker' }),
+  ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('not in the history') });
+  await client.command({ type: 'session.forget', agent: 'a', sessionId: 't-2', adapter: 'talker' });
   expect(engine.snapshot().conversations).toMatchObject([
     { sessionId: 't-1', title: 'First talk' },
     { sessionId: 't-2', forgotten: true },
@@ -793,6 +796,7 @@ test('clients go back to, name and forget conversations, restore agents and fork
     { type: 'agent.restore', name: {} },
     { type: 'agent.fork', from: 'a' },
     { type: 'agent.fork', from: 'a', agent: { name: 3 } },
+    { type: 'session.forget', agent: 'a', sessionId: 't-1', adapter: 5 },
   ]) {
     await expect(client.command(bad as unknown as Command)).rejects.toMatchObject({ code: 'bad_request' });
   }

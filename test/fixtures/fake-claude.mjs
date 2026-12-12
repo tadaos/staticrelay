@@ -9,6 +9,7 @@
 // With `--resume <id> --fork-session` it is in a new conversation, "<id>-fork", whose id it first
 // says in the init line of the first turn, as the CLI does; with `--leak-origin` a status line
 // naming <id> comes before that. With `--old-cli` it does not know `--fork-session` and exits.
+// A copy lists one command more in its init line, /child-only.
 //   go        asks permission to run a command and reports what was decided
 //   question  asks the user a question and answers with what came back
 //   args      answers with the command line it was started with
@@ -233,7 +234,8 @@ function turn(message) {
     session_id,
     model: 'fake-model',
     permissionMode,
-    slash_commands: ['compact', 'clear', 'doctor'],
+    // A copy takes one command more, so that what one agent's CLI takes can be told from another's.
+    slash_commands: ['compact', 'clear', 'doctor', ...(process.argv.includes('--fork-session') ? ['child-only'] : [])],
     terminal_slash_commands: ['doctor'],
     ...(lifecycle ? { capabilities: ['msg_lifecycle_v1', 'interrupt_cancel_queued_v1'] } : {}),
   });

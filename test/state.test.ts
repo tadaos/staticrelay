@@ -797,8 +797,8 @@ test('a state file of 0.6.0 gets a conversation record for each agent in one, fr
 
   const engine = open({ dbPath });
   expect(engine.snapshot().conversations).toEqual([
-    { id: 1, agent: 'a', adapter: 'fake', sessionId: 's-old', title: 'the first words', createdAt: 1000, lastUsedAt: 3100 },
-    { id: 2, agent: 'b', adapter: 'fake', sessionId: 's-b', createdAt: expect.any(Number), lastUsedAt: expect.any(Number) },
+    { id: 1, agent: 'a', adapter: 'fake', sessionId: 's-old', title: 'the first words', createdAt: 1000, lastUsedAt: 3100, used: 1 },
+    { id: 2, agent: 'b', adapter: 'fake', sessionId: 's-b', createdAt: expect.any(Number), lastUsedAt: expect.any(Number), used: 2 },
   ]);
   // Not a migration: the version stays, and opening again adds nothing.
   expect(schemaOf(dbPath)).toBe(String(SCHEMA_VERSION));
@@ -856,4 +856,37 @@ test('records and events of a type the contract does not know are left out of th
   expect(engine.eventsAfter(0)!.map((event) => event.type)).not.toContain('allowed');
   expect(engine.eventsAfter(0)!.length).toBeGreaterThan(0);
   expect(Object.keys(engine.snapshot())).not.toContain('allowed');
+});
+
+test('a turn cut by a crash keeps the conversation it ran in', async () => {
+  const dbPath = join(tempDir(), 'state.db');
+  const engine = open({ dbPath });
+  let hold: ((result: TurnResult) => void) | undefined;
+  engine.addAgent({
+    name: 'a',
+    adapter: {
+      kind: 'fake',
+      open: () => ({
+        alive: true,
+        runTurn(_prompt, onEvent) {
+          onEvent({ type: 'session', sessionId: 's-crash' });
+          onEvent({ type: 'text', text: 'working' });
+          return new Promise<TurnResult>((res) => (hold = res));
+        },
+        interrupt() {},
+        close() {
+          hold?.({ text: 'closed', isError: true });
+        },
+      }),
+    },
+  });
+  void engine.ask(USER, 'a', 'go').catch(() => {});
+  while (!hold) await new Promise((res) => setTimeout(res, 5));
+  // Another engine opens the file as it is now, as the next run after a crash would.
+  const after = new Engine({ dbPath });
+  try {
+    expect(after.recovered.turns).toMatchObject([{ status: 'interrupted', sessionId: 's-crash' }]);
+  } finally {
+    await after.stop();
+  }
 });

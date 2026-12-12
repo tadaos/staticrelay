@@ -2229,3 +2229,174 @@ describe('forking an agent', () => {
     await engine.stop();
   });
 });
+
+/** Adapter of kind `kind` whose every session is in conversation `id`. */
+function fixedId(kind: string, id: string): AgentAdapter {
+  return {
+    kind,
+    capabilities: { resume: true },
+    open: () => ({
+      alive: true,
+      async runTurn(_prompt, onEvent) {
+        onEvent({ type: 'session', sessionId: id });
+        return { sessionId: id, text: kind, isError: false };
+      },
+      interrupt() {},
+      close() {},
+    }),
+  };
+}
+
+describe('conversations: what the review of task 14 found', () => {
+  test('1. the end of an abandoned turn leaves alone an agent recreated and removed again meanwhile', async () => {
+    const engine = new Engine();
+    const { adapter } = memory();
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'one');
+    const old = engine.ask(USER, 'a', 'hang').catch((error: Error) => error.message);
+    await tick();
+    const other = memory('other').adapter;
+    engine.removeAgent('a');
+    engine.addAgent({ name: 'a', adapter: other, sessionId: 'x9' });
+    engine.removeAgent('a');
+    expect(await old).toMatch(/removed/);
+    await tick();
+    expect(engine.agentRecord('a')).toMatchObject({ adapter: 'other', sessionId: 'x9', removed: true, busy: false });
+    engine.restoreAgent('a', other);
+    expect(engine.agentRecord('a')).toMatchObject({ adapter: 'other', sessionId: 'x9', busy: false });
+    await engine.stop();
+  });
+
+  test('2. conversations of two kinds of CLI with the same id are two conversations', async () => {
+    const engine = new Engine();
+    engine.addAgent({ name: 'a', adapter: fixedId('k1', 'common') });
+    await engine.ask(USER, 'a', 'first');
+    engine.removeAgent('a');
+    engine.addAgent({ name: 'a', adapter: fixedId('k2', 'common') });
+    await engine.ask(USER, 'a', 'second');
+    expect(engine.snapshot().conversations).toMatchObject([
+      { agent: 'a', adapter: 'k1', sessionId: 'common', title: 'first' },
+      { agent: 'a', adapter: 'k2', sessionId: 'common', title: 'second' },
+    ]);
+    engine.resetSession('a');
+    engine.switchSession('a', 'common');
+    expect(engine.agentRecord('a')!.sessionId).toBe('common');
+    // The other CLI's is named by its kind.
+    engine.forgetSession('a', 'common', 'k1');
+    expect(engine.snapshot().conversations.map((c) => [c.adapter, c.forgotten ?? false])).toEqual([
+      ['k1', true],
+      ['k2', false],
+    ]);
+    await engine.stop();
+  });
+
+  test('3. a running turn says its conversation as soon as it is known', async () => {
+    const engine = new Engine();
+    const { adapter } = memory();
+    engine.addAgent({ name: 'a', adapter });
+    const running = engine.ask(USER, 'a', 'hang').catch(() => 'stopped');
+    await tick();
+    expect(engine.snapshot().turns[0]).toMatchObject({ status: 'running', sessionId: 'c1' });
+    engine.interrupt('a');
+    await running;
+    // One resumed says it from the start.
+    const again = engine.ask(USER, 'a', 'hang').catch(() => 'stopped');
+    await tick();
+    expect(engine.snapshot().turns[1]).toMatchObject({ status: 'running', sessionId: 'c1' });
+    engine.interrupt('a');
+    await again;
+    await engine.stop();
+  });
+
+  test('6. the order of use does not hang on the clock: the conversation used last is kept', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 1_000_000 });
+    try {
+      const engine = new Engine();
+      const { adapter } = memory();
+      engine.addAgent({ name: 'a', adapter });
+      for (let i = 1; i <= MAX_CONVERSATIONS; i++) {
+        if (i > 1) engine.resetSession('a');
+        await engine.ask(USER, 'a', `n${i}`);
+      }
+      engine.switchSession('a', 'c1');
+      await engine.ask(USER, 'a', 'again');
+      engine.resetSession('a');
+      await engine.ask(USER, 'a', 'newest');
+      const kept = history(engine, 'a');
+      expect(kept).toHaveLength(MAX_CONVERSATIONS);
+      expect(kept).toContain('c1');
+      expect(kept).not.toContain('c2');
+      await engine.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('7. the first message of the user that reaches the conversation by steer titles it', async () => {
+    const engine = new Engine();
+    let release: ((result: TurnResult) => void) | undefined;
+    const steering: AgentAdapter = {
+      kind: 'steering',
+      capabilities: { steer: true },
+      open: () => ({
+        alive: true,
+        runTurn(_prompt, onEvent) {
+          onEvent({ type: 'session', sessionId: 'st-1' });
+          return new Promise<TurnResult>((res) => (release = res));
+        },
+        async steer(_text, id) {
+          setImmediate(() => {
+            sessionEvents?.({ type: 'steered', id });
+            release?.({ sessionId: 'st-1', text: 'done', isError: false });
+          });
+          return true;
+        },
+        interrupt() {},
+        close() {},
+      }),
+    };
+    let sessionEvents: ((event: AdapterEvent) => void) | undefined;
+    const wrapped: AgentAdapter = {
+      ...steering,
+      open: (input) => {
+        const session = steering.open(input);
+        return {
+          ...session,
+          get alive() {
+            return true;
+          },
+          runTurn: (prompt, onEvent) => {
+            sessionEvents = onEvent;
+            return session.runTurn(prompt, onEvent);
+          },
+        };
+      },
+    };
+    engine.addAgent({ name: 'a', adapter: wrapped });
+    engine.addAgent({ name: 'b', adapter: memory('b').adapter });
+    engine.send('b', 'a', 'from b');
+    await tick();
+    expect(engine.snapshot().conversations[0]).not.toHaveProperty('title');
+    const { delivery } = await engine.dispatch('a', 'hello from the user', { mode: 'steer' });
+    expect(delivery).toBe('steered');
+    await engine.idle();
+    expect(engine.snapshot().conversations[0]).toMatchObject({ sessionId: 'st-1', title: 'hello from the user' });
+    await engine.stop();
+  });
+
+  test('8. a message that never reached the CLI neither titles the conversation nor counts as a use', async () => {
+    const engine = new Engine();
+    const broken: AgentAdapter = {
+      kind: 'broken',
+      open() {
+        throw new Error('cannot start');
+      },
+    };
+    engine.addAgent({ name: 'a', adapter: broken, sessionId: 'given' });
+    const before = engine.snapshot().conversations;
+    expect(before).toHaveLength(1);
+    await expect(engine.ask(USER, 'a', 'never heard')).rejects.toThrow(/cannot start/);
+    expect(engine.snapshot().conversations).toEqual(before);
+    await engine.stop();
+  });
+});

@@ -21,8 +21,15 @@ export const approvalsAsked = (events: EngineEvent[]): Approval[] =>
 export const questionsAsked = (events: EngineEvent[]): Question[] =>
   events.flatMap((event) => questionAsked(event) ?? []);
 
-export const turnsStarted = (events: EngineEvent[]): TurnRecord[] =>
-  events.flatMap((event) => (event.type === 'turn' && event.record.status === 'running' ? [event.record] : []));
+/** Each turn as it started (a running turn may be stored again, once it knows its conversation). */
+export const turnsStarted = (events: EngineEvent[]): TurnRecord[] => {
+  const seen = new Set<number>();
+  return events.flatMap((event) => {
+    if (event.type !== 'turn' || event.record.status !== 'running' || seen.has(event.record.id)) return [];
+    seen.add(event.record.id);
+    return [event.record];
+  });
+};
 
 export const turnsEnded = (events: EngineEvent[]): TurnRecord[] =>
   events.flatMap((event) => (event.type === 'turn' && event.record.status !== 'running' ? [event.record] : []));

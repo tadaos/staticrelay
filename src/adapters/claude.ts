@@ -276,8 +276,17 @@ export class ClaudeAdapter implements AgentAdapter {
    * the CLI takes without describing, and the ones that only work in its
    * terminal. Kept so that a new process lists the same commands from the start.
    */
-  private undescribed: string[] = [];
-  private terminalOnly = new Set<string>();
+  private readonly seen = new Map<string, { undescribed: string[]; terminalOnly: Set<string> }>();
+
+  /**
+   * What the init lines told of `agent`'s commands. Per agent: one adapter may
+   * serve several, and what one agent's CLI takes (a fork's, say) is not another's.
+   */
+  private seenBy(agent: string): { undescribed: string[]; terminalOnly: Set<string> } {
+    let entry = this.seen.get(agent);
+    if (!entry) this.seen.set(agent, (entry = { undescribed: [], terminalOnly: new Set() }));
+    return entry;
+  }
 
   constructor(command = 'claude', baseArgs: string[] = []) {
     this.command = command;
@@ -416,8 +425,9 @@ export class ClaudeAdapter implements AgentAdapter {
     const commands = (): AgentCommand[] | undefined => {
       if (!described) return undefined;
       const known = new Set(described.map((command) => command.name));
-      return [...described, ...this.undescribed.filter((name) => !known.has(name)).map((name) => ({ name }))].filter(
-        (command) => !this.terminalOnly.has(command.name),
+      const { undescribed, terminalOnly } = this.seenBy(input.agent);
+      return [...described, ...undescribed.filter((name) => !known.has(name)).map((name) => ({ name }))].filter(
+        (command) => !terminalOnly.has(command.name),
       );
     };
     const publishCommands = () => {
@@ -673,8 +683,10 @@ export class ClaudeAdapter implements AgentAdapter {
               // The adapter declares steer; this CLI may be too old to give it.
               input.onCapabilities?.({ steer: steerable });
               // Whatever the CLI takes that it did not describe is still a command.
-              this.undescribed = line.slash_commands ?? [];
-              this.terminalOnly = new Set(line.terminal_slash_commands ?? []);
+              this.seen.set(input.agent, {
+                undescribed: line.slash_commands ?? [],
+                terminalOnly: new Set(line.terminal_slash_commands ?? []),
+              });
               publishCommands();
             }
             if (line.model) input.onStatus?.({ model: line.model });

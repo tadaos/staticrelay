@@ -1166,3 +1166,25 @@ test('codex: a turn quiet while Codex retries says so, and still ends with its a
   });
   expect(engine.snapshot().turns.at(-1)).toMatchObject({ status: 'completed' });
 });
+
+test('claude: what one agent\'s CLI takes as a command is its own, also when the adapter serves a copy of it', async () => {
+  const workDir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  const adapter = new ClaudeAdapter(process.execPath, [fixture('fake-claude.mjs')]);
+  const base = { cwd: workDir, instructions: '', mcp: { name: 'relay', url: 'http://127.0.0.1:1/mcp/x' }, workDir, options: {} };
+  const original = adapter.open({ ...base, agent: 'a' });
+  const listed: Record<string, string[]> = {};
+  await original.runTurn('pid', () => {});
+  const copy = adapter.open({ ...base, agent: 'b', forkFrom: 'session-1', onCommands: (list) => (listed.b = list.map((c) => c.name)) });
+  await copy.runTurn('pid', () => {});
+  try {
+    expect(listed.b).toContain('child-only');
+    // The copy's init line did not teach the original's session its command.
+    expect(original.runCommand!('/child-only', () => {})).toBeUndefined();
+    const own = copy.runCommand!('/child-only', () => {});
+    expect(own).toBeDefined();
+    await own;
+  } finally {
+    original.close();
+    copy.close();
+  }
+});
