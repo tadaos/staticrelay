@@ -261,9 +261,11 @@ export class CodexAdapter implements AgentAdapter {
     interface Turn {
       onEvent: (event: AdapterEvent) => void;
       finish: (result: TurnResult) => void;
-      /** Known once `turn/start` is answered. */
+      /** Known once `turn/start` is answered or `turn/started` arrives. */
       id?: string;
       interrupting: boolean;
+      /** `turn/interrupt` went out; it is sent once. */
+      interruptSent?: boolean;
       lastMessage: string;
       lastError?: TurnError;
     }
@@ -456,6 +458,10 @@ export class CodexAdapter implements AgentAdapter {
           }
           const event = toolResult(item);
           if (event) turn.onEvent(event);
+        } else if (message.method === 'turn/started' && completed?.id) {
+          // `thread/compact/start` answers without the turn: only this tells its id.
+          turn.id ??= completed.id;
+          followUp(turn);
         } else if (message.method === 'error') {
           // One the server will retry by itself is not the turn's failure yet.
           if (params.willRetry !== true) turn.lastError = (params.error as TurnError | undefined) ?? turn.lastError;
@@ -575,8 +581,11 @@ export class CodexAdapter implements AgentAdapter {
     thread.catch(() => child.kill());
     input.onCommands?.([COMPACT]);
 
-    const interruptNow = (threadId: string, turnId: string) => {
-      request('turn/interrupt', { threadId, turnId }).catch(() => {});
+    /** Sends the interrupt a turn asked for, once its id is known. */
+    const followUp = (current: Turn) => {
+      if (!current.interrupting || current.interruptSent || !current.id || !sessionId || turn !== current) return;
+      current.interruptSent = true;
+      request('turn/interrupt', { threadId: sessionId, turnId: current.id }).catch(() => {});
     };
 
     /** One turn: `begin` asks the server for it, the events that follow settle it. */
@@ -597,8 +606,8 @@ export class CodexAdapter implements AgentAdapter {
           onEvent({ type: 'session', sessionId });
         }
         const started = await begin(threadId);
-        mine.id = (started.turn as { id?: string } | undefined)?.id;
-        if (mine.interrupting && mine.id && turn === mine) interruptNow(threadId, mine.id);
+        mine.id = (started.turn as { id?: string } | undefined)?.id ?? mine.id;
+        followUp(mine);
       } catch (error) {
         if (turn === mine) {
           settle({
@@ -636,8 +645,8 @@ export class CodexAdapter implements AgentAdapter {
       interrupt() {
         if (!turn || turn.interrupting) return;
         turn.interrupting = true;
-        // Before `turn/start` is answered there is no id yet; `runTurn` follows up.
-        if (turn.id && sessionId) interruptNow(sessionId, turn.id);
+        // Without an id yet, whatever brings it follows up.
+        followUp(turn);
       },
       close() {
         child.kill();

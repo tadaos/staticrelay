@@ -13,7 +13,8 @@
 // `thread/compact/start` runs a turn that says nothing.
 //   legacy-exec  asks to run a command in the old request form
 //   legacy-patch asks to apply a patch in the old request form
-// Started with `--mute-initialize` it never answers `initialize`.
+// Started with `--mute-initialize` it never answers `initialize`; with
+// `--slow-compact` a compaction only ends when interrupted.
 // A turn that follows an interrupted one first replays a late event of the old
 // turn, which the client must ignore.
 import { createInterface } from 'node:readline';
@@ -42,7 +43,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       const turnId = `turn-${++turns}`;
       send({ id: message.id, result: {} });
       send({ method: 'turn/started', params: { threadId, turn: { id: turnId } } });
-      complete(turnId);
+      if (!process.argv.includes('--slow-compact')) complete(turnId);
       break;
     }
     case 'thread/resume':
