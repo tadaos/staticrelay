@@ -1049,6 +1049,23 @@ Descartado por decisão da coordenação: um `close()` de adaptador que chama `s
 
 Verificado de novo com agentes reais depois da revisão: nada (as correções não mexem nos adaptadores; a mudança do item 2 em `full-access` + plano no Claude só foi conferida com a CLI falsa).
 
+*Correções da segunda revisão (2026-12-12),* sobre `274248b`. Os dez itens foram reproduzidos com adaptadores e CLIs falsas antes da correção, com testes que falham em `274248b` (blocos "what the second review of task 15 found" em `test/engine.test.ts` e `test/state.test.ts`, e o último de `test/bridge.test.ts`, que ali esperava até o prazo):
+
+1. **Configuração do filho só com sessões vivas.** `settingsOf`/`childSettings` sobem a cadeia de `parent` na hora de abrir: a raiz pelo registro; cada ancestral pelo que usaria se abrisse agora (o modo de cima, resolvido contra as capacidades do registro dele, e limitado pelo `status.mode` só se a sessão dele está viva). Testado com três níveis, a raiz estreitada e as sessões de baixo todas fechadas, todas vivas e só a do meio viva. Efeito: um filho já nasce com o modo a que o pai cairia (no teste antigo, `approval-required` em vez do `auto` que o CLI do pai recusou).
+2. **Efeitos adiados conferem antes de rodar.** A entrega do aviso confere que o motor não parou, que quem delegou é o mesmo agente, que o aviso ainda está na fila dele como `queued` e, para o `steer`, que o turno é o mesmo e ainda aceita; senão nada (ou só `pump`). A interrupção adiada confere que o turno ainda é o corrente.
+3. **A remoção encerra tudo na sua gravação.** O turno em andamento de cada agente removido é gravado `failed` ("agent removed") no lote da remoção, e a tarefa que ele executava com ele; o turno fica marcado (`settled`) e o fim dele não grava mais nada. As tarefas que os removidos delegaram terminam `cancelled`, sem despertar, com a cascata de `task_cancel` (o turno de quem as executa é mandado parar). *Divergência da nota 2 de "Feita em":* antes, a tarefa entregue a um par continuava depois da remoção de quem a delegou; agora termina (decisão da coordenação). Pedidos e fila, como antes, no mesmo lote.
+4. **Ponte.** `close()` para de aceitar, fecha as conexões ociosas, espera até 1 s as respostas em curso e só então corta o resto. O `StateFailure` chega ao agente como erro da ferramenta, com a causa. O `stop()` pode levar até esse 1 s a mais, se uma chamada ficou pendurada.
+5. **Nada vai ao adaptador se o lote não gravou.** `later(passo, sempre)`: só os passos que soltam quem espera (rejeições, respostas de pedidos expirados) e os que encerram o turno e a sessão de um agente removido rodam depois de uma gravação que falhou; a interrupção, o `steer` e o início de turnos, não.
+6. **Filho restaurado ou recriado** sai de `prepare` com a configuração do pai (`childSettings`), e o `checkSpec` roda com ela.
+7. **Recusa com gravação falha.** `reject` devolve o `StateFailure` quando o registro da recusa não foi gravado.
+8. **Cancelamento na corrida com a resposta.** `stopTask` marca o turno (`cancelled`); no fim, o turno termina `interrupted`, com o custo e os tokens que o adaptador disse, e a resposta não acorda ninguém (a tarefa já tinha terminado).
+9. **`dispatch` e `steer`.** Uma mensagem cuja entrada no turno não foi gravada fica marcada (`unsaved`), e a promessa de `dispatch` rejeita com o `StateFailure`. `submit` e `ask` não esperam essa promessa (a falha chega a eles por outro caminho) e a tratam para não deixar rejeição solta.
+10. **Nenhuma sessão abre depois de uma falha.** `sessionFor` confere o motor depois das gravações de status e de configuração, antes de `adapter.open()`; o turno já conferia antes de `runTurn`.
+
+Teste mais lento: "an approved plan goes on in the run mode" (`test/modes.test.ts`) já levava ~4 s sozinho desde a rodada anterior (cada iteração reabre o processo mais uma vez) e estourava os 5 s sob a carga da suíte inteira; ganhou prazo de 20 s.
+
+Verificado de novo com agentes reais depois desta revisão: nada (os adaptadores não mudaram).
+
 ---
 
 ## 24. Endurecimento: defeitos anteriores achados nas revisões
