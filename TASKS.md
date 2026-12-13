@@ -1128,6 +1128,20 @@ Descartado por decisão da coordenação: um `close()` de adaptador que chama `s
 
 *Não verificado.* Um hook `SessionStart` ou um login pendente configurados de propósito durante a sonda do Claude (não apareceu nenhum, mas a conta não tinha um para provar); a paginação real do `model/list` (o Codex devolveu `nextCursor` nulo); o catálogo de outra conta ou plano; o Codex sem `model/list` (versão antiga).
 
+*Correções da revisão (2026-12-12, sobre `8955df0`).* Dez achados, todos reproduzidos com CLIs falsas; cada um tem teste em `test/models.test.ts` (o 1 em `test/process-kill.test.ts`).
+
+1. *Descendente vivo depois da sonda.* Um CLI que sai sozinho deixando um filho: não há mais árvore para matar pelo PID. Decisão da coordenação: é o limite que já valia para as sessões; nenhum mecanismo novo. `kill()` não tenta nada quando o processo principal já saiu (`running` falso, `exitCode` ou `signalCode` preenchidos); antes ele já parava pelo `exitCode`, e faltava o caso de um processo encerrado por sinal. Documentado em "Armadilhas conhecidas" no `AGENTS.md` e nas limitações do `README.md`.
+2. *Ctrl+C em `strelay models`.* O comando foi para `src/cli-models.ts` (`modelsCommand`, que recebe de onde vêm os sinais, para o teste simular o Ctrl+C sem tocar no processo do vitest). `SIGINT` e `SIGTERM` param o motor, que mata a sonda e espera o processo sair; o comando sai com 130 e tira os tratadores. Os outros caminhos da CLI que sobem processos já tinham: `run` (interrompe os turnos, depois para o motor) e `serve` (para o servidor e o motor).
+3. *Argumentos do construtor na sonda.* A sonda do Claude tira dos `baseArgs` as opções que carregam ou executam algo na subida (lista em `PROBE_UNSAFE_ARGS`, tirada do `claude --help` da 2.1.346: `--mcp-config`, `--settings`, `--setting-sources`, `--plugin-dir`, `--plugin-url`, `--agents`, `--agent`, `--add-dir`, `--file`, `--ide`, `--chrome`, `--remote-control`, `--worktree`, `--tmux`, `--cloud`, `--teleport`, `--from-pr`, `--environment`, `--resume`, `--continue`, `--session-id`, `--fork-session`, `--bg`, `--desktop`), como `--x=valor` ou como `--x` e os valores que o seguem (`--mcp-config` aceita vários). A do Codex tira as sobreposições `-c`/`--config` (todas as formas) de `mcp_servers`, `profile` e `profiles`, e `--startup-sign-out` e `--startup-oauth` (`codex app-server --help` da 0.175.0).
+4. *Repetidos antes do limite, no Codex.* A página é lida num mapa por id; só ids diferentes contam para os 200, na sonda e na sessão. O limite de 5 páginas continua.
+5. *`list_models` com argumentos.* Esquema estrito (`z.object({}).strict()`): um argumento é recusado (`isError`), não ignorado.
+6. *Catálogo mutável exposto.* `refreshModels` (cada chamador, inclusive o que compartilha a sonda) e `modelsOf` devolvem cópias; o motor guarda uma cópia do que o adaptador deu.
+7. *Indicadores velhos fora do motor.* Quando o catálogo de um tipo muda, a mesma gravação recalcula `modelKnown` e `effortKnown` de todos os registros de agente desse tipo no estado: os do motor, os de uma execução anterior e os removidos.
+8. *`StateFailure` numa sonda que esperava.* Depois de uma falha de gravação, toda sonda pendente, e toda chamada seguinte, rejeita com o `StateFailure` (antes, a que esperava recebia "the engine is stopped").
+9. *Apelido contra id exato.* A conferência procura o id exato em todo o catálogo antes de procurar apelidos.
+10. *Capacidade sem `model/list`.* A sessão do Codex que recebe a recusa de método desconhecido corrige o agente com `onCapabilities({ models: false })`; um servidor só lento não muda nada. Pelo mesmo motivo, a sessão do Claude cuja resposta ao `initialize` não traz `models` também corrige.
+11. *Testes de prazo.* O prazo que tem de estourar passou a 2 s, e o teste espera a CLI falsa registrar o que leu antes de conferir o PID. O teste da sessão do Codex que não responde ao `model/list` dá 200 ms a cada pedido da sessão (`requestTimeoutMs`) e espera 600 ms entre dois turnos: se o `model/list` ganhar o prazo dos pedidos, o processo é trocado e o PID muda.
+
 ---
 
 ## 19. Pedidos novos: segredos e saída estruturada

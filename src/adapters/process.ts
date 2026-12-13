@@ -88,7 +88,8 @@ export function openJsonl(options: JsonlOptions): JsonlProcess {
   });
 
   const kill = () => {
-    if (child.pid === undefined || child.exitCode !== null) return;
+    // Once it exited its pid may be another process's, and its tree is no longer reachable by it.
+    if (child.pid === undefined || !running || child.exitCode !== null || child.signalCode !== null) return;
     if (process.platform === 'win32') {
       // child.kill() would leave the CLI's own children (shells, MCP servers) behind.
       spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });

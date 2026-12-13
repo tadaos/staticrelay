@@ -34,6 +34,7 @@ Uma mudança só está pronta com `typecheck` e `test` passando.
 | `src/protocol.ts` | Contrato do servidor e `PROTOCOL_VERSION`. Só tipos e essa constante; clientes o importam. |
 | `src/version.ts` | `VERSION`, a versão do pacote, que o servidor anuncia no `auth`. |
 | `src/cli.ts` | `strelay run`, `strelay serve` e `strelay models`, e o registro de adaptadores por nome. |
+| `src/cli-models.ts` | `strelay models`, separado para ser testado com adaptadores falsos e um Ctrl+C simulado. |
 | `test/fixtures/fake-claude.mjs`, `fake-codex.mjs` | CLIs falsas. A última linha do prompt escolhe o que o turno faz. |
 | `test/helpers.ts` | Seletores de eventos para os testes. |
 
@@ -113,6 +114,7 @@ Não confie na memória: os protocolos mudam de versão para versão.
 
 - **Windows e `detached`:** os processos dos agentes sobem com `detached` para não receber o Ctrl+C do console. Um processo iniciado pelo shell não pode: o `codex app-server` assim nunca responde. Por isso o adaptador do Codex resolve o atalho `.cmd` para `node <script>` e evita o shell.
 - **Matar processos no Windows:** `child.kill()` deixa os filhos para trás. Use `taskkill /T /F`, como `process.ts` faz.
+- **CLI que sai sozinho deixando filhos (Windows):** o motor só mata a árvore enquanto a raiz vive. Depois que ela saiu, o PID pode ser de outro processo e a árvore não é mais alcançável por ele, então `kill()` não tenta nada. É um limite conhecido, das sessões e das sondas; não há mecanismo para isso.
 - **Custo no Claude:** `total_cost_usd` é acumulado por processo; o adaptador devolve a diferença por turno.
 - **Limite de quota guardado:** o último `rate_limit_event` rejeitado só explica uma falha que não tem status próprio. Não classifique um 401 como limite de uso por causa de um evento antigo.
 - **`cancel` no Claude:** a própria CLI encerra o turno ao receber a recusa com `interrupt`. O motor só chama `interrupt` depois de entregar a recusa (`setImmediate`), para não interromper duas vezes. Esse `Immediate` fica num registro, como os temporizadores, e `stop()` o cancela.

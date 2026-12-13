@@ -385,30 +385,61 @@ interface Incoming {
   error?: { message?: string };
 }
 
+/** How Codex refuses a method it does not have (as for `thread/fork`). */
+const UNKNOWN_METHOD = /unknown variant `model\/list`|method not found/i;
+
 /** Pages of `model/list` read at most: what comes from the server is not trusted. */
 const MODEL_PAGES = 5;
 
 /**
- * One page of the answer to `model/list` (Codex 0.175.0, `ModelListResponse`):
- * the models, as `AgentModel`s to be cleaned, and the cursor of the next page.
+ * Takes one page of the answer to `model/list` (Codex 0.175.0, `ModelListResponse`)
+ * into `found`, by id, as `AgentModel`s to be cleaned, up to `MODEL_LIMIT`
+ * different ids: repeated ones do not count. Returns the cursor of the next page.
  * `model` is what `thread/start` takes; hidden models are left out.
  */
-function modelPage(result: Record<string, unknown>): { models: unknown[]; next?: string } {
+function addPage(result: Record<string, unknown>, found: Map<string, unknown>): string | undefined {
   if (!Array.isArray(result.data)) throw new Error('codex answered model/list without a list of models');
-  const models = result.data.slice(0, MODEL_LIMIT).flatMap((raw: unknown) => {
-    if (typeof raw !== 'object' || raw === null) return [];
+  for (const raw of result.data as unknown[]) {
+    if (found.size >= MODEL_LIMIT) break;
+    if (typeof raw !== 'object' || raw === null) continue;
     const model = raw as Record<string, unknown>;
-    if (model.hidden === true) return [];
+    if (model.hidden === true) continue;
     const id = typeof model.model === 'string' && model.model ? model.model : model.id;
+    if (typeof id !== 'string' || !id || found.has(id)) continue;
     const efforts = Array.isArray(model.supportedReasoningEfforts)
       ? model.supportedReasoningEfforts.map((option: unknown) =>
           typeof option === 'object' && option !== null ? (option as Record<string, unknown>).reasoningEffort : undefined,
         )
       : undefined;
-    return [{ id, aliases: [model.id], name: model.displayName, description: model.description, efforts, default: model.isDefault === true }];
-  });
-  const next = typeof result.nextCursor === 'string' && result.nextCursor ? result.nextCursor : undefined;
-  return { models, ...(next ? { next } : {}) };
+    found.set(id, { id, aliases: [model.id], name: model.displayName, description: model.description, efforts, default: model.isDefault === true });
+  }
+  return typeof result.nextCursor === 'string' && result.nextCursor ? result.nextCursor : undefined;
+}
+
+/** Keys of `-c` overrides that start something of the user's (MCP servers) or bring in a profile. */
+const PROBE_UNSAFE_KEYS = new Set(['mcp_servers', 'profile', 'profiles']);
+/** Options of `codex app-server` that sign in or out as it starts. */
+const PROBE_UNSAFE_FLAGS = new Set(['--startup-sign-out', '--startup-oauth']);
+
+/**
+ * The constructor's arguments, for a probe: without the overrides of
+ * `PROBE_UNSAFE_KEYS` (in every form Codex takes: `-c k=v`, `-ck=v`, `-c=k=v`,
+ * `--config k=v`, `--config=k=v`) and the options of `PROBE_UNSAFE_FLAGS`.
+ */
+function probeArgs(args: string[]): string[] {
+  const kept: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    if (PROBE_UNSAFE_FLAGS.has(arg.split('=')[0]!)) continue;
+    const separate = arg === '-c' || arg === '--config';
+    const value = separate ? args[index + 1] : (/^--config=(.*)$/.exec(arg)?.[1] ?? /^-c=?(.+)$/.exec(arg)?.[1]);
+    if (value === undefined || !PROBE_UNSAFE_KEYS.has(keySegments(value.split('=')[0]!)[0] ?? '')) {
+      kept.push(arg);
+      continue;
+    }
+    if (separate) index++;
+  }
+  return kept;
 }
 
 const debug = process.env.STRELAY_DEBUG ? (line: unknown) => console.error('[codex]', JSON.stringify(line)) : undefined;
@@ -597,14 +628,14 @@ export class CodexAdapter implements AgentAdapter {
     let nextId = 1;
     let waiting = 0;
     let pages = 0;
-    const found: unknown[] = [];
+    const found = new Map<string, unknown>();
     const ask = (child: { write(value: unknown): boolean }, method: string, params: unknown) => {
       waiting = nextId++;
       child.write({ method, id: waiting, params });
     };
     return probeJsonl({
       command: this.command,
-      args: this.args,
+      args: probeArgs(this.args),
       cwd: options.cwd,
       shell: this.shell,
       signal: options.signal,
@@ -624,14 +655,13 @@ export class CodexAdapter implements AgentAdapter {
           ask(child, 'model/list', {});
           return undefined;
         }
-        const page = modelPage(message.result);
-        found.push(...page.models);
+        const next = addPage(message.result, found);
         pages++;
-        if (page.next && pages < MODEL_PAGES && found.length < MODEL_LIMIT) {
-          ask(child, 'model/list', { cursor: page.next });
+        if (next && pages < MODEL_PAGES && found.size < MODEL_LIMIT) {
+          ask(child, 'model/list', { cursor: next });
           return undefined;
         }
-        return cleanModels(found);
+        return cleanModels([...found.values()]);
       },
     });
   }
@@ -1186,20 +1216,23 @@ export class CodexAdapter implements AgentAdapter {
       });
     /** The catalog, for the host; nothing depends on it, so a failure only means no catalog. */
     const listModels = async () => {
-      const found: unknown[] = [];
+      const found = new Map<string, unknown>();
       let cursor: string | undefined;
       try {
-        for (let page = 0; page < MODEL_PAGES && found.length < MODEL_LIMIT; page++) {
-          const { models, next } = modelPage(await ask('model/list', cursor ? { cursor } : {}));
-          found.push(...models);
+        for (let page = 0; page < MODEL_PAGES && found.size < MODEL_LIMIT; page++) {
+          const next = addPage(await ask('model/list', cursor ? { cursor } : {}), found);
           if (!next) break;
           cursor = next;
         }
-      } catch {
+      } catch (error) {
+        // A Codex without the method: this agent's CLI tells no models.
+        if (alive && error instanceof Error && !(error instanceof RequestFailure) && UNKNOWN_METHOD.test(error.message)) {
+          input.onCapabilities?.({ models: false });
+        }
         // Part of a list would call models unknown that are not: nothing rather than that.
         return;
       }
-      if (alive) input.onModels?.(cleanModels(found));
+      if (alive) input.onModels?.(cleanModels([...found.values()]));
     };
 
     const start = async (): Promise<string> => {

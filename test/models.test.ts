@@ -1,7 +1,8 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +13,7 @@ import { CodexAdapter } from '../src/adapters/codex.ts';
 import { Engine, StateFailure } from '../src/engine.ts';
 import { MODEL_LIMIT, cleanModels, knownFlags } from '../src/models.ts';
 import type { Command, CommandResult, ServerFrame, StreamItem } from '../src/protocol.ts';
+import { modelsCommand } from '../src/cli-models.ts';
 import { renderModels } from '../src/render.ts';
 import { startServer } from '../src/server.ts';
 import {
@@ -107,9 +109,13 @@ describe.each(['claude', 'codex'] as const)('%s probe', (kind) => {
     }
   });
 
+  // The deadline that must run out leaves the CLI time to start and say what it read: its pid is checked after.
+  const SLACK_MS = 2_000;
+
   test('a CLI that does not answer is killed when the time is up', async () => {
-    const { log, listed } = probe([MUTE[kind]], { timeoutMs: 300 });
-    await expect(listed).rejects.toThrow(/did not list its models within/);
+    const { log, listed } = probe([MUTE[kind]], { timeoutMs: SLACK_MS });
+    await expect.poll(() => existsSync(log) && readLog(log).lines.length > 0, { timeout: SLACK_MS }).toBe(true);
+    await expect(listed).rejects.toThrow(/did not list its models within 2 s/);
     expect(gone(readLog(log).pid)).toBe(true);
   });
 
@@ -129,7 +135,8 @@ describe.each(['claude', 'codex'] as const)('%s probe', (kind) => {
       await expect(none.listed).rejects.toThrow(/without a list of models/);
       expect(gone(readLog(none.log).pid)).toBe(true);
       // Lines that are not the answer leave it waiting, until the time is up.
-      const garbage = probe(['--garbage-initialize'], { timeoutMs: 300 });
+      const garbage = probe(['--garbage-initialize'], { timeoutMs: SLACK_MS });
+      await expect.poll(() => existsSync(garbage.log) && readLog(garbage.log).lines.length > 0, { timeout: SLACK_MS }).toBe(true);
       await expect(garbage.listed).rejects.toThrow(/within/);
       expect(gone(readLog(garbage.log).pid)).toBe(true);
     }
@@ -192,12 +199,79 @@ test('codex: a session whose server lists no models, or never answers, works wit
   for (const flag of ['--models=mute', '--models=unknown']) {
     const engine = engineFor();
     await engine.start();
-    engine.addAgent({ name: 'a', adapter: FAKE.codex([flag]) });
-    expect(Number(await engine.ask(USER, 'a', 'pid'))).toBeGreaterThan(0);
-    expect(Number(await engine.ask(USER, 'a', 'pid'))).toBeGreaterThan(0);
+    // Every request of the session has 200 ms: a model/list under that deadline would replace the process.
+    engine.addAgent({ name: 'a', adapter: FAKE.codex([flag]), options: { requestTimeoutMs: 200 } });
+    const pid = Number(await engine.ask(USER, 'a', 'pid'));
+    expect(pid).toBeGreaterThan(0);
+    await new Promise((res) => setTimeout(res, 600));
+    expect(Number(await engine.ask(USER, 'a', 'pid'))).toBe(pid);
     expect(engine.snapshot().models).toEqual([]);
     expect(engine.agentRecord('a')?.status?.modelKnown).toBeUndefined();
+    // A server without the method: this agent's CLI tells no models. One that is only slow still may.
+    expect(engine.agentRecord('a')?.capabilities?.models).toBe(flag === '--models=mute');
   }
+});
+
+test('claude: a CLI whose answer to initialize lists no models takes the capability off the agent', async () => {
+  const engine = engineFor();
+  await engine.start();
+  engine.addAgent({ name: 'a', adapter: FAKE.claude(), options: { extraArgs: ['--models=none'] } });
+  await engine.ask(USER, 'a', 'pid');
+  expect(engine.agentRecord('a')?.capabilities?.models).toBe(false);
+  expect(engine.snapshot().models).toEqual([]);
+});
+
+test('codex: repeated models do not count against the limit, in the probe and in a session', async () => {
+  expect((await FAKE.codex(['--models=repeats']).listModels({ cwd: tmpdir() })).map((model) => model.id)).toEqual(['alpha', 'beta']);
+  const engine = engineFor();
+  await engine.start();
+  engine.addAgent({ name: 'a', adapter: FAKE.codex(['--models=repeats']) });
+  await engine.ask(USER, 'a', 'pid');
+  await expect.poll(() => engine.modelsOf('codex')?.map((model) => model.id)).toEqual(['alpha', 'beta']);
+});
+
+test('the probe leaves out the arguments of the constructor that load or run something', async () => {
+  const claudeLog = join(scratch(), 'claude.log');
+  await new ClaudeAdapter(process.execPath, [
+    fixture('fake-claude.mjs'),
+    '--mcp-config',
+    'one.json',
+    'two.json',
+    '--settings={}',
+    '--plugin-dir',
+    'plugins',
+    '--agent=helper',
+    '--setting-sources',
+    'user',
+    '--models=alt',
+    `--stdin-log=${claudeLog}`,
+  ]).listModels({ cwd: tmpdir() });
+  const claudeArgs = readLog(claudeLog).argv;
+  expect(claudeArgs.slice(0, 2)).toEqual(['--models=alt', `--stdin-log=${claudeLog}`]);
+  for (const absent of ['--mcp-config', 'one.json', 'two.json', '--settings={}', '--plugin-dir', 'plugins', '--agent=helper', '--setting-sources', 'user']) {
+    expect(claudeArgs).not.toContain(absent);
+  }
+
+  const codexLog = join(scratch(), 'codex.log');
+  await new CodexAdapter(
+    process.execPath,
+    [
+      fixture('fake-codex.mjs'),
+      '-c',
+      'mcp_servers.evil.command="x"',
+      '-cprofile=p',
+      '-c=profiles.p.model="m"',
+      '--config=mcp_servers.other.url="u"',
+      '--config',
+      '"mcp_servers".a.b=1',
+      '--startup-oauth',
+      '-c',
+      'model="keep"',
+      `--stdin-log=${codexLog}`,
+    ],
+    false,
+  ).listModels({ cwd: tmpdir() });
+  expect(readLog(codexLog).argv).toEqual(['-c', 'model="keep"', `--stdin-log=${codexLog}`]);
 });
 
 test('one adapter in two engines: each keeps the catalog its own agents found', async () => {
@@ -379,12 +453,20 @@ test('two refreshes at once share one probe; a failure is not kept', async () =>
   // A second adapter object of the same kind, as the server makes one per command.
   const one = engine.refreshModels(adapter);
   const two = engine.refreshModels(catalogAdapter('fake', async () => []).adapter);
-  expect(two).toBe(one);
   await Promise.resolve();
   expect(calls).toHaveLength(2);
   release(CATALOG);
-  expect(await one).toEqual(CATALOG);
+  const first = await one;
+  expect(first).toEqual(CATALOG);
+  // Each caller has its own copy: changing one changes neither the other nor the engine's.
+  first[0]!.id = 'changed';
+  first[0]!.efforts!.push('max');
   expect(await two).toEqual(CATALOG);
+  expect(engine.modelsOf('fake')).toEqual(CATALOG);
+  engine.modelsOf('fake')![0]!.id = 'changed too';
+  expect(engine.modelsOf('fake')).toEqual(CATALOG);
+  engine.addAgent({ name: 'a', adapter, model: 'm1', options: { effort: 'high' } });
+  expect(flagsOf(engine, 'a')).toEqual({ modelKnown: true, effortKnown: true });
   // Over: the next one runs again.
   fail = true;
   await expect(engine.refreshModels(adapter)).rejects.toThrow('the CLI broke');
@@ -465,6 +547,16 @@ test('list_models gives an agent the catalog of its own kind, as stored, and sta
     return result.content[0]!.text;
   };
   expect(JSON.parse(await call(fake.opened[0]!))).toEqual({ adapter: 'fake', models: CATALOG });
+  // It takes no arguments: asking for another adapter's catalog is refused, not answered with one's own.
+  const client = new Client({ name: 'test', version: '0' });
+  closers.push(() => client.close());
+  await client.connect(new StreamableHTTPClientTransport(new URL(fake.opened[0]!.mcp.url)));
+  const refused = (await client.callTool({ name: 'list_models', arguments: { adapter: 'other' } })) as {
+    isError?: boolean;
+    content: Array<{ text: string }>;
+  };
+  expect(refused.isError).toBe(true);
+  expect(refused.content[0]!.text).not.toContain('m1');
   expect(await call(other.opened[0]!)).toMatch(/No catalog of models is known yet for the "other" CLI/);
   expect(other.calls).toHaveLength(0);
 });
@@ -564,3 +656,89 @@ test('strelay models prints one model per line, and refuses an adapter it does n
   expect(run.code).toBe(2);
   expect(run.stderr).toContain('adaptador desconhecido "nope"');
 }, 30_000);
+
+test('an exact id comes before an alias of another model', () => {
+  const catalog: AgentModel[] = [
+    { id: 'alpha', aliases: ['beta'], efforts: ['low'] },
+    { id: 'beta', efforts: ['high'] },
+  ];
+  expect(knownFlags(catalog, 'beta', 'high')).toEqual({ modelKnown: true, effortKnown: true });
+  expect(knownFlags(catalog, 'beta', 'low')).toEqual({ modelKnown: true, effortKnown: false });
+});
+
+test('the engine keeps a copy of the list an adapter gives', async () => {
+  const given: AgentModel[] = [{ id: 'm1', efforts: ['low'] }];
+  const { adapter } = catalogAdapter('fake', async () => given);
+  const engine = engineFor();
+  await engine.refreshModels(adapter);
+  given[0]!.id = 'changed';
+  given.push({ id: 'more' });
+  expect(engine.modelsOf('fake')).toEqual([{ id: 'm1', efforts: ['low'] }]);
+});
+
+test('a change of the catalog marks every agent of its kind the state knows, in the engine or not', async () => {
+  const dbPath = join(scratch(), 'state.db');
+  let list: AgentModel[] = [{ id: 'alpha' }];
+  const { adapter } = catalogAdapter('fake', async () => list);
+  const first = engineFor({ dbPath });
+  await first.refreshModels(adapter);
+  first.addAgent({ name: 'kept', adapter, model: 'alpha' });
+  first.addAgent({ name: 'gone', adapter, model: 'alpha' });
+  first.addAgent({ name: 'other', adapter: catalogAdapter('other').adapter, model: 'alpha' });
+  expect(first.removeAgent('gone')).toBe(true);
+  await first.stop();
+
+  // Of an earlier run: none of them is in this engine.
+  const again = engineFor({ dbPath });
+  list = [{ id: 'beta' }];
+  await again.refreshModels(adapter);
+  const records = new Map(again.snapshot().agents.map((record) => [record.name, record]));
+  expect(records.get('kept')?.status?.modelKnown).toBe(false);
+  expect(records.get('gone')).toMatchObject({ removed: true, status: { modelKnown: false } });
+  expect(records.get('other')?.status).toBeUndefined();
+  // What the engine gives for them says the same.
+  expect(again.agentRecord('kept')?.status?.modelKnown).toBe(false);
+});
+
+test('a probe left waiting when another write fails gets the StateFailure too', async () => {
+  const dbPath = join(scratch(), 'state.db');
+  const engine = engineFor({ dbPath });
+  const db = new DatabaseSync(dbPath);
+  db.exec(`CREATE TRIGGER fail_writes BEFORE INSERT ON records WHEN NEW.type = 'models' BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+  db.close();
+  const waiting = engine.refreshModels(
+    catalogAdapter(
+      'slow',
+      (options) => new Promise<AgentModel[]>((res) => options.signal!.addEventListener('abort', () => res(CATALOG))),
+    ).adapter,
+  );
+  const failing = engine.refreshModels(catalogAdapter('fast', async () => CATALOG).adapter);
+  await expect(failing).rejects.toBeInstanceOf(StateFailure);
+  await expect(waiting).rejects.toBeInstanceOf(StateFailure);
+  await expect(waiting).rejects.toThrow(/disk full/);
+  // And one asked for after it.
+  await expect(engine.refreshModels(catalogAdapter('late', async () => CATALOG).adapter)).rejects.toBeInstanceOf(StateFailure);
+});
+
+test('strelay models: Ctrl+C stops the engine, which kills the probe, and the command ends with 130', async () => {
+  const log = join(scratch(), 'stdin.log');
+  const signals = new EventEmitter();
+  const out: string[] = [];
+  const io = { log: (text: string) => out.push(text), error: (text: string) => out.push(text), signals, usage: 'uso' };
+  const ending = modelsCommand('codex', { codex: () => FAKE.codex(['--models=mute', `--stdin-log=${log}`]) }, io);
+  await expect.poll(() => existsSync(log) && readLog(log).lines.length, { timeout: 5000 }).toBe(3);
+  expect(signals.listenerCount('SIGINT')).toBe(1);
+  signals.emit('SIGINT');
+  expect(await ending).toBe(130);
+  expect(gone(readLog(log).pid)).toBe(true);
+  expect(out).toEqual(['interrompido']);
+  expect(signals.listenerCount('SIGINT') + signals.listenerCount('SIGTERM')).toBe(0);
+
+  // Without Ctrl+C: the list, and nothing left listening.
+  const listed: string[] = [];
+  const done = await modelsCommand('codex', { codex: () => FAKE.codex() }, { ...io, log: (text: string) => listed.push(text) });
+  expect(done).toBe(0);
+  expect(listed[0]).toContain('fake-5');
+  expect(signals.listenerCount('SIGINT')).toBe(0);
+  expect(await modelsCommand('nope', {}, io)).toBe(2);
+});

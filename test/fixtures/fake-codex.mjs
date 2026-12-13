@@ -104,7 +104,8 @@
 // running one is refused and changes nothing.
 // `model/list` answers with two models and a hidden one; with --models=pages in three pages,
 // --models=alt another list, --models=many 5000 models with long texts, --models=junk a text
-// instead of a list (after lines that are not the answer), --models=endless a cursor on every page, --models=unknown an error, as a
+// instead of a list (after lines that are not the answer), --models=repeats a first page of 200
+// copies of one model and a second page with another, --models=endless a cursor on every page, --models=unknown an error, as a
 // Codex without the method, --models=mute never. --mute-initialize, as above. --stdin-log=<file>
 // appends to <file> the command line, as it starts, and every line that comes in.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -200,6 +201,13 @@ const modelList = (message) => {
       });
     case 'alt':
       return send({ id: message.id, result: { data: [fakeModel('fake-6', { isDefault: true })], nextCursor: null } });
+    case 'repeats':
+      return send({
+        id: message.id,
+        result: cursor
+          ? { data: [fakeModel('beta', { isDefault: true })], nextCursor: null }
+          : { data: Array.from({ length: 200 }, () => fakeModel('alpha')), nextCursor: '1' },
+      });
     case 'endless':
       return send({ id: message.id, result: { data: [fakeModel(`page-${cursor ?? 0}`)], nextCursor: String(Number(cursor ?? 0) + 1) } });
     case 'pages': {

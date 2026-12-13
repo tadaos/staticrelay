@@ -390,16 +390,16 @@ O catálogo de modelos é do CLI instalado, não do agente: um registro `models`
 | `efforts` | Os valores que `options.effort` aceita com esse modelo, quando o CLI diz; lista vazia quando ele diz que o modelo não aceita nenhum. |
 | `default` | O modelo que o CLI usa quando o agente não pede nenhum. |
 
-**De onde vem.** A sessão de um agente informa o catálogo quando o CLI o anuncia (o Claude, na resposta ao `initialize`; o Codex, por `model/list`), então ele chega no primeiro turno de um agente. Para tê-lo sem agente, `engine.refreshModels(adaptador)` (no servidor, `models.refresh { adapter }`; na CLI, `strelay models`) sobe o CLI só para isso e o encerra: no Claude, o `initialize` sem prompt e sem servidores MCP (`--strict-mcp-config`); no Codex, `initialize` e `model/list`, sem thread. Nenhum turno roda e nenhuma conversa é criada. A sonda não usa as opções de nenhum agente, tem prazo de 30 s e mata o processo em todo caminho; o `stop()` a interrompe e espera o processo sair. O motor nunca sonda sozinho. Duas chamadas ao mesmo tempo para o mesmo tipo de adaptador compartilham a mesma sonda. O registro é regravado só quando a lista muda. A lista é limitada a 200 modelos; os ocultos do Codex ficam de fora.
+**De onde vem.** A sessão de um agente informa o catálogo quando o CLI o anuncia (o Claude, na resposta ao `initialize`; o Codex, por `model/list`), então ele chega no primeiro turno de um agente. Para tê-lo sem agente, `engine.refreshModels(adaptador)` (no servidor, `models.refresh { adapter }`; na CLI, `strelay models`) sobe o CLI só para isso e o encerra: no Claude, o `initialize` sem prompt e sem servidores MCP (`--strict-mcp-config`); no Codex, `initialize` e `model/list`, sem thread. Nenhum turno roda e nenhuma conversa é criada. A sonda não usa as opções de nenhum agente, nem os argumentos do adaptador que carregam ou executam algo na subida (no Claude, `--mcp-config`, `--settings`, `--plugin-dir`, `--agents`, `--resume` e semelhantes; no Codex, as sobreposições `-c` de `mcp_servers` e de perfis, e o login na subida). Tem prazo de 30 s e mata o processo em todo caminho; o `stop()` a interrompe e espera o processo sair, e Ctrl+C em `strelay models` também (o comando sai com 130). O motor nunca sonda sozinho. Duas chamadas ao mesmo tempo para o mesmo tipo de adaptador compartilham a mesma sonda. O registro é regravado só quando a lista muda. A lista é limitada a 200 modelos diferentes (os repetidos não contam); os ocultos do Codex ficam de fora. O que o motor devolve (`refreshModels`, `modelsOf`) é uma cópia. Uma sessão cujo CLI não lista modelos (o Codex sem `model/list`, o Claude sem `models` no `initialize`) tira a capacidade `models` do registro do agente.
 
 **Conferência.** Um `model` que não está no catálogo, ou um esforço que o catálogo diz que o modelo não aceita, não é recusado (o catálogo pode estar velho, e o CLI é quem decide). O motor só marca no `status` do agente:
 
-- `modelKnown`: o `model` está no catálogo, pelo `id` ou por um dos `aliases`; sem `model`, vale `true` (o padrão do CLI). Ausente sem catálogo.
+- `modelKnown`: o `model` está no catálogo, pelo `id` ou por um dos `aliases` (um `id` exato vem antes de um apelido de outro modelo); sem `model`, vale `true` (o padrão do CLI). Ausente sem catálogo.
 - `effortKnown`: o modelo (o padrão, sem `model`) aceita o `options.effort`. Ausente sem esforço, sem o modelo no catálogo, ou quando o catálogo não diz que esforços o modelo aceita.
 
-Os dois são recalculados quando o agente é criado ou atualizado e quando o catálogo do seu tipo muda. Um agente novo de um adaptador que já tem catálogo os recebe na hora, sem esperar o primeiro turno.
+Os dois são recalculados quando o agente é criado ou atualizado e quando o catálogo do seu tipo muda; nesse caso, em todos os registros de agente desse tipo que o estado guarda, inclusive os que não estão no motor e os removidos, na mesma gravação do catálogo. Um agente novo de um adaptador que já tem catálogo os recebe na hora, sem esperar o primeiro turno.
 
-**Para os agentes.** A ferramenta `list_models` da ponte devolve o catálogo do tipo de adaptador de quem chama, como está no estado; não dispara sonda.
+**Para os agentes.** A ferramenta `list_models` da ponte devolve o catálogo do tipo de adaptador de quem chama, como está no estado; não dispara sonda e não aceita argumentos.
 
 ## Conversas
 
@@ -674,6 +674,7 @@ O Node 24 roda os `.ts` da fonte sem build; o `dist/` existe só para o pacote, 
 ## Limitações conhecidas
 
 - Testado só no Windows 11.
+- Windows: um CLI que sai sozinho pode deixar processos filhos dele para trás. O motor só mata a árvore enquanto a raiz vive; depois que ela saiu, não há mais árvore para alcançar pelo PID.
 - O servidor é local: escuta em 127.0.0.1 e a segurança é um token. Não foi pensado para rede.
 - Um servidor atende uma pasta de estado. Projetos diferentes sobem cada um o seu, com seu próprio `--dir`.
 - Só há adaptadores para Claude Code e Codex.

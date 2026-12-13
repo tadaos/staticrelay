@@ -1530,22 +1530,33 @@ export class Engine {
     if (this.stopped) return;
     const previous = this.catalogs.get(kind);
     if (previous && JSON.stringify(previous.models) === JSON.stringify(models)) return;
-    const record: ModelsRecord = { adapter: kind, models, updatedAt: Date.now() };
+    // A copy: what the adapter (or a caller) holds can change without the engine knowing.
+    const record: ModelsRecord = { adapter: kind, models: structuredClone(models), updatedAt: Date.now() };
     this.catalogs.set(kind, record);
     const agents: RecordChange[] = [];
-    for (const agent of this.agents.values()) {
-      if (agent.record.adapter !== kind) continue;
-      const checked = this.withKnown(agent.record);
-      if (checked === agent.record) continue;
-      agent.record = checked;
+    // Every agent of the kind the state knows, those not in the engine (removed, or of an earlier run) included.
+    for (const stored of this.store.all<AgentRecord>('agent')) {
+      if (stored.adapter !== kind) continue;
+      const live = this.agents.get(stored.name);
+      const record = live ? live.record : stored;
+      if (live && record.adapter !== kind) continue;
+      const checked = this.withKnown(record);
+      if (checked === record) continue;
+      if (live) live.record = checked;
       agents.push({ type: 'agent', record: checked });
     }
     this.commit({ type: 'models', record }, ...agents);
   }
 
-  /** The catalog of a kind of adapter, as stored; undefined when there is none. */
+  /** The catalog of a kind of adapter, as stored (a copy); undefined when there is none. */
   modelsOf(kind: string): AgentModel[] | undefined {
-    return this.catalogs.get(kind)?.models;
+    const models = this.catalogs.get(kind)?.models;
+    return models && structuredClone(models);
+  }
+
+  /** What a call refused, or left waiting, by a stop gets: the `StateFailure` when that is why. */
+  private stoppedError(): Error {
+    return this.failed ?? new Error(this.stoppedReason());
   }
 
   /**
@@ -1556,12 +1567,13 @@ export class Engine {
    * list its models, the CLI fails, or the engine stops meanwhile.
    */
   refreshModels(adapter: AgentAdapter): Promise<AgentModel[]> {
-    if (this.stopped) return Promise.reject(new Error(this.stoppedReason()));
+    if (this.stopped) return Promise.reject(this.stoppedError());
     const kind = adapter.kind;
     const listModels = adapter.listModels?.bind(adapter);
     if (!listModels) return Promise.reject(new Error(`the "${kind}" adapter cannot list the models of its CLI`));
+    // Each caller gets a copy of its own: none can change what another, or the engine, holds.
     const running = this.probes.get(kind);
-    if (running) return running;
+    if (running) return running.then((models) => structuredClone(models));
     const stop = new AbortController();
     this.probeStops.add(stop);
     const run = async (): Promise<AgentModel[]> => {
@@ -1570,10 +1582,10 @@ export class Engine {
         mkdirSync(this.options.workDir, { recursive: true });
         listed = await listModels({ cwd: this.options.workDir, signal: stop.signal });
       } catch (error) {
-        if (this.stopped) throw new Error(this.stoppedReason());
+        if (this.stopped) throw this.stoppedError();
         throw error;
       }
-      if (this.stopped) throw new Error(this.stoppedReason());
+      if (this.stopped) throw this.stoppedError();
       const models = cleanModels(listed);
       this.setModels(kind, models);
       // Not stored: no outcome to give.
@@ -1585,7 +1597,7 @@ export class Engine {
       if (this.probes.get(kind) === probe) this.probes.delete(kind);
     });
     this.probes.set(kind, probe);
-    return probe;
+    return probe.then((models) => structuredClone(models));
   }
 
   private setCommands(agent: AgentState, commands: AgentCommand[]): void {

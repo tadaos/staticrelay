@@ -73,7 +73,9 @@ export function knownFlags(
   const entry =
     model === undefined
       ? catalog.find((candidate) => candidate.default)
-      : catalog.find((candidate) => candidate.id === model || candidate.aliases?.includes(model));
+      : // An exact id comes before any alias: one model may name another as its alias.
+        (catalog.find((candidate) => candidate.id === model) ??
+        catalog.find((candidate) => candidate.aliases?.includes(model)));
   const modelKnown = model === undefined || entry !== undefined;
   if (typeof effort !== 'string' || !entry?.efforts) return { modelKnown };
   return { modelKnown, effortKnown: entry.efforts.includes(effort) };

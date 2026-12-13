@@ -83,7 +83,8 @@ function serverFor(caller: BridgeCaller): McpServer {
     {
       description:
         "List the models your own CLI offers, as last known: the id to give as an agent's model, and the efforts each takes. Does not start anything.",
-      inputSchema: {},
+      // It takes nothing: an argument (another adapter, say) is refused, not ignored.
+      inputSchema: z.object({}).strict(),
     },
     async () => {
       try {
