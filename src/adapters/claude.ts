@@ -10,7 +10,10 @@ import {
   type AgentSession,
   type FileChange,
   type InteractionMode,
+  type McpServer,
+  type McpServerState,
   type RunMode,
+  type ToolRules,
   type SessionInput,
   type TodoStep,
   type TokenUsage,
@@ -29,7 +32,8 @@ import { openJsonl } from './process.ts';
  *   ignored when the agent has a `mode`. Its `interaction` decides about "plan".
  * - effort: value for --effort (e.g. "low", "high").
  * - allowedTools: extra tools pre-approved besides the relay's tools.
- * - isolated: true to ignore the user's own MCP servers (--strict-mcp-config).
+ * - isolated: true to ignore the user's own MCP servers (--strict-mcp-config); the same as
+ *   the agent's `userMcp: false`.
  * - extraArgs: raw CLI arguments appended last.
  */
 export interface ClaudeOptions {
@@ -115,6 +119,41 @@ const PERMISSION_ARGS = [
   '--plugin-dir',
   '--plugin-url',
 ];
+
+/**
+ * Arguments that set the MCP servers or the tools the agent has (`claude --help` of 2.1.346):
+ * next to the agent's `mcpServers`, `userMcp` or `tools` they would contradict them. Settings
+ * and plugins can bring servers, or allow and deny tools, of their own.
+ */
+const MCP_ARGS = [
+  '--strict-mcp-config',
+  '--disallowedTools',
+  '--disallowed-tools',
+  '--settings',
+  '--setting-sources',
+  '--plugin-dir',
+  '--plugin-url',
+];
+
+/**
+ * A tool's name as `--disallowedTools` takes it: a name, and maybe a rule in parentheses
+ * (`Bash(git push:*)`). No wildcard in the name: `*` and `mcp__*` would turn the engine's own tools off too.
+ */
+const DENIED_TOOL = /^[A-Za-z][A-Za-z0-9_-]*(?:\([^()]*\))?$/;
+
+/** What `--disallowedTools` gets for an entry of `tools.deny`. */
+const deniedName = (entry: string) =>
+  entry.startsWith('mcp:') ? `mcp__${entry.slice(4).split(':').join('__')}` : entry;
+
+/** What the CLI says of an MCP server in the init line, in the engine's terms; undefined for one it turned off. */
+function serverState(entry: unknown): McpServerState | undefined {
+  if (typeof entry !== 'object' || entry === null) return undefined;
+  const { name, status } = entry as { name?: unknown; status?: unknown };
+  if (typeof name !== 'string' || typeof status !== 'string' || status === 'disabled') return undefined;
+  if (status === 'connected') return { name, status: 'ready' };
+  if (status === 'pending') return { name, status: 'starting' };
+  return { name, status: 'failed', ...(status === 'failed' ? {} : { error: status }) };
+}
 
 /** Throws, naming the option, when an option has a type the adapter cannot use. */
 function checkOptions(options: Record<string, unknown>): void {
@@ -304,6 +343,9 @@ export class ClaudeAdapter implements AgentAdapter {
     steer: true, // a user message written during the turn; only on CLIs that report its lifecycle
     // image blocks (gif, jpeg, png, webp) and document blocks (PDF) in base64, also in a steered message
     attachments: { images: true, files: ['application/pdf'], steer: true },
+    // stdio and http servers in the --mcp-config file; --strict-mcp-config leaves the user's out
+    mcp: { stdio: true, http: true, userMcp: true },
+    toolDeny: true, // --disallowedTools
   } satisfies Required<AdapterCapabilities>;
   private readonly command: string;
   private readonly baseArgs: string[];
@@ -329,8 +371,38 @@ export class ClaudeAdapter implements AgentAdapter {
     this.baseArgs = baseArgs;
   }
 
-  checkSpec(spec: { mode?: RunMode; interaction?: InteractionMode; options: Record<string, unknown> }): void {
+  checkSpec(spec: {
+    mode?: RunMode;
+    interaction?: InteractionMode;
+    options: Record<string, unknown>;
+    mcpServers?: Record<string, McpServer>;
+    userMcp?: boolean;
+    tools?: ToolRules;
+  }): void {
     checkOptions(spec.options);
+    const options = spec.options as ClaudeOptions;
+    if (options.isolated === true && spec.userMcp === true) {
+      throw new Error("option isolated leaves the user's own MCP servers out, and userMcp is true: keep one of them");
+    }
+    for (const entry of spec.tools?.deny ?? []) {
+      if (!entry.startsWith('mcp:') && !DENIED_TOOL.test(entry)) {
+        throw new Error(
+          `tools.deny has ${JSON.stringify(entry)}; Claude takes a tool's name, maybe with a rule in parentheses, and no wildcard`,
+        );
+      }
+    }
+    // What the agent says of its servers and tools, the command line must not say otherwise.
+    const mcpGiven = spec.mcpServers !== undefined || spec.userMcp !== undefined || spec.tools !== undefined;
+    if (mcpGiven) {
+      for (const [where, list] of [["the adapter's arguments have", this.baseArgs], ['extraArgs has', options.extraArgs ?? []]] as const) {
+        for (const arg of list) {
+          const name = String(arg).split('=')[0]!;
+          if (MCP_ARGS.includes(name)) {
+            throw new Error(`${where} ${name}, which sets MCP servers or tools: with mcpServers, userMcp or tools the engine sets them`);
+          }
+        }
+      }
+    }
     // The constructor's arguments go on the command line too: the same rule holds for them.
     if (spec.mode || spec.interaction === 'plan') {
       for (const arg of this.baseArgs) {
@@ -389,7 +461,9 @@ export class ClaudeAdapter implements AgentAdapter {
     ];
     // Permission prompts then come to us as control requests on stdout.
     if (input.requestApproval) args.push('--permission-prompt-tool', 'stdio');
-    if (options.isolated) args.push('--strict-mcp-config');
+    if (options.isolated || input.userMcp === false) args.push('--strict-mcp-config');
+    // One flag per entry: a rule may hold commas or spaces.
+    for (const entry of input.tools?.deny ?? []) args.push('--disallowedTools', deniedName(entry));
     if (input.model) args.push('--model', input.model);
     const planning = input.interaction === 'plan';
     /** The permission mode outside plan mode: what the CLI goes to once a plan is approved. */
@@ -681,7 +755,8 @@ export class ClaudeAdapter implements AgentAdapter {
     try {
       writeFileSync(
         mcpConfig,
-        JSON.stringify({ mcpServers: { [input.mcp.name]: { type: 'http', url: input.mcp.url } } }),
+        // The agent's own servers, then the engine's, which no other may replace.
+        JSON.stringify({ mcpServers: { ...input.mcpServers, [input.mcp.name]: { type: 'http', url: input.mcp.url } } }),
         { mode: 0o600 },
       );
       child = openJsonl({
@@ -717,6 +792,7 @@ export class ClaudeAdapter implements AgentAdapter {
             terminal_slash_commands?: string[];
             response?: { request_id?: string; subtype?: string; response?: Record<string, unknown> };
             capabilities?: string[];
+            mcp_servers?: unknown;
             command_uuid?: string;
             state?: string;
             user_message_uuids?: string[];
@@ -807,6 +883,10 @@ export class ClaudeAdapter implements AgentAdapter {
                 terminalOnly: new Set(line.terminal_slash_commands ?? []),
               });
               publishCommands();
+              // Its MCP servers as they are now: the CLI waits for them before the init line.
+              if (Array.isArray(line.mcp_servers)) {
+                input.onStatus?.({ mcp: line.mcp_servers.flatMap((entry) => serverState(entry) ?? []) });
+              }
             }
             if (line.model) input.onStatus?.({ model: line.model });
             if (line.permissionMode) reportMode(line.permissionMode, line.session_id);

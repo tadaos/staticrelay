@@ -7,11 +7,14 @@ import {
   type AgentAdapter,
   type AgentSession,
   type FileChange,
+  type McpServer,
+  type McpServerState,
   type RunMode,
   type SessionInput,
   type TodoStep,
   type TokenUsage,
   type ToolDetail,
+  type ToolRules,
   type TurnAttachment,
   type TurnFailure,
   type TurnResult,
@@ -172,7 +175,7 @@ const REFUSALS: Record<string, unknown> = {
 function checkConfig(
   paths: string[][],
   where: string,
-  spec: { mode?: RunMode; interaction?: string; mcpName: string },
+  spec: { mode?: RunMode; interaction?: string; mcpName: string; mcpGiven?: boolean },
 ): void {
   for (const segments of paths) {
     const path = segments.join('.');
@@ -185,6 +188,10 @@ function checkConfig(
     // The engine's own server is the engine's: its address and its pre-approval are not to be replaced.
     if (segments[0] === 'mcp_servers' && segments[1] === spec.mcpName) {
       throw new Error(`${where} ${path}, which belongs to the engine's own MCP server "${spec.mcpName}"`);
+    }
+    // The agent's servers and the tools it does without are the engine's to set: no key may say otherwise.
+    if (spec.mcpGiven && segments[0] === 'mcp_servers') {
+      throw new Error(`${where} ${path}, which sets MCP servers or tools: with mcpServers, userMcp or tools the engine sets them`);
     }
     // Plan counts as a mode: nothing may loosen what it holds back.
     if (!spec.mode && spec.interaction !== 'plan') continue;
@@ -239,6 +246,48 @@ function configPaths(config: Record<string, unknown>, prefix: string[] = []): st
       : [path];
   });
 }
+
+/**
+ * The config keys of the agent's own servers (`mcp_servers.<name>.<field>`, as Codex 0.175.0
+ * reads them), with the tools it does without: `mcp:<server>` turns the server off
+ * (`enabled`), `mcp:<server>:<tool>` lists the tool in `disabled_tools`. `approve`: their tools
+ * need no approval (full access, where Codex refuses whatever would be asked).
+ */
+function serverKeys(
+  servers: NonNullable<SessionInput['mcpServers']>,
+  deny: string[],
+  approve: boolean,
+): Record<string, unknown> {
+  const keys: Record<string, unknown> = {};
+  for (const [name, server] of Object.entries(servers)) {
+    const key = (field: string) => `mcp_servers.${name}.${field}`;
+    if (server.type === 'stdio') {
+      keys[key('command')] = server.command;
+      if (server.args) keys[key('args')] = server.args;
+      if (server.env) keys[key('env')] = server.env;
+    } else {
+      keys[key('url')] = server.url;
+      if (server.headers) keys[key('http_headers')] = server.headers;
+    }
+    if (deny.includes(`mcp:${name}`)) keys[key('enabled')] = false;
+    const tools = deny.filter((entry) => entry.startsWith(`mcp:${name}:`)).map((entry) => entry.slice(name.length + 5));
+    if (tools.length) keys[key('disabled_tools')] = tools;
+    if (approve) keys[key('default_tools_approval_mode')] = 'approve';
+  }
+  return keys;
+}
+
+/** What Codex says of an MCP server's startup, in the engine's terms. */
+function startupState(params: Record<string, unknown>): McpServerState | undefined {
+  const { name, status, error } = params;
+  if (typeof name !== 'string' || typeof status !== 'string') return undefined;
+  const reason = typeof error === 'string' && error ? { error } : {};
+  if (status === 'starting' || status === 'ready') return { name, status };
+  return { name, status: 'failed', ...(status === 'failed' ? reason : { error: typeof error === 'string' && error ? error : status }) };
+}
+
+/** `text` with every one of `values` in it replaced, for what goes out of the process. */
+const redacted = (text: string, values: string[]) => values.reduce((out, value) => out.split(value).join('[redacted]'), text);
 
 /** The per-turn form of the sandbox mode; fields left out take Codex's defaults. */
 function sandboxPolicy(mode: NonNullable<CodexOptions['sandbox']>): { type: string } {
@@ -382,7 +431,9 @@ interface Incoming {
   error?: { message?: string };
 }
 
-const debug = process.env.STRELAY_DEBUG ? (line: unknown) => console.error('[codex]', JSON.stringify(line)) : undefined;
+/** Prints a raw message of Codex with `STRELAY_DEBUG`, without `hidden` (the values of the agent's servers). */
+const debugger_ = (hidden: string[]) =>
+  process.env.STRELAY_DEBUG ? (line: unknown) => console.error('[codex]', redacted(JSON.stringify(line), hidden)) : undefined;
 
 function toolUse(item: Item): AdapterEvent | undefined {
   const id = item.id ?? '';
@@ -471,6 +522,10 @@ export class CodexAdapter implements AgentAdapter {
     planApproval: false, // nothing asks to leave plan mode: the client does
     // approvalPolicy + sandboxPolicy per turn; auto with approvalsReviewer "auto_review"
     modes: [...RUN_MODES],
+    // mcp_servers.<name>.* keys in the thread's config; nothing leaves the user's own servers out
+    mcp: { stdio: true, http: true, userMcp: false },
+    toolDeny: true, // disabled_tools and enabled of the agent's own servers
+
     commands: true, // only /compact
     cost: false,
     resume: true, // thread/resume
@@ -525,8 +580,27 @@ export class CodexAdapter implements AgentAdapter {
     return turnUsage(spent);
   }
 
-  checkSpec(spec: { mode?: RunMode; interaction?: string; options: Record<string, unknown>; mcpName: string }): void {
-    checkConfig(configPaths((spec.options as CodexOptions).config ?? {}), 'config has', spec);
+  checkSpec(spec: {
+    mode?: RunMode;
+    interaction?: string;
+    options: Record<string, unknown>;
+    mcpName: string;
+    mcpServers?: Record<string, McpServer>;
+    userMcp?: boolean;
+    tools?: ToolRules;
+  }): void {
+    // Codex turns off only tools of servers it is given here: a key for a server it does not have breaks its config.
+    for (const entry of spec.tools?.deny ?? []) {
+      const server = entry.startsWith('mcp:') ? entry.slice(4).split(':')[0]! : undefined;
+      if (server === undefined) {
+        throw new Error(`tools.deny has ${JSON.stringify(entry)}: Codex can only turn off tools of MCP servers (mcp:<server> or mcp:<server>:<tool>)`);
+      }
+      if (!spec.mcpServers || !Object.hasOwn(spec.mcpServers, server)) {
+        throw new Error(`tools.deny has ${JSON.stringify(entry)}: Codex can only turn off tools of the agent's own MCP servers (mcpServers)`);
+      }
+    }
+    const rules = { ...spec, mcpGiven: spec.mcpServers !== undefined || spec.userMcp !== undefined || spec.tools !== undefined };
+    checkConfig(configPaths((spec.options as CodexOptions).config ?? {}), 'config has', rules);
     // The constructor's `-c key=value` overrides reach Codex too: the same rule holds for them.
     const overrides: string[][] = [];
     const args = this.args;
@@ -547,7 +621,7 @@ export class CodexAdapter implements AgentAdapter {
         throw new Error(`the adapter's arguments have ${flag}, which changes approvals or the sandbox: with ${by} the engine decides them`);
       }
     });
-    checkConfig(overrides, "the adapter's arguments have", spec);
+    checkConfig(overrides, "the adapter's arguments have", rules);
   }
 
   constructor(command = 'codex', args = ['app-server'], shell?: boolean) {
@@ -561,6 +635,13 @@ export class CodexAdapter implements AgentAdapter {
 
   open(input: SessionInput): AgentSession {
     const options = input.options as CodexOptions;
+    // The values of the agent's servers go to Codex in the thread's config, and nowhere else.
+    const hidden = Object.values(input.mcpServers ?? {}).flatMap((server) =>
+      Object.values((server.type === 'stdio' ? server.env : server.headers) ?? {}).filter((value) => value !== ''),
+    );
+    const debug = debugger_(hidden);
+    /** The MCP servers of this process's thread, as Codex last said; bounded, since Codex says what it likes. */
+    const servers = new Map<string, McpServerState>();
     const items = new Map<string, Item>();
     const pending = new Map<
       number,
@@ -819,6 +900,15 @@ export class CodexAdapter implements AgentAdapter {
         }
 
         const params = message.params ?? {};
+        // One thread per process: every server it reports is this session's.
+        if (message.method === 'mcpServer/startupStatus/updated') {
+          const state = startupState(params);
+          if (state && (servers.has(state.name) || servers.size < 64)) {
+            servers.set(state.name, state);
+            input.onStatus?.({ mcp: [...servers.values()] });
+          }
+          return;
+        }
         if (message.method === 'account/rateLimits/updated') {
           rateLimits = { ...rateLimits, ...(params.rateLimits as RateLimits) };
           const limits = usageWindows(rateLimits);
@@ -1122,6 +1212,8 @@ export class CodexAdapter implements AgentAdapter {
         config: {
           // As the user wrote it: Codex reads its keys its own way.
           ...options.config,
+          // The agent's own servers; with mcpServers, the options set none (checkSpec).
+          ...serverKeys(input.mcpServers ?? {}, input.tools?.deny ?? [], mode === 'full-access' && !planning()),
           // After the options: the engine's own server is not theirs to change.
           [`mcp_servers.${input.mcp.name}.url`]: input.mcp.url,
           // An `ask` lasts as long as the other agent's whole turn.
