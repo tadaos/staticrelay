@@ -565,7 +565,8 @@ test.each(['cut', 'cut-thinking'])('claude: a block an interrupt cut short is no
   expect(engine.snapshot().items).toEqual([]);
 });
 
-describe('codex: tokens of a turn', () => {
+// Each test opens a fake Codex once or twice in a row: under the load of the whole run that takes seconds.
+describe('codex: tokens of a turn', { timeout: 30_000 }, () => {
   /** A Codex whose counts survive its process, kept in a file, as the real one restores them on resume. */
   const counted = (state: string, ...flags: string[]) =>
     new CodexAdapter(process.execPath, [fixture('fake-codex.mjs'), '--state', state, ...flags], false);

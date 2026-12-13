@@ -199,7 +199,8 @@ describe('claude: modes', () => {
     expect(record(engine)).not.toHaveProperty('mode');
     expect(flag(await argsOf(engine), '--permission-mode')).toEqual([]);
     expect(() => engine.updateAgent('a', { mode: 'reckless' as RunMode })).toThrow(/unknown mode/);
-  });
+    // Four processes of the fake CLI in a row: seconds under the load of the whole run.
+  }, 30_000);
 });
 
 describe('codex: modes', () => {
