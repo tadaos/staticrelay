@@ -194,6 +194,8 @@ interface Message {
   task?: TaskState;
   /** Of a `task_result` message: the tasks whose results it carries, as they ended. */
   results?: TaskRecord[];
+  /** Told once the write that takes it into the running turn is done (see `steerIn`). */
+  takenIn?: () => void;
 }
 
 /** A task that has not ended yet. */
@@ -242,7 +244,7 @@ interface CurrentTurn {
    * each, and what takes it into the turn if the turn ends before the adapter
    * says (it was abandoned, so delivery is uncertain and counts as done).
    */
-  steers: Map<string, { message: Message; outcome: Promise<Delivery>; fallBack(): void }>;
+  steers: Map<string, { message: Message; outcome: Promise<Delivery>; decided: Promise<unknown>; fallBack(): void }>;
   /** Messages whose item is stored. */
   noted: Set<Message>;
   /** The session the turn runs in, once open. */
@@ -389,7 +391,8 @@ const DELIVERY_MODES: readonly DeliveryMode[] = ['queue', 'steer', 'auto', 'inte
 /** A mode a message is handed over in: one of the four, never something else passed in its place (an object of options). */
 function checkDeliveryMode(mode: unknown): asserts mode is DeliveryMode {
   if (!DELIVERY_MODES.includes(mode as DeliveryMode)) {
-    throw new Error(`mode must be one of ${DELIVERY_MODES.join(', ')}, not ${typeof mode === 'string' ? JSON.stringify(mode) : typeof mode}`);
+    const given = typeof mode === 'string' ? JSON.stringify(mode) : mode === null ? 'null' : typeof mode;
+    throw new Error(`mode must be one of ${DELIVERY_MODES.join(', ')}, not ${given}`);
   }
 }
 
@@ -1970,7 +1973,10 @@ export class Engine {
     text: string,
     options: { kind?: MessageKind; mode?: DeliveryMode; attachments?: string[] } = {},
   ): Promise<Dispatched> {
-    const { message, delivery } = this.deliver(to, text, options.kind ?? 'ask', options.mode ?? 'queue', {}, options.attachments);
+    // Only an absent field takes the default: null is a value, and refused as one.
+    const kind = options.kind === undefined ? 'ask' : options.kind;
+    const mode = options.mode === undefined ? 'queue' : options.mode;
+    const { message, delivery } = this.deliver(to, text, kind, mode, {}, options.attachments);
     return this.answer(delivery.then((how) => ({ delivery: how, message: message.record })));
   }
 
@@ -2076,8 +2082,12 @@ export class Engine {
         resolve(deliveryOf(message));
       };
     });
+    // Resolved by the one write that takes it into the turn, however that comes (see below).
+    let written!: (delivery: Delivery) => void;
+    const takenIn = new Promise<Delivery>((resolve) => (written = resolve));
+    message.takenIn = () => written(deliveryOf(message));
     // Known before the adapter has it: it may say where the agent took it in right away.
-    const entry = { message, outcome: fellBack, fallBack };
+    const entry = { message, outcome: fellBack, decided: fellBack as Promise<unknown>, fallBack };
     current.steers.set(id, entry);
     let accepted: Promise<boolean>;
     try {
@@ -2091,13 +2101,16 @@ export class Engine {
     } catch {
       accepted = Promise.resolve(false);
     }
-    const answered = accepted.then((ok): Delivery => {
+    const answered = accepted.then((ok): Delivery | Promise<Delivery> => {
       // Already decided: taken in where the adapter said, or when the turn ended.
       if (!message.steering) return deliveryOf(message);
       if (!ok) return this.unsteer(agent, message);
-      this.takeIn(agent, current, message);
-      return 'steered';
+      // Taken, but not stored yet: the message, the `delivered` of the results it carries and its item go in
+      // one write, when the agent reads it (`steered`), or, if it never says, when the turn ends.
+      return takenIn;
     });
+    // What the turn waits for before it closes: the adapter's answer, not the write (which may come at its end).
+    entry.decided = Promise.race([accepted, fellBack]);
     entry.outcome = Promise.race([answered, fellBack]);
     return entry.outcome;
   }
@@ -2118,6 +2131,8 @@ export class Engine {
     message.handing = undefined;
     current.steered.push(message);
     this.commit({ type: 'message', record: message.record }, ...this.deliveredChanges(message), ...also);
+    message.takenIn?.();
+    message.takenIn = undefined;
   }
 
   /** The tasks whose results `message` carries, now that it reached its receiver. */
@@ -2505,7 +2520,8 @@ export class Engine {
   private static outcome(current: CurrentTurn, given: TurnResult): TurnResult {
     const decided = current.decision;
     if (!decided || (decided.soft && !given.isError)) return given;
-    return { ...decided.result, costUsd: given.costUsd, usage: given.usage };
+    // The conversation the adapter said it is in holds, whatever the outcome.
+    return { ...decided.result, sessionId: given.sessionId, costUsd: given.costUsd, usage: given.usage };
   }
 
   /** Asks a running turn to stop; with `tasks`, cancels quietly what it delegated (`seen` against loops). */
@@ -2762,10 +2778,11 @@ export class Engine {
     if (!pending) return;
     this.requests.delete(id);
     this.commit({ type: 'request', record: { ...pending.record, status: 'expired' } });
+    // Always, the write failed or not: whoever waits for the answer (the adapter) is let go.
     this.later(() => {
       if (pending.kind === 'approval') pending.settle({ type: 'decline', message: 'the turn ended' });
       else pending.settle(undefined);
-    });
+    }, true);
   }
 
   /**
@@ -3238,7 +3255,7 @@ export class Engine {
       current.ending = true;
       // The adapter answers every text it was handed; take the answers in before closing the turn.
       if (current.steers.size > 0) {
-        await Promise.race([Promise.all([...current.steers.values()].map((steer) => steer.outcome)), abandoned]);
+        await Promise.race([Promise.all([...current.steers.values()].map((steer) => steer.decided)), abandoned]);
       }
     } catch (error) {
       result =
@@ -3247,7 +3264,9 @@ export class Engine {
           : { text: error instanceof Error ? error.message : String(error), isError: true };
     } finally {
       // Abandoned: what the agent reported spending still counts.
-      if (abandonedWith) result = { ...abandonedWith, costUsd: settledWith?.costUsd, usage: settledWith?.usage };
+      if (abandonedWith) {
+        result = { ...abandonedWith, sessionId: settledWith?.sessionId, costUsd: settledWith?.costUsd, usage: settledWith?.usage };
+      }
       end();
       this.clearTimer(timer);
       this.clearTimer(grace);
@@ -3521,9 +3540,11 @@ export class Engine {
         options: settings.options ?? {},
       });
     } catch (error) {
-      // It could not open: nothing of this session may stay usable.
+      // It could not open: nothing of this session may stay usable, and what it said of its mode no longer
+      // bounds the children.
       this.secrets.delete(context.secret);
       agent.context = undefined;
+      if (!this.stopped) this.commit(...this.familyChanges(agent));
       throw error;
     }
     agent.session = opened;
@@ -3576,6 +3597,9 @@ export class Engine {
       if (this.processes.get(name) === entry) this.processes.delete(name);
       for (const told of [...entry.exitListeners]) told();
       entry.exitListeners.clear();
+      // Gone by itself between turns: the session is over now, not at the next turn (its children's records follow).
+      const agent = this.agents.get(name);
+      if (!this.stopped && agent && agent.session === session && !agent.current) this.closeSession(agent);
     };
     session.exited.then(seen, seen);
   }

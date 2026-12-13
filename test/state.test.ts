@@ -14,6 +14,7 @@ import {
   type AdapterEvent,
   type AgentAdapter,
   type AgentRecord,
+  type ApprovalDecision,
   type EngineEvent,
   type Snapshot,
   type TurnResult,
@@ -1078,6 +1079,114 @@ describe('tasks across runs (task 15)', () => {
     expect(after.snapshot().messages.filter((message) => message.kind === 'task_result')).toEqual([]);
   });
 
+  describe('what the fourth review of task 15 found', () => {
+    test('1. a pending approval is let go with the refusal, its expiry written or not', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, approvals: true, onFailure: () => {} });
+      let decided: ApprovalDecision | undefined;
+      engine.addAgent({
+        name: 'a',
+        adapter: {
+          kind: 'fake',
+          open: (input) => {
+            let stop: (() => void) | undefined;
+            return {
+              alive: true,
+              async runTurn() {
+                const asked = input.requestApproval!('Bash', { command: 'ls' }).then((decision) => (decided = decision));
+                await new Promise<void>((res) => (stop = res));
+                await asked.catch(() => {});
+                return { text: 'closed', isError: true };
+              },
+              interrupt: () => stop?.(),
+              close: () => stop?.(),
+            };
+          },
+        },
+      });
+      const asked = engine.ask(USER, 'a', 'go').catch((error: Error) => error);
+      await new Promise((res) => setTimeout(res, 20));
+      expect(engine.snapshot().requests.map((request) => request.status)).toEqual(['pending']);
+      failWrites(dbPath, `NEW.type = 'request' AND json_extract(NEW.data, '$.status') = 'expired'`);
+      expect(() => engine.removeAgent('a')).toThrow(StateFailure);
+      expect(await asked).toBeInstanceOf(StateFailure);
+      await engine.stop();
+      expect(decided).toEqual({ type: 'decline', message: 'the turn ended' });
+    });
+
+    /** An agent whose steer is taken at once, and which says where it read the text when the test says so. */
+    function steerable() {
+      const said: { read?: () => void } = {};
+      const adapter: AgentAdapter = {
+        kind: 'fake',
+        capabilities: { steer: true },
+        open: () => {
+          let stop: (() => void) | undefined;
+          let emit: ((event: AdapterEvent) => void) | undefined;
+          return {
+            alive: true,
+            runTurn: (_prompt: string, onEvent: (event: AdapterEvent) => void) => {
+              emit = onEvent;
+              return new Promise<TurnResult>((res) => (stop = () => res({ text: 'stopped', isError: true, interrupted: true })));
+            },
+            steer: async (_text: string, id: string) => {
+              said.read = () => emit?.({ type: 'steered', id });
+              return true;
+            },
+            interrupt: () => stop?.(),
+            close: () => stop?.(),
+          };
+        },
+      };
+      return { adapter, said };
+    }
+
+    test('3. the acceptance of a steer is one write when the promise comes first: the message, and its item, or neither', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      const { adapter, said } = steerable();
+      engine.addAgent({ name: 'a', adapter });
+      const asked = engine.ask(USER, 'a', 'go').catch(() => {});
+      await new Promise((res) => setTimeout(res, 20));
+      const sent = engine.dispatch('a', 'more', { mode: 'steer' }).catch((error: Error) => error);
+      await new Promise((res) => setTimeout(res, 20));
+      // Taken by the adapter, nothing of it is stored as in the turn yet.
+      const queued = engine.snapshot().messages.find((message) => message.text === 'more')!;
+      expect(queued.status).toBe('queued');
+      failWrites(dbPath, `NEW.type = 'item'`);
+      said.read!();
+      expect(await sent).toBeInstanceOf(StateFailure);
+      await engine.stop();
+      await asked;
+      const db = new DatabaseSync(dbPath);
+      const stored = JSON.parse((db.prepare("SELECT data FROM records WHERE type = 'message' AND id = ?").get(String(queued.id)) as { data: string }).data);
+      const items = db.prepare("SELECT COUNT(*) AS n FROM records WHERE type = 'item'").get() as { n: number };
+      db.close();
+      expect(stored.status).toBe('queued');
+      expect(stored.steered).toBeUndefined();
+      expect(items.n).toBe(0);
+    });
+
+    test('3. taken with no word of where it was read, it is written once, as the turn ends', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath });
+      const { adapter } = steerable();
+      engine.addAgent({ name: 'a', adapter });
+      const events: EngineEvent[] = [];
+      engine.on((event) => events.push(event));
+      const asked = engine.ask(USER, 'a', 'go').catch(() => {});
+      await new Promise((res) => setTimeout(res, 20));
+      const sent = engine.dispatch('a', 'more', { mode: 'steer' });
+      await new Promise((res) => setTimeout(res, 20));
+      engine.interrupt('a');
+      expect(await sent).toMatchObject({ delivery: 'steered', message: { status: 'started', steered: true } });
+      await asked;
+      const writes = events.flatMap((event) => (event.type === 'message' && event.record.text === 'more' ? [event.record] : []));
+      expect(writes.map((record) => record.status)).toEqual(['queued', 'started']);
+      expect(events.some((event) => event.type === 'item' && event.record.event.type === 'message')).toBe(false);
+    });
+  });
+
   describe('what the third review of task 15 found', () => {
     test('1. once a write failed, a deferred interrupt reaches no adapter', async () => {
       const dbPath = join(tempDir(), 'state.db');
@@ -1177,7 +1286,11 @@ describe('tasks across runs (task 15)', () => {
       const asked = engine.ask(USER, 'a', 'go').catch(() => {});
       await new Promise((res) => setTimeout(res, 20));
       failWrites(dbPath, `NEW.type = 'message' AND json_extract(NEW.data, '$.steered') = 1`);
-      await expect(engine.dispatch('a', 'more', { mode: 'steer' })).rejects.toBeInstanceOf(StateFailure);
+      const sent = engine.dispatch('a', 'more', { mode: 'steer' });
+      await new Promise((res) => setTimeout(res, 5));
+      // Taken, it is stored as in the turn as the turn ends: that write fails.
+      engine.interrupt('a');
+      await expect(sent).rejects.toBeInstanceOf(StateFailure);
       await engine.stop();
       await asked;
     });

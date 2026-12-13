@@ -251,3 +251,31 @@ test('a write that fails reaches the agent as the tool\'s error, before the brid
     expect(said(result)).toMatch(/state could not be saved: disk full/);
   }
 }, 20_000);
+
+test('a tool refuses an argument it does not know, instead of dropping it', async () => {
+  const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')) });
+  engines.push(engine);
+  await engine.start();
+  const { adapter, opened } = hanging();
+  engine.addAgent({ name: 'a', adapter });
+  engine.addAgent({ name: 'b', adapter });
+  void engine.ask(USER, 'a', 'work').catch(() => {});
+  await vi.waitFor(() => expect(opened).toHaveLength(1));
+  const client = await connect(opened[0]!.mcp.url);
+  for (const [name, args] of [
+    ['delegate', { task: 'x', agent: 'b', attachments: ['x'] }],
+    ['ask', { agent: 'b', message: 'x', mode: 'steer' }],
+    ['send', { agent: 'b', message: 'x', attachments: ['x'] }],
+    ['task_status', { taskId: 1, verbose: true }],
+    ['task_cancel', { taskId: 1, force: true }],
+    ['list_agents', { all: true }],
+  ] as const) {
+    const refused = await client.callTool({ name, arguments: args }).then(
+      (result) => (result.isError ? said(result) : `accepted: ${said(result)}`),
+      (error: Error) => error.message,
+    );
+    expect(refused, name).toMatch(/unrecognized/i);
+  }
+  expect(engine.snapshot().tasks).toEqual([]);
+  expect(engine.snapshot().messages.filter((message) => message.from === 'a')).toEqual([]);
+});

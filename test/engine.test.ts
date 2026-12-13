@@ -2996,6 +2996,8 @@ describe('delegation: tasks, children and wake-ups (task 15)', () => {
       runCommand?: AgentSession['runCommand'];
       /** What the session says of itself while it opens. */
       statusOnOpen?: (input: SessionInput) => Partial<import('../src/types.ts').AgentStatus> | undefined;
+      /** Opening throws (after saying its status) for these. */
+      openFails?: (input: SessionInput) => boolean;
     } = {},
   ) {
     const opens: SessionInput[] = [];
@@ -3011,6 +3013,7 @@ describe('delegation: tasks, children and wake-ups (task 15)', () => {
         opens.push(input);
         const said = options.statusOnOpen?.(input);
         if (said) input.onStatus?.(said);
+        if (options.openFails?.(input)) throw new Error('the CLI did not start');
         let running: { stop(): void; take(text: string, id: string): void } | undefined;
         let exit!: () => void;
         const exited = new Promise<void>((res) => (exit = res));
@@ -4557,6 +4560,100 @@ describe('delegation: tasks, children and wake-ups (task 15)', () => {
       expect(() => engine.submit('a', 'x', 'ask', 'later' as never)).toThrow('not "later"');
       await expect(engine.dispatch('a', 'x', { mode: 'now' as never })).rejects.toThrow('not "now"');
       expect(engine.snapshot().messages).toEqual([]);
+      await engine.stop();
+    });
+  });
+
+  describe('what the fourth review of task 15 found', () => {
+    test('2. an interrupted turn keeps the conversation id its result gave', async () => {
+      const engine = new Engine();
+      engine.addAgent({
+        name: 'a',
+        adapter: {
+          kind: 'fake',
+          open: () => {
+            let stop: (() => void) | undefined;
+            return {
+              alive: true,
+              runTurn: () =>
+                new Promise<TurnResult>(
+                  (res) => (stop = () => res({ sessionId: 's-said', text: 'interrupted', isError: true, interrupted: true })),
+                ),
+              interrupt: () => stop?.(),
+              close: () => stop?.(),
+            };
+          },
+        },
+      });
+      const asked = engine.ask(USER, 'a', 'work').catch((error: AgentFailure) => error.kind);
+      await vi.waitFor(() => expect(engine.agentRecord('a')!.busy).toBe(true));
+      engine.interrupt('a');
+      expect(await asked).toBe('interrupted');
+      expect(engine.snapshot().turns[0]).toMatchObject({ status: 'interrupted', sessionId: 's-said' });
+      expect(engine.agentRecord('a')!.sessionId).toBe('s-said');
+      await engine.stop();
+    });
+
+    /** a (full-access, its CLI saying approval-required as it opens) made a-1. */
+    async function narrowedParent(options: Parameters<typeof tasky>[2] = {}) {
+      const engine = new Engine({ exitCapMs: 10 });
+      const made = tasky(
+        engine,
+        async (turn) => {
+          if (turn.agent === 'a' && turn.body === 'make') turn.bridge().delegate({ task: 'x' });
+          return 'ok';
+        },
+        {
+          capabilities: { modes: ['approval-required', 'full-access'] },
+          statusOnOpen: (input) => (input.agent === 'a' ? { mode: 'approval-required' } : undefined),
+          ...options,
+        },
+      );
+      engine.addAgent({ name: 'a', adapter: made.adapter, mode: 'full-access' });
+      await engine.ask(USER, 'a', 'make');
+      // Held processes of a are let go while the wake-up reopens its session; then a session of a opens and stays.
+      let idle = false;
+      void engine.idle().then(() => (idle = true));
+      await vi.waitFor(() => {
+        for (const exit of made.exits) exit();
+        expect(idle).toBe(true);
+      });
+      await engine.ask(USER, 'a', 'stay');
+      expect(engine.agentRecord('a-1')!.mode).toBe('approval-required');
+      return { engine, ...made };
+    }
+
+    test('4. the process of a parent that exits between turns: its children\'s records follow at once', async () => {
+      const { engine, exits } = await narrowedParent({ exits: ['a'] });
+      const seq = engine.snapshot().seq;
+      exits.at(-1)!();
+      await vi.waitFor(() => expect(engine.agentRecord('a-1')!.mode).toBe('full-access'));
+      expect(engine.eventsAfter(seq)!.filter((event) => event.type === 'agent' && event.record.name === 'a-1')).toHaveLength(1);
+      await engine.stop();
+    });
+
+    test('4. a session of the parent that fails to open says nothing of the children\'s mode', async () => {
+      let failing = false;
+      const { engine } = await narrowedParent({ openFails: (input) => failing && input.agent === 'a' });
+      failing = true;
+      expect(engine.updateAgent('a', { role: 'reopen' })).toBe(true);
+      expect(engine.agentRecord('a-1')!.mode).toBe('full-access');
+      await expect(engine.ask(USER, 'a', 'again')).rejects.toThrow(/did not start/);
+      // It said approval-required as it opened, then failed: that holds for nothing.
+      expect(engine.agentRecord('a-1')!.mode).toBe('full-access');
+      await engine.stop();
+    });
+
+    test('6. null is not a mode, nor a kind: only an absent one takes the default', async () => {
+      const engine = new Engine();
+      const { adapter } = tasky(engine, async () => 'ok');
+      engine.addAgent({ name: 'a', adapter });
+      await expect(engine.dispatch('a', 'x', { mode: null as never })).rejects.toThrow('not null');
+      await expect(engine.dispatch('a', 'x', { kind: null as never })).rejects.toThrow('not "null"');
+      await expect(engine.ask(USER, 'a', 'x', null as never)).rejects.toThrow('not null');
+      expect(() => engine.submit('a', 'x', 'ask', null as never)).toThrow('not null');
+      expect(engine.snapshot().messages).toEqual([]);
+      expect((await engine.dispatch('a', 'x')).delivery).toBe('started');
       await engine.stop();
     });
   });

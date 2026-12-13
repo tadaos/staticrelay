@@ -117,7 +117,8 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
       case 'message.send': {
         const { to, text, kind, mode, attachments } = command;
         return engine
-          .dispatch(to, text, { kind: kind ?? 'ask', mode: mode ?? 'queue', ...(attachments !== undefined ? { attachments } : {}) })
+          // Absent fields take their defaults in the engine; null is refused there.
+          .dispatch(to, text, { kind, mode, ...(attachments !== undefined ? { attachments } : {}) })
           .then(({ message, delivery }) => ({ type: command.type, messageId: message.id, delivery }));
       }
       case 'attachment.add': {

@@ -339,10 +339,13 @@ describe('a message with attachments into the running turn', () => {
     const text = engine.addAttachment({ name: 'a.txt', mimeType: 'text/plain', data: bytes('a') });
     const running = engine.ask(USER, 'a', 'hang');
     await tick();
-    const { delivery, message } = await engine.dispatch('a', 'look', { mode: 'steer', attachments: [image.id, text.id] });
-    expect(delivery).toBe('steered');
+    const sent = engine.dispatch('a', 'look', { mode: 'steer', attachments: [image.id, text.id] });
+    await tick();
+    // Taken by the adapter, it is stored as in the turn when the agent reads it, or, never said, as the turn ends.
     end('both');
     expect(await running).toBe('both');
+    const { delivery, message } = await sent;
+    expect(delivery).toBe('steered');
     expect(calls.map((call) => call.kind)).toEqual(['turn', 'steer']);
     expect(calls[1]!.attachments).toEqual([{ ...image, path: expect.any(String) }]);
     expect(calls[1]!.contents).toEqual([Buffer.from(PNG).toString('hex')]);
@@ -371,9 +374,11 @@ describe('a message with attachments into the running turn', () => {
     const { delivery } = await engine.dispatch('a', 'look', { mode: 'steer', attachments: [image.id] });
     expect(delivery).toBe('queued');
     // Without attachments, the same steer goes in.
-    expect((await engine.dispatch('a', 'plain', { mode: 'steer' })).delivery).toBe('steered');
+    const plain = engine.dispatch('a', 'plain', { mode: 'steer' });
+    await tick();
     end();
     await running;
+    expect((await plain).delivery).toBe('steered');
     await waitFor(() => turnsEnded(events).length === 2);
     expect(calls.map((call) => [call.kind, call.prompt.split('\n').at(-1)])).toEqual([
       ['turn', 'hang'],

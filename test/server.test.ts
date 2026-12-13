@@ -656,7 +656,10 @@ test('a command still running is not forgotten, however many finish after it', a
   await Promise.all(Array.from({ length: 2001 }, () => client.command({ type: 'turn.interrupt', agent: 'nobody' })));
   const again = client.command(steer, 'slow-1');
   release(true);
+  // Taken, it is stored as in the turn when the turn ends (the adapter never says where it read it).
+  await client.command({ type: 'turn.interrupt', agent: 'a' });
   expect(await again).toEqual(await pending);
+  expect(await pending).toMatchObject({ delivery: 'steered' });
   expect(handed).toHaveLength(1);
 });
 
@@ -1098,4 +1101,16 @@ test('attachments: long fields are refused before anything reads them, and no re
     };
   });
   expect(unknownMethod.message.length).toBeLessThan(300);
+});
+
+test('message.send refuses a null mode or kind; only an absent one takes the default', async () => {
+  const { server, engine } = await serve();
+  const client = await connect(server);
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'asker' } });
+  for (const field of [{ mode: null }, { kind: null }]) {
+    await expect(
+      client.command({ type: 'message.send', to: 'a', text: 'x', ...field } as unknown as Command),
+    ).rejects.toMatchObject({ code: 'rejected', message: expect.stringMatching(/not "?null"?/) });
+  }
+  expect(engine.snapshot().messages).toEqual([]);
 });

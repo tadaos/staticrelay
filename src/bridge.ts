@@ -46,14 +46,17 @@ const text = (value: string, isError = false) => ({
 /** The tools one session of an agent sees. The caller is fixed by the URL, not by the model. */
 function serverFor(caller: BridgeCaller): McpServer {
   const server = new McpServer({ name: 'relay', version: '0.1.0' });
-  const target = {
-    agent: z.string().describe('Name of the agent to contact'),
-    message: z.string().describe('Full message; include all the context the agent needs'),
-  };
+  // Strict: an argument a tool does not know is refused, never dropped (an agent must not believe it was taken).
+  const target = z
+    .object({
+      agent: z.string().describe('Name of the agent to contact'),
+      message: z.string().describe('Full message; include all the context the agent needs'),
+    })
+    .strict();
 
   server.registerTool(
     'list_agents',
-    { description: 'List the agents you can contact, with their roles.', inputSchema: {} },
+    { description: 'List the agents you can contact, with their roles.', inputSchema: z.object({}).strict() },
     async () => {
       try {
         return text(JSON.stringify(caller.peers(), null, 2));
@@ -101,13 +104,15 @@ function serverFor(caller: BridgeCaller): McpServer {
     {
       description:
         'Hand a task to another agent and go on at once. Without agent, a helper agent of your own is created for it (same CLI and directory as you; it talks only to you). The result comes back by itself as a message of kind task_result; do not poll for it.',
-      inputSchema: {
-        task: z.string().describe('The whole task, with all the context the agent needs'),
-        agent: z.string().optional().describe('An agent you can contact; omit it to create a helper'),
-        name: z.string().optional().describe('Name of the helper to create'),
-        role: z.string().optional().describe('Role of the helper to create'),
-        model: z.string().optional().describe('Model of the helper to create; default yours'),
-      },
+      inputSchema: z
+        .object({
+          task: z.string().describe('The whole task, with all the context the agent needs'),
+          agent: z.string().optional().describe('An agent you can contact; omit it to create a helper'),
+          name: z.string().optional().describe('Name of the helper to create'),
+          role: z.string().optional().describe('Role of the helper to create'),
+          model: z.string().optional().describe('Model of the helper to create; default yours'),
+        })
+        .strict(),
     },
     async (request) => {
       try {
@@ -119,7 +124,7 @@ function serverFor(caller: BridgeCaller): McpServer {
     },
   );
 
-  const task = { taskId: z.number().int().describe('Id that delegate returned') };
+  const task = z.object({ taskId: z.number().int().describe('Id that delegate returned') }).strict();
 
   server.registerTool(
     'task_status',
