@@ -26,6 +26,7 @@ Uma mudança só está pronta com `typecheck` e `test` passando.
 | `src/engine.ts` | O núcleo: caixas de entrada, turnos, pedidos, interrupção, recuperação. |
 | `src/store.ts` | SQLite: a tabela de registros, o log de eventos, a versão do esquema e as migrações. |
 | `src/bridge.ts` | Servidor MCP local que dá `ask`, `send`, `list_agents`, `delegate`, `task_status` e `task_cancel` a cada agente. |
+| `src/mcp.ts` | Servidores MCP e ferramentas de cada agente: a conferência do que é dado, a leitura de `{ fromEnv }` na abertura da sessão e o corte do estado que o CLI informa. |
 | `src/adapters/claude.ts` | Claude Code por `stream-json` no stdin e stdout. |
 | `src/adapters/codex.ts` | Codex por `codex app-server` (JSON-RPC). |
 | `src/adapters/process.ts` | Sobe um processo que fala uma linha de JSON por vez; mata a árvore inteira. |
