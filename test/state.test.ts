@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, test } from 'vitest';
 import { ClaudeAdapter } from '../src/adapters/claude.ts';
+import type { BridgeCaller } from '../src/bridge.ts';
 import { Engine, StateFailure } from '../src/engine.ts';
 import { SCHEMA_VERSION, Store, type Migration } from '../src/store.ts';
 import {
@@ -13,6 +14,7 @@ import {
   type AdapterEvent,
   type AgentAdapter,
   type AgentRecord,
+  type ApprovalDecision,
   type EngineEvent,
   type Snapshot,
   type TurnResult,
@@ -74,6 +76,7 @@ function replica() {
         items: of('item'),
         commands: of('commands'),
         conversations: of('conversation'),
+        tasks: of('task'),
       } as Snapshot;
     },
   };
@@ -157,7 +160,7 @@ test('the state survives a clean stop', async () => {
   await first.stop();
 
   const second = open({ dbPath });
-  expect(second.recovered).toEqual({ turns: [], requests: [], messages: [] });
+  expect(second.recovered).toEqual({ turns: [], requests: [], messages: [], tasks: [] });
   expect(second.snapshot()).toEqual(saved);
   second.addAgent({ name: 'a', adapter: asker });
   expect(second.sessions()).toEqual({ a: 's-1' });
@@ -284,7 +287,11 @@ test('a state file of a newer engine is refused without changing what it holds',
   db.prepare("UPDATE meta SET value = ? WHERE key = 'schema'").run(String(SCHEMA_VERSION + 1));
   db.close();
   const before = contents(dbPath);
-  expect(before.tables.meta).toEqual([{ key: 'schema', value: String(SCHEMA_VERSION + 1) }]);
+  // The id of the state too, which says what outside the file is this state's (its attachments).
+  expect(before.tables.meta).toEqual([
+    { key: 'schema', value: String(SCHEMA_VERSION + 1) },
+    { key: 'state_id', value: expect.stringMatching(/^[0-9a-f]{16}$/) },
+  ]);
 
   expect(() => new Engine({ dbPath })).toThrow(/newer version of the engine/);
   expect(contents(dbPath)).toEqual(before);
@@ -305,7 +312,11 @@ test('a state file of a newer engine that crashed is refused without changing wh
   // What the newer engine wrote is only in the WAL yet.
   expect(statSync(`${dbPath}-wal`).size).toBeGreaterThan(0);
   expect(before.tables.records).toHaveLength(1);
-  expect(before.tables.meta).toEqual([{ key: 'schema', value: String(SCHEMA_VERSION + 1) }]);
+  // The id of the state too, which says what outside the file is this state's (its attachments).
+  expect(before.tables.meta).toEqual([
+    { key: 'schema', value: String(SCHEMA_VERSION + 1) },
+    { key: 'state_id', value: expect.stringMatching(/^[0-9a-f]{16}$/) },
+  ]);
 
   // SQLite may fold the WAL into the file on close; what the file holds does not change.
   expect(() => new Engine({ dbPath })).toThrow(/newer version of the engine/);
@@ -921,4 +932,465 @@ test('a queue waiting for an old process gives up when a failed write stops the 
   expect(engine.failure).toBeInstanceOf(StateFailure);
   expect(await waiting).toMatch(/state could not be saved/);
   expect(closes).toBe(1);
+});
+
+describe('tasks across runs (task 15)', () => {
+  /** The bridge of the live session of `agent`, as its CLI would reach it. */
+  function bridgeOf(engine: Engine, agent: string): BridgeCaller {
+    const internal = engine as unknown as {
+      agents: Map<string, { context?: { secret: string } }>;
+      callerFor(secret: string): BridgeCaller | undefined;
+    };
+    return internal.callerFor(internal.agents.get(agent)!.context!.secret)!;
+  }
+
+  /**
+   * Agents that delegate what their message says ("delegate <task>" to a new
+   * child, "to <agent> <task>" to a peer), hang on "hang", and answer the rest.
+   */
+  function delegating(engine: () => Engine): AgentAdapter {
+    return {
+      kind: 'fake',
+      open: (input) => {
+        let stop: (() => void) | undefined;
+        const session = {
+          alive: true,
+          async runTurn(prompt: string, onEvent: (event: AdapterEvent) => void): Promise<TurnResult> {
+            onEvent({ type: 'session', sessionId: `s-${input.agent}` });
+            const body = prompt.split('\n').slice(1).join('\n');
+            const [verb, ...rest] = body.split(' ');
+            if (verb === 'hang') {
+              await new Promise<void>((res) => (stop = res));
+              return { text: 'interrupted', isError: true, interrupted: true };
+            }
+            try {
+              if (verb === 'delegate') bridgeOf(engine(), input.agent).delegate({ task: rest.join(' ') });
+              if (verb === 'to') bridgeOf(engine(), input.agent).delegate({ task: rest.slice(1).join(' '), agent: rest[0] });
+            } catch (error) {
+              return { text: (error as Error).message, isError: false };
+            }
+            return { text: `did ${body}`, isError: false };
+          },
+          interrupt: () => stop?.(),
+          close: () => {
+            session.alive = false;
+            stop?.();
+          },
+        };
+        return session;
+      },
+    };
+  }
+
+  test('tasks survive a restart; one that was running is interrupted, and wakes nobody', async () => {
+    const dbPath = join(tempDir(), 'state.db');
+    const engine = open({ dbPath });
+    const adapter = delegating(() => engine);
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter });
+    await engine.ask(USER, 'a', 'to b sum');
+    await engine.idle();
+    // One more that is still running when the next run opens the file.
+    engine.delegate('b', 'hang');
+    await new Promise((res) => setTimeout(res, 20));
+    const after = new Engine({ dbPath });
+    try {
+      expect(after.recovered.tasks).toMatchObject([
+        { id: 2, from: 'user', to: 'b', status: 'interrupted', result: 'interrupted by a restart', failure: { kind: 'interrupted' } },
+      ]);
+      const tasks = after.snapshot().tasks;
+      expect(tasks.map((task) => [task.from, task.to, task.status, task.result, task.delivered])).toEqual([
+        ['a', 'b', 'completed', 'did sum', true],
+        ['user', 'b', 'interrupted', 'interrupted by a restart', false],
+      ]);
+      // The wake-up of the first is in the record, and nothing new was queued for anyone.
+      expect(after.snapshot().messages.filter((message) => message.kind === 'task_result').map((message) => message.status)).toEqual([
+        'started',
+      ]);
+      expect(after.snapshot().messages.filter((message) => message.status === 'queued')).toEqual([]);
+    } finally {
+      await after.stop();
+    }
+  });
+
+  test('after a restart, children keep their parent: the limits count them, and new names skip theirs', async () => {
+    const dbPath = join(tempDir(), 'state.db');
+    const first = open({ dbPath, maxChildren: 2, maxDepth: 1 });
+    const adapter1 = delegating(() => first);
+    first.addAgent({ name: 'a', adapter: adapter1 });
+    await first.ask(USER, 'a', 'delegate x');
+    await first.idle();
+    expect(first.agentRecord('a-1')).toMatchObject({ parent: 'a', peers: ['a'] });
+    await first.stop();
+
+    const second = open({ dbPath, maxChildren: 2, maxDepth: 1 });
+    const adapter2 = delegating(() => second);
+    // As `strelay serve` brings back the agents it knows: from their records.
+    for (const record of second.snapshot().agents) {
+      second.addAgent({ name: record.name, adapter: adapter2, peers: record.peers, role: record.role });
+    }
+    expect(second.agentRecord('a-1')!.parent).toBe('a');
+    // a-1 is at depth 1 already: it makes no child.
+    expect(await second.ask(USER, 'a-1', 'delegate y')).toMatch(/would be 2 levels below .* the limit is 1/);
+    // a has one child; one more fits, then no more.
+    expect(await second.ask(USER, 'a', 'delegate z')).toBe('did delegate z');
+    expect(second.agentRecord('a-2')!.parent).toBe('a');
+    expect(await second.ask(USER, 'a', 'delegate w')).toMatch(/already have 2 helpers/);
+    // Removing a takes its children, those of the earlier run included.
+    second.removeAgent('a');
+    expect([second.hasAgent('a-1'), second.hasAgent('a-2')]).toEqual([false, false]);
+  });
+
+  test('a delegation is one write: if it fails, neither the child, nor the message, nor the task stays', async () => {
+    const dbPath = join(tempDir(), 'state.db');
+    const failures: unknown[] = [];
+    const engine = open({ dbPath, onFailure: (failure) => failures.push(failure) });
+    const adapter = delegating(() => engine);
+    engine.addAgent({ name: 'a', adapter, peers: [] });
+    const healed = failWrites(dbPath, `NEW.type = 'task'`);
+    await expect(engine.ask(USER, 'a', 'delegate x')).rejects.toBeInstanceOf(StateFailure);
+    await engine.stop();
+    expect(failures).toHaveLength(1);
+    healed();
+    const after = open({ dbPath });
+    const snapshot = after.snapshot();
+    expect(snapshot.agents.map((agent) => [agent.name, agent.peers])).toEqual([['a', []]]);
+    expect(snapshot.tasks).toEqual([]);
+    expect(snapshot.messages.map((message) => message.kind)).toEqual(['ask']);
+  });
+
+  test('the end of a task and its wake-up are one write', async () => {
+    const dbPath = join(tempDir(), 'state.db');
+    const engine = open({ dbPath, onFailure: () => {} });
+    const adapter = delegating(() => engine);
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter });
+    const healed = failWrites(dbPath, `NEW.type = 'message' AND json_extract(NEW.data, '$.kind') = 'task_result'`);
+    // a may have ended its turn before b's write failed, or not: either way the engine stops.
+    await engine.ask(USER, 'a', 'to b sum').catch(() => {});
+    await engine.idle();
+    await engine.stop();
+    expect(engine.failure).toBeInstanceOf(StateFailure);
+    healed();
+    const after = open({ dbPath });
+    // The turn of b, its task and a's wake-up went (or not) together: the task ends only by the recovery.
+    expect(after.recovered.tasks.map((task) => task.status)).toEqual(['interrupted']);
+    expect(after.recovered.turns.map((turn) => turn.agent)).toContain('b');
+    expect(after.snapshot().messages.filter((message) => message.kind === 'task_result')).toEqual([]);
+  });
+
+  describe('what the fourth review of task 15 found', () => {
+    test('1. a pending approval is let go with the refusal, its expiry written or not', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, approvals: true, onFailure: () => {} });
+      let decided: ApprovalDecision | undefined;
+      engine.addAgent({
+        name: 'a',
+        adapter: {
+          kind: 'fake',
+          open: (input) => {
+            let stop: (() => void) | undefined;
+            return {
+              alive: true,
+              async runTurn() {
+                const asked = input.requestApproval!('Bash', { command: 'ls' }).then((decision) => (decided = decision));
+                await new Promise<void>((res) => (stop = res));
+                await asked.catch(() => {});
+                return { text: 'closed', isError: true };
+              },
+              interrupt: () => stop?.(),
+              close: () => stop?.(),
+            };
+          },
+        },
+      });
+      const asked = engine.ask(USER, 'a', 'go').catch((error: Error) => error);
+      await new Promise((res) => setTimeout(res, 20));
+      expect(engine.snapshot().requests.map((request) => request.status)).toEqual(['pending']);
+      failWrites(dbPath, `NEW.type = 'request' AND json_extract(NEW.data, '$.status') = 'expired'`);
+      expect(() => engine.removeAgent('a')).toThrow(StateFailure);
+      expect(await asked).toBeInstanceOf(StateFailure);
+      await engine.stop();
+      expect(decided).toEqual({ type: 'decline', message: 'the turn ended' });
+    });
+
+    /** An agent whose steer is taken at once, and which says where it read the text when the test says so. */
+    function steerable() {
+      const said: { read?: () => void } = {};
+      const adapter: AgentAdapter = {
+        kind: 'fake',
+        capabilities: { steer: true },
+        open: () => {
+          let stop: (() => void) | undefined;
+          let emit: ((event: AdapterEvent) => void) | undefined;
+          return {
+            alive: true,
+            runTurn: (_prompt: string, onEvent: (event: AdapterEvent) => void) => {
+              emit = onEvent;
+              return new Promise<TurnResult>((res) => (stop = () => res({ text: 'stopped', isError: true, interrupted: true })));
+            },
+            steer: async (_text: string, id: string) => {
+              said.read = () => emit?.({ type: 'steered', id });
+              return true;
+            },
+            interrupt: () => stop?.(),
+            close: () => stop?.(),
+          };
+        },
+      };
+      return { adapter, said };
+    }
+
+    test('3. the acceptance of a steer is one write when the promise comes first: the message, and its item, or neither', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      const { adapter, said } = steerable();
+      engine.addAgent({ name: 'a', adapter });
+      const asked = engine.ask(USER, 'a', 'go').catch(() => {});
+      await new Promise((res) => setTimeout(res, 20));
+      const sent = engine.dispatch('a', 'more', { mode: 'steer' }).catch((error: Error) => error);
+      await new Promise((res) => setTimeout(res, 20));
+      // Taken by the adapter, nothing of it is stored as in the turn yet.
+      const queued = engine.snapshot().messages.find((message) => message.text === 'more')!;
+      expect(queued.status).toBe('queued');
+      failWrites(dbPath, `NEW.type = 'item'`);
+      said.read!();
+      expect(await sent).toBeInstanceOf(StateFailure);
+      await engine.stop();
+      await asked;
+      const db = new DatabaseSync(dbPath);
+      const stored = JSON.parse((db.prepare("SELECT data FROM records WHERE type = 'message' AND id = ?").get(String(queued.id)) as { data: string }).data);
+      const items = db.prepare("SELECT COUNT(*) AS n FROM records WHERE type = 'item'").get() as { n: number };
+      db.close();
+      expect(stored.status).toBe('queued');
+      expect(stored.steered).toBeUndefined();
+      expect(items.n).toBe(0);
+    });
+
+    test('3. taken with no word of where it was read, it is written once, as the turn ends', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath });
+      const { adapter } = steerable();
+      engine.addAgent({ name: 'a', adapter });
+      const events: EngineEvent[] = [];
+      engine.on((event) => events.push(event));
+      const asked = engine.ask(USER, 'a', 'go').catch(() => {});
+      await new Promise((res) => setTimeout(res, 20));
+      const sent = engine.dispatch('a', 'more', { mode: 'steer' });
+      await new Promise((res) => setTimeout(res, 20));
+      engine.interrupt('a');
+      expect(await sent).toMatchObject({ delivery: 'steered', message: { status: 'started', steered: true } });
+      await asked;
+      const writes = events.flatMap((event) => (event.type === 'message' && event.record.text === 'more' ? [event.record] : []));
+      expect(writes.map((record) => record.status)).toEqual(['queued', 'started']);
+      expect(events.some((event) => event.type === 'item' && event.record.event.type === 'message')).toBe(false);
+    });
+  });
+
+  describe('what the third review of task 15 found', () => {
+    test('1. once a write failed, a deferred interrupt reaches no adapter', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      const base = delegating(() => engine);
+      let interrupts = 0;
+      const adapter: AgentAdapter = {
+        ...base,
+        open: (input) => {
+          const session = base.open(input);
+          const interrupt = session.interrupt.bind(session);
+          return Object.assign(session, { interrupt: () => (interrupts++, interrupt()) });
+        },
+      };
+      engine.addAgent({ name: 'a', adapter });
+      engine.addAgent({ name: 'b', adapter });
+      await engine.ask(USER, 'a', 'to b hang');
+      // b is in its task; a is idle.
+      await new Promise((res) => setTimeout(res, 20));
+      const [task] = engine.snapshot().tasks;
+      // The cancel is written; the wake-up of a then fails to start its turn.
+      failWrites(dbPath, `NEW.type = 'turn' AND json_extract(NEW.data, '$.status') = 'running'`);
+      await expect(engine.cancelTask(task!.id)).rejects.toBeInstanceOf(StateFailure);
+      expect(interrupts).toBe(0);
+      await engine.stop();
+    });
+
+    test('2. dispatch does not answer with a drop that could not be written', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      let refuse!: (taken: boolean) => void;
+      engine.addAgent({
+        name: 'a',
+        adapter: {
+          kind: 'fake',
+          capabilities: { steer: true },
+          open: () => {
+            let stop: (() => void) | undefined;
+            return {
+              alive: true,
+              runTurn: () => new Promise<TurnResult>((res) => (stop = () => res({ text: 'closed', isError: true }))),
+              steer: () => new Promise<boolean>((res) => (refuse = res)),
+              interrupt: () => stop?.(),
+              close: () => stop?.(),
+            };
+          },
+        },
+      });
+      const asked = engine.ask(USER, 'a', 'go').catch(() => {});
+      await new Promise((res) => setTimeout(res, 20));
+      const sent = engine.dispatch('a', 'more', { mode: 'steer' });
+      await new Promise((res) => setTimeout(res, 5));
+      failWrites(dbPath, `NEW.type = 'message' AND json_extract(NEW.data, '$.status') = 'dropped'`);
+      expect(() => engine.removeAgent('a')).toThrow(StateFailure);
+      refuse(false);
+      await expect(sent).rejects.toBeInstanceOf(StateFailure);
+      await engine.stop();
+      await asked;
+    });
+  });
+
+  describe('what the second review of task 15 found', () => {
+    test('5. a cancel whose write failed reaches no adapter', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      const base = delegating(() => engine);
+      let interrupts = 0;
+      const adapter: AgentAdapter = {
+        ...base,
+        open: (input) => {
+          const session = base.open(input);
+          const interrupt = session.interrupt.bind(session);
+          return Object.assign(session, { interrupt: () => (interrupts++, interrupt()) });
+        },
+      };
+      engine.addAgent({ name: 'b', adapter });
+      const task = engine.delegate('b', 'hang');
+      await new Promise((res) => setTimeout(res, 20));
+      failWrites(dbPath, `NEW.type = 'task' AND json_extract(NEW.data, '$.status') = 'cancelled'`);
+      await expect(engine.cancelTask(task.id)).rejects.toBeInstanceOf(StateFailure);
+      expect(interrupts).toBe(0);
+      await engine.stop();
+    });
+
+    test('7. a refused delegation whose refusal could not be written throws the failure', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      failWrites(dbPath, `NEW.type = 'message'`);
+      expect(() => engine.delegate('nobody', 'x')).toThrow(StateFailure);
+    });
+
+    test('9. dispatch does not answer steered when the acceptance of the steer could not be written', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      const { adapter } = holding();
+      engine.addAgent({ name: 'a', adapter });
+      const asked = engine.ask(USER, 'a', 'go').catch(() => {});
+      await new Promise((res) => setTimeout(res, 20));
+      failWrites(dbPath, `NEW.type = 'message' AND json_extract(NEW.data, '$.steered') = 1`);
+      const sent = engine.dispatch('a', 'more', { mode: 'steer' });
+      await new Promise((res) => setTimeout(res, 5));
+      // Taken, it is stored as in the turn as the turn ends: that write fails.
+      engine.interrupt('a');
+      await expect(sent).rejects.toBeInstanceOf(StateFailure);
+      await engine.stop();
+      await asked;
+    });
+
+    test('10. no session opens after the write just before it failed', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      let opened = 0;
+      engine.addAgent({
+        name: 'a',
+        mode: 'auto-accept-edits',
+        adapter: {
+          kind: 'fake',
+          capabilities: { modes: ['approval-required', 'auto-accept-edits'] },
+          open: () => {
+            opened++;
+            return { alive: true, runTurn: async () => ({ text: 'ok', isError: false }), interrupt() {}, close() {} };
+          },
+        },
+      });
+      failWrites(dbPath, `NEW.type = 'agent' AND json_extract(NEW.data, '$.status.mode') IS NOT NULL`);
+      await expect(engine.ask(USER, 'a', 'go')).rejects.toBeInstanceOf(StateFailure);
+      await engine.stop();
+      expect(opened).toBe(0);
+    });
+  });
+
+  describe('what the review of task 15 found', () => {
+    test('1. a delegation whose turn could not be recorded as started throws the failure', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      engine.addAgent({ name: 'b', adapter: delegating(() => engine) });
+      failWrites(dbPath, `NEW.type = 'turn'`);
+      expect(() => engine.delegate('b', 'sum')).toThrow(StateFailure);
+    });
+
+    test('1. cancelling a task whose cancel could not be written rejects with the failure, and nothing says cancelled', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      const adapter = delegating(() => engine);
+      engine.addAgent({ name: 'b', adapter });
+      const busy = engine.ask(USER, 'b', 'hang').catch(() => {});
+      const task = engine.delegate('b', 'sum');
+      const healed = failWrites(dbPath, `NEW.type = 'task' AND json_extract(NEW.data, '$.status') = 'cancelled'`);
+      await expect(engine.cancelTask(task.id)).rejects.toBeInstanceOf(StateFailure);
+      await engine.stop();
+      await busy;
+      healed();
+      const after = open({ dbPath });
+      expect(after.recovered.tasks.map((record) => [record.id, record.status])).toEqual([[task.id, 'interrupted']]);
+      expect(after.snapshot().messages.find((message) => message.id === task.messageId)!.status).toBe('dropped');
+    });
+
+    test('6. an interrupt with tasks is one write: if it fails, neither the hold nor any cancel stays', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      const adapter = delegating(() => engine);
+      engine.addAgent({ name: 'a', adapter });
+      engine.addAgent({ name: 'b', adapter });
+      const busy = engine.ask(USER, 'b', 'hang').catch(() => {});
+      // a's turn hands two tasks to b, which is busy, and then hangs.
+      const internal = engine as unknown as { agents: Map<string, { current?: unknown }> };
+      const turn = engine.ask(USER, 'a', 'to b two').catch(() => {});
+      await turn;
+      const first = engine.ask(USER, 'a', 'hang').catch(() => {});
+      await new Promise((res) => setTimeout(res, 20));
+      expect(internal.agents.get('a')!.current).toBeDefined();
+      // Two queued tasks of the running turn of a.
+      const caller = bridgeOf(engine, 'a');
+      caller.delegate({ task: 'one', agent: 'b' });
+      caller.delegate({ task: 'two', agent: 'b' });
+      const [, one, two] = engine.snapshot().tasks;
+      failWrites(dbPath, `NEW.type = 'task' AND json_extract(NEW.data, '$.id') = ${two!.id} AND json_extract(NEW.data, '$.status') = 'cancelled'`);
+      expect(() => engine.interrupt('a', { hold: true, tasks: true })).toThrow(StateFailure);
+      await engine.stop();
+      await Promise.all([busy, first]);
+      const db = new DatabaseSync(dbPath);
+      const stored = (type: string, id: string) =>
+        JSON.parse((db.prepare('SELECT data FROM records WHERE type = ? AND id = ?').get(type, id) as { data: string }).data);
+      expect(stored('agent', 'a').held).toBeUndefined();
+      expect([stored('task', String(one!.id)).status, stored('task', String(two!.id)).status]).toEqual(['running', 'running']);
+      db.close();
+    });
+
+    test('6. removing an agent and its children is one write', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      engine.addAgent({ name: 'a', adapter: delegating(() => engine) });
+      await engine.ask(USER, 'a', 'delegate x');
+      await engine.idle();
+      failWrites(dbPath, `NEW.type = 'agent' AND NEW.id = 'a-1' AND json_extract(NEW.data, '$.removed') = 1`);
+      expect(() => engine.removeAgent('a')).toThrow(StateFailure);
+      await engine.stop();
+      const db = new DatabaseSync(dbPath);
+      const removed = db
+        .prepare("SELECT id FROM records WHERE type = 'agent' AND json_extract(data, '$.removed') = 1")
+        .all()
+        .map((row) => row.id);
+      db.close();
+      expect(removed).toEqual([]);
+    });
+  });
 });

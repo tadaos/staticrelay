@@ -12,6 +12,7 @@
 import type {
   AdapterCapabilities,
   ApprovalDecision,
+  Attachment,
   Delivery,
   DeliveryMode,
   EngineEvent,
@@ -20,6 +21,7 @@ import type {
   MessageKind,
   RunMode,
   Snapshot,
+  TaskRecord,
   TextDelta,
   UserAnswers,
 } from './types.ts';
@@ -33,6 +35,9 @@ export const PROTOCOL_VERSION = 1;
 
 export type {
   AdapterCapabilities,
+  Attachment,
+  AttachmentCapabilities,
+  MessageAttachment,
   AgentCommand,
   AgentRecord,
   AgentStatus,
@@ -54,6 +59,7 @@ export type {
   MessageRecord,
   RequestRecord,
   Snapshot,
+  TaskRecord,
   TurnRecord,
   UserAnswers,
   UserQuestion,
@@ -89,11 +95,12 @@ export type Command =
    * `/name`, `name` being one of the agent's commands, runs that command of
    * the agent's CLI instead (e.g. "/compact"). `mode` (default `queue`) says
    * what to do when the agent is busy; see `DeliveryMode`. A message of the
-   * user also lets a held agent go on. With `outputSchema` (a JSON Schema of
-   * the supported subset) the agent must hand a value that fits it to
-   * `submit_output`; it lands in `TurnRecord.output`, and the turn fails as
-   * `output` without one. Such a message always waits in the queue and cannot
-   * be a command; an unsupported schema is `rejected`.
+   * user also lets a held agent go on. `attachments` are ids `attachment.add`
+   * gave; refused with a command (a text that starts with "/"). With
+   * `outputSchema` (a JSON Schema of the supported subset) the agent must hand
+   * a value that fits it to `submit_output`; it lands in `TurnRecord.output`,
+   * and the turn fails as `output` without one. Such a message always waits in
+   * the queue and cannot be a command; an unsupported schema is `rejected`.
    */
   | {
       type: 'message.send';
@@ -101,8 +108,20 @@ export type Command =
       text: string;
       kind?: MessageKind;
       mode?: DeliveryMode;
+      attachments?: string[];
       outputSchema?: JsonSchema;
     }
+  /**
+   * Keeps a file for messages to attach (`message.send`): `data` is its content
+   * in base64. The answer gives its id. One that no message uses within an hour
+   * is deleted. Refused when too large or of a type its content does not match.
+   */
+  | { type: 'attachment.add'; name: string; mimeType: string; data: string }
+  /**
+   * An attachment of this engine and its content in base64, to show one of a
+   * message. Not remembered by `commandId`: reading twice changes nothing.
+   */
+  | { type: 'attachment.read'; id: string }
   /** Changes the text of a queued message of the user. */
   | { type: 'message.edit'; messageId: number; text: string }
   /** Takes a queued message out of the queue; an agent that asked it is told so. */
@@ -124,9 +143,21 @@ export type Command =
   /**
    * Stops the turn of `agent`, or every running turn when omitted. With `hold`,
    * the agent keeps its queue waiting (`held`) until `agent.resume` or a new
-   * message of the user.
+   * message of the user. With `tasks`, the tasks each turn delegated are
+   * cancelled too, and theirs in turn.
    */
-  | { type: 'turn.interrupt'; agent?: string; hold?: boolean }
+  | { type: 'turn.interrupt'; agent?: string; hold?: boolean; tasks?: boolean }
+  /**
+   * The user hands `text` to agent `to` as a task (`TaskRecord`): a turn of it
+   * whose answer is the task's result. Also lets a held agent go on.
+   */
+  | { type: 'task.start'; to: string; text: string }
+  /**
+   * Stops a task: taken out of the queue, or its turn interrupted along with
+   * what that turn delegated. The answer comes once it ended, with the task as
+   * it ended (maybe otherwise first). An agent that delegated it is woken with the outcome.
+   */
+  | { type: 'task.cancel'; taskId: number }
   /** Lets a held agent go on with its queue. */
   | { type: 'agent.resume'; name: string }
   | { type: 'agent.add'; agent: AgentDefinition }
@@ -221,7 +252,16 @@ export interface Methods {
 export type CommandResult =
   | { type: 'message.send'; messageId: number; delivery: Delivery }
   | { type: 'turn.interrupt'; interrupted: number }
-  | { type: Exclude<Command['type'], 'message.send' | 'turn.interrupt'> };
+  | { type: 'task.start'; taskId: number; messageId: number }
+  | { type: 'task.cancel'; task: TaskRecord }
+  | { type: 'attachment.add'; attachment: Attachment }
+  | { type: 'attachment.read'; attachment: Attachment; data: string }
+  | {
+      type: Exclude<
+        Command['type'],
+        'message.send' | 'turn.interrupt' | 'task.start' | 'task.cancel' | 'attachment.add' | 'attachment.read'
+      >;
+    };
 
 export type Request = {
   [M in keyof Methods]: { id: number | string; method: M; params: Methods[M]['params'] };

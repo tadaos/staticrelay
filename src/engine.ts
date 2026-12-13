@@ -1,17 +1,21 @@
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { startBridge, type Bridge, type BridgeCaller } from './bridge.ts';
+import { startBridge, type Bridge, type BridgeCaller, type DelegateRequest } from './bridge.ts';
 import { checkSchema, MAX_OUTPUT_BYTES, validate, type JsonSchema } from './schema.ts';
-import { Store, type Migration } from './store.ts';
+import { Store, type InternalChange, type Migration } from './store.ts';
 import {
   AgentFailure,
+  IMAGE_TYPES,
   INTERACTION_MODES,
   PLANLESS,
   RUN_MODES,
   USER,
   type AdapterCapabilities,
   type AgentAdapter,
+  type Attachment,
+  type MessageAttachment,
+  type TurnAttachment,
   type ConversationRecord,
   type ConversationRef,
   type InteractionMode,
@@ -33,6 +37,7 @@ import {
   type RequestOptions,
   type RequestRecord,
   type Snapshot,
+  type TaskRecord,
   type AdapterEvent,
   type TurnRecord,
   type TurnFailure,
@@ -41,6 +46,20 @@ import {
   type UserAnswers,
   type UserQuestion,
 } from './types.ts';
+
+/** What the engine takes as attachments. */
+export interface AttachmentLimits {
+  /** Bytes of an image (`IMAGE_TYPES`). Default 10 MiB. */
+  maxImageBytes?: number;
+  /** Bytes of any other file. Default 20 MiB. */
+  maxFileBytes?: number;
+  /** Attachments of one message. Default 10. */
+  maxPerMessage?: number;
+  /** Attachments added and not used by a message yet, at once. Default 64. */
+  maxPending?: number;
+  /** Bytes of those, all together. Default 256 MiB. */
+  maxPendingBytes?: number;
+}
 
 export interface EngineOptions {
   /**
@@ -54,8 +73,20 @@ export interface EngineOptions {
   interruptGraceMs?: number;
   /** An agent process with no turn for this long is closed; the next message reopens it. Default 10 min. */
   idleCloseMs?: number;
-  /** Scratch directory for adapters. Default `.relay` in the cwd. */
+  /**
+   * How deep agents may create agents with `delegate`: an agent nobody created
+   * is at depth 0, its children at 1, and so on. Default 3.
+   */
+  maxDepth?: number;
+  /** How many children (agents it created with `delegate`) an agent may have at once. Default 8. */
+  maxChildren?: number;
+  /**
+   * Scratch directory for adapters. Default `.relay` in the cwd. The attachments
+   * are kept in `attachments/<state id>` inside it.
+   */
   workDir?: string;
+  /** Limits of the attachments (`addAttachment`). */
+  attachments?: AttachmentLimits;
   /**
    * SQLite file that keeps the state across runs. Opening one that a previous
    * run left behind recovers it: see `Engine.recovered`. Default: in memory.
@@ -153,16 +184,54 @@ interface Message {
   record: MessageRecord;
   resolve?: (text: string) => void;
   reject?: (error: Error) => void;
+  /** Its attachments as they were handed to the running turn with it, while it steers. */
+  handing?: MessageAttachment[];
+  /** Takes its attachments out of the pending ones: goes in the write that first stores the message. */
+  claims?: InternalChange[];
   /**
    * Being handed to the running turn: it keeps its place in the queue, but
    * cannot be edited, cancelled, moved or started until the adapter says.
    */
   steering?: boolean;
+  /** Of a `task` message: the task it carries. */
+  task?: TaskState;
+  /** Of a `task_result` message: the tasks whose results it carries, as they ended. */
+  results?: TaskRecord[];
+  /** Told once the write that takes it into the running turn is done (see `steerIn`). */
+  takenIn?: () => void;
+}
+
+/** A task that has not ended yet. */
+interface TaskState {
+  record: TaskRecord;
+  /** The agent object that delegated it; undefined for the user. It alone is woken with the result. */
+  owner?: AgentState;
+  message: Message;
+  /** A cancel was asked: an end without an answer counts as cancelled. */
+  cancelling?: boolean;
+  /** Its end wakes nobody: whoever cancelled it is told otherwise, or is being stopped itself. */
+  quiet?: boolean;
+  ended?: boolean;
 }
 
 /** Controls and state of the turn in progress. */
 interface CurrentTurn {
   turn: number;
+  /** The message that started it. */
+  message: Message;
+  /** Its record as it is now. */
+  record(): TurnRecord;
+  /**
+   * Its end is already in the state (its agent was removed): what the adapter
+   * gives afterwards changes no record.
+   */
+  settled: boolean;
+  /**
+   * The first outcome decided for it (an interrupt asked, its task cancelled, an
+   * abandon): it ends with that, whatever comes later. `soft` (an interrupt):
+   * an answer that still comes stands over it; anything short of one does not.
+   */
+  decision?: { result: TurnResult; soft: boolean };
   /** Set once the process is open; a stop asked before then means the turn never runs. */
   session?: AgentSession;
   /** The turn runs a command of the agent's CLI. */
@@ -178,7 +247,7 @@ interface CurrentTurn {
    * each, and what takes it into the turn if the turn ends before the adapter
    * says (it was abandoned, so delivery is uncertain and counts as done).
    */
-  steers: Map<string, { message: Message; outcome: Promise<Delivery>; fallBack(): void }>;
+  steers: Map<string, { message: Message; outcome: Promise<Delivery>; decided: Promise<unknown>; fallBack(): void }>;
   /** Messages whose item is stored. */
   noted: Set<Message>;
   /** The session the turn runs in, once open. */
@@ -191,6 +260,8 @@ interface CurrentTurn {
   setOutput(value: unknown): boolean;
   /** Stores an item of the turn; false once the turn is over. */
   note(event: ItemEvent): boolean;
+  /** What stores an item of the turn, for a write of its own or one with other records. */
+  item(event: ItemEvent): RecordChange[];
   interrupt(): void;
   abandon(reason: string): void;
 }
@@ -205,11 +276,19 @@ export interface Dispatched {
 interface AgentState {
   spec: AgentSpec;
   record: AgentRecord;
+  /**
+   * The id the next turn had when this object was added: its turns, and so the
+   * tasks it delegated, have ids from here on. One added again under the name
+   * owns none of those of the one before.
+   */
+  since: number;
   inbox: Message[];
   busy: boolean;
   session?: AgentSession;
   /** Instructions the session was opened with; a change means reopening. */
   sessionInstructions?: string;
+  /** The settings the session was opened with (`settingsOf`, as JSON); a change means reopening. */
+  sessionSettings?: string;
   idleTimer?: NodeJS.Timeout;
   /** The command list last stored, as JSON, to store it again only when it changes. */
   commands?: string;
@@ -261,7 +340,7 @@ const allowedKey = (tool: string, input: unknown) => `${tool}\n${canonical(input
 
 function checkModes(changes: { mode?: unknown; interaction?: unknown }): void {
   if (changes.mode != null && !RUN_MODES.includes(changes.mode as RunMode)) {
-    throw new Error(`unknown mode "${String(changes.mode)}"; expected one of ${RUN_MODES.join(', ')}`);
+    throw new Error(`unknown mode ${shown(changes.mode)}; expected one of ${RUN_MODES.join(', ')}`);
   }
   if (changes.interaction != null && !INTERACTION_MODES.includes(changes.interaction as InteractionMode)) {
     throw new Error(
@@ -329,6 +408,236 @@ function pidRunning(pid: number): boolean {
   }
 }
 
+/** How a task ends, as its turn or its queue tell. */
+interface TaskOutcome {
+  status: Exclude<TaskRecord['status'], 'running'>;
+  result: string;
+  failure?: TaskRecord['failure'];
+}
+
+/** The writes of a batch, and what waits for them: see `Engine.batch`. */
+interface Batch {
+  changes: RecordChange[];
+  internal: InternalChange[];
+  after: Array<{ step: () => void; always: boolean }>;
+}
+
+const DELIVERY_MODES: readonly DeliveryMode[] = ['queue', 'steer', 'auto', 'interrupt'];
+
+/** A mode a message is handed over in: one of the four, never something else passed in its place (an object of options). */
+function checkDeliveryMode(mode: unknown): asserts mode is DeliveryMode {
+  if (!DELIVERY_MODES.includes(mode as DeliveryMode)) {
+    const given = typeof mode === 'string' ? JSON.stringify(mode) : mode === null ? 'null' : typeof mode;
+    throw new Error(`mode must be one of ${DELIVERY_MODES.join(', ')}, not ${given}`);
+  }
+}
+
+/** How a turn asked to stop ends, short of an answer. */
+const INTERRUPTED: TurnResult = { text: 'interrupted', isError: true, interrupted: true };
+
+/** The failure a turn's result records; undefined for an answer. */
+function failureOf(result: TurnResult): TurnRecord['failure'] {
+  if (!result.isError) return undefined;
+  if (result.interrupted) return { kind: 'interrupted', sessionReusable: true };
+  return {
+    kind: result.failure?.kind ?? 'unknown',
+    retryAt: result.failure?.retryAt,
+    sessionReusable: result.failure?.sessionReusable ?? true,
+  };
+}
+
+const turnStatus = (failure: TurnRecord['failure']): TurnRecord['status'] =>
+  !failure ? 'completed' : failure.kind === 'interrupted' ? 'interrupted' : 'failed';
+
+/** Whether run mode `a` lets the agent do less than `b`. */
+const narrower = (a: RunMode, b: RunMode) => RUN_MODES.indexOf(a) < RUN_MODES.indexOf(b);
+
+/** What decides what an agent may do: its run mode, interaction mode and adapter options. */
+interface Settings {
+  mode?: RunMode;
+  interaction?: InteractionMode;
+  options?: Record<string, unknown>;
+}
+
+/** Longest name of a child an agent names, and of its role. */
+const MAX_NAME_LENGTH = 64;
+const MAX_ROLE_LENGTH = 2000;
+
+/** A model an agent asks for its child: a name the CLI takes, never an option. */
+function checkModel(value: unknown): string {
+  const model = checkText(value, 'model');
+  if (!/^[A-Za-z0-9][\w.:/@[\]-]{0,99}$/.test(model)) throw new Error(`invalid model "${model}"`);
+  return model;
+}
+
+function checkRole(value: unknown): string {
+  const role = checkText(value, 'role');
+  if (role.length > MAX_ROLE_LENGTH) throw new Error(`role must have at most ${MAX_ROLE_LENGTH} characters`);
+  return role;
+}
+
+/** The most of one result a wake-up carries, in UTF-8 bytes; the task's record keeps it whole. */
+export const WAKE_RESULT_BYTES = 16 * 1024;
+
+/** `text` cut to `WAKE_RESULT_BYTES`, never inside a character, saying so where it was cut. */
+function clipped(text: string, task: number): string {
+  if (Buffer.byteLength(text) <= WAKE_RESULT_BYTES) return text;
+  let bytes = 0;
+  let end = 0;
+  for (const char of text) {
+    bytes += Buffer.byteLength(char);
+    if (bytes > WAKE_RESULT_BYTES) break;
+    end += char.length;
+  }
+  return `${text.slice(0, end)}\n[cut at ${WAKE_RESULT_BYTES / 1024} KiB: task_status ${task} gives the whole result]`;
+}
+
+/** What wakes the agent that delegated tasks: which ones, what was asked, and how each ended. */
+function wakeText(results: TaskRecord[]): string {
+  const blocks = results.map((task) => {
+    const head = `Task ${task.id}, delegated to ${task.to}: ${titleOf(task.text, 160) ?? ''}`;
+    const result = clipped(task.result ?? '', task.id);
+    switch (task.status) {
+      case 'completed':
+        return `${head}\nCompleted. Result:\n${result}`;
+      case 'cancelled':
+        return `${head}\nCancelled: ${result}`;
+      case 'interrupted':
+        return `${head}\nInterrupted, with no result: ${result}`;
+      default:
+        return `${head}\nFailed, with no result: ${result}`;
+    }
+  });
+  const intro =
+    results.length === 1 ? 'A task you delegated has ended.' : `${results.length} tasks you delegated have ended.`;
+  return `${intro} Nobody waits for an answer to this message.\n\n${blocks.join('\n\n')}`;
+}
+
+/** What the engine makes an attachment's id: the only name its file has. */
+const ATTACHMENT_ID = /^[0-9a-f]{32}$/;
+/** An attachment no message used is deleted after this long. */
+const UNUSED_ATTACHMENT_MS = 60 * 60_000;
+/**
+ * Extensions the files of attachments get on disk, from their type only (the
+ * client's name never goes into a path): an agent's tools read a file by its extension.
+ */
+const EXTENSIONS: Record<string, string> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'application/pdf': '.pdf',
+  'text/plain': '.txt',
+  'text/markdown': '.md',
+  'text/csv': '.csv',
+  'application/json': '.json',
+};
+
+const startsWith = (data: Uint8Array, at: number, text: string) =>
+  data.length >= at + text.length && [...text].every((char, i) => data[at + i] === char.charCodeAt(0));
+
+/**
+ * Whether the content is of the type it is said to be, for the types an agent
+ * gets in the message itself: handed something else, the CLI would not show it
+ * to the model (Claude says it could not read it; Codex drops it without a word).
+ */
+function contentMatches(mimeType: string, data: Uint8Array): boolean {
+  switch (mimeType) {
+    case 'image/png':
+      return startsWith(data, 0, '\x89PNG\r\n\x1a\n');
+    case 'image/jpeg':
+      return data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
+    case 'image/gif':
+      return startsWith(data, 0, 'GIF87a') || startsWith(data, 0, 'GIF89a');
+    case 'image/webp':
+      return startsWith(data, 0, 'RIFF') && startsWith(data, 8, 'WEBP');
+    case 'application/pdf':
+      return startsWith(data, 0, '%PDF-');
+    default:
+      return true;
+  }
+}
+
+/** The name a client gave an attachment, as a label on one line of at most 255 characters. */
+function labelOf(name: unknown): string {
+  if (typeof name !== 'string') throw new Error('the name of an attachment must be a string');
+  // Control and format characters (line breaks, direction overrides) would let a name pass for something else.
+  const flat = name.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ').replace(/\s+/g, ' ').trim();
+  const chars = Array.from(flat);
+  const label = chars.length > 255 ? chars.slice(0, 255).join('').trimEnd() : flat;
+  if (!label) throw new Error('the name of an attachment must not be blank');
+  return label;
+}
+
+/** A MIME type as the engine keeps it: lower case, without parameters. */
+function mimeOf(value: unknown): string {
+  if (typeof value !== 'string') throw new Error('the type of an attachment must be a string');
+  const type = value.split(';')[0]!.trim().toLowerCase();
+  if (!/^[a-z0-9][\w!#$&^.+-]{0,126}\/[a-z0-9][\w!#$&^.+-]{0,126}$/.test(type)) {
+    throw new Error(`${shown(value)} is not a MIME type`);
+  }
+  return type;
+}
+
+/** The attachment without how a message delivered it. */
+function plain(attachment: MessageAttachment): Attachment {
+  const { delivery: _delivery, ...rest } = attachment;
+  return rest;
+}
+
+/**
+ * Deletes the file of an attachment, and nothing else: the engine only made a
+ * regular file there. Something else in its place (a folder, a link) is left as
+ * it is. `failed` when the file is there and could not go (held open, say).
+ */
+function removeAttachmentFile(path: string): 'removed' | 'absent' | 'other' | 'failed' {
+  let info;
+  try {
+    info = lstatSync(path);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'failed';
+  }
+  if (!info.isFile()) return 'other';
+  try {
+    unlinkSync(path);
+    return 'removed';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'failed';
+  }
+}
+
+/** A value of a client in a message: quoted, on one line, cut short. */
+export function shown(value: unknown): string {
+  if (typeof value === 'number') return String(value);
+  const text = String(value);
+  return JSON.stringify(text.length > 80 ? `${text.slice(0, 80)}…` : text);
+}
+
+/** An attachment added and not used yet, as the state keeps it until a message takes it or its hour is over. */
+interface PendingAttachment {
+  attachment: Attachment;
+  addedAt: number;
+}
+
+/**
+ * An attachment the engine has. `expired`: its hour is over and its file could
+ * not be deleted yet; no message may use it, and the clean-up tries again.
+ */
+interface AttachmentEntry {
+  attachment: Attachment;
+  used: boolean;
+  expired?: boolean;
+  timer?: NodeJS.Timeout;
+}
+
+/** How long a clean-up that could not delete a file waits before it tries again. */
+const RETRY_REMOVAL_MS = 10 * 60_000;
+
+/** Takes an attachment out of the pending ones in the state. */
+const unpend = (id: string): InternalChange => ({ type: 'pending_attachment', id });
+
+const isCommand = (text: string) => /^\/\S/.test(text);
+
 /** Pieces of text are gathered and handed on at most this often. */
 const DELTA_INTERVAL_MS = 50;
 
@@ -343,8 +652,24 @@ export class Engine {
   private readonly deltaListeners = new Set<DeltaListener>();
   /** asker -> agents it is currently blocked on. */
   private readonly waiting = new Map<string, Map<string, number>>();
-  private readonly options: Required<Omit<EngineOptions, 'onUserAsk' | 'dbPath' | 'migrations' | 'onFailure' | 'exitCapMs'>> &
+  /** Tasks that have not ended, by id; an ended one is only a record. */
+  private readonly tasks = new Map<number, TaskState>();
+  private nextTaskId: number;
+  private readonly options: Required<
+    Omit<EngineOptions, 'onUserAsk' | 'dbPath' | 'migrations' | 'onFailure' | 'exitCapMs' | 'attachments'>
+  > &
     Pick<EngineOptions, 'onUserAsk' | 'onFailure'>;
+  /** What the engine takes as attachments. */
+  readonly attachmentLimits: Readonly<Required<AttachmentLimits>>;
+  /** Folder of this state's attachments: no other state's files are in it. */
+  private readonly attachmentDir: string;
+  /** The state is in memory: its attachments go with it when the engine stops. */
+  private readonly ephemeral: boolean;
+  /**
+   * The attachments that can go with a message, by id: those of the messages
+   * stored (used) and those added and not used yet, which expire.
+   */
+  private readonly attachmentFiles = new Map<string, AttachmentEntry>();
   private readonly store: Store;
   private readonly exitCapMs: number;
   /** Events written but not yet handed to the listeners. */
@@ -358,6 +683,12 @@ export class Engine {
   /** Stopped and the outbox handed on: nothing more goes to the listeners. */
   private silent = false;
   private stopped = false;
+  /** Removed agents whose turn and process are still to be ended (after the removal's write). */
+  private readonly departed = new Set<AgentState>();
+  /** Writes asked for so far, made or not: see `saved`. */
+  private attempts = 0;
+  /** The writes and the steps of the batch under way: see `batch`. */
+  private batching?: Batch;
   /** The stop under way, so that a second call waits for the same one. */
   private stopping?: Promise<void>;
   private failed?: StateFailure;
@@ -380,10 +711,10 @@ export class Engine {
   private nextItemId: number;
   /**
    * What opening the state of a previous run changed: turns that were running
-   * (now interrupted), requests left unanswered (now expired) and messages
-   * still queued (now dropped).
+   * (now interrupted), requests left unanswered (now expired), messages still
+   * queued (now dropped) and tasks that had not ended (now interrupted).
    */
-  readonly recovered: { turns: TurnRecord[]; requests: RequestRecord[]; messages: MessageRecord[] };
+  readonly recovered: { turns: TurnRecord[]; requests: RequestRecord[]; messages: MessageRecord[]; tasks: TaskRecord[] };
   private idleWaiters: Array<() => void> = [];
   private readonly requests = new Map<number, PendingRequest>();
   /** Every conversation record, by id: the histories of the agents. */
@@ -429,22 +760,288 @@ export class Engine {
       turnTimeoutMs: options.turnTimeoutMs ?? 30 * 60_000,
       interruptGraceMs: options.interruptGraceMs ?? 10_000,
       idleCloseMs: options.idleCloseMs ?? 10 * 60_000,
+      maxDepth: options.maxDepth ?? 3,
+      maxChildren: options.maxChildren ?? 8,
       workDir: resolve(options.workDir ?? '.relay'),
       onUserAsk: options.onUserAsk,
       onFailure: options.onFailure,
     };
     this.exitCapMs = options.exitCapMs ?? EXIT_CAP_MS;
+    const limits = options.attachments ?? {};
+    this.attachmentLimits = Object.freeze({
+      maxImageBytes: limits.maxImageBytes ?? 10 * 1024 * 1024,
+      maxFileBytes: limits.maxFileBytes ?? 20 * 1024 * 1024,
+      maxPerMessage: limits.maxPerMessage ?? 10,
+      maxPending: limits.maxPending ?? 64,
+      maxPendingBytes: limits.maxPendingBytes ?? 256 * 1024 * 1024,
+    });
     this.store = new Store(options.dbPath, { migrations: options.migrations });
+    this.ephemeral = options.dbPath === undefined || options.dbPath === ':memory:';
+    this.attachmentDir = join(this.options.workDir, 'attachments', this.store.stateId);
     this.nextMessageId = this.store.maxId('message') + 1;
     this.nextTurnId = this.store.maxId('turn') + 1;
     this.nextItemId = this.store.maxId('item') + 1;
     this.nextRequestId = this.store.maxId('request') + 1;
+    this.nextTaskId = this.store.maxId('task') + 1;
     for (const record of this.store.all<ConversationRecord>('conversation')) {
       this.conversations.set(record.id, record);
       this.nextConversationId = Math.max(this.nextConversationId, record.id + 1);
       this.nextUse = Math.max(this.nextUse, (record.used ?? 0) + 1);
     }
     this.recovered = this.recover();
+    this.loadAttachments();
+  }
+
+  /**
+   * The attachments of the stored messages, and those added and not used yet,
+   * which the state keeps as pending: the ones whose hour is over go now, file
+   * and record. Nothing else in the folder is touched: a file this state has no
+   * record of may be another's (a copy of the state file shares the folder).
+   */
+  private loadAttachments(): void {
+    for (const message of this.store.all<MessageRecord>('message')) {
+      for (const attachment of message.attachments ?? []) {
+        if (!ATTACHMENT_ID.test(attachment.id) || this.attachmentFiles.has(attachment.id)) continue;
+        this.attachmentFiles.set(attachment.id, { attachment: plain(attachment), used: true });
+      }
+    }
+    const now = Date.now();
+    const done: InternalChange[] = [];
+    for (const { attachment, addedAt } of this.store.all<PendingAttachment>('pending_attachment')) {
+      if (!ATTACHMENT_ID.test(attachment?.id ?? '')) continue;
+      const left = addedAt + UNUSED_ATTACHMENT_MS - now;
+      // A message uses it (it stopped being pending in the same write, so only a file edited by hand
+      // gets here): nothing to clean up.
+      if (this.attachmentFiles.has(attachment.id)) done.push(unpend(attachment.id));
+      else if (left <= 0) {
+        // A file that could not go keeps its record: the clean-up tries again, here or at the next start.
+        if (removeAttachmentFile(this.attachmentPath(attachment)) === 'failed') {
+          this.attachmentFiles.set(attachment.id, { attachment, used: false, expired: true, timer: this.expiry(attachment.id, RETRY_REMOVAL_MS) });
+        } else done.push(unpend(attachment.id));
+      } else this.attachmentFiles.set(attachment.id, { attachment, used: false, timer: this.expiry(attachment.id, left) });
+    }
+    this.write([], done);
+  }
+
+  /** The clean-up of an attachment nobody used, `ms` from now. */
+  private expiry(id: string, ms: number): NodeJS.Timeout {
+    const timer = this.setTimer(() => this.expireAttachment(id), ms);
+    // Nothing waits on it: it must not keep the process alive.
+    timer.unref();
+    return timer;
+  }
+
+  /** Where the content of an attachment is: its id, and an extension that comes from its type only. */
+  private attachmentPath(attachment: Attachment): string {
+    return join(this.attachmentDir, attachment.id + (EXTENSIONS[attachment.mimeType] ?? ''));
+  }
+
+  /** The most an attachment of this MIME type may have, in bytes. Throws if it is not a MIME type. */
+  attachmentLimitFor(mimeType: string): number {
+    return IMAGE_TYPES.includes(mimeOf(mimeType)) ? this.attachmentLimits.maxImageBytes : this.attachmentLimits.maxFileBytes;
+  }
+
+  /**
+   * Keeps a file to attach to messages of the user (`submit`, `dispatch`, `ask`).
+   * `name` is only a label; the engine makes the id, which is the name of the
+   * file on disk, in a folder of its own. Throws if it is not taken: too large,
+   * not a MIME type, content that does not match an image type or PDF. One that
+   * no message uses within an hour is deleted, also across a restart.
+   */
+  addAttachment(input: { name: string; mimeType: string; data: Uint8Array }): Attachment {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    const name = labelOf(input?.name);
+    const mimeType = mimeOf(input?.mimeType);
+    const data = input?.data;
+    if (!(data instanceof Uint8Array)) throw new Error('the content of an attachment must be bytes (a Uint8Array)');
+    const kind = IMAGE_TYPES.includes(mimeType) ? 'image' : 'file';
+    const limit = this.attachmentLimitFor(mimeType);
+    if (data.byteLength > limit) {
+      throw new Error(`${kind === 'image' ? 'an image' : 'a file'} may have at most ${limit} bytes; this one has ${data.byteLength}`);
+    }
+    if (!contentMatches(mimeType, data)) throw new Error(`the content is not of the type it is said to be (${mimeType})`);
+    // Those nobody used yet take space until their hour is over: a ceiling on them, by count and by bytes.
+    let count = 0;
+    let bytes = 0;
+    for (const entry of this.attachmentFiles.values()) {
+      if (entry.used) continue;
+      count++;
+      bytes += entry.attachment.size;
+    }
+    const { maxPending, maxPendingBytes } = this.attachmentLimits;
+    if (count + 1 > maxPending) {
+      throw new Error(`there are already ${count} attachments no message used (at most ${maxPending}); send them, or wait for them to expire`);
+    }
+    if (bytes + data.byteLength > maxPendingBytes) {
+      throw new Error(
+        `the attachments no message used would have ${bytes + data.byteLength} bytes (at most ${maxPendingBytes}); send them, or wait for them to expire`,
+      );
+    }
+    const attachment: Attachment = { id: randomBytes(16).toString('hex'), kind, name, mimeType, size: data.byteLength };
+    const path = this.attachmentPath(attachment);
+    // Recorded before the file is written: a crash in between leaves a record whose clean-up finds no file,
+    // never a file no record knows (that one would stay for good).
+    const pending: PendingAttachment = { attachment, addedAt: Date.now() };
+    this.write([], [{ type: 'pending_attachment', id: attachment.id, record: pending }]);
+    if (this.failed) throw this.failed;
+    // Written at once, not awaited: nothing in the engine changes meanwhile, and the file is whole or
+    // absent when this returns.
+    let fd: number;
+    try {
+      mkdirSync(this.attachmentDir, { recursive: true });
+      // Made here, or not at all: whatever was already at the path is not the engine's to delete.
+      fd = openSync(path, 'wx');
+    } catch (error) {
+      this.write([], [unpend(attachment.id)]);
+      throw error;
+    }
+    try {
+      try {
+        writeFileSync(fd, data);
+      } finally {
+        closeSync(fd);
+      }
+    } catch (error) {
+      // Cut short: its file goes, and its record with it, unless the file stays (then the clean-up tries again).
+      if (removeAttachmentFile(path) !== 'failed') this.write([], [unpend(attachment.id)]);
+      throw error;
+    }
+    this.attachmentFiles.set(attachment.id, { attachment, used: false, timer: this.expiry(attachment.id, UNUSED_ATTACHMENT_MS) });
+    return { ...attachment };
+  }
+
+  /** An attachment no message took in time goes, file and record. */
+  private expireAttachment(id: string): void {
+    const entry = this.attachmentFiles.get(id);
+    if (!entry || entry.used || this.stopped) return;
+    // The file first: the record goes only once the file did (or was not the engine's), so that a
+    // clean-up that failed is tried again, later or at the next start.
+    if (removeAttachmentFile(this.attachmentPath(entry.attachment)) === 'failed') {
+      entry.expired = true;
+      entry.timer = this.expiry(id, RETRY_REMOVAL_MS);
+      return;
+    }
+    this.attachmentFiles.delete(id);
+    this.write([], [unpend(id)]);
+  }
+
+  /**
+   * What is wrong with the file of `attachment`, if anything: it must be a regular
+   * file of the size the engine stored. A file changed from outside is not what
+   * the message says it carries.
+   */
+  private attachmentProblem(attachment: Attachment): string | undefined {
+    let info;
+    try {
+      info = statSync(this.attachmentPath(attachment));
+    } catch {
+      return 'is gone';
+    }
+    if (!info.isFile()) return 'is not a file';
+    if (info.size !== attachment.size) return `changed: it has ${info.size} bytes, not ${attachment.size}`;
+    return undefined;
+  }
+
+  /** The first of these whose file cannot be handed on, and why. */
+  private brokenAttachment(attachments: Attachment[] | undefined): { attachment: Attachment; problem: string } | undefined {
+    for (const attachment of attachments ?? []) {
+      const problem = this.attachmentProblem(attachment);
+      if (problem) return { attachment, problem };
+    }
+    return undefined;
+  }
+
+  /**
+   * An attachment and its content, for a client to show one of a message.
+   * Throws if the id is not one of this engine's attachments, or its file is not
+   * what was stored (gone, not a file, another size). Never reads more than the size stored.
+   */
+  readAttachment(id: string): { attachment: Attachment; data: Uint8Array } {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    if (typeof id !== 'string' || !ATTACHMENT_ID.test(id)) throw new Error('invalid attachment id');
+    const entry = this.attachmentFiles.get(id);
+    if (!entry || entry.expired) throw new Error(`unknown attachment ${id}`);
+    const { attachment } = entry;
+    const refuse = (problem: string) => new Error(`the content of attachment ${JSON.stringify(attachment.name)} (${id}) ${problem}`);
+    const problem = this.attachmentProblem(attachment);
+    if (problem) throw refuse(problem);
+    let fd: number;
+    try {
+      fd = openSync(this.attachmentPath(attachment), 'r');
+    } catch {
+      throw refuse('is gone');
+    }
+    try {
+      // Checked again on what was opened: the file may have changed since.
+      const info = fstatSync(fd);
+      if (!info.isFile() || info.size !== attachment.size) throw refuse(`changed: it has ${info.size} bytes, not ${attachment.size}`);
+      const data = new Uint8Array(attachment.size);
+      let read = 0;
+      while (read < data.length) {
+        const got = readSync(fd, data, read, data.length - read, read);
+        if (got === 0) break;
+        read += got;
+      }
+      if (read !== data.length) throw refuse(`changed: it has ${read} bytes, not ${attachment.size}`);
+      return { attachment: { ...attachment }, data };
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  /** The attachments a message lists, by id. Throws, saying why, when one cannot go with it. */
+  private attachmentsFor(ids: unknown): Attachment[] {
+    if (ids === undefined) return [];
+    if (!Array.isArray(ids)) throw new Error('attachments must be a list of attachment ids');
+    const max = this.attachmentLimits.maxPerMessage;
+    if (ids.length > max) throw new Error(`a message may have at most ${max} attachments; this one has ${ids.length}`);
+    const found: Attachment[] = [];
+    for (const id of ids) {
+      if (typeof id !== 'string' || !ATTACHMENT_ID.test(id)) throw new Error(`invalid attachment id ${JSON.stringify(String(id).slice(0, 40))}`);
+      if (found.some((attachment) => attachment.id === id)) throw new Error(`attachment ${id} is listed twice`);
+      const entry = this.attachmentFiles.get(id);
+      if (!entry || entry.expired) throw new Error(`unknown attachment ${id}: it was not added to this engine, or it was deleted`);
+      const problem = this.attachmentProblem(entry.attachment);
+      if (problem) throw new Error(`the content of attachment ${JSON.stringify(entry.attachment.name)} (${id}) ${problem}`);
+      found.push(entry.attachment);
+    }
+    return found;
+  }
+
+  /**
+   * A message uses them: they stay as long as it does. Returns what takes the
+   * pending ones out of the state, for the write that stores the message.
+   */
+  private claim(attachments: Attachment[]): InternalChange[] {
+    const claimed: InternalChange[] = [];
+    for (const attachment of attachments) {
+      const entry = this.attachmentFiles.get(attachment.id);
+      if (!entry || entry.used) continue;
+      entry.used = true;
+      this.clearTimer(entry.timer);
+      entry.timer = undefined;
+      claimed.push(unpend(attachment.id));
+    }
+    return claimed;
+  }
+
+  /**
+   * How each attachment goes to the agent: in the message itself when its adapter
+   * declares it takes that kind, else as its path in the text.
+   */
+  private handOver(agent: AgentState, attachments: MessageAttachment[]): MessageAttachment[] {
+    const takes = agent.record.capabilities?.attachments;
+    return attachments.map((attachment) => {
+      const inline = attachment.kind === 'image' ? takes?.images === true : takes?.files?.includes(attachment.mimeType) === true;
+      return { ...plain(attachment), delivery: inline ? 'inline' : 'path' };
+    });
+  }
+
+  /** The attachments an adapter puts in the message itself. */
+  private inline(attachments: MessageAttachment[] | undefined): TurnAttachment[] {
+    return (attachments ?? [])
+      .filter((attachment) => attachment.delivery === 'inline')
+      .map((attachment) => ({ ...plain(attachment), path: this.attachmentPath(attachment) }));
   }
 
   /** Closes what a previous run left open; nothing of it is running anymore. */
@@ -473,14 +1070,26 @@ export class Engine {
     const agents = allAgents
       .filter((agent) => agent.busy || agent.held)
       .map((agent): AgentRecord => ({ ...agent, busy: false, held: undefined }));
+    // Nothing of them runs anymore, and nothing wakes whoever delegated them.
+    const tasks = this.store
+      .all<TaskRecord>('task')
+      .filter((task) => task.status === 'running')
+      .map((task): TaskRecord => ({
+        ...task,
+        status: 'interrupted',
+        endedAt: now,
+        result: 'interrupted by a restart',
+        failure: { kind: 'interrupted', sessionReusable: true },
+      }));
     this.commit(
       ...turns.map((record) => ({ type: 'turn' as const, record })),
       ...requests.map((record) => ({ type: 'request' as const, record })),
       ...messages.map((record) => ({ type: 'message' as const, record })),
       ...agents.map((record) => ({ type: 'agent' as const, record })),
+      ...tasks.map((record) => ({ type: 'task' as const, record })),
       ...this.backfill(allAgents, allMessages),
     );
-    return { turns, requests, messages };
+    return { turns, requests, messages, tasks };
   }
 
   /**
@@ -600,6 +1209,7 @@ export class Engine {
       items: this.store.all('item'),
       commands: this.store.all('commands'),
       conversations: this.store.all('conversation'),
+      tasks: this.store.all('task'),
     };
   }
 
@@ -689,16 +1299,26 @@ export class Engine {
     const deadline = Date.now() + this.exitCapMs;
     for (const giveUp of [...this.haltListeners]) giveUp();
     const reason = this.failed ?? new Error('engine stopped');
-    for (const agent of this.agents.values()) {
+    // Removed agents whose turn and process their removal had not ended yet (a write failed first) end here too.
+    for (const agent of [...this.agents.values(), ...this.departed]) {
       for (const message of this.drain(agent)) {
         message.record = { ...message.record, status: 'dropped', reason: reason.message };
-        this.commit({ type: 'message', record: message.record });
+        const ended = message.task && this.endTask(message.task, { status: 'interrupted', result: reason.message });
+        this.commit({ type: 'message', record: message.record }, ...(ended ? ended.changes : []));
         message.reject?.(reason);
+        ended?.after();
       }
       agent.current?.abandon(reason.message);
       this.closeSession(agent);
     }
+    this.departed.clear();
     await this.idle(); // Let the abandoned turns record their end.
+    // Every task ended with its message or its turn; one that did not, ends here.
+    for (const task of [...this.tasks.values()]) {
+      const ended = this.endTask(task, { status: 'interrupted', result: reason.message });
+      this.commit(...ended.changes);
+      ended.after();
+    }
     // Every process the engine opened and that has not gone, those opened or closed during the stop
     // included, as the record says now that everything is closed: the ones not closed yet are killed,
     // and all are waited for at once, up to the one cap.
@@ -733,6 +1353,16 @@ export class Engine {
     this.timers.clear();
     for (const immediate of this.immediates) clearImmediate(immediate);
     this.immediates.clear();
+    // Nothing of a state in memory outlives it: the files the engine made go, and the folder if that
+    // left it empty. A stored state keeps its attachments for the next run.
+    if (this.ephemeral) {
+      for (const { attachment } of this.attachmentFiles.values()) removeAttachmentFile(this.attachmentPath(attachment));
+      try {
+        rmdirSync(this.attachmentDir);
+      } catch {
+        // Not empty (something the engine did not make), or never made.
+      }
+    }
   }
 
   /** `setTimeout`, kept where `stop()` can clear it. */
@@ -803,27 +1433,52 @@ export class Engine {
   private checkName(name: unknown): void {
     if (this.stopped) throw new Error(this.stoppedReason());
     if (name === USER) throw new Error(`"${USER}" is reserved`);
-    if (typeof name !== 'string' || !/^[\w-]+$/.test(name)) throw new Error(`invalid agent name "${String(name)}"`);
+    if (typeof name !== 'string' || !/^[\w-]+$/.test(name)) throw new Error(`invalid agent name ${shown(name)}`);
     if (this.agents.has(name)) throw new Error(`agent "${name}" already exists`);
   }
 
   private add(spec: AgentSpec, forkFrom?: ConversationRef): void {
+    this.commit(...this.prepare(spec, forkFrom));
+  }
+
+  /**
+   * Puts the agent in the engine and returns what stores it, for the caller to
+   * commit. Throws, changing nothing, when it cannot be added. `child` makes it
+   * a child of `parent`, with the capabilities that agent's record has.
+   */
+  private prepare(
+    spec: AgentSpec,
+    forkFrom?: ConversationRef,
+    child?: { parent: string; capabilities?: AdapterCapabilities },
+  ): RecordChange[] {
     this.checkName(spec.name);
     checkModes(spec);
     if (spec.sessionId !== undefined) checkText(spec.sessionId, 'sessionId');
-    spec.adapter.checkSpec?.({ mode: spec.mode, interaction: spec.interaction, options: spec.options ?? {}, mcpName: RELAY });
     // An agent known from a previous run continues its conversation.
     const stored = this.store.all<AgentRecord>('agent').find((agent) => agent.name === spec.name);
+    // An agent known by the name is that agent, of whatever adapter: a child stays the child of its parent, and
+    // does not exist without it (its modes and options are its parent's).
+    const parent = child?.parent ?? stored?.parent;
+    if (!child && parent !== undefined && !this.agents.has(parent)) {
+      throw new Error(`"${spec.name}" was created by ${parent}, which is not in the engine; a child does not come back without its parent`);
+    }
+    // Added again or restored, a child runs with its parent's settings, and its record says so from the start.
+    if (parent !== undefined) {
+      const { mode, interaction, options } = this.childSettings(this.agents.get(parent)!);
+      spec = { ...spec, mode, interaction, options: options && { ...options } };
+    }
+    spec.adapter.checkSpec?.({ mode: spec.mode, interaction: spec.interaction, options: spec.options ?? {}, mcpName: RELAY });
     // Only a CLI of the same kind can continue it; another one starts anew.
     const known = stored?.adapter === spec.adapter.kind ? stored : undefined;
     // What it said of its modes no longer holds if it now asks for others.
     const modesChanged = known && (known.mode !== spec.mode || known.interaction !== spec.interaction);
     const sessionId = spec.sessionId ?? known?.sessionId;
     const fork = forkFrom ?? (sessionId === undefined ? known?.forkFrom : undefined);
+    const capabilities = child?.capabilities ?? spec.adapter.capabilities;
     const record: AgentRecord = {
       name: spec.name,
       adapter: spec.adapter.kind,
-      capabilities: spec.adapter.capabilities && { ...spec.adapter.capabilities },
+      capabilities: capabilities && { ...capabilities },
       role: spec.role,
       model: spec.model,
       cwd: spec.cwd,
@@ -833,6 +1488,7 @@ export class Engine {
       peers: spec.peers,
       sessionId,
       ...(fork ? { forkFrom: fork } : {}),
+      ...(parent ? { parent } : {}),
       busy: false,
       status:
         known?.status && modesChanged
@@ -849,15 +1505,16 @@ export class Engine {
     this.agents.set(spec.name, {
       spec,
       record,
+      since: this.nextTurnId,
       inbox: [],
       busy: false,
       commands: commands && JSON.stringify(commands.commands),
     });
-    this.commit(
+    return [
       { type: 'agent', record },
       ...(sessionId ? this.conversationChanges(record, sessionId, {}) : []),
       ...(borrowed ? [{ type: 'commands' as const, record: { agent: spec.name, commands: borrowed.commands } }] : []),
-    );
+    ];
   }
 
   /**
@@ -878,7 +1535,7 @@ export class Engine {
     if (this.stopped) throw new Error(this.stoppedReason());
     if (this.agents.has(name)) throw new Error(`agent "${name}" already exists`);
     const known = this.agentRecord(name);
-    if (!known) throw new Error(`unknown agent "${name}"`);
+    if (!known) throw new Error(`unknown agent ${shown(name)}`);
     if (adapter.kind !== known.adapter) {
       throw new Error(`${name} ran on a "${known.adapter}" adapter; it cannot be restored on "${adapter.kind}"`);
     }
@@ -901,7 +1558,7 @@ export class Engine {
   ): void {
     if (this.stopped) throw new Error(this.stoppedReason());
     const source = this.agents.get(from);
-    if (!source) throw new Error(`unknown agent "${from}"`);
+    if (!source) throw new Error(`unknown agent ${shown(from)}`);
     this.checkName(spec.name);
     if (this.agentRecord(spec.name)) {
       throw new Error(`"${spec.name}" is the name of an agent the engine knows (removed or of an earlier run); restore it, or choose another name`);
@@ -934,27 +1591,88 @@ export class Engine {
 
   /**
    * Takes an agent out: its running turn is abandoned, its queue dropped and its
-   * process closed. Its conversation id stays in the state, so adding an agent
-   * with the same name later continues it. False if there is no such agent.
+   * process closed, and the agents it created with `delegate` are removed too.
+   * Its conversation id stays in the state, so adding an agent with the same
+   * name later continues it. False if there is no such agent.
    */
   removeAgent(name: string): boolean {
     const agent = this.agents.get(name);
     if (!agent) return false;
+    const attempts = this.attempts;
+    this.batch(() => {
+      // Its children, at every level, go with it, found by the records: one write for all of them.
+      const below = [...this.agents.values()].filter((other) => this.isBelow(other.spec.name, name));
+      const removed = [agent, ...below];
+      for (const one of removed) this.removeOne(one);
+      // What they delegated stops with them, quietly: none of them is there to be woken.
+      const seen = new Set<number>();
+      for (const task of [...this.tasks.values()]) {
+        if (task.owner && removed.includes(task.owner) && !seen.has(task.record.id)) this.stopTask(task.record.id, true, seen);
+      }
+    });
+    this.saved(attempts);
+    return true;
+  }
+
+  /** Takes one agent out (see `removeAgent`), within the batch of the removal. */
+  private removeOne(agent: AgentState): void {
+    const name = agent.spec.name;
+    if (this.agents.get(name) !== agent) return;
     this.agents.delete(name);
     // Its turn, if any, ends abandoned and no longer writes this record.
     agent.record = { ...agent.record, removed: true, busy: false };
-    for (const message of this.drain(agent)) {
+    // All of its queue, the messages on their way into its turn too: the turn ends in this write, and what
+    // the adapter answers for them afterwards writes nothing (they are no longer steering).
+    for (const message of agent.inbox.splice(0)) {
+      if (message.steering) {
+        // Whoever waits for how it went in hears it now, not when (or if) the adapter answers.
+        const entry = [...(agent.current?.steers.values() ?? [])].find((steer) => steer.message === message);
+        if (entry) this.later(() => entry.fallBack(), true);
+      }
+      message.steering = false;
       message.record = { ...message.record, status: 'dropped', reason: 'agent removed' };
-      this.commit({ type: 'message', record: message.record });
-      message.reject?.(new Error(`${name} was removed`));
+      const ended =
+        message.task &&
+        this.endTask(message.task, {
+          status: 'failed',
+          result: `${name} was removed before it started the task`,
+          failure: { kind: 'unknown', sessionReusable: true },
+        });
+      this.commit({ type: 'message', record: message.record }, ...(ended ? ended.changes : []));
+      this.later(() => message.reject?.(this.failed ?? new Error(`${name} was removed`)), true);
+      ended?.after();
     }
     // Now, not when the turn ends: an agent added under the same name meanwhile must not answer them.
     this.expireRequests(agent);
-    // Recorded now, for good: the end of its turn writes only the turn.
+    // The files of the secrets its turn was given go now too, whatever the write does.
+    if (agent.current) this.dropSecrets(agent.current);
+    // Its turn ends now in the state, with the outcome already decided for it, else as abandoned by the
+    // removal; and the task it carried with it. What its end gives later is the same.
+    const current = agent.current;
+    if (current && !current.settled) {
+      current.settled = true;
+      Engine.decide(current, { text: 'agent removed', isError: true }, false);
+      const result = Engine.outcome(current, { text: 'agent removed', isError: true });
+      const failure = failureOf(result);
+      this.commit({
+        type: 'turn',
+        record: { ...current.record(), status: turnStatus(failure), endedAt: Date.now(), text: result.text, failure },
+      });
+      const task = current.message.task;
+      if (task) {
+        const ended = this.endTask(task, this.taskOutcome(name, result, failure));
+        this.commit(...ended.changes);
+        ended.after();
+      }
+    }
+    // Recorded now, for good: the end of its turn writes nothing more.
     this.commit({ type: 'agent', record: agent.record });
-    agent.current?.abandon('agent removed');
-    this.closeSession(agent);
-    return true;
+    this.departed.add(agent);
+    this.later(() => {
+      this.departed.delete(agent);
+      agent.current?.abandon('agent removed');
+      this.closeSession(agent);
+    });
   }
 
   /**
@@ -998,7 +1716,12 @@ export class Engine {
   ): boolean {
     checkModes(changes);
     const agent = this.agents.get(name);
+    if (agent?.record.parent !== undefined && (changes.mode !== undefined || changes.interaction !== undefined || changes.options !== undefined)) {
+      const parent = agent.record.parent;
+      throw new Error(`${name} is a child of ${parent}: its modes and options are those of ${parent}; change them on ${parent}`);
+    }
     if (!agent || agent.record.busy) return false;
+    const attempts = this.attempts;
     const spec = { ...agent.spec };
     if (changes.model !== undefined) spec.model = changes.model ?? undefined;
     if (changes.role !== undefined) spec.role = changes.role ?? undefined;
@@ -1029,7 +1752,9 @@ export class Engine {
         ...(modes ? { mode: undefined, interaction: undefined, permissionMode: undefined } : {}),
       },
     };
-    this.commit({ type: 'agent', record: agent.record });
+    // Its children run with what it runs with now: their records say so.
+    this.commit({ type: 'agent', record: agent.record }, ...this.familyChanges(agent));
+    this.saved(attempts);
     return true;
   }
 
@@ -1038,8 +1763,10 @@ export class Engine {
     if (this.stopped || this.agents.get(agent.spec.name) !== agent) return;
     const next = { ...agent.record.status, ...status };
     if (JSON.stringify(next) === JSON.stringify(agent.record.status ?? {})) return;
+    const modeChanged = next.mode !== agent.record.status?.mode;
     agent.record = { ...agent.record, status: next };
-    this.commit({ type: 'agent', record: agent.record });
+    // The mode in effect for an agent is the one its children run with.
+    this.commit({ type: 'agent', record: agent.record }, ...(modeChanged ? this.familyChanges(agent) : []));
   }
 
   /**
@@ -1050,7 +1777,8 @@ export class Engine {
    * plan mode gets no interaction mode either: it has nothing to switch.
    */
   private modesFor(agent: AgentState): { mode?: RunMode; interaction?: InteractionMode } {
-    const { mode, interaction, capabilities } = agent.record;
+    const { mode, interaction } = this.settingsOf(agent);
+    const { capabilities } = agent.record;
     const offered = capabilities?.modes;
     return {
       mode: mode === undefined || offered === undefined ? undefined : offered.includes(mode) ? mode : 'approval-required',
@@ -1058,18 +1786,89 @@ export class Engine {
     };
   }
 
+  /**
+   * The permission settings `agent` runs with, worked out now. A child's are
+   * not its own: they are what its parent would run with if it opened now (see
+   * `childSettings`), and so on up to the agent nobody created, whose record says
+   * what it asks for. Nothing stored from a session that is over counts.
+   */
+  private settingsOf(agent: AgentState, seen = new Set<AgentState>()): Settings {
+    const parent = agent.record.parent === undefined ? undefined : this.agents.get(agent.record.parent);
+    if (!parent || seen.has(parent)) {
+      return { mode: agent.record.mode, interaction: agent.record.interaction, options: agent.spec.options };
+    }
+    seen.add(agent);
+    return this.childSettings(parent, seen);
+  }
+
+  /**
+   * What a child of `parent` runs with: the run mode the parent would run with
+   * if it opened now (as far as its record says its CLI offers it, and no wider
+   * than a live session of it found it can), its interaction and its options.
+   */
+  private childSettings(parent: AgentState, seen = new Set<AgentState>()): Settings {
+    const above = this.settingsOf(parent, seen);
+    const offered = parent.record.capabilities?.modes;
+    let mode =
+      above.mode === undefined || offered === undefined || offered.includes(above.mode) ? above.mode : 'approval-required';
+    // Only a session that is still there (or opening: its context is set first) says what the parent runs with;
+    // a closed one's status is history.
+    const live = parent.context !== undefined && (parent.session === undefined || parent.session.alive);
+    const said = live ? parent.record.status?.mode : undefined;
+    if (said !== undefined && (mode === undefined || narrower(said, mode))) mode = said;
+    return { mode, interaction: above.interaction, options: above.options };
+  }
+
+  /** Whether `agent` was created, through any number of levels, by the agent named `ancestor`. */
+  private isBelow(agent: string, ancestor: string): boolean {
+    const seen = new Set<string>([agent]);
+    for (let at = this.agentRecord(agent)?.parent; at !== undefined && !seen.has(at); at = this.agentRecord(at)?.parent) {
+      if (at === ancestor) return true;
+      seen.add(at);
+    }
+    return false;
+  }
+
+  /**
+   * The records of the children (at every level) of `agent` that no longer say
+   * the settings they run with, brought up to date: a client sees what a child
+   * of a changed parent will run with.
+   */
+  private familyChanges(agent: AgentState): RecordChange[] {
+    const changes: RecordChange[] = [];
+    for (const other of this.agents.values()) {
+      if (other === agent || !this.isBelow(other.spec.name, agent.spec.name)) continue;
+      const change = this.settle(other);
+      if (change) changes.push(change);
+    }
+    return changes;
+  }
+
+  /** A child's record and spec with the settings it runs with; undefined when they already are. */
+  private settle(agent: AgentState): RecordChange | undefined {
+    if (agent.record.parent === undefined) return undefined;
+    const { mode, interaction, options } = this.settingsOf(agent);
+    const next: AgentRecord = { ...agent.record, mode, interaction, options };
+    if (JSON.stringify(next) === JSON.stringify(agent.record)) return undefined;
+    agent.spec = { ...agent.spec, mode, interaction, options };
+    agent.record = next;
+    return { type: 'agent', record: next };
+  }
+
   /** The CLI changed the interaction mode by itself (a plan was approved): the record follows. */
   private followInteraction(agent: AgentState, interaction: InteractionMode): void {
     if (this.gone(agent)) return;
+    // A child's interaction is its parent's: only its session left plan; the next turn takes it back (`sessionServes`).
+    const own = agent.record.parent === undefined && agent.record.interaction !== undefined;
     const next: AgentRecord = {
       ...agent.record,
-      ...(agent.record.interaction !== undefined ? { interaction } : {}),
+      ...(own ? { interaction } : {}),
       status: { ...agent.record.status, interaction },
     };
     if (JSON.stringify(next) === JSON.stringify(agent.record)) return;
     agent.spec = { ...agent.spec, interaction: next.interaction };
     agent.record = next;
-    this.commit({ type: 'agent', record: agent.record });
+    this.commit({ type: 'agent', record: agent.record }, ...this.familyChanges(agent));
   }
 
   /** Whether `context` is still the live session of an agent that is still here. */
@@ -1105,7 +1904,7 @@ export class Engine {
         if (!serving()) throw gone();
         return this.peersOf(name);
       },
-      ask: (to, text) => (serving() ? this.askAs(name, to, text, 'queue', context) : Promise.reject(gone())),
+      ask: (to, text) => (serving() ? this.answer(this.askAs(name, to, text, 'queue', context)) : Promise.reject(gone())),
       send: (to, text) => {
         if (!serving()) throw gone();
         this.send(name, to, text);
@@ -1116,6 +1915,25 @@ export class Engine {
         if (!serving()) throw gone();
         return this.submitOutput(context!, json);
       },
+      delegate: (request) => {
+        if (!serving()) throw gone();
+        const { record } = this.delegateAs(context!.agent, request);
+        return { taskId: record.id, agent: record.to };
+      },
+      taskStatus: (taskId) => {
+        if (!serving()) throw gone();
+        return this.ownTask(context!.agent, taskId);
+      },
+      taskCancel: (taskId) => {
+        try {
+          if (!serving()) throw gone();
+          this.ownTask(context!.agent, taskId);
+        } catch (error) {
+          return Promise.reject(error);
+        }
+        // It hears how the task ended from the tool: no wake-up besides.
+        return this.cancelling(taskId, true);
+      },
     };
   }
 
@@ -1125,11 +1943,24 @@ export class Engine {
     const known = agent.record.capabilities?.modes;
     // A session only finds modes missing: corrections take modes away, never add one back.
     const modes = capabilities.modes && known ? known.filter((mode) => capabilities.modes!.includes(mode)) : known;
-    const next = { ...agent.record.capabilities, ...capabilities, ...(modes ? { modes } : {}) };
+    // The same for attachments: a session only finds the CLI takes less than declared.
+    const declared = agent.record.capabilities?.attachments;
+    const found = capabilities.attachments;
+    const attachments =
+      found && declared
+        ? {
+            ...(declared.images !== undefined ? { images: declared.images && found.images !== false } : {}),
+            ...(declared.files ? { files: declared.files.filter((type) => !found.files || found.files.includes(type)) } : {}),
+            ...(declared.steer !== undefined ? { steer: declared.steer && found.steer !== false } : {}),
+          }
+        : declared;
+    const next = { ...agent.record.capabilities, ...capabilities, ...(modes ? { modes } : {}), ...(attachments ? { attachments } : {}) };
     if (!known) delete next.modes;
+    if (!declared) delete next.attachments;
     if (JSON.stringify(next) === JSON.stringify(agent.record.capabilities ?? {})) return;
     agent.record = { ...agent.record, capabilities: next };
-    this.commit({ type: 'agent', record: agent.record });
+    // What it offers bounds the mode its children run with.
+    this.commit({ type: 'agent', record: agent.record }, ...this.familyChanges(agent));
   }
 
   private setCommands(agent: AgentState, commands: AgentCommand[]): void {
@@ -1175,12 +2006,20 @@ export class Engine {
     to: string,
     text: string,
     mode: DeliveryMode = 'queue',
-    options: { outputSchema?: JsonSchema } = {},
+    options: { attachments?: string[]; outputSchema?: JsonSchema } = {},
   ): Promise<string> {
-    if (options.outputSchema !== undefined && from !== USER) {
-      return Promise.reject(new Error('only a message of the user can ask for structured output'));
+    try {
+      checkDeliveryMode(mode);
+    } catch (error) {
+      return Promise.reject(error);
     }
-    return this.askAs(from, to, text, mode, undefined, options.outputSchema);
+    if (options.attachments !== undefined && from !== USER) {
+      return Promise.reject(new Error('only messages of the user carry attachments'));
+    }
+    if (options.outputSchema !== undefined && from !== USER) {
+      return Promise.reject(new Error('only a message of the user can ask for structured output; an agent asks for one with delegate'));
+    }
+    return this.answer(this.askAs(from, to, text, mode, undefined, options.attachments, options.outputSchema));
   }
 
   /** `ask`; from the bridge, `context` is the session that asked. */
@@ -1190,12 +2029,14 @@ export class Engine {
     text: string,
     mode: DeliveryMode,
     context?: SessionContext,
+    attachments?: string[],
     outputSchema?: JsonSchema,
   ): Promise<string> {
     if (from === USER && to !== USER) {
       return new Promise<string>((resolve, reject) => {
         try {
-          this.deliver(to, text, 'ask', mode, { resolve, reject }, outputSchema);
+          // The answer is what is awaited here; a failure reaches it through the message.
+          this.deliver(to, text, 'ask', mode, { resolve, reject }, attachments, outputSchema).delivery.catch(() => {});
         } catch (error) {
           reject(error);
         }
@@ -1226,26 +2067,33 @@ export class Engine {
    * the turn it starts (or of the running turn it went into), seen in the
    * events. Returns the message as it is now; with `steer` or `auto` it may
    * still be on its way into the running turn: `dispatch` waits for that.
-   * Throws if it cannot be delivered.
+   * Throws if it cannot be delivered. `attachments` are ids that `addAttachment` gave.
    */
   submit(
     to: string,
     text: string,
     kind: MessageKind = 'ask',
     mode: DeliveryMode = 'queue',
+    attachments?: string[],
     options: { outputSchema?: JsonSchema } = {},
   ): MessageRecord {
-    return this.deliver(to, text, kind, mode, {}, options.outputSchema).record;
+    const { record, delivery } = this.deliver(to, text, kind, mode, {}, attachments, options.outputSchema);
+    // Nobody waits for how it went in here: a failure to write it stops the engine, which says so.
+    delivery.catch(() => {});
+    return record;
   }
 
   /** `submit`, resolving once it is known how the message was handed over. Rejects if it cannot be delivered. */
   async dispatch(
     to: string,
     text: string,
-    options: { kind?: MessageKind; mode?: DeliveryMode; outputSchema?: JsonSchema } = {},
+    options: { kind?: MessageKind; mode?: DeliveryMode; attachments?: string[]; outputSchema?: JsonSchema } = {},
   ): Promise<Dispatched> {
-    const { message, delivery } = this.deliver(to, text, options.kind ?? 'ask', options.mode ?? 'queue', {}, options.outputSchema);
-    return { delivery: await delivery, message: message.record };
+    // Only an absent field takes the default: null is a value, and refused as one.
+    const kind = options.kind === undefined ? 'ask' : options.kind;
+    const mode = options.mode === undefined ? 'queue' : options.mode;
+    const { message, delivery } = this.deliver(to, text, kind, mode, {}, options.attachments, options.outputSchema);
+    return this.answer(delivery.then((how) => ({ delivery: how, message: message.record })));
   }
 
   private deliver(
@@ -1254,24 +2102,50 @@ export class Engine {
     kind: MessageKind,
     mode: DeliveryMode,
     waiter: Pick<Message, 'resolve' | 'reject'> = {},
+    attachmentIds?: unknown,
     outputSchema?: JsonSchema,
   ): { record: MessageRecord; message: Message; delivery: Promise<Delivery> } {
+    // Tasks and their results are made by the engine only, with what they carry.
+    if (kind !== 'ask' && kind !== 'send') throw new Error(`a message of the user is of kind "ask" or "send", not "${String(kind)}"`);
+    checkDeliveryMode(mode);
     // Checked before anything is stored: an unsupported schema is the sender's mistake.
     if (outputSchema !== undefined) {
       checkSchema(outputSchema);
-      if (/^\/\S/.test(text)) throw new Error('a command of the agent cannot ask for structured output');
+      if (isCommand(text)) throw new Error('a command of the agent cannot ask for structured output');
     }
+    const attempts = this.attempts;
     this.turns = 0;
     const refusal = to === USER ? 'the user cannot message themselves' : this.refusal(USER, to, kind);
     if (refusal) throw this.reject(USER, to, kind, refusal);
+    let attachments: Attachment[];
+    try {
+      attachments = this.attachmentsFor(attachmentIds);
+      // A command runs in the CLI as it is: nothing would take the files to the agent.
+      if (attachments.length > 0 && isCommand(text)) {
+        throw new Error('a command of the agent (a text that starts with "/") takes no attachments');
+      }
+    } catch (error) {
+      throw this.reject(USER, to, kind, error instanceof Error ? error.message : String(error));
+    }
     const agent = this.agents.get(to)!;
     this.release(agent);
-    const record = this.message(USER, to, kind, text, 'queued');
-    const message: Message = { record: outputSchema ? { ...record, outputSchema } : record, ...waiter };
+    const fresh = this.message(USER, to, kind, text, 'queued');
+    const message: Message = {
+      record: {
+        ...fresh,
+        ...(attachments.length ? { attachments: attachments.map((attachment) => ({ ...attachment })) } : {}),
+        ...(outputSchema ? { outputSchema } : {}),
+      },
+      ...waiter,
+    };
+    // Used from now on, in this same step: the hourly clean-up cannot take them before the message is stored,
+    // and the state stops counting them as pending in the write that stores it.
+    message.claims = this.claim(attachments);
     const current = agent.current;
     // A message that asks for structured output needs a turn of its own: it never steers.
-    if ((mode === 'steer' || mode === 'auto') && !outputSchema && current && this.canSteer(agent, text)) {
+    if ((mode === 'steer' || mode === 'auto') && !outputSchema && current && this.canSteer(agent, message.record)) {
       const delivery = this.steer(agent, current, message);
+      this.saved(attempts);
       return { record: message.record, message, delivery };
     }
     const interrupting = mode === 'interrupt' && agent.current !== undefined;
@@ -1279,9 +2153,10 @@ export class Engine {
     if (interrupting) agent.current!.interrupting = true;
     this.enqueue(message, interrupting);
     // Taken before the interrupt: a listener may already have changed it.
-    const queued = message.record;
-    if (interrupting && agent.current) this.interrupt(to);
-    return { record: queued, message, delivery: Promise.resolve(queued.status === 'started' ? 'started' : 'queued') };
+    const record = message.record;
+    if (interrupting && agent.current) this.stopTurns(to);
+    this.saved(attempts);
+    return { record, message, delivery: Promise.resolve(record.status === 'started' ? 'started' : 'queued') };
   }
 
   /** Why `agent` can take no message anymore, if it cannot. */
@@ -1291,13 +2166,18 @@ export class Engine {
     return undefined;
   }
 
-  /** Whether a message of the user with `text` may go into the turn `agent` is running. */
-  private canSteer(agent: AgentState, text: string): boolean {
+  /** Whether this message of the user may go into the turn `agent` is running. */
+  private canSteer(agent: AgentState, message: MessageRecord): boolean {
     const current = agent.current;
     if (!current || current.command || current.interrupting || current.ending) return false;
     if (!agent.record.capabilities?.steer || !current.session?.steer) return false;
     // A command of the agent's CLI needs a turn of its own.
-    if (/^\/\S/.test(text)) return false;
+    if (isCommand(message.text)) return false;
+    // Attachments the adapter cannot take into a running turn wait for a turn of their own,
+    // as do those whose files are gone: that turn says so.
+    if (message.attachments?.length) {
+      if (!agent.record.capabilities.attachments?.steer || this.brokenAttachment(message.attachments)) return false;
+    }
     // The agent is stopped on a question to the user: the answer is what it waits for.
     for (const pending of this.requests.values()) if (pending.record.agent === agent.spec.name) return false;
     return true;
@@ -1308,10 +2188,14 @@ export class Engine {
    * until the adapter answers: taken, it joins the turn; refused, it stays queued.
    */
   private steer(agent: AgentState, current: CurrentTurn, message: Message): Promise<Delivery> {
+    this.place(agent, message);
+    this.commitMessage(message);
+    return this.steerIn(agent, current, message);
+  }
+
+  /** Hands a message already in the queue, and stored there, to the running turn: see `steer`. */
+  private steerIn(agent: AgentState, current: CurrentTurn, message: Message): Promise<Delivery> {
     message.steering = true;
-    agent.inbox.push(message);
-    message.record = { ...message.record, order: this.orderAtEnd(agent) };
-    this.commit({ type: 'message', record: message.record });
     // Not saved: the engine is shutting down and drops it with the queue; the adapter never hears of it.
     if (this.failed) {
       message.steering = false;
@@ -1325,35 +2209,65 @@ export class Engine {
         resolve(deliveryOf(message));
       };
     });
+    // Resolved by the one write that takes it into the turn, however that comes (see below).
+    let written!: (delivery: Delivery) => void;
+    const takenIn = new Promise<Delivery>((resolve) => (written = resolve));
+    message.takenIn = () => written(deliveryOf(message));
     // Known before the adapter has it: it may say where the agent took it in right away.
-    const entry = { message, outcome: fellBack, fallBack };
+    const entry = { message, outcome: fellBack, decided: fellBack as Promise<unknown>, fallBack };
     current.steers.set(id, entry);
     let accepted: Promise<boolean>;
     try {
-      accepted = current.session!.steer!(this.frame(message), id).catch(() => false);
+      // Decided now, as it goes; stored with the message once it is in the turn.
+      const handing = message.record.attachments && this.handOver(agent, message.record.attachments);
+      message.handing = handing;
+      const inline = this.inline(handing);
+      accepted = current.session!.steer!(this.frame(message, handing), id, ...(inline.length ? [inline] : [])).catch(
+        () => false,
+      );
     } catch {
       accepted = Promise.resolve(false);
     }
-    const answered = accepted.then((ok): Delivery => {
+    const answered = accepted.then((ok): Delivery | Promise<Delivery> => {
       // Already decided: taken in where the adapter said, or when the turn ended.
       if (!message.steering) return deliveryOf(message);
       if (!ok) return this.unsteer(agent, message);
-      this.takeIn(agent, current, message);
-      return 'steered';
+      // Taken, but not stored yet: the message, the `delivered` of the results it carries and its item go in
+      // one write, when the agent reads it (`steered`), or, if it never says, when the turn ends.
+      return takenIn;
     });
+    // What the turn waits for before it closes: the adapter's answer, not the write (which may come at its end).
+    entry.decided = Promise.race([accepted, fellBack]);
     entry.outcome = Promise.race([answered, fellBack]);
     return entry.outcome;
   }
 
   /** `message` went into `current`: the turn's result answers it. */
-  private takeIn(agent: AgentState, current: CurrentTurn, message: Message): void {
+  private takeIn(agent: AgentState, current: CurrentTurn, message: Message, also: RecordChange[] = []): void {
     if (!message.steering) return;
     message.steering = false;
     const index = agent.inbox.indexOf(message);
     if (index >= 0) agent.inbox.splice(index, 1);
-    message.record = { ...message.record, status: 'started', turn: current.turn, steered: true };
+    message.record = {
+      ...message.record,
+      status: 'started',
+      turn: current.turn,
+      steered: true,
+      ...(message.handing ? { attachments: message.handing } : {}),
+    };
+    message.handing = undefined;
     current.steered.push(message);
-    this.commit({ type: 'message', record: message.record });
+    this.commit({ type: 'message', record: message.record }, ...this.deliveredChanges(message), ...also);
+    message.takenIn?.();
+    message.takenIn = undefined;
+  }
+
+  /** The tasks whose results `message` carries, now that it reached its receiver. */
+  private deliveredChanges(message: Message): RecordChange[] {
+    if (!message.results) return [];
+    const changed = message.results.filter((record) => !record.delivered).map((record) => ({ ...record, delivered: true }));
+    message.results = message.results.map((record) => changed.find((next) => next.id === record.id) ?? record);
+    return changed.map((record) => ({ type: 'task' as const, record }));
   }
 
   /**
@@ -1362,6 +2276,8 @@ export class Engine {
    */
   private unsteer(agent: AgentState, message: Message): Delivery {
     message.steering = false;
+    // Back in the queue: how its attachments go is decided again when it starts.
+    message.handing = undefined;
     const index = agent.inbox.indexOf(message);
     if (index < 0) return deliveryOf(message);
     const gone = this.gone(agent);
@@ -1391,27 +2307,372 @@ export class Engine {
   }
 
   /**
+   * The user hands `text` to agent `to` as a task: a turn of `to`, whose answer
+   * is the task's result (nobody is woken with it: it stays in the record).
+   * Returns the task as it is now. Throws if it cannot be delivered.
+   */
+  delegate(to: string, text: string): TaskRecord {
+    this.turns = 0;
+    return this.delegateAs(undefined, { task: text, agent: to }).record;
+  }
+
+  /**
+   * Hands a task to `request.agent`, or to a child of `owner` made for it when
+   * none is named. `owner` is the agent object that delegates, in a turn of its
+   * own; undefined for the user. The task, its message and the child are stored
+   * in one write.
+   */
+  private delegateAs(owner: AgentState | undefined, request: DelegateRequest): TaskState {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    if (typeof request !== 'object' || request === null) throw new Error('delegate needs a task');
+    // A task is text only: attachments are for messages of the user.
+    if ('attachments' in request) throw new Error('a task carries no attachments');
+    const text = checkText(request.task, 'task');
+    const from = owner?.spec.name ?? USER;
+    let turn: number | undefined;
+    if (owner) {
+      const current = owner.current;
+      // A task belongs to the turn that delegated it: that is what stopping the turn cancels.
+      if (!current) throw new Error('tasks are delegated during a turn');
+      if (current.interrupting || current.ending) throw new Error('your turn is ending or being stopped; delegate nothing more');
+      turn = current.turn;
+    }
+    const changes: RecordChange[] = [];
+    let target: AgentState;
+    let child = false;
+    if (request.agent !== undefined) {
+      if (request.name !== undefined || request.role !== undefined || request.model !== undefined) {
+        throw new Error('name, role and model describe a helper to create; leave them out when you name an agent');
+      }
+      const to = checkText(request.agent, 'agent');
+      if (to === USER) throw this.reject(from, to, 'task', 'the user takes no tasks; use send to tell them something');
+      const refusal = this.refusal(from, to, 'task');
+      if (refusal) throw this.reject(from, to, 'task', refusal);
+      target = this.agents.get(to)!;
+    } else {
+      if (!owner) throw new Error('a task of the user needs an agent');
+      if (this.turns + this.queued() >= this.options.maxTurns) {
+        throw new Error(`turn budget of this session (${this.options.maxTurns}) is exhausted; finish your work with what you have`);
+      }
+      target = this.makeChild(owner, request, changes);
+      child = true;
+    }
+    // A message of the user lets a held agent go on, a task as any other.
+    if (!owner && target.record.held) {
+      target.record = { ...target.record, held: undefined };
+      changes.push({ type: 'agent', record: target.record });
+    }
+    const message: Message = { record: this.message(from, target.spec.name, 'task', text, 'queued') };
+    const record: TaskRecord = {
+      id: this.nextTaskId++,
+      from,
+      to: target.spec.name,
+      messageId: message.record.id,
+      text,
+      status: 'running',
+      createdAt: Date.now(),
+      delivered: false,
+      ...(turn !== undefined ? { turn } : {}),
+      ...(child ? { child: true } : {}),
+    };
+    const task: TaskState = { record, owner, message };
+    message.task = task;
+    this.tasks.set(record.id, task);
+    changes.push(this.place(target, message), { type: 'task', record });
+    const attempts = this.attempts;
+    this.commit(...changes);
+    // Not saved: the engine is shutting down, and ends the task with the queue.
+    this.saved(attempts);
+    this.pump(target);
+    // Nor the start of its turn.
+    this.saved(attempts);
+    return task;
+  }
+
+  /**
+   * Adds a child of `owner` for a task, putting what stores it (and the parent's
+   * new peer) in `changes`. It runs as its parent: same adapter, directory,
+   * options, modes and what the parent's record says its CLI offers; only its
+   * name, role and model come from the request, checked. It talks to its parent only.
+   */
+  private makeChild(owner: AgentState, request: DelegateRequest, changes: RecordChange[]): AgentState {
+    const parent = owner.spec.name;
+    const depth = this.depthOf(parent) + 1;
+    if (depth > this.options.maxDepth) {
+      throw new Error(
+        `you cannot create a helper: it would be ${depth} levels below an agent nobody created, and the limit is ${this.options.maxDepth}. Delegate to an agent you can contact, or do the work yourself`,
+      );
+    }
+    const children = [...this.agents.values()].filter((agent) => agent.record.parent === parent).length;
+    if (children >= this.options.maxChildren) {
+      throw new Error(
+        `you already have ${children} helpers, the most allowed; delegate to one of them (list_agents) instead of creating another`,
+      );
+    }
+    let name: string;
+    if (request.name !== undefined) {
+      name = checkText(request.name, 'name');
+      if (name.length > MAX_NAME_LENGTH) throw new Error(`name must have at most ${MAX_NAME_LENGTH} characters`);
+      this.checkName(name);
+      // Known by the name, it would be that agent, with its conversation and history.
+      if (this.agentRecord(name)) throw new Error(`"${name}" is the name of an agent the engine knows; choose another`);
+    } else {
+      // Within the limit of a given name: the parent's part is cut, never the number.
+      const generated = (n: number) => `${parent.slice(0, MAX_NAME_LENGTH - String(n).length - 1)}-${n}`;
+      let n = 1;
+      while (this.agentRecord(generated(n))) n++;
+      name = generated(n);
+    }
+    const model = request.model === undefined ? owner.spec.model : checkModel(request.model);
+    const role =
+      request.role === undefined ? `Helper of ${parent}: carries out the tasks it delegates.` : checkRole(request.role);
+    const spec: AgentSpec = {
+      name,
+      adapter: owner.spec.adapter,
+      role,
+      cwd: owner.spec.cwd,
+      model,
+      peers: [parent],
+      // Not its own: the parent's, as they are now (`childSettings`), and so for as long as it lives.
+      ...this.childSettings(owner),
+    };
+    changes.push(...this.prepare(spec, undefined, { parent, capabilities: owner.record.capabilities }));
+    // The parent may reach it.
+    const peers = owner.spec.peers;
+    if (peers && !peers.includes(name)) {
+      owner.spec = { ...owner.spec, peers: [...peers, name] };
+      owner.record = { ...owner.record, peers: owner.spec.peers };
+      changes.push({ type: 'agent', record: owner.record });
+    }
+    return this.agents.get(name)!;
+  }
+
+  /** How many agents created the line that leads to `name`: 0 for one nobody created. */
+  private depthOf(name: string): number {
+    let depth = 0;
+    const seen = new Set<string>([name]);
+    for (let at = this.agentRecord(name)?.parent; at !== undefined && !seen.has(at); at = this.agentRecord(at)?.parent) {
+      seen.add(at);
+      depth++;
+    }
+    return depth;
+  }
+
+  /**
+   * Task `id`, if `agent` (this very object, not another under its name) delegated
+   * it. Throws otherwise.
+   */
+  private ownTask(agent: AgentState, id: number): TaskRecord {
+    const record = this.tasks.get(id)?.record ?? (Number.isInteger(id) ? this.store.get<TaskRecord>('task', String(id)) : undefined);
+    // Its turns, and so its tasks, have ids from `since` on: one added again under the name has none of the earlier one's.
+    if (!record || record.from !== agent.spec.name || record.turn === undefined || record.turn < agent.since) {
+      throw new Error(`task ${id} is not one you delegated`);
+    }
+    return record;
+  }
+
+  /**
+   * Stops task `id`, decided at once: one still queued is taken out of the
+   * queue; one running ends `cancelled` now, and its turn is asked to stop,
+   * along with the tasks that turn delegated (in one write with it). Resolves
+   * with the task as it is then (it may have ended otherwise first). Whoever
+   * delegated it is woken with the outcome. Rejects for a task the engine does
+   * not know, and with the `StateFailure` if the write failed.
+   */
+  cancelTask(id: number): Promise<TaskRecord> {
+    if (this.stopped) return Promise.reject(new Error(this.stoppedReason()));
+    return this.cancelling(id, false);
+  }
+
+  /** `cancelTask`, as one write; `quiet` ends it waking nobody. */
+  private cancelling(id: number, quiet: boolean): Promise<TaskRecord> {
+    const attempts = this.attempts;
+    try {
+      const record = this.batch(() => this.stopTask(id, quiet, new Set()));
+      this.saved(attempts);
+      return this.answer(Promise.resolve(record));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  /** Stops a task within a batch (see `cancelTask`); `seen` holds the tasks a cascade already reached. */
+  private stopTask(id: number, quiet: boolean, seen: Set<number>): TaskRecord {
+    const task = this.tasks.get(id);
+    if (!task) {
+      const known = Number.isInteger(id) ? this.store.get<TaskRecord>('task', String(id)) : undefined;
+      if (!known) throw new Error(`unknown task ${id}`);
+      return known;
+    }
+    seen.add(id);
+    if (quiet) task.quiet = true;
+    task.cancelling = true;
+    const { message } = task;
+    const to = this.agents.get(task.record.to);
+    const index = to ? to.inbox.indexOf(message) : -1;
+    if (to && index >= 0) {
+      to.inbox.splice(index, 1);
+      message.record = { ...message.record, status: 'cancelled', reason: 'task cancelled' };
+      const end = this.endTask(task, { status: 'cancelled', result: 'cancelled before it started' });
+      this.commit({ type: 'message', record: message.record }, ...end.changes);
+      end.after();
+      return task.record;
+    }
+    // Decided now, not when the turn stops: that may wait for a process to end.
+    const end = this.endTask(task, { status: 'cancelled', result: `cancelled while ${task.record.to} worked on it; it gave no result` });
+    this.commit(...end.changes);
+    end.after();
+    if (to?.current && to.current.turn === message.record.turn) {
+      // Decided: the turn ends interrupted, whatever answer comes after.
+      Engine.decide(to.current, INTERRUPTED, false);
+      this.stopTurn(to, to.current, { tasks: true, seen });
+    }
+    return task.record;
+  }
+
+  /** How a task ends with the turn of `agent` that carried it out. */
+  private taskOutcome(agent: string, result: TurnResult, failure: TurnRecord['failure']): TaskOutcome {
+    if (!failure) return { status: 'completed', result: result.text };
+    return {
+      status: failure.kind === 'interrupted' ? 'interrupted' : 'failed',
+      result: this.explain(agent, result.text, failure),
+      failure,
+    };
+  }
+
+  /**
+   * Ends a task, once: returns what stores it, and the wake-up of whoever
+   * delegated it, for the caller to commit, and what to do right after the
+   * commit. After a cancel, an end without an answer is `cancelled`; after a
+   * stop, `interrupted`. The wake-up goes only to the agent object that
+   * delegated it, still in the engine: into its running turn when it can take a
+   * message there, else into its queue, joined to a wake-up that has not started.
+   */
+  private endTask(task: TaskState, outcome: TaskOutcome): { changes: RecordChange[]; after: () => void } {
+    if (task.ended) return { changes: [], after: () => {} };
+    task.ended = true;
+    this.tasks.delete(task.record.id);
+    let { status, result } = outcome;
+    if (status !== 'completed' && task.cancelling) {
+      if (status !== 'cancelled') result = `cancelled while ${task.record.to} worked on it; it gave no result`;
+      status = 'cancelled';
+    } else if (status !== 'completed' && this.stopped) status = 'interrupted';
+    const failure: TaskRecord['failure'] =
+      status === 'completed'
+        ? undefined
+        : status === 'failed'
+          ? (outcome.failure ?? { kind: 'unknown', sessionReusable: true })
+          : { kind: 'interrupted', sessionReusable: true };
+    const { owner } = task;
+    const wakes = owner !== undefined && !task.quiet && !this.stopped && this.agents.get(owner.spec.name) === owner;
+    const joined = wakes
+      ? owner.inbox.find((queued) => queued.results !== undefined && !queued.steering && queued.record.status === 'queued')
+      : undefined;
+    const wake: Message | undefined = !wakes
+      ? undefined
+      : (joined ?? { record: this.message(task.record.to, owner.spec.name, 'task_result', '', 'queued'), results: [] });
+    const { failure: _failure, ...rest } = task.record;
+    const record: TaskRecord = {
+      ...rest,
+      status,
+      result,
+      ...(failure ? { failure } : {}),
+      endedAt: Date.now(),
+      ...(wake ? { wake: wake.record.id } : {}),
+    };
+    task.record = record;
+    const changes: RecordChange[] = [{ type: 'task', record }];
+    let after = () => {};
+    if (wake && owner) {
+      wake.results = [...(wake.results ?? []), record];
+      wake.record = { ...wake.record, text: wakeText(wake.results), tasks: wake.results.map((result) => result.id) };
+      if (joined) changes.push({ type: 'message', record: wake.record });
+      else {
+        const current = owner.current;
+        // The exception to "only the user steers": a result may go into the turn that waits for it.
+        const steering = current !== undefined && this.canSteer(owner, wake.record);
+        changes.push(this.place(owner, wake));
+        after = () => {
+          // Run after the write: the wake-up must still be waiting, for an agent that is still here.
+          if (this.stopped || this.agents.get(owner.spec.name) !== owner) return;
+          if (!owner.inbox.includes(wake) || wake.steering || wake.record.status !== 'queued') return;
+          if (steering && owner.current === current && this.canSteer(owner, wake.record)) void this.steerIn(owner, current, wake);
+          else this.pump(owner);
+        };
+      }
+    }
+    // Within a batch, what reaches the other agent follows the write.
+    return { changes, after: () => this.later(after) };
+  }
+
+  /**
    * Stops the turn `name` is running (every running turn when omitted). The
    * turn ends as interrupted and whoever was waiting on it is told so. With
    * `hold`, the agent does not start the next message of its queue until
-   * `resume` or a new message of the user. Returns how many turns were asked to stop.
+   * `resume` or a new message of the user. With `tasks`, the tasks the turn
+   * delegated are cancelled too, and theirs in turn. Returns how many turns were asked to stop.
    */
-  interrupt(name?: string, options: { hold?: boolean } = {}): number {
+  interrupt(name?: string, options: { hold?: boolean; tasks?: boolean } = {}): number {
+    const attempts = this.attempts;
+    // The hold, and each task cancelled with what it delegated: one write.
+    const count = this.batch(() => this.stopTurns(name, options));
+    this.saved(attempts);
+    return count;
+  }
+
+  /** `interrupt`, for the engine's own use: never throws. */
+  private stopTurns(name: string | undefined, options: { hold?: boolean; tasks?: boolean } = {}): number {
     let count = 0;
     for (const agent of [...this.agents.values()]) {
       const current = agent.current;
       if ((name === undefined || agent.spec.name === name) && current) {
         count++;
-        // Stopping before anyone hears of it: no message may steer into it meanwhile.
-        current.interrupting = true;
-        if (options.hold && !agent.record.held) {
-          agent.record = { ...agent.record, held: true };
-          this.commit({ type: 'agent', record: agent.record });
-        }
-        current.interrupt();
+        this.stopTurn(agent, current, { hold: options.hold, tasks: options.tasks });
       }
     }
     return count;
+  }
+
+  /**
+   * Decides how `current` ends, unless that was decided already: the first
+   * outcome decided stands. A hard decision after a soft one (a cancel after an
+   * interrupt) keeps the first outcome and no longer lets an answer stand over it.
+   */
+  private static decide(current: CurrentTurn, result: TurnResult, soft: boolean): void {
+    if (!current.decision) current.decision = { result, soft };
+    else if (!soft) current.decision.soft = false;
+  }
+
+  /** How `current` ends, given what its adapter (or its stop) gave: the outcome decided first, if any. */
+  private static outcome(current: CurrentTurn, given: TurnResult): TurnResult {
+    const decided = current.decision;
+    if (!decided || (decided.soft && !given.isError)) return given;
+    // The conversation the adapter said it is in holds, whatever the outcome.
+    return { ...decided.result, sessionId: given.sessionId, costUsd: given.costUsd, usage: given.usage };
+  }
+
+  /** Asks a running turn to stop; with `tasks`, cancels quietly what it delegated (`seen` against loops). */
+  private stopTurn(
+    agent: AgentState,
+    current: CurrentTurn,
+    options: { hold?: boolean; tasks?: boolean; seen?: Set<number> },
+  ): void {
+    // Stopping before anyone hears of it: no message may steer into it, and it delegates nothing more.
+    current.interrupting = true;
+    Engine.decide(current, INTERRUPTED, true);
+    if (options.hold && !agent.record.held) {
+      agent.record = { ...agent.record, held: true };
+      this.commit({ type: 'agent', record: agent.record });
+    }
+    // The adapter hears of it once the hold is written, if the turn still runs then.
+    this.later(() => {
+      if (agent.current === current) current.interrupt();
+    });
+    if (!options.tasks) return;
+    const seen = options.seen ?? new Set<number>();
+    for (const task of [...this.tasks.values()]) {
+      if (task.record.turn === current.turn && !seen.has(task.record.id)) this.stopTask(task.record.id, true, seen);
+    }
   }
 
   /** Lets a held agent go on with its queue. False if there is no such agent. */
@@ -1447,11 +2708,19 @@ export class Engine {
     if (!found) return false;
     const { message } = found;
     if (message.record.from !== USER) throw new Error(`message ${id} is not the user's`);
-    if (message.record.outputSchema && /^\/\S/.test(text)) {
+    if (message.record.outputSchema && isCommand(text)) {
       throw new Error(`message ${id} asks for structured output; a command of the agent cannot`);
     }
+    const attempts = this.attempts;
+    if (message.record.attachments?.length && isCommand(text)) {
+      throw new Error('a command of the agent (a text that starts with "/") takes no attachments');
+    }
     message.record = { ...message.record, text };
-    this.commit({ type: 'message', record: message.record });
+    // A task of the user says what was asked: the same text.
+    const task = message.task;
+    if (task) task.record = { ...task.record, text };
+    this.commit({ type: 'message', record: message.record }, ...(task ? [{ type: 'task' as const, record: task.record }] : []));
+    this.saved(attempts);
     return true;
   }
 
@@ -1463,9 +2732,13 @@ export class Engine {
     const found = this.queuedMessage(id);
     if (!found) return false;
     const { agent, message } = found;
+    const attempts = this.attempts;
     agent.inbox.splice(agent.inbox.indexOf(message), 1);
     message.record = { ...message.record, status: 'cancelled', reason: 'cancelled by the user' };
-    this.commit({ type: 'message', record: message.record });
+    const ended =
+      message.task && this.endTask(message.task, { status: 'cancelled', result: 'the user cancelled it before it started' });
+    this.commit({ type: 'message', record: message.record }, ...(ended ? ended.changes : []));
+    ended?.after();
     message.reject?.(
       new AgentFailure(
         agent.spec.name,
@@ -1473,6 +2746,7 @@ export class Engine {
         { kind: 'interrupted' },
       ),
     );
+    this.saved(attempts);
     return true;
   }
 
@@ -1574,7 +2848,7 @@ export class Engine {
         this.immediates.delete(immediate);
         const current = state.current;
         if (this.agents.get(agent) !== state || current?.turn !== turn || current.ending) return;
-        this.interrupt(agent);
+        this.stopTurns(agent);
       });
       this.immediates.add(immediate);
     }
@@ -1764,8 +3038,11 @@ export class Engine {
     if (!pending) return;
     this.requests.delete(id);
     this.commit({ type: 'request', record: { ...pending.record, status: 'expired' } });
-    if (pending.kind === 'approval') pending.settle({ type: 'decline', message: 'the turn ended' });
-    else pending.settle(undefined);
+    // Always, the write failed or not: whoever waits for the answer (the adapter) is let go.
+    this.later(() => {
+      if (pending.kind === 'approval') pending.settle({ type: 'decline', message: 'the turn ended' });
+      else pending.settle(undefined);
+    }, true);
   }
 
   /**
@@ -1782,7 +3059,7 @@ export class Engine {
     if (from === to) return 'you cannot message yourself';
     if (to !== USER && !this.agents.has(to)) {
       const known = this.peersOf(from).map((p) => p.name).join(', ');
-      return `unknown agent "${to}". Available: ${known}`;
+      return `unknown agent ${shown(to)}. Available: ${known}`;
     }
     if (from !== USER && !this.peersOf(from).some((p) => p.name === to)) {
       return `you are not connected to "${to}"`;
@@ -1801,8 +3078,11 @@ export class Engine {
     return undefined;
   }
 
+  /** Records a refusal and gives what to throw: the refusal, or the failure if it could not be written. */
   private reject(from: string, to: string, kind: MessageKind, reason: string): Error {
+    const attempts = this.attempts;
     this.commit({ type: 'message', record: { ...this.message(from, to, kind, '', 'rejected'), reason } });
+    if (this.failed && this.attempts > attempts) return this.failed;
     return new Error(reason);
   }
 
@@ -1853,16 +3133,33 @@ export class Engine {
     return last + 1;
   }
 
+  /** Stores a message, with what its attachments change in the state the first time. */
+  private commitMessage(message: Message): void {
+    const claims = message.claims ?? [];
+    message.claims = undefined;
+    this.write([{ type: 'message', record: message.record }], claims);
+  }
+
   /** Puts a message in its receiver's queue, at the end or, with `first`, ahead of the others. */
   private enqueue(message: Message, first = false): void {
     const agent = this.agents.get(message.record.to)!;
+    this.place(agent, message, first);
+    // With what its attachments change in the state.
+    this.commitMessage(message);
+    this.pump(agent);
+  }
+
+  /**
+   * Puts a message in `agent`'s queue and returns what stores it, for the
+   * caller to commit. In the queue before anyone hears of it, so that a
+   * listener can already edit or cancel it.
+   */
+  private place(agent: AgentState, message: Message, first = false): RecordChange {
     const order = first ? (agent.inbox[0]?.record.order ?? 1) - 1 : this.orderAtEnd(agent);
     message.record = { ...message.record, order };
-    // In the queue before anyone hears of it, so that a listener can already edit or cancel it.
     if (first) agent.inbox.unshift(message);
     else agent.inbox.push(message);
-    this.commit({ type: 'message', record: message.record });
-    this.pump(agent);
+    return { type: 'message', record: message.record };
   }
 
   /**
@@ -1913,7 +3210,11 @@ export class Engine {
       status: 'running',
       startedAt: Date.now(),
     };
-    message.record = { ...message.record, status: 'started', turn };
+    message.record = {
+      ...message.record,
+      status: 'started',
+      turn,
+    };
     agent.record = { ...agent.record, busy: true };
     this.clearTimer(agent.idleTimer);
 
@@ -1960,6 +3261,7 @@ export class Engine {
       abandon = (result) => {
         if (abandonedWith) return;
         abandonedWith = result;
+        Engine.decide(current, result, false);
         // Before closing: an adapter may still emit while it shuts down, or settle the turn.
         end();
         this.closeSession(agent);
@@ -1978,7 +3280,8 @@ export class Engine {
 
     let result: TurnResult;
     // Only the user runs the agent's own commands; from another agent the same text is a message.
-    const isCommand = message.record.from === USER && /^\/\S/.test(message.record.text);
+    // Not a task, even the user's: its text goes as a message.
+    const runsCommand = message.record.from === USER && message.record.kind !== 'task' && isCommand(message.record.text);
     /** What `runTurn` resolved with, also when the turn was abandoned first: its cost still counts. */
     let settledWith: TurnResult | undefined;
     /**
@@ -2019,6 +3322,9 @@ export class Engine {
     if (record.sessionId) record.conversation = conversationId(record.sessionId);
     const current: CurrentTurn = (agent.current = {
       turn,
+      message,
+      record: () => ({ ...record }),
+      settled: false,
       command: false,
       interrupting: false,
       ending: false,
@@ -2035,13 +3341,16 @@ export class Engine {
       },
       note: (event) => {
         if (over) return false;
+        this.commit(...current.item(event));
+        return true;
+      },
+      item: (event) => {
         if (agent.record.sessionId) workedIn = agent.record.sessionId;
         else workedEarly = true;
-        this.commit(
+        return [
           { type: 'item', record: { id: this.nextItemId++, ts: Date.now(), agent: spec.name, turn, event } },
           ...workChanges(),
-        );
-        return true;
+        ];
       },
       interrupt: () => {
         current.interrupting = true;
@@ -2064,6 +3373,8 @@ export class Engine {
       { type: 'turn', record },
       { type: 'message', record: message.record },
       { type: 'agent', record: agent.record },
+      // The results it carries reach the agent now.
+      ...this.deliveredChanges(message),
     );
     try {
       if (current.interrupting || abandonedWith) throw new Error('interrupted');
@@ -2077,19 +3388,15 @@ export class Engine {
           failure: { kind: 'unknown', sessionReusable: false },
         });
       }
-      // Asked to plan, with no plan mode to plan in: it runs nothing, rather than carry the message out.
-      if (agent.record.interaction === 'plan' && !agent.record.capabilities?.planMode) {
-        throw new TurnRefusal({ text: PLANLESS, isError: true, failure: { kind: 'permission', sessionReusable: true } });
-      }
-      // A session that cannot serve this turn is closed first, and the next opens only once its process is gone.
-      if (agent.session && (!agent.session.alive || agent.sessionInstructions !== this.instructions(spec))) {
-        this.closeSession(agent);
-      }
-      const earlier = this.pendingExit(agent);
-      if (earlier) {
+      // A session that cannot serve this turn is closed first, and the next opens only once its process is
+      // gone. What changed during a wait (its parent's modes, its instructions) is looked at again after it.
+      for (let first = true; ; first = false) {
+        if (agent.session && (!agent.session.alive || !this.sessionServes(agent))) this.closeSession(agent);
+        const earlier = this.pendingExit(agent);
+        if (!earlier) break;
         // One wait per attempt to open: the one the queue made for this message counts.
         const gone =
-          earlier === gaveUp && earlier.stuck
+          first && earlier === gaveUp && earlier.stuck
             ? false
             : await Promise.race([this.awaitGone(earlier), abandoned.then(() => true)]);
         if (abandonedWith || this.gone(agent)) throw new Error(this.gone(agent) ?? 'abandoned');
@@ -2100,6 +3407,24 @@ export class Engine {
             text: `the previous process of ${spec.name} did not end, even killed; no new one was started`,
             isError: true,
             failure: { kind: 'transport', sessionReusable: true },
+          });
+        }
+      }
+      // From here to the open nothing waits: the modes checked are the ones the session opens with.
+      const settings = this.settingsOf(agent);
+      // Asked to plan, with no plan mode to plan in: it runs nothing, rather than carry the message out.
+      if (settings.interaction === 'plan' && !agent.record.capabilities?.planMode) {
+        throw new TurnRefusal({ text: PLANLESS, isError: true, failure: { kind: 'permission', sessionReusable: true } });
+      }
+      // A child runs with its parent's modes and options: they must pass the checks of its adapter too.
+      if (agent.record.parent !== undefined) {
+        try {
+          spec.adapter.checkSpec?.({ mode: settings.mode, interaction: settings.interaction, options: settings.options ?? {}, mcpName: RELAY });
+        } catch (error) {
+          throw new TurnRefusal({
+            text: `${spec.name} runs with the modes and options of ${agent.record.parent}, which its adapter refuses: ${error instanceof Error ? error.message : String(error)}`,
+            isError: true,
+            failure: { kind: 'permission', sessionReusable: true },
           });
         }
       }
@@ -2117,8 +3442,15 @@ export class Engine {
         if (event.type === 'steered') {
           const steer = current.steers.get(event.id);
           if (!steer) return;
-          this.takeIn(agent, current, steer.message);
-          // Taken in here: its item goes among the turn's items at this point, once.
+          if (steer.message.steering) {
+            // Taken in here: the message and its item in one write, never one without the other.
+            current.noted.add(steer.message);
+            delivered.push({ message: steer.message.record, sessionId: agent.record.sessionId });
+            const item = current.item({ type: 'message', messageId: steer.message.record.id, text: steer.message.record.text });
+            this.takeIn(agent, current, steer.message, item);
+            return;
+          }
+          // Taken in when the adapter accepted it: its item goes among the turn's items at this point, once.
           if (!steer.message.record.steered || current.noted.has(steer.message)) return;
           current.noted.add(steer.message);
           // Where the CLI took it in, which may not be the order the adapter confirmed them in.
@@ -2165,15 +3497,33 @@ export class Engine {
           current.note(event);
         }
       };
-      const command = isCommand ? session.runCommand?.(message.record.text.trim(), onEvent) : undefined;
+      const attachments = message.record.attachments;
+      if (attachments?.length) {
+        // Last, after every wait: a file changed from outside never reaches the agent. And how each goes is
+        // decided by what holds now, with what the session found as it opened.
+        const broken = this.brokenAttachment(attachments);
+        if (broken) {
+          const { attachment, problem } = broken;
+          throw new TurnRefusal({
+            text: `the content of attachment ${JSON.stringify(attachment.name)} (${attachment.id}) ${problem}; add it again and send the message again`,
+            isError: true,
+            failure: { kind: 'unknown', sessionReusable: true },
+          });
+        }
+        message.record = { ...message.record, attachments: this.handOver(agent, attachments) };
+        this.commit({ type: 'message', record: message.record });
+        if (this.stopped) throw new Error(this.stoppedReason());
+      }
+      const command = runsCommand ? session.runCommand?.(message.record.text.trim(), onEvent) : undefined;
       current.command = command !== undefined;
-      const running = command ?? session.runTurn(this.frame(message), onEvent);
+      const inline = this.inline(message.record.attachments);
+      const running = command ?? session.runTurn(this.frame(message), onEvent, ...(inline.length ? [inline] : []));
       running.then((settled) => (settledWith = settled), () => {});
       result = await Promise.race([running, abandoned]);
       current.ending = true;
       // The adapter answers every text it was handed; take the answers in before closing the turn.
       if (current.steers.size > 0) {
-        await Promise.race([Promise.all([...current.steers.values()].map((steer) => steer.outcome)), abandoned]);
+        await Promise.race([Promise.all([...current.steers.values()].map((steer) => steer.decided)), abandoned]);
       }
     } catch (error) {
       result =
@@ -2181,10 +3531,10 @@ export class Engine {
           ? error.result
           : { text: error instanceof Error ? error.message : String(error), isError: true };
     } finally {
-      // Abandoned: that is how the turn ends, but what the agent reported spending still counts.
-      if (abandonedWith) result = { ...abandonedWith, costUsd: settledWith?.costUsd, usage: settledWith?.usage };
-      // Stopped before the process was even asked.
-      else if (!current.session && current.interrupting) result = { text: 'interrupted', isError: true, interrupted: true };
+      // Abandoned: what the agent reported spending still counts.
+      if (abandonedWith) {
+        result = { ...abandonedWith, sessionId: settledWith?.sessionId, costUsd: settledWith?.costUsd, usage: settledWith?.usage };
+      }
       end();
       this.clearTimer(timer);
       this.clearTimer(grace);
@@ -2197,6 +3547,8 @@ export class Engine {
       this.dropSecrets(current);
     }
 
+    // The first outcome decided for it stands (an interrupt asked: anything short of an answer is an interruption).
+    result = Engine.outcome(current, result);
     // Asked for structured output and answered without it: the answer is not what was asked.
     if (current.schema && !result.isError && !('output' in record)) {
       result = {
@@ -2206,19 +3558,7 @@ export class Engine {
         failure: { kind: 'output', sessionReusable: true },
       };
     }
-
-    // However the turn stopped after an interrupt was requested (the agent may
-    // have died of the same Ctrl+C), short of finishing, it was interrupted.
-    if (grace && result.isError) result = { ...result, text: 'interrupted', interrupted: true };
-    const failure = !result.isError
-      ? undefined
-      : result.interrupted
-        ? { kind: 'interrupted' as const, sessionReusable: true }
-        : {
-            kind: result.failure?.kind ?? 'unknown',
-            retryAt: result.failure?.retryAt,
-            sessionReusable: result.failure?.sessionReusable ?? true,
-          };
+    const failure = failureOf(result);
     if (agent.session && !agent.session.alive) this.closeSession(agent);
     if (agent.session && agent.inbox.length === 0) {
       agent.idleTimer = this.setTimer(() => this.closeSession(agent), this.options.idleCloseMs);
@@ -2254,12 +3594,15 @@ export class Engine {
       record.sessionId = sessionId;
       record.conversation = conversationId(sessionId);
     }
-    this.commit(
+    // The task the turn carried out ends with it, in the same write, and wakes whoever delegated it.
+    const finished = message.task && this.endTask(message.task, this.taskOutcome(spec.name, result, failure));
+    // Ended by the removal of its agent, in the removal's write: nothing more of it is stored.
+    if (!current.settled) this.commit(
       {
         type: 'turn',
         record: {
           ...record,
-          status: !failure ? 'completed' : failure.kind === 'interrupted' ? 'interrupted' : 'failed',
+          status: turnStatus(failure),
           endedAt: Date.now(),
           text: result.text,
           failure,
@@ -2268,8 +3611,10 @@ export class Engine {
         },
       },
       ...(superseded ? [] : [{ type: 'agent' as const, record: agent.record }, ...made]),
+      ...(finished ? finished.changes : []),
     );
     this.sessionMoved(current.context, reported);
+    finished?.after();
 
     // Messages that went into the turn get its answer, as the one that started it does.
     for (const answered of [message, ...current.steered]) {
@@ -2339,8 +3684,8 @@ export class Engine {
     );
     throw new Error(
       elsewhere && adapter === undefined
-        ? `conversation "${sessionId}" of ${record.name} is of a "${elsewhere.adapter}" CLI; ${record.name} runs on "${record.adapter}"`
-        : `conversation "${sessionId}" is not in the history of ${record.name}`,
+        ? `conversation ${shown(sessionId)} of ${record.name} is of a "${elsewhere.adapter}" CLI; ${record.name} runs on "${record.adapter}"`
+        : `conversation ${shown(sessionId)} is not in the history of ${record.name}`,
     );
   }
 
@@ -2359,7 +3704,7 @@ export class Engine {
   switchSession(name: string, sessionId: string): void {
     if (this.stopped) throw new Error(this.stoppedReason());
     const agent = this.agents.get(name);
-    if (!agent) throw new Error(`unknown agent "${name}"`);
+    if (!agent) throw new Error(`unknown agent ${shown(name)}`);
     if (agent.record.busy) throw new Error(`${name} is in the middle of a turn`);
     this.historyEntry(agent.record, sessionId, undefined);
     if (agent.record.sessionId === sessionId) return;
@@ -2382,7 +3727,7 @@ export class Engine {
   forgetSession(name: string, sessionId: string, adapter?: string): void {
     if (this.stopped) throw new Error(this.stoppedReason());
     const record = this.agentRecord(name);
-    if (!record) throw new Error(`unknown agent "${name}"`);
+    if (!record) throw new Error(`unknown agent ${shown(name)}`);
     const target = this.historyEntry(record, sessionId, adapter);
     if (Engine.current(record, target)) throw new Error(`conversation "${sessionId}" is the current one of ${name}`);
     this.commit(...this.putConversations([{ ...target, forgotten: true }]));
@@ -2398,27 +3743,50 @@ export class Engine {
     const text = titleOf(checkText(title, 'title'), TITLE_LENGTH);
     if (!text) throw new Error('title must not be blank');
     const record = this.agentRecord(name);
-    if (!record) throw new Error(`unknown agent "${name}"`);
+    if (!record) throw new Error(`unknown agent ${shown(name)}`);
     const target = this.historyEntry(record, sessionId, adapter);
     if (target.title === text) return;
     this.commit(...this.putConversations([{ ...target, title: text }]));
   }
 
+  /**
+   * Whether the open session can run the agent's next turn as the agent is now:
+   * the same instructions and settings (a child's follow its parent), and the
+   * modes the session is in, as the adapter last said (a plan it left
+   * included), the ones the agent has to run with.
+   */
+  private sessionServes(agent: AgentState): boolean {
+    if (agent.sessionInstructions !== this.instructions(agent.spec)) return false;
+    if (agent.sessionSettings !== JSON.stringify(this.settingsOf(agent))) return false;
+    const wanted = this.modesFor(agent);
+    const said = agent.record.status ?? {};
+    if (wanted.mode !== undefined && said.mode !== undefined && said.mode !== wanted.mode) return false;
+    if (wanted.interaction !== undefined && said.interaction !== undefined && said.interaction !== wanted.interaction) return false;
+    return true;
+  }
+
   /** The agent's live session, opened (or reopened after a death) on demand. */
   private sessionFor(agent: AgentState): AgentSession {
     const { spec } = agent;
-    const instructions = this.instructions(spec);
-    if (agent.session && (!agent.session.alive || agent.sessionInstructions !== instructions)) {
+    if (agent.session && (!agent.session.alive || !this.sessionServes(agent))) {
       this.closeSession(agent);
     }
+    const instructions = this.instructions(spec);
     agent.sessionInstructions = instructions;
+    const settings = this.settingsOf(agent);
+    agent.sessionSettings = JSON.stringify(settings);
     if (agent.session) return agent.session;
     const modes = this.modesFor(agent);
     // What an earlier session said of its modes does not hold for this one; the adapter may say better.
     this.setStatus(agent, {
       mode: modes.mode,
-      interaction: modes.interaction ?? (agent.record.interaction === undefined ? undefined : 'default'),
+      interaction: modes.interaction ?? (settings.interaction === undefined ? undefined : 'default'),
     });
+    // A child's record says the settings it opens with.
+    const settled = this.settle(agent);
+    if (settled) this.commit(settled);
+    // A write that failed stops the engine: nothing opens after it.
+    if (this.stopped) throw this.failed ?? new Error(this.stoppedReason());
     // Every session starts with nothing accepted, also one that resumes the same conversation.
     const context: SessionContext = {
       agent,
@@ -2449,12 +3817,14 @@ export class Engine {
         onCommands: (commands) => live() && this.setCommands(agent, commands),
         onCapabilities: (capabilities) => live() && this.setCapabilities(agent, capabilities),
         workDir: this.options.workDir,
-        options: spec.options ?? {},
+        options: settings.options ?? {},
       });
     } catch (error) {
-      // It could not open: nothing of this session may stay usable.
+      // It could not open: nothing of this session may stay usable, and what it said of its mode no longer
+      // bounds the children.
       this.secrets.delete(context.secret);
       agent.context = undefined;
+      if (!this.stopped) this.commit(...this.familyChanges(agent));
       throw error;
     }
     agent.session = opened;
@@ -2468,10 +3838,13 @@ export class Engine {
     const session = agent.session;
     agent.session = undefined;
     // What the closed session calls back on from now on is refused, the bridge included.
-    if (agent.context) this.secrets.delete(agent.context.secret);
+    const context = agent.context;
+    if (context) this.secrets.delete(context.secret);
     // The files of the secrets its turn was given go with the session, not only once the turn records its end.
     if (agent.current) this.dropSecrets(agent.current);
     agent.context = undefined;
+    // What the session said of its mode no longer bounds the children: their records say what they run with now.
+    if (context && !this.stopped && this.agents.get(agent.spec.name) === agent) this.commit(...this.familyChanges(agent));
     if (session) this.closeOnce(session);
   }
 
@@ -2506,6 +3879,9 @@ export class Engine {
       if (this.processes.get(name) === entry) this.processes.delete(name);
       for (const told of [...entry.exitListeners]) told();
       entry.exitListeners.clear();
+      // Gone by itself between turns: the session is over now, not at the next turn (its children's records follow).
+      const agent = this.agents.get(name);
+      if (!this.stopped && agent && agent.session === session && !agent.current) this.closeSession(agent);
     };
     session.exited.then(seen, seen);
   }
@@ -2589,9 +3965,24 @@ export class Engine {
     if (this.running === 0) for (const wake of this.idleWaiters.splice(0)) wake();
   }
 
-  private frame(message: Message): string {
-    const { from, kind, text, outputSchema } = message.record;
-    const framed = `[relay from=${from} kind=${kind}]\n${text}`;
+  /**
+   * What the agent gets: the header, the attachments that go as paths (right
+   * after it, so that the text stays last and no line of the list can open the
+   * message as a command would), then the text.
+   */
+  private frame(message: Message, attachments = message.record.attachments): string {
+    const { from, kind, text } = message.record;
+    const paths = (attachments ?? []).filter((attachment) => attachment.delivery === 'path');
+    const listed = paths.length
+      ? [
+          '[relay attachments] Files the user attached, to read from disk:',
+          // The name quoted as JSON: whatever it holds stays on its line.
+          ...paths.map((a) => `- ${JSON.stringify(a.name)} (${a.mimeType}, ${a.size} bytes): ${this.attachmentPath(a)}`),
+          '',
+        ]
+      : [];
+    const framed = [`[relay from=${from} kind=${kind}]`, ...listed, text].join('\n');
+    const { outputSchema } = message.record;
     if (!outputSchema) return framed;
     return `${framed}\n\n[structured output] This message asks for a structured result. Deliver it by calling the submit_output tool of the "relay" MCP server with a JSON string that fits the JSON Schema below; if it is refused, fix what it says and call again. Without a valid submit_output the turn fails. Your final message still goes back as usual.\nSchema: ${JSON.stringify(outputSchema)}`;
   }
@@ -2608,11 +3999,17 @@ export class Engine {
       '- ask(agent, message): delivers the message and blocks until that agent finishes its turn; the tool result is its answer.',
       '- send(agent, message): delivers the message and returns immediately; no answer comes back through the tool.',
       '- list_agents(): who is reachable right now.',
+      '- delegate(task, agent?, name?, role?, model?, outputSchema?): hands a task to an agent you can reach and returns at once with its taskId. With outputSchema (a JSON Schema), the task must end with a structured result that fits it. Without agent, it creates a helper of your own for the task (same CLI and directory as you; it talks only to you; name, role and model are optional). The result comes back by itself in a message of kind=task_result when the task ends: do not poll or wait for it; go on with your work, and end your turn when nothing else is left.',
+      '- task_status(taskId): the state of a task you delegated, and its result once it ended.',
+      '- task_cancel(taskId): stops a task you delegated (and what it delegated in turn); returns how it ended.',
       '- request_secret(label, reason): asks the user for a value only they have (a token, a password); you get the path of a file that holds it, to read only inside a command, never to print.',
-      '- submit_output(json): hands the structured result a message asks for; only when the message says so.',
-      'Every turn you receive starts with a header line "[relay from=<sender> kind=<ask|send>]".',
+      '- submit_output(json): hands the structured result a message or a task asks for; only when it says so.',
+      'Every turn you receive starts with a header line "[relay from=<sender> kind=<ask|send|task|task_result>]".',
+      'A line "[relay attachments]" right after it lists files the user attached, with their paths on disk.',
       'kind=ask: the sender is blocked waiting. Your final message of the turn is returned to it verbatim, so make it the complete answer and do not call ask/send just to reply.',
       'kind=send: nobody is waiting. If the sender needs to hear back, use send.',
+      'kind=task: the sender delegated this task to you and is not waiting. Your final message of the turn is the task\'s result, delivered to it by itself: make it complete, and do not call ask/send just to reply.',
+      'kind=task_result: the results of tasks you delegated. Nobody waits for your answer; use them in your work.',
       'A turn without that header is a command the user ran on you directly; your final message goes to the user.',
       'The other agents do not see your conversation: put all the context they need in the message itself.',
     ]
@@ -2625,17 +4022,84 @@ export class Engine {
    * listeners. A listener that causes more changes gets them after the ones
    * already on their way, so everyone sees the events in `seq` order.
    */
-  /** A write that fails is fatal: see `fail`. After that, writes are skipped. */
+  /**
+   * A write that fails is fatal: see `fail`. After that, writes are skipped.
+   * Within `batch`, the changes wait for the batch's one write.
+   */
   private commit(...changes: RecordChange[]): void {
+    this.write(changes, []);
+  }
+
+  /**
+   * `commit`, with records the engine keeps for itself in the same transaction.
+   * Within `batch`, both wait for the batch's one write.
+   */
+  private write(changes: RecordChange[], internal: InternalChange[]): void {
+    if (changes.length === 0 && internal.length === 0) return;
+    if (this.batching) {
+      this.batching.changes.push(...changes);
+      this.batching.internal.push(...internal);
+      return;
+    }
+    this.attempts++;
     if (this.failed) return;
     let events: EngineEvent[];
     try {
-      events = this.store.put(changes);
+      events = this.store.put(changes, undefined, internal);
     } catch (error) {
       this.fail(error);
       return;
     }
     for (const event of events) this.post({ event });
+  }
+
+  /**
+   * Runs `run` with every `commit` in it made as one write at its end, and what
+   * it put off with `later` after that write. Inside another batch, it is part of that one.
+   */
+  private batch<T>(run: () => T): T {
+    if (this.batching) return run();
+    const batch: Batch = { changes: [], internal: [], after: [] };
+    this.batching = batch;
+    try {
+      return run();
+    } finally {
+      this.batching = undefined;
+      this.write(batch.changes, batch.internal);
+      // Each step looks at the engine as it runs: once a write failed (this one or one a step made), what is
+      // left is dropped but for what lets go of whoever waits; the shutdown takes care of the processes.
+      for (const { step, always } of batch.after) if (always || !this.failed) step();
+    }
+  }
+
+  /**
+   * Runs `step` now, or, within a batch, once its write is done, and only if it
+   * was: what reaches adapters and waiters follows the write. `always`: also when
+   * the write failed. A step checks, when it runs, that what it does still holds.
+   */
+  private later(step: () => void, always = false): void {
+    if (this.batching) this.batching.after.push({ step, always });
+    else if (always || !this.failed) step();
+  }
+
+  /**
+   * What a method of the engine resolves with, once known: after a failed
+   * write, whatever it would have said was not stored, so it rejects with the
+   * failure instead. Every promise a public method gives goes through here.
+   */
+  private answer<T>(promise: Promise<T>): Promise<T> {
+    return promise.then((value) => {
+      if (this.failed) throw this.failed;
+      return value;
+    });
+  }
+
+  /**
+   * A method's outcome stands only if it was written: once a write since
+   * `attempts` (the count before the method's first) failed, it throws the failure.
+   */
+  private saved(attempts: number): void {
+    if (this.failed && this.attempts > attempts) throw this.failed;
   }
 
   /**

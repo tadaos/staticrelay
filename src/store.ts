@@ -1,11 +1,19 @@
+import { randomBytes } from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { EngineEvent, RecordChange } from './types.ts';
 
 /** The record types of the contract; the snapshot and the catch-up hand out these only. */
-const RECORD_TYPES = ['agent', 'message', 'turn', 'request', 'item', 'commands', 'conversation'] as const satisfies readonly RecordChange['type'][];
+const RECORD_TYPES = ['agent', 'message', 'turn', 'request', 'item', 'commands', 'conversation', 'task'] as const satisfies readonly RecordChange['type'][];
 // A type of record the contract gains and this list lacks would never reach a client: caught here.
 const everyType: [Exclude<RecordChange['type'], (typeof RECORD_TYPES)[number]>] extends [never] ? true : never = true;
 void everyType;
+
+/**
+ * A record the engine keeps for itself: stored with the others, in the same
+ * transaction, but with no event, and never in a snapshot or a catch-up (the
+ * lists of types above leave it out). Without `record` it is deleted.
+ */
+export type InternalChange = { type: 'pending_attachment'; id: string; record?: unknown };
 
 const key = (change: RecordChange): string =>
   change.type === 'agent'
@@ -77,9 +85,15 @@ export class Store {
   private readonly db: DatabaseSync;
   private readonly upsert: StatementSync;
   private readonly append: StatementSync;
+  private readonly remove: StatementSync;
   private open = true;
   /** Schema version of the open file. */
   readonly schemaVersion: number;
+  /**
+   * Made once for the file (random, kept in `meta`): names what belongs to this
+   * state outside it, such as its folder of attachments. A new one for a state in memory.
+   */
+  readonly stateId: string;
   /**
    * Last seq of a log that a migration cleared because the records changed
    * shape: a client that saw no later event needs a snapshot. Undefined when
@@ -129,6 +143,11 @@ export class Store {
           setMeta(this.db, 'log_cleared_through', String(this.lastSeq()));
         }
         setMeta(this.db, 'schema', String(current));
+        // Not a change of format: an older engine ignores the key. It goes into paths: only what this code makes.
+        const known = this.db.prepare("SELECT value FROM meta WHERE key = 'state_id'").get()?.value;
+        const valid = typeof known === 'string' && /^[0-9a-f]{16}$/.test(known);
+        this.stateId = valid ? known : randomBytes(8).toString('hex');
+        if (!valid) setMeta(this.db, 'state_id', this.stateId);
         // Everything the store needs is read here, under the lock: after the
         // commit another connection may hold the file.
         const cleared = this.db.prepare("SELECT value FROM meta WHERE key = 'log_cleared_through'").get();
@@ -138,6 +157,7 @@ export class Store {
           'INSERT INTO records (type, id, data) VALUES (?, ?, ?) ON CONFLICT (type, id) DO UPDATE SET data = excluded.data',
         );
         this.append = this.db.prepare('INSERT INTO events (ts, type, data) VALUES (?, ?, ?)');
+        this.remove = this.db.prepare('DELETE FROM records WHERE type = ? AND id = ?');
         this.db.exec('COMMIT');
       } catch (error) {
         this.db.exec('ROLLBACK');
@@ -161,11 +181,11 @@ export class Store {
   }
 
   /**
-   * Writes the records and their events in one transaction: either all of it
-   * is stored or none. Returns the events, numbered in order.
+   * Writes the records and their events in one transaction, with the internal
+   * records: either all of it is stored or none. Returns the events, numbered in order.
    */
-  put(changes: RecordChange[], ts = Date.now()): EngineEvent[] {
-    if (!this.open || changes.length === 0) return [];
+  put(changes: RecordChange[], ts = Date.now(), internal: InternalChange[] = []): EngineEvent[] {
+    if (!this.open || changes.length + internal.length === 0) return [];
     const events: EngineEvent[] = [];
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -176,6 +196,10 @@ export class Store {
         // Read back through JSON so that a listener cannot alter what later ones see.
         events.push({ seq: Number(lastInsertRowid), ts, type: change.type, record: JSON.parse(data) } as EngineEvent);
       }
+      for (const change of internal) {
+        if (change.record === undefined) this.remove.run(change.type, change.id);
+        else this.upsert.run(change.type, change.id, JSON.stringify(change.record));
+      }
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -185,12 +209,19 @@ export class Store {
   }
 
   /** Every record of a type, oldest first. */
-  all<T>(type: RecordChange['type']): T[] {
+  all<T>(type: RecordChange['type'] | InternalChange['type']): T[] {
     if (!this.open) return [];
     return this.db
       .prepare('SELECT data FROM records WHERE type = ? ORDER BY rowid')
       .all(type)
       .map((row) => JSON.parse(row.data as string) as T);
+  }
+
+  /** The record of a type with this key (the id, as text, for numbered ones). */
+  get<T>(type: RecordChange['type'], id: string): T | undefined {
+    if (!this.open) return undefined;
+    const row = this.db.prepare('SELECT data FROM records WHERE type = ? AND id = ?').get(type, id);
+    return row ? (JSON.parse(row.data as string) as T) : undefined;
   }
 
   /** Highest numeric id in use for a type; 0 when there is none. */

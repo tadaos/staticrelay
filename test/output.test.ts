@@ -134,18 +134,18 @@ test('an unsupported schema is refused when the message is sent, naming the keyw
     [{ additionalProperties: {} }, /additionalProperties must be true or false/],
     [[], /a schema must be an object/],
   ] as Array<[unknown, RegExp]>) {
-    expect(() => engine.submit('a', 'go', 'ask', 'queue', { outputSchema: schema as JsonSchema })).toThrow(why);
+    expect(() => engine.submit('a', 'go', 'ask', 'queue', undefined, { outputSchema: schema as JsonSchema })).toThrow(why);
     await expect(engine.dispatch('a', 'go', { outputSchema: schema as JsonSchema })).rejects.toThrow(why);
     await expect(engine.ask(USER, 'a', 'go', 'queue', { outputSchema: schema as JsonSchema })).rejects.toThrow(why);
   }
   // Too large, or nested too deep.
   const big: JsonSchema = { type: 'string', description: 'x'.repeat(256 * 1024) };
-  expect(() => engine.submit('a', 'go', 'ask', 'queue', { outputSchema: big })).toThrow(/bytes; the most is 262144/);
+  expect(() => engine.submit('a', 'go', 'ask', 'queue', undefined, { outputSchema: big })).toThrow(/bytes; the most is 262144/);
   let deep: JsonSchema = { type: 'string' };
   for (let i = 0; i < 40; i++) deep = { type: 'array', items: deep };
-  expect(() => engine.submit('a', 'go', 'ask', 'queue', { outputSchema: deep })).toThrow(/nest more than 32/);
+  expect(() => engine.submit('a', 'go', 'ask', 'queue', undefined, { outputSchema: deep })).toThrow(/nest more than 32/);
   // A command of the agent cannot take one, and only the user can ask for one.
-  expect(() => engine.submit('a', '/compact', 'ask', 'queue', { outputSchema: SCHEMA })).toThrow(/command/);
+  expect(() => engine.submit('a', '/compact', 'ask', 'queue', undefined, { outputSchema: SCHEMA })).toThrow(/command/);
   engine.addAgent({ name: 'b', adapter: agent.adapter });
   await expect(engine.ask('b', 'a', 'go', 'queue', { outputSchema: SCHEMA })).rejects.toThrow(/only a message of the user/);
   await engine.idle();
@@ -276,5 +276,5 @@ test('submit_output is declared read-only, so that a CLI in plan mode lets it th
   engine.addAgent({ name: 'a', adapter });
   await engine.ask(USER, 'a', 'go');
   expect(tools.find((tool) => tool.name === 'submit_output')?.annotations?.readOnlyHint).toBe(true);
-  expect(tools.map((tool) => tool.name).sort()).toEqual(['ask', 'list_agents', 'request_secret', 'send', 'submit_output']);
+  expect(tools.map((tool) => tool.name).sort()).toEqual(['ask', 'delegate', 'list_agents', 'request_secret', 'send', 'submit_output', 'task_cancel', 'task_status']);
 });

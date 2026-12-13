@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -24,9 +24,17 @@ const adapters: Record<string, () => AgentAdapter> = {
 };
 
 const engines: Engine[] = [];
+/** Folders a test makes with `scratch`, removed once its engines stopped. */
+const scratched: string[] = [];
 afterEach(async () => {
   for (const engine of engines.splice(0)) await engine.stop();
+  for (const dir of scratched.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
 });
+function scratch(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  scratched.push(dir);
+  return dir;
+}
 
 async function setup(kind: string, approvals = false) {
   const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')), approvals });
@@ -175,6 +183,7 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     streaming: true,
     usage: true,
     steer: true,
+    attachments: { images: true, files: ['application/pdf'], steer: true },
   });
   expect(adapters.codex!().capabilities).toEqual({
     interrupt: true,
@@ -192,6 +201,7 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     streaming: true,
     usage: true,
     steer: true,
+    attachments: { images: true, files: [], steer: true },
   });
   for (const kind of ['claude', 'codex']) {
     const { engine } = await setup(kind);
@@ -830,7 +840,12 @@ test('claude: an interrupt drops a steered message the CLI has not taken in yet'
   const hanging = engine.ask(USER, 'a', 'steer-hang').catch((error: Error) => error.message);
   await waitFor(() => items(events).some(({ event }) => event.type === 'text' && event.text === 'waiting'));
   const steered = engine.ask(USER, 'a', 'resume', 'steer').catch((error: Error) => error.message);
-  await waitFor(() => events.some((event) => event.type === 'message' && event.record.steered === true));
+  // Taken by the CLI (queued in it) and not read yet: nothing of it is stored as in the turn before it reads it.
+  const internal = engine as unknown as {
+    agents: Map<string, { current?: { steers: Map<string, { decided: Promise<unknown> }> } }>;
+  };
+  await waitFor(() => (internal.agents.get('a')?.current?.steers.size ?? 0) > 0);
+  expect(await [...internal.agents.get('a')!.current!.steers.values()][0]!.decided).toBe(true);
   engine.interrupt('a');
   expect(await hanging).toMatch(/interrupted/);
   expect(await steered).toMatch(/interrupted/);
@@ -1264,4 +1279,162 @@ test('claude: after the adapter kills its own process (plan mode left without le
   const now = Number(await engine.ask(USER, 'a', 'pid'));
   expect(now).not.toBe(killed);
   expect(killedGoneAtStart).toBe(true);
+});
+
+describe.each(['claude', 'codex'])('%s: attachments', (kind) => {
+  const PNG = new Uint8Array(Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex'));
+  const PDF = new TextEncoder().encode('%PDF-1.4\n%%EOF\n');
+
+  /** An engine whose agent's CLI logs the input of every message it gets. */
+  async function logged() {
+    const log = join(scratch(), 'input.jsonl');
+    const args = [fixture(kind === 'claude' ? 'fake-claude.mjs' : 'fake-codex.mjs'), `--input-log=${log}`];
+    const engine = new Engine({ workDir: scratch() });
+    engines.push(engine);
+    await engine.start();
+    engine.addAgent({
+      name: 'a',
+      adapter: kind === 'claude' ? new ClaudeAdapter(process.execPath, args) : new CodexAdapter(process.execPath, args, false),
+    });
+    const events: EngineEvent[] = [];
+    engine.on((event) => events.push(event));
+    const inputs = () =>
+      readFileSync(log, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const files = {
+      image: engine.addAttachment({ name: 'cat.png', mimeType: 'image/png', data: PNG }),
+      pdf: engine.addAttachment({ name: 'doc.pdf', mimeType: 'application/pdf', data: PDF }),
+      text: engine.addAttachment({ name: 'notes.txt', mimeType: 'text/plain', data: new TextEncoder().encode('hi') }),
+    };
+    return { engine, events, inputs, files };
+  }
+
+  /** What the CLI got of one message: its text, and what came in the message itself. */
+  function got(input: Record<string, unknown>): { text: string; inline: unknown[] } {
+    if (kind === 'claude') {
+      const [first, ...rest] = input.blocks as Array<Record<string, unknown>>;
+      return { text: first!.text as string, inline: rest };
+    }
+    const [first, ...rest] = input.input as Array<Record<string, unknown>>;
+    return { text: first!.text as string, inline: rest };
+  }
+
+  test('images (and PDFs in Claude) go in the message itself, the other files as paths', async () => {
+    const { engine, inputs, files } = await logged();
+    const pid = await engine.ask(USER, 'a', 'pid', 'queue', { attachments: [files.image.id, files.pdf.id, files.text.id] });
+    expect(Number(pid)).toBeGreaterThan(0);
+    const { text, inline } = got(inputs()[0]!);
+    const image = expect.stringMatching(new RegExp(`${files.image.id}\\.png$`));
+    if (kind === 'claude') {
+      expect(inline).toEqual([
+        { type: 'image', media_type: 'image/png', bytes: PNG.length, head: '89504e470d0a1a0a' },
+        { type: 'document', media_type: 'application/pdf', bytes: PDF.length, head: Buffer.from(PDF.subarray(0, 8)).toString('hex') },
+      ]);
+    } else {
+      expect(inline).toEqual([{ type: 'localImage', path: image }]);
+    }
+    const lines = text.split('\n');
+    expect(lines[0]).toBe('[relay from=user kind=ask]');
+    expect(lines.at(-1)).toBe('pid');
+    const listed = lines.filter((line) => line.startsWith('- '));
+    expect(listed).toEqual([
+      ...(kind === 'codex' ? [expect.stringMatching(new RegExp(`^- "doc.pdf" \\(application/pdf, ${PDF.length} bytes\\): .*${files.pdf.id}\\.pdf$`))] : []),
+      expect.stringMatching(new RegExp(`^- "notes.txt" \\(text/plain, 2 bytes\\): .*${files.text.id}\\.txt$`)),
+    ]);
+  });
+
+  test('a steered message takes its image into the running turn', async () => {
+    const { engine, events, inputs, files } = await logged();
+    const first = engine.ask(USER, 'a', 'steer-wait');
+    await waitFor(() => items(events).some(({ event }) => event.type === 'text' && event.text === 'waiting'));
+    const { delivery } = await engine.dispatch('a', 'pid', { mode: 'steer', attachments: [files.image.id] });
+    expect(delivery).toBe('steered');
+    expect(await first).toBe('got: pid');
+    const steered = inputs()[1]!;
+    if (kind === 'claude') expect(steered.during).toBe(true);
+    else expect(steered.method).toBe('turn/steer');
+    const { text, inline } = got(steered);
+    expect(text.split('\n').at(-1)).toBe('pid');
+    expect(inline).toEqual(
+      kind === 'claude'
+        ? [{ type: 'image', media_type: 'image/png', bytes: PNG.length, head: '89504e470d0a1a0a' }]
+        : [{ type: 'localImage', path: expect.stringMatching(new RegExp(`${files.image.id}\\.png$`)) }],
+    );
+    expect(turnsStarted(events)).toHaveLength(1);
+  });
+});
+
+test('claude: an attachment that cannot be read fails the turn instead of rejecting', async () => {
+  const dir = scratch();
+  const session = adapters.claude!().open({
+    agent: 'a',
+    cwd: dir,
+    instructions: '',
+    mcp: { name: 'relay', url: '' },
+    workDir: dir,
+    options: {},
+  });
+  try {
+    const missing = { id: '0'.repeat(32), kind: 'image' as const, name: 'x.png', mimeType: 'image/png', size: 1, path: join(dir, 'missing.png') };
+    const result = await session.runTurn('pid', () => {}, [missing]);
+    expect(result).toMatchObject({ isError: true, failure: { kind: 'unknown' } });
+    expect(result.text).toMatch(/could not read an attachment/);
+    // Into a turn that takes messages: the steer is refused for the attachment, not for want of a turn.
+    const texts: string[] = [];
+    const running = session.runTurn('steer-wait', (event) => event.type === 'text' && texts.push(event.text));
+    await waitFor(() => texts.includes('waiting'));
+    expect(await session.steer!('pid', '1', [missing])).toBe(false);
+    expect(await session.steer!('pid', '2')).toBe(true);
+    expect((await running).text).toBe('got: pid');
+  } finally {
+    session.close();
+    await session.exited;
+  }
+});
+
+test('codex: a server that refuses image inputs fails that message, and the next ones send images as paths', async () => {
+  const log = join(scratch(), 'input.jsonl');
+  const engine = new Engine({ workDir: scratch() });
+  engines.push(engine);
+  await engine.start();
+  engine.addAgent({
+    name: 'a',
+    adapter: new CodexAdapter(process.execPath, [fixture('fake-codex.mjs'), '--no-images', `--input-log=${log}`], false),
+  });
+  const image = engine.addAttachment({ name: 'cat.png', mimeType: 'image/png', data: new Uint8Array(Buffer.from('89504e470d0a1a0a', 'hex')) });
+  await expect(engine.ask(USER, 'a', 'pid', 'queue', { attachments: [image.id] })).rejects.toThrow(/does not take images/);
+  expect(engine.agentRecord('a')!.capabilities!.attachments).toEqual({ images: false, files: [], steer: false });
+  expect(Number(await engine.ask(USER, 'a', 'pid', 'queue', { attachments: [image.id] }))).toBeGreaterThan(0);
+  const last = JSON.parse(readFileSync(log, 'utf8').trim().split('\n').at(-1)!) as { input: Array<{ type: string; text?: string }> };
+  expect(last.input.map((item) => item.type)).toEqual(['text']);
+  expect(last.input[0]!.text).toContain(`${image.id}.png`);
+});
+
+test.each(['claude', 'codex'])('%s: one adapter in two engines sends each its own attachments', async (kind) => {
+  const log = join(scratch(), 'input.jsonl');
+  const args = [fixture(kind === 'claude' ? 'fake-claude.mjs' : 'fake-codex.mjs'), `--input-log=${log}`];
+  const adapter = kind === 'claude' ? new ClaudeAdapter(process.execPath, args) : new CodexAdapter(process.execPath, args, false);
+  // Told apart by their size.
+  const pngOf = (n: number) => new Uint8Array([...Buffer.from('89504e470d0a1a0a', 'hex'), ...new Uint8Array(n)]);
+  const sent: string[] = [];
+  for (const n of [1, 2]) {
+    const engine = new Engine({ workDir: scratch() });
+    engines.push(engine);
+    await engine.start();
+    engine.addAgent({ name: 'a', adapter });
+    const image = engine.addAttachment({ name: `${n}.png`, mimeType: 'image/png', data: pngOf(n) });
+    sent.push(image.id);
+    await engine.ask(USER, 'a', 'pid', 'queue', { attachments: [image.id] });
+  }
+  const inputs = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, any>);
+  if (kind === 'claude') {
+    expect(inputs.map((input) => input.blocks[1].bytes)).toEqual([9, 10]);
+  } else {
+    expect(inputs.map((input) => input.input[1].path)).toEqual([
+      expect.stringMatching(new RegExp(`${sent[0]}\\.png$`)),
+      expect.stringMatching(new RegExp(`${sent[1]}\\.png$`)),
+    ]);
+  }
 });

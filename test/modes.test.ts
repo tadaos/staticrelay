@@ -112,11 +112,12 @@ describe('claude: modes', () => {
   });
 
   test('an approved plan goes on in the run mode, and the record leaves plan mode', async () => {
-    // full-access goes on asking (default) after a plan: bypassPermissions only with a process opened out of plan.
-    for (const [mode, after, reopened] of [
-      ['auto-accept-edits', 'acceptEdits', 'acceptEdits'],
-      ['full-access', 'default', 'bypassPermissions'],
-      ['approval-required', 'default', 'default'],
+    // full-access goes on asking (default) after a plan, in that turn: bypassPermissions only with a process opened
+    // out of plan, which the next turn opens, since the session is not in the mode the agent runs with.
+    for (const [mode, after, next, reopened] of [
+      ['auto-accept-edits', 'acceptEdits', 'acceptEdits', 'acceptEdits'],
+      ['full-access', 'default', 'bypassPermissions', 'bypassPermissions'],
+      ['approval-required', 'default', 'default', 'default'],
     ] as const) {
       const { engine, events } = await setup({ adapter: claude(), mode, interaction: 'plan' }, true);
       engine.on((event) => {
@@ -130,12 +131,13 @@ describe('claude: modes', () => {
       expect(plan.event).toEqual({ type: 'plan', text: '# Plan\n1. Write the file', id: 'tool-plan:plan' });
       expect(plan.id).toBeLessThan(items(events).find((item) => item.event.type === 'tool_use')!.id);
       expect(record(engine)).toMatchObject({ mode, interaction: 'default', status: { interaction: 'default' } });
-      // The same process, and a new one, carry on outside plan mode.
-      expect(await engine.ask(USER, 'a', 'mode')).toBe(after);
+      // The next turn, and a new process, carry on outside plan mode.
+      expect(await engine.ask(USER, 'a', 'mode')).toBe(next);
       expect(engine.updateAgent('a', { role: 'reopened' })).toBe(true);
       expect(flag(await argsOf(engine), '--permission-mode')).toEqual([reopened]);
     }
-  });
+    // Three CLIs, each opened three times (the next turn reopens out of plan): slow under a full run.
+  }, 20_000);
 
   test('a declined plan stays in plan mode', async () => {
     const { engine } = await setup({ adapter: claude(), mode: 'auto-accept-edits', interaction: 'plan' }, true);

@@ -25,7 +25,7 @@ Uma mudança só está pronta com `typecheck` e `test` passando.
 | `src/types.ts` | Todos os tipos compartilhados: adaptador, registros, eventos, decisões, falhas. |
 | `src/engine.ts` | O núcleo: caixas de entrada, turnos, pedidos, interrupção, recuperação. |
 | `src/store.ts` | SQLite: a tabela de registros, o log de eventos, a versão do esquema e as migrações. |
-| `src/bridge.ts` | Servidor MCP local que dá `ask`, `send` e `list_agents` a cada agente. |
+| `src/bridge.ts` | Servidor MCP local que dá `ask`, `send`, `list_agents`, `delegate`, `task_status` e `task_cancel` a cada agente. |
 | `src/adapters/claude.ts` | Claude Code por `stream-json` no stdin e stdout. |
 | `src/adapters/codex.ts` | Codex por `codex app-server` (JSON-RPC). |
 | `src/adapters/process.ts` | Sobe um processo que fala uma linha de JSON por vez; mata a árvore inteira. |
@@ -119,6 +119,7 @@ Não confie na memória: os protocolos mudam de versão para versão.
 - **`result` atrasado no Claude:** todo `result` nomeia as mensagens que responde (`user_message_uuids`, `user_message_uuid`; o do `/clear` também). O adaptador ignora um que nomeia mensagens e nenhuma é do turno corrente; um sem nomes conta como do turno.
 - **Custo depois de `/clear`:** o Claude zera o `total_cost_usd` ao começar a conversa nova; o adaptador trata um total menor que o anterior como recomeço.
 - **Descrições de comandos:** são cortadas em 200 caracteres. A lista inteira vai em cada evento `commands`, e o Claude lista perto de cem.
+- **Anexos no Codex:** um `localImage` cujo caminho não existe, ou que não é imagem, não dá erro: o turno termina e o modelo diz que não viu imagem. Por isso o motor confere os arquivos dos anexos antes do turno.
 - **`node:sqlite`** emite um aviso de recurso experimental. A CLI o silencia pelo shebang.
 - **Vite e `ws`:** quem empacota o motor com um bundler precisa resolver pacotes como o Node faz (`mainFields: ['module', 'main']`, `conditions: ['node']`), senão o `ws` vem na versão de navegador, que não tem servidor.
 
