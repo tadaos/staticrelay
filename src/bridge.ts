@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-import type { JsonSchema, TaskRecord } from './types.ts';
+import type { TaskRecord } from './types.ts';
 
 /** What an agent asks for with `delegate`. */
 export interface DelegateRequest {
@@ -15,7 +15,7 @@ export interface DelegateRequest {
   role?: string;
   model?: string;
   /** A JSON Schema the result must fit: the task's turn hands it with `submit_output`. */
-  outputSchema?: JsonSchema;
+  outputSchema?: unknown;
 }
 
 /** What one session of an agent can do through the bridge. */
@@ -120,10 +120,11 @@ function serverFor(caller: BridgeCaller): McpServer {
           name: z.string().optional().describe('Name of the helper to create'),
           role: z.string().optional().describe('Role of the helper to create'),
           model: z.string().optional().describe('Model of the helper to create; default yours'),
+          // Taken as it came: the engine checks it whole (a record type here would drop keys such as "__proto__").
           outputSchema: z
-            .record(z.string(), z.unknown())
+            .unknown()
             .optional()
-            .describe('A JSON Schema the result must fit; the task then ends with a structured output'),
+            .describe('A JSON Schema (an object) the result must fit; the task then ends with a structured output'),
         })
         .strict(),
     },
