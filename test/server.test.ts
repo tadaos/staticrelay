@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from 'vitest';
 import { Engine } from '../src/engine.ts';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -26,6 +26,14 @@ import {
 } from '../src/types.ts';
 
 const TOKEN = 'test-token';
+
+/** A folder for a test, removed after everything else of the test is closed. */
+function scratch(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  // Closers run last first: pushed before the engine's, this one runs after it stopped.
+  closers.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  return dir;
+}
 
 /** Asks for an approval in every turn and answers with what was decided. */
 const asker: AgentAdapter = {
@@ -900,6 +908,9 @@ test('task.start, task.cancel and turn.interrupt with tasks', async () => {
   await expect(client.command({ type: 'task.cancel', taskId: 99 })).rejects.toMatchObject({ code: 'rejected', message: 'unknown task 99' });
   await expect(client.command({ type: 'task.start', to: 'nobody', text: 'x' })).rejects.toMatchObject({ code: 'rejected' });
   await expect(client.command({ type: 'task.start', to: 'a', text: '' } as Command)).rejects.toMatchObject({ code: 'bad_request' });
+  await expect(
+    client.command({ type: 'task.start', to: 'a', text: 'x', attachments: ['0'.repeat(32)] } as unknown as Command),
+  ).rejects.toMatchObject({ code: 'bad_request', message: 'a task carries no attachments' });
 
   // The turn of a delegated "hang" to a-1: interrupted with tasks, both stop.
   await client.command({ type: 'message.send', to: 'a', text: 'delegate' });
@@ -922,4 +933,169 @@ test('message.send refuses the kinds only the engine makes', async () => {
     ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining(`not "${kind}"`) });
   }
   expect(engine.snapshot().messages).toEqual([]);
+});
+
+test('attachments: add, send with a message, read back', async () => {
+  const echo: AgentAdapter = {
+    kind: 'echo',
+    capabilities: { attachments: { images: true } },
+    open: () => ({
+      alive: true,
+      async runTurn(prompt, _onEvent, attachments) {
+        return { text: `${prompt.split('\n').at(-1)} with ${attachments?.length ?? 0} inline`, isError: false };
+      },
+      interrupt() {},
+      close() {},
+    }),
+  };
+  const workDir = scratch();
+  const { server } = await serve({ echo: () => echo }, new Engine({ workDir }));
+  const client = await connect(server);
+  await client.call('auth', { token: TOKEN });
+  await client.call('subscribe', {});
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+  const added = await client.command({ type: 'attachment.add', name: '../cat.png', mimeType: 'image/png', data: png.toString('base64') });
+  expect(added).toEqual({
+    type: 'attachment.add',
+    attachment: { id: expect.stringMatching(/^[0-9a-f]{32}$/), kind: 'image', name: '../cat.png', mimeType: 'image/png', size: png.length },
+  });
+  const { attachment } = added as Extract<CommandResult, { type: 'attachment.add' }>;
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'echo' } });
+  const sent = await client.command({ type: 'message.send', to: 'a', text: 'look', attachments: [attachment.id] });
+  expect(sent).toMatchObject({ type: 'message.send', delivery: 'started' });
+  const answered = await client.waitFor((event) => event.type === 'turn' && event.record.status === 'completed' && event.record);
+  expect(answered.text).toBe('look with 1 inline');
+  const message = client.events().flatMap((event) => (event.type === 'message' && event.record.text === 'look' ? [event.record] : [])).at(-1);
+  expect(message!.attachments).toEqual([{ ...attachment, delivery: 'inline' }]);
+
+  // What comes back is what was sent.
+  const read = await client.command({ type: 'attachment.read', id: attachment.id }, 'same');
+  expect(read).toEqual({ type: 'attachment.read', attachment, data: png.toString('base64') });
+  // A read is never remembered: with the file gone, the same commandId reads again, and fails.
+  const folder = join(workDir, 'attachments', readdirSync(join(workDir, 'attachments'))[0]!);
+  rmSync(join(folder, `${attachment.id}.png`));
+  await expect(client.command({ type: 'attachment.read', id: attachment.id }, 'same')).rejects.toMatchObject({
+    code: 'rejected',
+    message: /is gone/,
+  });
+
+  await expect(client.command({ type: 'attachment.read', id: '../../x' })).rejects.toMatchObject({ code: 'rejected', message: /invalid attachment id/ });
+  await expect(client.command({ type: 'attachment.read', id: '' })).rejects.toMatchObject({ code: 'bad_request' });
+  await expect(client.command({ type: 'message.send', to: 'a', text: 'x', attachments: ['0'.repeat(32)] })).rejects.toMatchObject({
+    code: 'rejected',
+    message: /unknown attachment/,
+  });
+  await expect(client.command({ type: 'attachment.add', name: 'x', mimeType: 'image/png', data: 'not base64!' })).rejects.toMatchObject({
+    code: 'bad_request',
+  });
+  await expect(client.command({ type: 'attachment.add', name: 'x', mimeType: 'image/png', data: 'aGVsbG8=' })).rejects.toMatchObject({
+    code: 'rejected',
+    message: /not of the type/,
+  });
+});
+
+test('attachments: a size past the limit is refused before it is decoded; a frame past the limit closes the connection', async () => {
+  const engine = new Engine({ workDir: scratch(), attachments: { maxImageBytes: 100, maxFileBytes: 20 * 1024 * 1024 } });
+  const decoded: unknown[] = [];
+  const add = engine.addAttachment.bind(engine);
+  engine.addAttachment = (input) => {
+    decoded.push(input.data.length);
+    return add(input);
+  };
+  const server = await startServer(engine, { token: TOKEN, adapters: {}, maxFrameBytes: 64 * 1024 });
+  closers.push(() => engine.stop(), () => server.close());
+  const client = await connect(server);
+  await client.call('auth', { token: TOKEN });
+  // The limit of the type it says it is, image or file, before anything is decoded.
+  await expect(
+    client.command({ type: 'attachment.add', name: 'x', mimeType: 'image/png', data: Buffer.alloc(150).toString('base64') }),
+  ).rejects.toMatchObject({ code: 'rejected', message: /type image\/png may have at most 100 bytes; this one has 150/ });
+  await expect(
+    client.command({ type: 'attachment.add', name: 'x', mimeType: 'IMAGE/PNG; x=y', data: Buffer.alloc(101).toString('base64') }),
+  ).rejects.toMatchObject({ code: 'rejected', message: /at most 100 bytes; this one has 101/ });
+  await expect(
+    client.command({ type: 'attachment.add', name: 'x', mimeType: 'not a type', data: 'AAAA' }),
+  ).rejects.toMatchObject({ code: 'rejected', message: /is not a MIME type/ });
+  expect(decoded).toEqual([]);
+  expect(await client.command({ type: 'attachment.add', name: 'x', mimeType: 'text/plain', data: Buffer.alloc(200).toString('base64') })).toMatchObject({
+    attachment: { size: 200 },
+  });
+  expect(decoded).toEqual([200]);
+  // A frame larger than the server takes is never read: the connection closes.
+  client.command({ type: 'attachment.add', name: 'x', mimeType: 'text/plain', data: 'A'.repeat(70 * 1024) }).catch(() => {});
+  expect(await client.closed).toBe(1009);
+});
+
+test('attachments: the default frame limit fits the largest attachment in base64', async () => {
+  const engine = new Engine({ workDir: scratch(), attachments: { maxImageBytes: 1024, maxFileBytes: 24 * 1024 * 1024 } });
+  const server = await startServer(engine, { token: TOKEN, adapters: {} });
+  closers.push(() => engine.stop(), () => server.close());
+  const client = await connect(server);
+  await client.call('auth', { token: TOKEN });
+  // 24 MiB is 32 MiB in base64: past the old 16 MiB limit of a frame.
+  const data = Buffer.alloc(24 * 1024 * 1024, 7).toString('base64');
+  expect(await client.command({ type: 'attachment.add', name: 'big.bin', mimeType: 'application/octet-stream', data })).toMatchObject({
+    attachment: { size: 24 * 1024 * 1024 },
+  });
+});
+
+test('attachments: long fields are refused before anything reads them, and no refusal repeats a long value of the client, nor keeps it', async () => {
+  const engine = new Engine({ workDir: scratch(), attachments: { maxImageBytes: 100, maxFileBytes: 100 } });
+  const server = await startServer(engine, { token: TOKEN, adapters: { silent: () => silent } });
+  closers.push(() => engine.stop(), () => server.close());
+  const client = await connect(server);
+  await client.call('auth', { token: TOKEN });
+  const long = 'x'.repeat(64 * 1024);
+  const refusal = (command: Command, commandId?: string) =>
+    client.command(command, commandId).then(
+      () => {
+        throw new Error('it was not refused');
+      },
+      (error: { code: string; message: string }) => error,
+    );
+
+  expect(await refusal({ type: 'attachment.add', name: 'a', mimeType: long, data: 'AAAA' })).toEqual({
+    code: 'bad_request',
+    message: 'mimeType must be a string of at most 127 characters',
+  });
+  expect(await refusal({ type: 'attachment.add', name: 'n'.repeat(256), mimeType: 'text/plain', data: 'AAAA' })).toMatchObject({
+    code: 'bad_request',
+    message: /name must be a string of at most 255 characters/,
+  });
+  // 127 characters pass the length; the type that is echoed in the size refusal is cut short.
+  const typed = `image/${'p'.repeat(121)}`;
+  const tooLarge = await refusal({ type: 'attachment.add', name: 'a', mimeType: typed, data: Buffer.alloc(200, 1).toString('base64') });
+  expect(tooLarge.message.length).toBeLessThan(200);
+  expect(tooLarge.message).toMatch(/at most/);
+
+  // Whatever the engine or the server refuses repeats at most a short cut of what the client sent,
+  // and the memory of commands keeps no more than that.
+  const cases: Command[] = [
+    { type: 'message.send', to: long, text: 'x' },
+    { type: 'agent.add', agent: { name: 'a', adapter: long } },
+    { type: 'agent.add', agent: { name: long + ' !', adapter: 'silent' } },
+    { type: 'agent.remove', name: long },
+    { type: 'session.switch', agent: long, sessionId: long },
+    { type: 'message.cancel', messageId: long as unknown as number },
+    { type: 'request.answer', requestId: long as unknown as number, answers: null },
+    { type: long } as unknown as Command,
+  ];
+  for (const [i, command] of cases.entries()) {
+    const first = await refusal(command, `long-${i}`);
+    expect(first.message.length).toBeLessThan(300);
+    expect(await refusal(command, `long-${i}`)).toEqual(first);
+  }
+  const unknownMethod = await new Promise<{ message: string }>((res) => {
+    const socket = new WebSocket(`ws://127.0.0.1:${server.port}`);
+    closers.push(() => socket.close());
+    socket.onopen = () => {
+      socket.send(JSON.stringify({ id: 1, method: 'auth', params: { token: TOKEN } }));
+      socket.send(JSON.stringify({ id: 2, method: long, params: {} }));
+    };
+    socket.onmessage = (message) => {
+      const frame = JSON.parse(String(message.data)) as { id: number; error?: { message: string } };
+      if (frame.id === 2) res(frame.error!);
+    };
+  });
+  expect(unknownMethod.message.length).toBeLessThan(300);
 });

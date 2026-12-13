@@ -1,4 +1,11 @@
-export { Engine, StateFailure, type Dispatched, type EngineOptions, type UserAskSession } from './engine.ts';
+export {
+  Engine,
+  StateFailure,
+  type AttachmentLimits,
+  type Dispatched,
+  type EngineOptions,
+  type UserAskSession,
+} from './engine.ts';
 export { MIGRATIONS, SCHEMA_VERSION, Store, type Migration } from './store.ts';
 export { ClaudeAdapter, type ClaudeOptions } from './adapters/claude.ts';
 export { CodexAdapter, type CodexOptions } from './adapters/codex.ts';

@@ -1,16 +1,20 @@
 import { randomBytes } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { startBridge, type Bridge, type BridgeCaller, type DelegateRequest } from './bridge.ts';
-import { Store, type Migration } from './store.ts';
+import { Store, type InternalChange, type Migration } from './store.ts';
 import {
   AgentFailure,
+  IMAGE_TYPES,
   INTERACTION_MODES,
   PLANLESS,
   RUN_MODES,
   USER,
   type AdapterCapabilities,
   type AgentAdapter,
+  type Attachment,
+  type MessageAttachment,
+  type TurnAttachment,
   type ConversationRecord,
   type ConversationRef,
   type InteractionMode,
@@ -42,6 +46,20 @@ import {
   type UserQuestion,
 } from './types.ts';
 
+/** What the engine takes as attachments. */
+export interface AttachmentLimits {
+  /** Bytes of an image (`IMAGE_TYPES`). Default 10 MiB. */
+  maxImageBytes?: number;
+  /** Bytes of any other file. Default 20 MiB. */
+  maxFileBytes?: number;
+  /** Attachments of one message. Default 10. */
+  maxPerMessage?: number;
+  /** Attachments added and not used by a message yet, at once. Default 64. */
+  maxPending?: number;
+  /** Bytes of those, all together. Default 256 MiB. */
+  maxPendingBytes?: number;
+}
+
 export interface EngineOptions {
   /**
    * Hard cap on the turns that follow one message of the user; stops runaway
@@ -61,8 +79,13 @@ export interface EngineOptions {
   maxDepth?: number;
   /** How many children (agents it created with `delegate`) an agent may have at once. Default 8. */
   maxChildren?: number;
-  /** Scratch directory for adapters. Default `.relay` in the cwd. */
+  /**
+   * Scratch directory for adapters. Default `.relay` in the cwd. The attachments
+   * are kept in `attachments/<state id>` inside it.
+   */
   workDir?: string;
+  /** Limits of the attachments (`addAttachment`). */
+  attachments?: AttachmentLimits;
   /**
    * SQLite file that keeps the state across runs. Opening one that a previous
    * run left behind recovers it: see `Engine.recovered`. Default: in memory.
@@ -158,6 +181,10 @@ interface Message {
   record: MessageRecord;
   resolve?: (text: string) => void;
   reject?: (error: Error) => void;
+  /** Its attachments as they were handed to the running turn with it, while it steers. */
+  handing?: MessageAttachment[];
+  /** Takes its attachments out of the pending ones: goes in the write that first stores the message. */
+  claims?: InternalChange[];
   /**
    * Being handed to the running turn: it keeps its place in the queue, but
    * cannot be edited, cancelled, moved or started until the adapter says.
@@ -222,6 +249,8 @@ interface CurrentTurn {
   context?: SessionContext;
   /** Stores an item of the turn; false once the turn is over. */
   note(event: ItemEvent): boolean;
+  /** What stores an item of the turn, for a write of its own or one with other records. */
+  item(event: ItemEvent): RecordChange[];
   interrupt(): void;
   abandon(reason: string): void;
 }
@@ -300,7 +329,7 @@ const allowedKey = (tool: string, input: unknown) => `${tool}\n${canonical(input
 
 function checkModes(changes: { mode?: unknown; interaction?: unknown }): void {
   if (changes.mode != null && !RUN_MODES.includes(changes.mode as RunMode)) {
-    throw new Error(`unknown mode "${String(changes.mode)}"; expected one of ${RUN_MODES.join(', ')}`);
+    throw new Error(`unknown mode ${shown(changes.mode)}; expected one of ${RUN_MODES.join(', ')}`);
   }
   if (changes.interaction != null && !INTERACTION_MODES.includes(changes.interaction as InteractionMode)) {
     throw new Error(
@@ -346,6 +375,22 @@ interface TaskOutcome {
   status: Exclude<TaskRecord['status'], 'running'>;
   result: string;
   failure?: TaskRecord['failure'];
+}
+
+/** The writes of a batch, and what waits for them: see `Engine.batch`. */
+interface Batch {
+  changes: RecordChange[];
+  internal: InternalChange[];
+  after: Array<{ step: () => void; always: boolean }>;
+}
+
+const DELIVERY_MODES: readonly DeliveryMode[] = ['queue', 'steer', 'auto', 'interrupt'];
+
+/** A mode a message is handed over in: one of the four, never something else passed in its place (an object of options). */
+function checkDeliveryMode(mode: unknown): asserts mode is DeliveryMode {
+  if (!DELIVERY_MODES.includes(mode as DeliveryMode)) {
+    throw new Error(`mode must be one of ${DELIVERY_MODES.join(', ')}, not ${typeof mode === 'string' ? JSON.stringify(mode) : typeof mode}`);
+  }
 }
 
 /** How a turn asked to stop ends, short of an answer. */
@@ -429,6 +474,131 @@ function wakeText(results: TaskRecord[]): string {
   return `${intro} Nobody waits for an answer to this message.\n\n${blocks.join('\n\n')}`;
 }
 
+/** What the engine makes an attachment's id: the only name its file has. */
+const ATTACHMENT_ID = /^[0-9a-f]{32}$/;
+/** An attachment no message used is deleted after this long. */
+const UNUSED_ATTACHMENT_MS = 60 * 60_000;
+/**
+ * Extensions the files of attachments get on disk, from their type only (the
+ * client's name never goes into a path): an agent's tools read a file by its extension.
+ */
+const EXTENSIONS: Record<string, string> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'application/pdf': '.pdf',
+  'text/plain': '.txt',
+  'text/markdown': '.md',
+  'text/csv': '.csv',
+  'application/json': '.json',
+};
+
+const startsWith = (data: Uint8Array, at: number, text: string) =>
+  data.length >= at + text.length && [...text].every((char, i) => data[at + i] === char.charCodeAt(0));
+
+/**
+ * Whether the content is of the type it is said to be, for the types an agent
+ * gets in the message itself: handed something else, the CLI would not show it
+ * to the model (Claude says it could not read it; Codex drops it without a word).
+ */
+function contentMatches(mimeType: string, data: Uint8Array): boolean {
+  switch (mimeType) {
+    case 'image/png':
+      return startsWith(data, 0, '\x89PNG\r\n\x1a\n');
+    case 'image/jpeg':
+      return data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
+    case 'image/gif':
+      return startsWith(data, 0, 'GIF87a') || startsWith(data, 0, 'GIF89a');
+    case 'image/webp':
+      return startsWith(data, 0, 'RIFF') && startsWith(data, 8, 'WEBP');
+    case 'application/pdf':
+      return startsWith(data, 0, '%PDF-');
+    default:
+      return true;
+  }
+}
+
+/** The name a client gave an attachment, as a label on one line of at most 255 characters. */
+function labelOf(name: unknown): string {
+  if (typeof name !== 'string') throw new Error('the name of an attachment must be a string');
+  // Control and format characters (line breaks, direction overrides) would let a name pass for something else.
+  const flat = name.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ').replace(/\s+/g, ' ').trim();
+  const chars = Array.from(flat);
+  const label = chars.length > 255 ? chars.slice(0, 255).join('').trimEnd() : flat;
+  if (!label) throw new Error('the name of an attachment must not be blank');
+  return label;
+}
+
+/** A MIME type as the engine keeps it: lower case, without parameters. */
+function mimeOf(value: unknown): string {
+  if (typeof value !== 'string') throw new Error('the type of an attachment must be a string');
+  const type = value.split(';')[0]!.trim().toLowerCase();
+  if (!/^[a-z0-9][\w!#$&^.+-]{0,126}\/[a-z0-9][\w!#$&^.+-]{0,126}$/.test(type)) {
+    throw new Error(`${shown(value)} is not a MIME type`);
+  }
+  return type;
+}
+
+/** The attachment without how a message delivered it. */
+function plain(attachment: MessageAttachment): Attachment {
+  const { delivery: _delivery, ...rest } = attachment;
+  return rest;
+}
+
+/**
+ * Deletes the file of an attachment, and nothing else: the engine only made a
+ * regular file there. Something else in its place (a folder, a link) is left as
+ * it is. `failed` when the file is there and could not go (held open, say).
+ */
+function removeAttachmentFile(path: string): 'removed' | 'absent' | 'other' | 'failed' {
+  let info;
+  try {
+    info = lstatSync(path);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'failed';
+  }
+  if (!info.isFile()) return 'other';
+  try {
+    unlinkSync(path);
+    return 'removed';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'absent' : 'failed';
+  }
+}
+
+/** A value of a client in a message: quoted, on one line, cut short. */
+export function shown(value: unknown): string {
+  if (typeof value === 'number') return String(value);
+  const text = String(value);
+  return JSON.stringify(text.length > 80 ? `${text.slice(0, 80)}…` : text);
+}
+
+/** An attachment added and not used yet, as the state keeps it until a message takes it or its hour is over. */
+interface PendingAttachment {
+  attachment: Attachment;
+  addedAt: number;
+}
+
+/**
+ * An attachment the engine has. `expired`: its hour is over and its file could
+ * not be deleted yet; no message may use it, and the clean-up tries again.
+ */
+interface AttachmentEntry {
+  attachment: Attachment;
+  used: boolean;
+  expired?: boolean;
+  timer?: NodeJS.Timeout;
+}
+
+/** How long a clean-up that could not delete a file waits before it tries again. */
+const RETRY_REMOVAL_MS = 10 * 60_000;
+
+/** Takes an attachment out of the pending ones in the state. */
+const unpend = (id: string): InternalChange => ({ type: 'pending_attachment', id });
+
+const isCommand = (text: string) => /^\/\S/.test(text);
+
 /** Pieces of text are gathered and handed on at most this often. */
 const DELTA_INTERVAL_MS = 50;
 
@@ -446,8 +616,21 @@ export class Engine {
   /** Tasks that have not ended, by id; an ended one is only a record. */
   private readonly tasks = new Map<number, TaskState>();
   private nextTaskId: number;
-  private readonly options: Required<Omit<EngineOptions, 'onUserAsk' | 'dbPath' | 'migrations' | 'onFailure' | 'exitCapMs'>> &
+  private readonly options: Required<
+    Omit<EngineOptions, 'onUserAsk' | 'dbPath' | 'migrations' | 'onFailure' | 'exitCapMs' | 'attachments'>
+  > &
     Pick<EngineOptions, 'onUserAsk' | 'onFailure'>;
+  /** What the engine takes as attachments. */
+  readonly attachmentLimits: Readonly<Required<AttachmentLimits>>;
+  /** Folder of this state's attachments: no other state's files are in it. */
+  private readonly attachmentDir: string;
+  /** The state is in memory: its attachments go with it when the engine stops. */
+  private readonly ephemeral: boolean;
+  /**
+   * The attachments that can go with a message, by id: those of the messages
+   * stored (used) and those added and not used yet, which expire.
+   */
+  private readonly attachmentFiles = new Map<string, AttachmentEntry>();
   private readonly store: Store;
   private readonly exitCapMs: number;
   /** Events written but not yet handed to the listeners. */
@@ -466,7 +649,7 @@ export class Engine {
   /** Writes asked for so far, made or not: see `saved`. */
   private attempts = 0;
   /** The writes and the steps of the batch under way: see `batch`. */
-  private batching?: { changes: RecordChange[]; after: Array<{ step: () => void; always: boolean }> };
+  private batching?: Batch;
   /** The stop under way, so that a second call waits for the same one. */
   private stopping?: Promise<void>;
   private failed?: StateFailure;
@@ -538,7 +721,17 @@ export class Engine {
       onFailure: options.onFailure,
     };
     this.exitCapMs = options.exitCapMs ?? EXIT_CAP_MS;
+    const limits = options.attachments ?? {};
+    this.attachmentLimits = Object.freeze({
+      maxImageBytes: limits.maxImageBytes ?? 10 * 1024 * 1024,
+      maxFileBytes: limits.maxFileBytes ?? 20 * 1024 * 1024,
+      maxPerMessage: limits.maxPerMessage ?? 10,
+      maxPending: limits.maxPending ?? 64,
+      maxPendingBytes: limits.maxPendingBytes ?? 256 * 1024 * 1024,
+    });
     this.store = new Store(options.dbPath, { migrations: options.migrations });
+    this.ephemeral = options.dbPath === undefined || options.dbPath === ':memory:';
+    this.attachmentDir = join(this.options.workDir, 'attachments', this.store.stateId);
     this.nextMessageId = this.store.maxId('message') + 1;
     this.nextTurnId = this.store.maxId('turn') + 1;
     this.nextItemId = this.store.maxId('item') + 1;
@@ -550,6 +743,259 @@ export class Engine {
       this.nextUse = Math.max(this.nextUse, (record.used ?? 0) + 1);
     }
     this.recovered = this.recover();
+    this.loadAttachments();
+  }
+
+  /**
+   * The attachments of the stored messages, and those added and not used yet,
+   * which the state keeps as pending: the ones whose hour is over go now, file
+   * and record. Nothing else in the folder is touched: a file this state has no
+   * record of may be another's (a copy of the state file shares the folder).
+   */
+  private loadAttachments(): void {
+    for (const message of this.store.all<MessageRecord>('message')) {
+      for (const attachment of message.attachments ?? []) {
+        if (!ATTACHMENT_ID.test(attachment.id) || this.attachmentFiles.has(attachment.id)) continue;
+        this.attachmentFiles.set(attachment.id, { attachment: plain(attachment), used: true });
+      }
+    }
+    const now = Date.now();
+    const done: InternalChange[] = [];
+    for (const { attachment, addedAt } of this.store.all<PendingAttachment>('pending_attachment')) {
+      if (!ATTACHMENT_ID.test(attachment?.id ?? '')) continue;
+      const left = addedAt + UNUSED_ATTACHMENT_MS - now;
+      // A message uses it (it stopped being pending in the same write, so only a file edited by hand
+      // gets here): nothing to clean up.
+      if (this.attachmentFiles.has(attachment.id)) done.push(unpend(attachment.id));
+      else if (left <= 0) {
+        // A file that could not go keeps its record: the clean-up tries again, here or at the next start.
+        if (removeAttachmentFile(this.attachmentPath(attachment)) === 'failed') {
+          this.attachmentFiles.set(attachment.id, { attachment, used: false, expired: true, timer: this.expiry(attachment.id, RETRY_REMOVAL_MS) });
+        } else done.push(unpend(attachment.id));
+      } else this.attachmentFiles.set(attachment.id, { attachment, used: false, timer: this.expiry(attachment.id, left) });
+    }
+    this.write([], done);
+  }
+
+  /** The clean-up of an attachment nobody used, `ms` from now. */
+  private expiry(id: string, ms: number): NodeJS.Timeout {
+    const timer = this.setTimer(() => this.expireAttachment(id), ms);
+    // Nothing waits on it: it must not keep the process alive.
+    timer.unref();
+    return timer;
+  }
+
+  /** Where the content of an attachment is: its id, and an extension that comes from its type only. */
+  private attachmentPath(attachment: Attachment): string {
+    return join(this.attachmentDir, attachment.id + (EXTENSIONS[attachment.mimeType] ?? ''));
+  }
+
+  /** The most an attachment of this MIME type may have, in bytes. Throws if it is not a MIME type. */
+  attachmentLimitFor(mimeType: string): number {
+    return IMAGE_TYPES.includes(mimeOf(mimeType)) ? this.attachmentLimits.maxImageBytes : this.attachmentLimits.maxFileBytes;
+  }
+
+  /**
+   * Keeps a file to attach to messages of the user (`submit`, `dispatch`, `ask`).
+   * `name` is only a label; the engine makes the id, which is the name of the
+   * file on disk, in a folder of its own. Throws if it is not taken: too large,
+   * not a MIME type, content that does not match an image type or PDF. One that
+   * no message uses within an hour is deleted, also across a restart.
+   */
+  addAttachment(input: { name: string; mimeType: string; data: Uint8Array }): Attachment {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    const name = labelOf(input?.name);
+    const mimeType = mimeOf(input?.mimeType);
+    const data = input?.data;
+    if (!(data instanceof Uint8Array)) throw new Error('the content of an attachment must be bytes (a Uint8Array)');
+    const kind = IMAGE_TYPES.includes(mimeType) ? 'image' : 'file';
+    const limit = this.attachmentLimitFor(mimeType);
+    if (data.byteLength > limit) {
+      throw new Error(`${kind === 'image' ? 'an image' : 'a file'} may have at most ${limit} bytes; this one has ${data.byteLength}`);
+    }
+    if (!contentMatches(mimeType, data)) throw new Error(`the content is not of the type it is said to be (${mimeType})`);
+    // Those nobody used yet take space until their hour is over: a ceiling on them, by count and by bytes.
+    let count = 0;
+    let bytes = 0;
+    for (const entry of this.attachmentFiles.values()) {
+      if (entry.used) continue;
+      count++;
+      bytes += entry.attachment.size;
+    }
+    const { maxPending, maxPendingBytes } = this.attachmentLimits;
+    if (count + 1 > maxPending) {
+      throw new Error(`there are already ${count} attachments no message used (at most ${maxPending}); send them, or wait for them to expire`);
+    }
+    if (bytes + data.byteLength > maxPendingBytes) {
+      throw new Error(
+        `the attachments no message used would have ${bytes + data.byteLength} bytes (at most ${maxPendingBytes}); send them, or wait for them to expire`,
+      );
+    }
+    const attachment: Attachment = { id: randomBytes(16).toString('hex'), kind, name, mimeType, size: data.byteLength };
+    const path = this.attachmentPath(attachment);
+    // Recorded before the file is written: a crash in between leaves a record whose clean-up finds no file,
+    // never a file no record knows (that one would stay for good).
+    const pending: PendingAttachment = { attachment, addedAt: Date.now() };
+    this.write([], [{ type: 'pending_attachment', id: attachment.id, record: pending }]);
+    if (this.failed) throw this.failed;
+    // Written at once, not awaited: nothing in the engine changes meanwhile, and the file is whole or
+    // absent when this returns.
+    let fd: number;
+    try {
+      mkdirSync(this.attachmentDir, { recursive: true });
+      // Made here, or not at all: whatever was already at the path is not the engine's to delete.
+      fd = openSync(path, 'wx');
+    } catch (error) {
+      this.write([], [unpend(attachment.id)]);
+      throw error;
+    }
+    try {
+      try {
+        writeFileSync(fd, data);
+      } finally {
+        closeSync(fd);
+      }
+    } catch (error) {
+      // Cut short: its file goes, and its record with it, unless the file stays (then the clean-up tries again).
+      if (removeAttachmentFile(path) !== 'failed') this.write([], [unpend(attachment.id)]);
+      throw error;
+    }
+    this.attachmentFiles.set(attachment.id, { attachment, used: false, timer: this.expiry(attachment.id, UNUSED_ATTACHMENT_MS) });
+    return { ...attachment };
+  }
+
+  /** An attachment no message took in time goes, file and record. */
+  private expireAttachment(id: string): void {
+    const entry = this.attachmentFiles.get(id);
+    if (!entry || entry.used || this.stopped) return;
+    // The file first: the record goes only once the file did (or was not the engine's), so that a
+    // clean-up that failed is tried again, later or at the next start.
+    if (removeAttachmentFile(this.attachmentPath(entry.attachment)) === 'failed') {
+      entry.expired = true;
+      entry.timer = this.expiry(id, RETRY_REMOVAL_MS);
+      return;
+    }
+    this.attachmentFiles.delete(id);
+    this.write([], [unpend(id)]);
+  }
+
+  /**
+   * What is wrong with the file of `attachment`, if anything: it must be a regular
+   * file of the size the engine stored. A file changed from outside is not what
+   * the message says it carries.
+   */
+  private attachmentProblem(attachment: Attachment): string | undefined {
+    let info;
+    try {
+      info = statSync(this.attachmentPath(attachment));
+    } catch {
+      return 'is gone';
+    }
+    if (!info.isFile()) return 'is not a file';
+    if (info.size !== attachment.size) return `changed: it has ${info.size} bytes, not ${attachment.size}`;
+    return undefined;
+  }
+
+  /** The first of these whose file cannot be handed on, and why. */
+  private brokenAttachment(attachments: Attachment[] | undefined): { attachment: Attachment; problem: string } | undefined {
+    for (const attachment of attachments ?? []) {
+      const problem = this.attachmentProblem(attachment);
+      if (problem) return { attachment, problem };
+    }
+    return undefined;
+  }
+
+  /**
+   * An attachment and its content, for a client to show one of a message.
+   * Throws if the id is not one of this engine's attachments, or its file is not
+   * what was stored (gone, not a file, another size). Never reads more than the size stored.
+   */
+  readAttachment(id: string): { attachment: Attachment; data: Uint8Array } {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    if (typeof id !== 'string' || !ATTACHMENT_ID.test(id)) throw new Error('invalid attachment id');
+    const entry = this.attachmentFiles.get(id);
+    if (!entry || entry.expired) throw new Error(`unknown attachment ${id}`);
+    const { attachment } = entry;
+    const refuse = (problem: string) => new Error(`the content of attachment ${JSON.stringify(attachment.name)} (${id}) ${problem}`);
+    const problem = this.attachmentProblem(attachment);
+    if (problem) throw refuse(problem);
+    let fd: number;
+    try {
+      fd = openSync(this.attachmentPath(attachment), 'r');
+    } catch {
+      throw refuse('is gone');
+    }
+    try {
+      // Checked again on what was opened: the file may have changed since.
+      const info = fstatSync(fd);
+      if (!info.isFile() || info.size !== attachment.size) throw refuse(`changed: it has ${info.size} bytes, not ${attachment.size}`);
+      const data = new Uint8Array(attachment.size);
+      let read = 0;
+      while (read < data.length) {
+        const got = readSync(fd, data, read, data.length - read, read);
+        if (got === 0) break;
+        read += got;
+      }
+      if (read !== data.length) throw refuse(`changed: it has ${read} bytes, not ${attachment.size}`);
+      return { attachment: { ...attachment }, data };
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  /** The attachments a message lists, by id. Throws, saying why, when one cannot go with it. */
+  private attachmentsFor(ids: unknown): Attachment[] {
+    if (ids === undefined) return [];
+    if (!Array.isArray(ids)) throw new Error('attachments must be a list of attachment ids');
+    const max = this.attachmentLimits.maxPerMessage;
+    if (ids.length > max) throw new Error(`a message may have at most ${max} attachments; this one has ${ids.length}`);
+    const found: Attachment[] = [];
+    for (const id of ids) {
+      if (typeof id !== 'string' || !ATTACHMENT_ID.test(id)) throw new Error(`invalid attachment id ${JSON.stringify(String(id).slice(0, 40))}`);
+      if (found.some((attachment) => attachment.id === id)) throw new Error(`attachment ${id} is listed twice`);
+      const entry = this.attachmentFiles.get(id);
+      if (!entry || entry.expired) throw new Error(`unknown attachment ${id}: it was not added to this engine, or it was deleted`);
+      const problem = this.attachmentProblem(entry.attachment);
+      if (problem) throw new Error(`the content of attachment ${JSON.stringify(entry.attachment.name)} (${id}) ${problem}`);
+      found.push(entry.attachment);
+    }
+    return found;
+  }
+
+  /**
+   * A message uses them: they stay as long as it does. Returns what takes the
+   * pending ones out of the state, for the write that stores the message.
+   */
+  private claim(attachments: Attachment[]): InternalChange[] {
+    const claimed: InternalChange[] = [];
+    for (const attachment of attachments) {
+      const entry = this.attachmentFiles.get(attachment.id);
+      if (!entry || entry.used) continue;
+      entry.used = true;
+      this.clearTimer(entry.timer);
+      entry.timer = undefined;
+      claimed.push(unpend(attachment.id));
+    }
+    return claimed;
+  }
+
+  /**
+   * How each attachment goes to the agent: in the message itself when its adapter
+   * declares it takes that kind, else as its path in the text.
+   */
+  private handOver(agent: AgentState, attachments: MessageAttachment[]): MessageAttachment[] {
+    const takes = agent.record.capabilities?.attachments;
+    return attachments.map((attachment) => {
+      const inline = attachment.kind === 'image' ? takes?.images === true : takes?.files?.includes(attachment.mimeType) === true;
+      return { ...plain(attachment), delivery: inline ? 'inline' : 'path' };
+    });
+  }
+
+  /** The attachments an adapter puts in the message itself. */
+  private inline(attachments: MessageAttachment[] | undefined): TurnAttachment[] {
+    return (attachments ?? [])
+      .filter((attachment) => attachment.delivery === 'inline')
+      .map((attachment) => ({ ...plain(attachment), path: this.attachmentPath(attachment) }));
   }
 
   /** Closes what a previous run left open; nothing of it is running anymore. */
@@ -802,6 +1248,16 @@ export class Engine {
     this.timers.clear();
     for (const immediate of this.immediates) clearImmediate(immediate);
     this.immediates.clear();
+    // Nothing of a state in memory outlives it: the files the engine made go, and the folder if that
+    // left it empty. A stored state keeps its attachments for the next run.
+    if (this.ephemeral) {
+      for (const { attachment } of this.attachmentFiles.values()) removeAttachmentFile(this.attachmentPath(attachment));
+      try {
+        rmdirSync(this.attachmentDir);
+      } catch {
+        // Not empty (something the engine did not make), or never made.
+      }
+    }
   }
 
   /** `setTimeout`, kept where `stop()` can clear it. */
@@ -872,7 +1328,7 @@ export class Engine {
   private checkName(name: unknown): void {
     if (this.stopped) throw new Error(this.stoppedReason());
     if (name === USER) throw new Error(`"${USER}" is reserved`);
-    if (typeof name !== 'string' || !/^[\w-]+$/.test(name)) throw new Error(`invalid agent name "${String(name)}"`);
+    if (typeof name !== 'string' || !/^[\w-]+$/.test(name)) throw new Error(`invalid agent name ${shown(name)}`);
     if (this.agents.has(name)) throw new Error(`agent "${name}" already exists`);
   }
 
@@ -974,7 +1430,7 @@ export class Engine {
     if (this.stopped) throw new Error(this.stoppedReason());
     if (this.agents.has(name)) throw new Error(`agent "${name}" already exists`);
     const known = this.agentRecord(name);
-    if (!known) throw new Error(`unknown agent "${name}"`);
+    if (!known) throw new Error(`unknown agent ${shown(name)}`);
     if (adapter.kind !== known.adapter) {
       throw new Error(`${name} ran on a "${known.adapter}" adapter; it cannot be restored on "${adapter.kind}"`);
     }
@@ -997,7 +1453,7 @@ export class Engine {
   ): void {
     if (this.stopped) throw new Error(this.stoppedReason());
     const source = this.agents.get(from);
-    if (!source) throw new Error(`unknown agent "${from}"`);
+    if (!source) throw new Error(`unknown agent ${shown(from)}`);
     this.checkName(spec.name);
     if (this.agentRecord(spec.name)) {
       throw new Error(`"${spec.name}" is the name of an agent the engine knows (removed or of an earlier run); restore it, or choose another name`);
@@ -1063,6 +1519,11 @@ export class Engine {
     // All of its queue, the messages on their way into its turn too: the turn ends in this write, and what
     // the adapter answers for them afterwards writes nothing (they are no longer steering).
     for (const message of agent.inbox.splice(0)) {
+      if (message.steering) {
+        // Whoever waits for how it went in hears it now, not when (or if) the adapter answers.
+        const entry = [...(agent.current?.steers.values() ?? [])].find((steer) => steer.message === message);
+        if (entry) this.later(() => entry.fallBack(), true);
+      }
       message.steering = false;
       message.record = { ...message.record, status: 'dropped', reason: 'agent removed' };
       const ended =
@@ -1369,8 +1830,20 @@ export class Engine {
     const known = agent.record.capabilities?.modes;
     // A session only finds modes missing: corrections take modes away, never add one back.
     const modes = capabilities.modes && known ? known.filter((mode) => capabilities.modes!.includes(mode)) : known;
-    const next = { ...agent.record.capabilities, ...capabilities, ...(modes ? { modes } : {}) };
+    // The same for attachments: a session only finds the CLI takes less than declared.
+    const declared = agent.record.capabilities?.attachments;
+    const found = capabilities.attachments;
+    const attachments =
+      found && declared
+        ? {
+            ...(declared.images !== undefined ? { images: declared.images && found.images !== false } : {}),
+            ...(declared.files ? { files: declared.files.filter((type) => !found.files || found.files.includes(type)) } : {}),
+            ...(declared.steer !== undefined ? { steer: declared.steer && found.steer !== false } : {}),
+          }
+        : declared;
+    const next = { ...agent.record.capabilities, ...capabilities, ...(modes ? { modes } : {}), ...(attachments ? { attachments } : {}) };
     if (!known) delete next.modes;
+    if (!declared) delete next.attachments;
     if (JSON.stringify(next) === JSON.stringify(agent.record.capabilities ?? {})) return;
     agent.record = { ...agent.record, capabilities: next };
     // What it offers bounds the mode its children run with.
@@ -1414,17 +1887,38 @@ export class Engine {
    * `mode` applies to a message of the user only (see `DeliveryMode`); one
    * that goes into a running turn gets that turn's answer.
    */
-  ask(from: string, to: string, text: string, mode: DeliveryMode = 'queue'): Promise<string> {
-    return this.answer(this.askAs(from, to, text, mode));
+  ask(
+    from: string,
+    to: string,
+    text: string,
+    mode: DeliveryMode = 'queue',
+    options: { attachments?: string[] } = {},
+  ): Promise<string> {
+    try {
+      checkDeliveryMode(mode);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    if (options.attachments !== undefined && from !== USER) {
+      return Promise.reject(new Error('only messages of the user carry attachments'));
+    }
+    return this.answer(this.askAs(from, to, text, mode, undefined, options.attachments));
   }
 
   /** `ask`; from the bridge, `context` is the session that asked. */
-  private askAs(from: string, to: string, text: string, mode: DeliveryMode, context?: SessionContext): Promise<string> {
+  private askAs(
+    from: string,
+    to: string,
+    text: string,
+    mode: DeliveryMode,
+    context?: SessionContext,
+    attachments?: string[],
+  ): Promise<string> {
     if (from === USER && to !== USER) {
       return new Promise<string>((resolve, reject) => {
         try {
           // The answer is what is awaited here; a failure reaches it through the message.
-          this.deliver(to, text, 'ask', mode, { resolve, reject }).delivery.catch(() => {});
+          this.deliver(to, text, 'ask', mode, { resolve, reject }, attachments).delivery.catch(() => {});
         } catch (error) {
           reject(error);
         }
@@ -1455,10 +1949,16 @@ export class Engine {
    * the turn it starts (or of the running turn it went into), seen in the
    * events. Returns the message as it is now; with `steer` or `auto` it may
    * still be on its way into the running turn: `dispatch` waits for that.
-   * Throws if it cannot be delivered.
+   * Throws if it cannot be delivered. `attachments` are ids that `addAttachment` gave.
    */
-  submit(to: string, text: string, kind: MessageKind = 'ask', mode: DeliveryMode = 'queue'): MessageRecord {
-    const { record, delivery } = this.deliver(to, text, kind, mode);
+  submit(
+    to: string,
+    text: string,
+    kind: MessageKind = 'ask',
+    mode: DeliveryMode = 'queue',
+    attachments?: string[],
+  ): MessageRecord {
+    const { record, delivery } = this.deliver(to, text, kind, mode, {}, attachments);
     // Nobody waits for how it went in here: a failure to write it stops the engine, which says so.
     delivery.catch(() => {});
     return record;
@@ -1468,9 +1968,9 @@ export class Engine {
   async dispatch(
     to: string,
     text: string,
-    options: { kind?: MessageKind; mode?: DeliveryMode } = {},
+    options: { kind?: MessageKind; mode?: DeliveryMode; attachments?: string[] } = {},
   ): Promise<Dispatched> {
-    const { message, delivery } = this.deliver(to, text, options.kind ?? 'ask', options.mode ?? 'queue');
+    const { message, delivery } = this.deliver(to, text, options.kind ?? 'ask', options.mode ?? 'queue', {}, options.attachments);
     return this.answer(delivery.then((how) => ({ delivery: how, message: message.record })));
   }
 
@@ -1480,18 +1980,37 @@ export class Engine {
     kind: MessageKind,
     mode: DeliveryMode,
     waiter: Pick<Message, 'resolve' | 'reject'> = {},
+    attachmentIds?: unknown,
   ): { record: MessageRecord; message: Message; delivery: Promise<Delivery> } {
     // Tasks and their results are made by the engine only, with what they carry.
     if (kind !== 'ask' && kind !== 'send') throw new Error(`a message of the user is of kind "ask" or "send", not "${String(kind)}"`);
+    checkDeliveryMode(mode);
     const attempts = this.attempts;
     this.turns = 0;
     const refusal = to === USER ? 'the user cannot message themselves' : this.refusal(USER, to, kind);
     if (refusal) throw this.reject(USER, to, kind, refusal);
+    let attachments: Attachment[];
+    try {
+      attachments = this.attachmentsFor(attachmentIds);
+      // A command runs in the CLI as it is: nothing would take the files to the agent.
+      if (attachments.length > 0 && isCommand(text)) {
+        throw new Error('a command of the agent (a text that starts with "/") takes no attachments');
+      }
+    } catch (error) {
+      throw this.reject(USER, to, kind, error instanceof Error ? error.message : String(error));
+    }
     const agent = this.agents.get(to)!;
     this.release(agent);
-    const message: Message = { record: this.message(USER, to, kind, text, 'queued'), ...waiter };
+    const fresh = this.message(USER, to, kind, text, 'queued');
+    const message: Message = {
+      record: attachments.length ? { ...fresh, attachments: attachments.map((attachment) => ({ ...attachment })) } : fresh,
+      ...waiter,
+    };
+    // Used from now on, in this same step: the hourly clean-up cannot take them before the message is stored,
+    // and the state stops counting them as pending in the write that stores it.
+    message.claims = this.claim(attachments);
     const current = agent.current;
-    if ((mode === 'steer' || mode === 'auto') && current && this.canSteer(agent, text)) {
+    if ((mode === 'steer' || mode === 'auto') && current && this.canSteer(agent, message.record)) {
       const delivery = this.steer(agent, current, message);
       this.saved(attempts);
       return { record: message.record, message, delivery };
@@ -1514,13 +2033,18 @@ export class Engine {
     return undefined;
   }
 
-  /** Whether a message of the user with `text` may go into the turn `agent` is running. */
-  private canSteer(agent: AgentState, text: string): boolean {
+  /** Whether this message of the user may go into the turn `agent` is running. */
+  private canSteer(agent: AgentState, message: MessageRecord): boolean {
     const current = agent.current;
     if (!current || current.command || current.interrupting || current.ending) return false;
     if (!agent.record.capabilities?.steer || !current.session?.steer) return false;
     // A command of the agent's CLI needs a turn of its own.
-    if (/^\/\S/.test(text)) return false;
+    if (isCommand(message.text)) return false;
+    // Attachments the adapter cannot take into a running turn wait for a turn of their own,
+    // as do those whose files are gone: that turn says so.
+    if (message.attachments?.length) {
+      if (!agent.record.capabilities.attachments?.steer || this.brokenAttachment(message.attachments)) return false;
+    }
     // The agent is stopped on a question to the user: the answer is what it waits for.
     for (const pending of this.requests.values()) if (pending.record.agent === agent.spec.name) return false;
     return true;
@@ -1531,12 +2055,13 @@ export class Engine {
    * until the adapter answers: taken, it joins the turn; refused, it stays queued.
    */
   private steer(agent: AgentState, current: CurrentTurn, message: Message): Promise<Delivery> {
-    this.commit(this.place(agent, message));
-    return this.handOver(agent, current, message);
+    this.place(agent, message);
+    this.commitMessage(message);
+    return this.steerIn(agent, current, message);
   }
 
   /** Hands a message already in the queue, and stored there, to the running turn: see `steer`. */
-  private handOver(agent: AgentState, current: CurrentTurn, message: Message): Promise<Delivery> {
+  private steerIn(agent: AgentState, current: CurrentTurn, message: Message): Promise<Delivery> {
     message.steering = true;
     // Not saved: the engine is shutting down and drops it with the queue; the adapter never hears of it.
     if (this.failed) {
@@ -1556,7 +2081,13 @@ export class Engine {
     current.steers.set(id, entry);
     let accepted: Promise<boolean>;
     try {
-      accepted = current.session!.steer!(this.frame(message), id).catch(() => false);
+      // Decided now, as it goes; stored with the message once it is in the turn.
+      const handing = message.record.attachments && this.handOver(agent, message.record.attachments);
+      message.handing = handing;
+      const inline = this.inline(handing);
+      accepted = current.session!.steer!(this.frame(message, handing), id, ...(inline.length ? [inline] : [])).catch(
+        () => false,
+      );
     } catch {
       accepted = Promise.resolve(false);
     }
@@ -1572,14 +2103,21 @@ export class Engine {
   }
 
   /** `message` went into `current`: the turn's result answers it. */
-  private takeIn(agent: AgentState, current: CurrentTurn, message: Message): void {
+  private takeIn(agent: AgentState, current: CurrentTurn, message: Message, also: RecordChange[] = []): void {
     if (!message.steering) return;
     message.steering = false;
     const index = agent.inbox.indexOf(message);
     if (index >= 0) agent.inbox.splice(index, 1);
-    message.record = { ...message.record, status: 'started', turn: current.turn, steered: true };
+    message.record = {
+      ...message.record,
+      status: 'started',
+      turn: current.turn,
+      steered: true,
+      ...(message.handing ? { attachments: message.handing } : {}),
+    };
+    message.handing = undefined;
     current.steered.push(message);
-    this.commit({ type: 'message', record: message.record }, ...this.deliveredChanges(message));
+    this.commit({ type: 'message', record: message.record }, ...this.deliveredChanges(message), ...also);
   }
 
   /** The tasks whose results `message` carries, now that it reached its receiver. */
@@ -1596,6 +2134,8 @@ export class Engine {
    */
   private unsteer(agent: AgentState, message: Message): Delivery {
     message.steering = false;
+    // Back in the queue: how its attachments go is decided again when it starts.
+    message.handing = undefined;
     const index = agent.inbox.indexOf(message);
     if (index < 0) return deliveryOf(message);
     const gone = this.gone(agent);
@@ -1643,6 +2183,8 @@ export class Engine {
   private delegateAs(owner: AgentState | undefined, request: DelegateRequest): TaskState {
     if (this.stopped) throw new Error(this.stoppedReason());
     if (typeof request !== 'object' || request === null) throw new Error('delegate needs a task');
+    // A task is text only: attachments are for messages of the user.
+    if ('attachments' in request) throw new Error('a task carries no attachments');
     const text = checkText(request.task, 'task');
     const from = owner?.spec.name ?? USER;
     let turn: number | undefined;
@@ -1906,13 +2448,13 @@ export class Engine {
       else {
         const current = owner.current;
         // The exception to "only the user steers": a result may go into the turn that waits for it.
-        const steering = current !== undefined && this.canSteer(owner, wake.record.text);
+        const steering = current !== undefined && this.canSteer(owner, wake.record);
         changes.push(this.place(owner, wake));
         after = () => {
           // Run after the write: the wake-up must still be waiting, for an agent that is still here.
           if (this.stopped || this.agents.get(owner.spec.name) !== owner) return;
           if (!owner.inbox.includes(wake) || wake.steering || wake.record.status !== 'queued') return;
-          if (steering && owner.current === current && this.canSteer(owner, wake.record.text)) void this.handOver(owner, current, wake);
+          if (steering && owner.current === current && this.canSteer(owner, wake.record)) void this.steerIn(owner, current, wake);
           else this.pump(owner);
         };
       }
@@ -2024,6 +2566,9 @@ export class Engine {
     const { message } = found;
     if (message.record.from !== USER) throw new Error(`message ${id} is not the user's`);
     const attempts = this.attempts;
+    if (message.record.attachments?.length && isCommand(text)) {
+      throw new Error('a command of the agent (a text that starts with "/") takes no attachments');
+    }
     message.record = { ...message.record, text };
     // A task of the user says what was asked: the same text.
     const task = message.task;
@@ -2237,7 +2782,7 @@ export class Engine {
     if (from === to) return 'you cannot message yourself';
     if (to !== USER && !this.agents.has(to)) {
       const known = this.peersOf(from).map((p) => p.name).join(', ');
-      return `unknown agent "${to}". Available: ${known}`;
+      return `unknown agent ${shown(to)}. Available: ${known}`;
     }
     if (from !== USER && !this.peersOf(from).some((p) => p.name === to)) {
       return `you are not connected to "${to}"`;
@@ -2311,10 +2856,19 @@ export class Engine {
     return last + 1;
   }
 
+  /** Stores a message, with what its attachments change in the state the first time. */
+  private commitMessage(message: Message): void {
+    const claims = message.claims ?? [];
+    message.claims = undefined;
+    this.write([{ type: 'message', record: message.record }], claims);
+  }
+
   /** Puts a message in its receiver's queue, at the end or, with `first`, ahead of the others. */
   private enqueue(message: Message, first = false): void {
     const agent = this.agents.get(message.record.to)!;
-    this.commit(this.place(agent, message, first));
+    this.place(agent, message, first);
+    // With what its attachments change in the state.
+    this.commitMessage(message);
     this.pump(agent);
   }
 
@@ -2379,7 +2933,11 @@ export class Engine {
       status: 'running',
       startedAt: Date.now(),
     };
-    message.record = { ...message.record, status: 'started', turn };
+    message.record = {
+      ...message.record,
+      status: 'started',
+      turn,
+    };
     agent.record = { ...agent.record, busy: true };
     this.clearTimer(agent.idleTimer);
 
@@ -2446,7 +3004,7 @@ export class Engine {
     let result: TurnResult;
     // Only the user runs the agent's own commands; from another agent the same text is a message.
     // Not a task, even the user's: its text goes as a message.
-    const isCommand = message.record.from === USER && message.record.kind !== 'task' && /^\/\S/.test(message.record.text);
+    const runsCommand = message.record.from === USER && message.record.kind !== 'task' && isCommand(message.record.text);
     /** What `runTurn` resolved with, also when the turn was abandoned first: its cost still counts. */
     let settledWith: TurnResult | undefined;
     /**
@@ -2498,13 +3056,16 @@ export class Engine {
       noted: new Set(),
       note: (event) => {
         if (over) return false;
+        this.commit(...current.item(event));
+        return true;
+      },
+      item: (event) => {
         if (agent.record.sessionId) workedIn = agent.record.sessionId;
         else workedEarly = true;
-        this.commit(
+        return [
           { type: 'item', record: { id: this.nextItemId++, ts: Date.now(), agent: spec.name, turn, event } },
           ...workChanges(),
-        );
-        return true;
+        ];
       },
       interrupt: () => {
         current.interrupting = true;
@@ -2596,8 +3157,15 @@ export class Engine {
         if (event.type === 'steered') {
           const steer = current.steers.get(event.id);
           if (!steer) return;
-          this.takeIn(agent, current, steer.message);
-          // Taken in here: its item goes among the turn's items at this point, once.
+          if (steer.message.steering) {
+            // Taken in here: the message and its item in one write, never one without the other.
+            current.noted.add(steer.message);
+            delivered.push({ message: steer.message.record, sessionId: agent.record.sessionId });
+            const item = current.item({ type: 'message', messageId: steer.message.record.id, text: steer.message.record.text });
+            this.takeIn(agent, current, steer.message, item);
+            return;
+          }
+          // Taken in when the adapter accepted it: its item goes among the turn's items at this point, once.
           if (!steer.message.record.steered || current.noted.has(steer.message)) return;
           current.noted.add(steer.message);
           // Where the CLI took it in, which may not be the order the adapter confirmed them in.
@@ -2644,9 +3212,27 @@ export class Engine {
           current.note(event);
         }
       };
-      const command = isCommand ? session.runCommand?.(message.record.text.trim(), onEvent) : undefined;
+      const attachments = message.record.attachments;
+      if (attachments?.length) {
+        // Last, after every wait: a file changed from outside never reaches the agent. And how each goes is
+        // decided by what holds now, with what the session found as it opened.
+        const broken = this.brokenAttachment(attachments);
+        if (broken) {
+          const { attachment, problem } = broken;
+          throw new TurnRefusal({
+            text: `the content of attachment ${JSON.stringify(attachment.name)} (${attachment.id}) ${problem}; add it again and send the message again`,
+            isError: true,
+            failure: { kind: 'unknown', sessionReusable: true },
+          });
+        }
+        message.record = { ...message.record, attachments: this.handOver(agent, attachments) };
+        this.commit({ type: 'message', record: message.record });
+        if (this.stopped) throw new Error(this.stoppedReason());
+      }
+      const command = runsCommand ? session.runCommand?.(message.record.text.trim(), onEvent) : undefined;
       current.command = command !== undefined;
-      const running = command ?? session.runTurn(this.frame(message), onEvent);
+      const inline = this.inline(message.record.attachments);
+      const running = command ?? session.runTurn(this.frame(message), onEvent, ...(inline.length ? [inline] : []));
       running.then((settled) => (settledWith = settled), () => {});
       result = await Promise.race([running, abandoned]);
       current.ending = true;
@@ -2799,8 +3385,8 @@ export class Engine {
     );
     throw new Error(
       elsewhere && adapter === undefined
-        ? `conversation "${sessionId}" of ${record.name} is of a "${elsewhere.adapter}" CLI; ${record.name} runs on "${record.adapter}"`
-        : `conversation "${sessionId}" is not in the history of ${record.name}`,
+        ? `conversation ${shown(sessionId)} of ${record.name} is of a "${elsewhere.adapter}" CLI; ${record.name} runs on "${record.adapter}"`
+        : `conversation ${shown(sessionId)} is not in the history of ${record.name}`,
     );
   }
 
@@ -2819,7 +3405,7 @@ export class Engine {
   switchSession(name: string, sessionId: string): void {
     if (this.stopped) throw new Error(this.stoppedReason());
     const agent = this.agents.get(name);
-    if (!agent) throw new Error(`unknown agent "${name}"`);
+    if (!agent) throw new Error(`unknown agent ${shown(name)}`);
     if (agent.record.busy) throw new Error(`${name} is in the middle of a turn`);
     this.historyEntry(agent.record, sessionId, undefined);
     if (agent.record.sessionId === sessionId) return;
@@ -2842,7 +3428,7 @@ export class Engine {
   forgetSession(name: string, sessionId: string, adapter?: string): void {
     if (this.stopped) throw new Error(this.stoppedReason());
     const record = this.agentRecord(name);
-    if (!record) throw new Error(`unknown agent "${name}"`);
+    if (!record) throw new Error(`unknown agent ${shown(name)}`);
     const target = this.historyEntry(record, sessionId, adapter);
     if (Engine.current(record, target)) throw new Error(`conversation "${sessionId}" is the current one of ${name}`);
     this.commit(...this.putConversations([{ ...target, forgotten: true }]));
@@ -2858,7 +3444,7 @@ export class Engine {
     const text = titleOf(checkText(title, 'title'), TITLE_LENGTH);
     if (!text) throw new Error('title must not be blank');
     const record = this.agentRecord(name);
-    if (!record) throw new Error(`unknown agent "${name}"`);
+    if (!record) throw new Error(`unknown agent ${shown(name)}`);
     const target = this.historyEntry(record, sessionId, adapter);
     if (target.title === text) return;
     this.commit(...this.putConversations([{ ...target, title: text }]));
@@ -3073,9 +3659,23 @@ export class Engine {
     if (this.running === 0) for (const wake of this.idleWaiters.splice(0)) wake();
   }
 
-  private frame(message: Message): string {
+  /**
+   * What the agent gets: the header, the attachments that go as paths (right
+   * after it, so that the text stays last and no line of the list can open the
+   * message as a command would), then the text.
+   */
+  private frame(message: Message, attachments = message.record.attachments): string {
     const { from, kind, text } = message.record;
-    return `[relay from=${from} kind=${kind}]\n${text}`;
+    const paths = (attachments ?? []).filter((attachment) => attachment.delivery === 'path');
+    const listed = paths.length
+      ? [
+          '[relay attachments] Files the user attached, to read from disk:',
+          // The name quoted as JSON: whatever it holds stays on its line.
+          ...paths.map((a) => `- ${JSON.stringify(a.name)} (${a.mimeType}, ${a.size} bytes): ${this.attachmentPath(a)}`),
+          '',
+        ]
+      : [];
+    return [`[relay from=${from} kind=${kind}]`, ...listed, text].join('\n');
   }
 
   private instructions(spec: AgentSpec): string {
@@ -3094,6 +3694,7 @@ export class Engine {
       '- task_status(taskId): the state of a task you delegated, and its result once it ended.',
       '- task_cancel(taskId): stops a task you delegated (and what it delegated in turn); returns how it ended.',
       'Every turn you receive starts with a header line "[relay from=<sender> kind=<ask|send|task|task_result>]".',
+      'A line "[relay attachments]" right after it lists files the user attached, with their paths on disk.',
       'kind=ask: the sender is blocked waiting. Your final message of the turn is returned to it verbatim, so make it the complete answer and do not call ask/send just to reply.',
       'kind=send: nobody is waiting. If the sender needs to hear back, use send.',
       'kind=task: the sender delegated this task to you and is not waiting. Your final message of the turn is the task\'s result, delivered to it by itself: make it complete, and do not call ask/send just to reply.',
@@ -3115,16 +3716,25 @@ export class Engine {
    * Within `batch`, the changes wait for the batch's one write.
    */
   private commit(...changes: RecordChange[]): void {
-    if (changes.length === 0) return;
+    this.write(changes, []);
+  }
+
+  /**
+   * `commit`, with records the engine keeps for itself in the same transaction.
+   * Within `batch`, both wait for the batch's one write.
+   */
+  private write(changes: RecordChange[], internal: InternalChange[]): void {
+    if (changes.length === 0 && internal.length === 0) return;
     if (this.batching) {
       this.batching.changes.push(...changes);
+      this.batching.internal.push(...internal);
       return;
     }
     this.attempts++;
     if (this.failed) return;
     let events: EngineEvent[];
     try {
-      events = this.store.put(changes);
+      events = this.store.put(changes, undefined, internal);
     } catch (error) {
       this.fail(error);
       return;
@@ -3138,15 +3748,13 @@ export class Engine {
    */
   private batch<T>(run: () => T): T {
     if (this.batching) return run();
-    const batch: { changes: RecordChange[]; after: Array<{ step: () => void; always: boolean }> } = { changes: [], after: [] };
+    const batch: Batch = { changes: [], internal: [], after: [] };
     this.batching = batch;
     try {
       return run();
     } finally {
       this.batching = undefined;
-      const attempts = this.attempts;
-      this.commit(...batch.changes);
-      void attempts;
+      this.write(batch.changes, batch.internal);
       // Each step looks at the engine as it runs: once a write failed (this one or one a step made), what is
       // left is dropped but for what lets go of whoever waits; the shutdown takes care of the processes.
       for (const { step, always } of batch.after) if (always || !this.failed) step();

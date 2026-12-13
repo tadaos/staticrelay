@@ -4520,5 +4520,45 @@ describe('delegation: tasks, children and wake-ups (task 15)', () => {
       await engine.stop();
     });
   });
+
+  describe('task 15 with the attachments of task 11', () => {
+    test('a task and its wake-up are text only', async () => {
+      const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')) });
+      const refusals: string[] = [];
+      const { adapter } = tasky(engine, async (turn) => {
+        if (turn.agent === 'a' && turn.body === 'go') {
+          try {
+            turn.bridge().delegate({ task: 'x', agent: 'b', attachments: ['0'.repeat(32)] } as never);
+          } catch (error) {
+            refusals.push((error as Error).message);
+          }
+          turn.bridge().delegate({ task: 'y', agent: 'b' });
+        }
+        return 'ok';
+      });
+      engine.addAgent({ name: 'a', adapter });
+      engine.addAgent({ name: 'b', adapter });
+      await engine.ask(USER, 'a', 'go');
+      await engine.idle();
+      expect(refusals).toEqual(['a task carries no attachments']);
+      const [wake] = wakes(engine);
+      expect(wake).toBeDefined();
+      expect(wake!.attachments).toBeUndefined();
+      for (const message of engine.snapshot().messages.filter((m) => m.kind === 'task')) expect(message.attachments).toBeUndefined();
+      await engine.stop();
+    });
+
+    test('ask, submit and dispatch refuse a mode that is not one of the four', async () => {
+      const engine = new Engine();
+      const { adapter } = tasky(engine, async () => 'ok');
+      engine.addAgent({ name: 'a', adapter });
+      const options = { attachments: [] } as never;
+      await expect(engine.ask(USER, 'a', 'x', options)).rejects.toThrow('mode must be one of queue, steer, auto, interrupt, not object');
+      expect(() => engine.submit('a', 'x', 'ask', 'later' as never)).toThrow('not "later"');
+      await expect(engine.dispatch('a', 'x', { mode: 'now' as never })).rejects.toThrow('not "now"');
+      expect(engine.snapshot().messages).toEqual([]);
+      await engine.stop();
+    });
+  });
   });
 });

@@ -286,7 +286,11 @@ test('a state file of a newer engine is refused without changing what it holds',
   db.prepare("UPDATE meta SET value = ? WHERE key = 'schema'").run(String(SCHEMA_VERSION + 1));
   db.close();
   const before = contents(dbPath);
-  expect(before.tables.meta).toEqual([{ key: 'schema', value: String(SCHEMA_VERSION + 1) }]);
+  // The id of the state too, which says what outside the file is this state's (its attachments).
+  expect(before.tables.meta).toEqual([
+    { key: 'schema', value: String(SCHEMA_VERSION + 1) },
+    { key: 'state_id', value: expect.stringMatching(/^[0-9a-f]{16}$/) },
+  ]);
 
   expect(() => new Engine({ dbPath })).toThrow(/newer version of the engine/);
   expect(contents(dbPath)).toEqual(before);
@@ -307,7 +311,11 @@ test('a state file of a newer engine that crashed is refused without changing wh
   // What the newer engine wrote is only in the WAL yet.
   expect(statSync(`${dbPath}-wal`).size).toBeGreaterThan(0);
   expect(before.tables.records).toHaveLength(1);
-  expect(before.tables.meta).toEqual([{ key: 'schema', value: String(SCHEMA_VERSION + 1) }]);
+  // The id of the state too, which says what outside the file is this state's (its attachments).
+  expect(before.tables.meta).toEqual([
+    { key: 'schema', value: String(SCHEMA_VERSION + 1) },
+    { key: 'state_id', value: expect.stringMatching(/^[0-9a-f]{16}$/) },
+  ]);
 
   // SQLite may fold the WAL into the file on close; what the file holds does not change.
   expect(() => new Engine({ dbPath })).toThrow(/newer version of the engine/);
