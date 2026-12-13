@@ -102,6 +102,11 @@
 // A turn that follows an interrupted one first replays a late event of the old
 // turn, which the client must ignore. `turn/interrupt` for a turn other than the
 // running one is refused and changes nothing.
+// `model/list` answers with two models and a hidden one; with --models=pages in three pages,
+// --models=alt another list, --models=many 5000 models with long texts, --models=junk a text
+// instead of a list, --models=endless a cursor on every page, --models=unknown an error, as a
+// Codex without the method, --models=mute never. --mute-initialize, as above. --stdin-log=<file>
+// appends to <file> the command line, as it starts, and every line that comes in.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
@@ -157,8 +162,56 @@ const finished = (turnId, item) => send({ method: 'item/completed', params: { tu
 // With --no-images a turn/start with a localImage is refused.
 const inputLog = process.argv.find((arg) => arg.startsWith('--input-log='))?.slice(12);
 
+const stdinLog = process.argv.find((arg) => arg.startsWith('--stdin-log='))?.slice(12);
+if (stdinLog) appendFileSync(stdinLog, `${JSON.stringify({ argv: process.argv.slice(2) })}\n`);
+const modelsArg = process.argv.find((arg) => arg.startsWith('--models='))?.slice(9);
+const fakeModel = (model, extra = {}) => ({
+  id: model,
+  model,
+  displayName: model.toUpperCase(),
+  description: `The ${model} model`,
+  hidden: false,
+  supportedReasoningEfforts: [{ reasoningEffort: 'low', description: '' }, { reasoningEffort: 'high', description: '' }],
+  defaultReasoningEffort: 'low',
+  isDefault: false,
+  ...extra,
+});
+const MODELS = [
+  fakeModel('fake-5', { isDefault: true }),
+  fakeModel('fake-5-mini', { supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: '' }] }),
+  fakeModel('fake-secret', { hidden: true }),
+];
+const modelList = (message) => {
+  const cursor = message.params?.cursor;
+  switch (modelsArg) {
+    case 'mute':
+      return;
+    case 'unknown':
+      return send({ id: message.id, error: { code: -32600, message: 'Invalid request: unknown variant `model/list`' } });
+    case 'junk':
+      return send({ id: message.id, result: { data: 'junk', nextCursor: null } });
+    case 'many':
+      return send({
+        id: message.id,
+        result: { data: Array.from({ length: 5000 }, (_, i) => fakeModel(`m-${i}`, { displayName: 'x'.repeat(10000), description: 'y'.repeat(10000) })), nextCursor: null },
+      });
+    case 'alt':
+      return send({ id: message.id, result: { data: [fakeModel('fake-6', { isDefault: true })], nextCursor: null } });
+    case 'endless':
+      return send({ id: message.id, result: { data: [fakeModel(`page-${cursor ?? 0}`)], nextCursor: String(Number(cursor ?? 0) + 1) } });
+    case 'pages': {
+      const page = Number(cursor ?? 0);
+      return send({ id: message.id, result: { data: [MODELS[page]], nextCursor: page < 2 ? String(page + 1) : null } });
+    }
+    default:
+      return send({ id: message.id, result: { data: MODELS, nextCursor: null } });
+  }
+};
+
 createInterface({ input: process.stdin }).on('line', (line) => {
+  if (stdinLog) appendFileSync(stdinLog, `${line}\n`);
   const message = JSON.parse(line);
+  if (message.method === 'model/list') return modelList(message);
   if (inputLog && (message.method === 'turn/start' || message.method === 'turn/steer')) {
     appendFileSync(inputLog, `${JSON.stringify({ method: message.method, input: message.params.input })}\n`);
   }

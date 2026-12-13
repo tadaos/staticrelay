@@ -213,6 +213,12 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
           kindOf(command.adapter),
         );
         return { type: command.type };
+      case 'models.refresh': {
+        const name = text(command.adapter, 'adapter');
+        const make = Object.hasOwn(options.adapters, name) ? options.adapters[name] : undefined;
+        if (!make) throw new Refusal('rejected', `unknown adapter "${name}"`);
+        return engine.refreshModels(make()).then((models) => ({ type: command.type, models }));
+      }
       case 'agent.restore': {
         const name = text(command.name, 'name');
         const known = engine.agentRecord(name);

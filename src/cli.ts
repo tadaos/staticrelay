@@ -1,6 +1,7 @@
 #!/usr/bin/env -S node --disable-warning=ExperimentalWarning
 import { randomBytes } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
@@ -8,7 +9,7 @@ import { ClaudeAdapter } from './adapters/claude.ts';
 import { CodexAdapter } from './adapters/codex.ts';
 import { Engine } from './engine.ts';
 import { PROTOCOL_VERSION, type ConnectionFile } from './protocol.ts';
-import { createRenderer, short } from './render.ts';
+import { createRenderer, renderModels, short } from './render.ts';
 import { startServer } from './server.ts';
 import {
   USER,
@@ -61,7 +62,12 @@ Ctrl+C interrompe os turnos em andamento; Ctrl+C de novo encerra.
   --port         porta (padrao: uma livre)
   --token-stdin  le o token de acesso da primeira linha do stdin e encerra
                  quando o stdin fechar; sem isso, gera um token e o grava com
-                 a porta em <pasta>/.relay/server.json`;
+                 a porta em <pasta>/.relay/server.json
+
+     strelay models <claude|codex>
+
+  Sobe o CLI do adaptador so para ler os modelos que ele oferece e o encerra:
+  nenhum turno roda e nenhum token e gasto. Mostra a lista; nada e gravado.`;
 
 const DECISIONS = '[s] sim  [t] sempre nesta sessao  [n] nao (pode dar o motivo: "n use outro arquivo")  [c] cancelar o turno';
 
@@ -277,6 +283,25 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
   return failed ? 1 : 0;
 }
 
+/** `strelay models <adapter>`: the probe, in an engine of its own that keeps nothing. */
+async function models(name: string | undefined): Promise<number> {
+  const make = name !== undefined && Object.hasOwn(adapters, name) ? adapters[name] : undefined;
+  if (!make) {
+    console.error(name === undefined ? USAGE : `adaptador desconhecido "${name}"; use ${Object.keys(adapters).join(' ou ')}`);
+    return 2;
+  }
+  const engine = new Engine({ workDir: tmpdir() });
+  try {
+    console.log(renderModels(await engine.refreshModels(make())));
+    return 0;
+  } catch (error) {
+    console.error(`falhou: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  } finally {
+    await engine.stop();
+  }
+}
+
 async function main(): Promise<number> {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
@@ -290,6 +315,7 @@ async function main(): Promise<number> {
   });
   const [command, configArg, ...rest] = positionals;
   if (command === 'serve') return serve(configArg, values);
+  if (command === 'models') return models(configArg);
   const prompt = rest.join(' ');
   if (command !== 'run' || !configArg || !prompt) {
     console.error(USAGE);

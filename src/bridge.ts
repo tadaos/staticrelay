@@ -3,12 +3,15 @@ import type { AddressInfo } from 'node:net';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
+import type { AgentModel } from './types.ts';
 
 /** What one session of an agent can do through the bridge. */
 export interface BridgeCaller {
   peers(): Array<{ name: string; role: string; busy: boolean }>;
   ask(agent: string, message: string): Promise<string>;
   send(agent: string, message: string): void;
+  /** The catalog of the caller's own CLI, as the engine has it; no `models` when it has none. */
+  models(): { adapter: string; models?: AgentModel[] };
 }
 
 export interface Bridge {
@@ -69,6 +72,24 @@ function serverFor(caller: BridgeCaller): McpServer {
       try {
         caller.send(agent, message);
         return text(`queued for ${agent}`);
+      } catch (error) {
+        return text(error instanceof Error ? error.message : String(error), true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'list_models',
+    {
+      description:
+        "List the models your own CLI offers, as last known: the id to give as an agent's model, and the efforts each takes. Does not start anything.",
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const { adapter, models } = caller.models();
+        if (!models) return text(`No catalog of models is known yet for the "${adapter}" CLI.`);
+        return text(JSON.stringify({ adapter, models }, null, 2));
       } catch (error) {
         return text(error instanceof Error ? error.message : String(error), true);
       }
