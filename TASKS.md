@@ -279,7 +279,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 | 18 | Projetos, worktrees e checkpoints | 14 | pendente |
 | 19 | Pedidos novos: segredos e saída estruturada | 9 | em andamento |
 | 20 | Segundo plano: agendamento, compactação automática e continuação após reinício | 12 | pendente |
-| 21 | Servidores MCP e ferramentas por agente | 9 | pendente |
+| 21 | Servidores MCP e ferramentas por agente | 9 | em andamento |
 | 22 | Mais provedores: adaptador ACP | 9, 13 | pendente |
 | 23 | Acesso por rede: autenticação por pareamento e permissões por cliente | 9 | pendente |
 | 24 | Endurecimento: defeitos anteriores achados nas revisões | 14 | **feita** (2026-12-12) |
@@ -1134,6 +1134,50 @@ Descartado por decisão da coordenação: um `close()` de adaptador que chama `s
 - Saída estruturada: valor válido gravado; valor inválido recusado com o caminho; segunda chamada; turno sem `output` falha; esquema não suportado recusado no envio; a mensagem com esquema nunca entra no meio de um turno; tarefa com esquema; `submit_output` fora de um turno com esquema.
 - `test/server.test.ts`: `request.secret`, `message.send` com `outputSchema`.
 - Verificação com agentes reais (tarefas pequenas, `haiku`): nos dois CLIs, um agente pede um segredo, usa o arquivo num comando que confere o tamanho dele sem imprimir o conteúdo, e responde; e um agente entrega um objeto pequeno pelo esquema. Diga o que foi e o que não foi conferido.
+- `npm run typecheck`, `npm test` e `npm run build` passam.
+
+---
+
+## 21. Servidores MCP e ferramentas por agente
+
+**Problema.** Que servidores MCP um agente tem depende do que está configurado no CLI do usuário, fora do motor. O motor só oferece dois atalhos, um por CLI: `isolated` no Claude (só o servidor do motor) e chaves `mcp_servers.*` em `config` no Codex. Um cliente não consegue dar a um agente um servidor MCP sem conhecer o formato de cada CLI, não vê se o servidor subiu, e não consegue desligar uma ferramenta para um agente só.
+
+**No T3** (commit c7c6075; levantamento em `notes/levantamento-t3.md`, seções 4 e 6). O T3 injeta o seu servidor MCP em cada sessão e deixa os servidores do usuário ao lado, sem pré-aprovação; tem ferramentas para ler e mudar os servidores MCP oferecidos aos agentes, por ambiente ou por projeto (`t3_mcp_servers_read`, `t3_mcp_server_update`), e `thread.tool-overrides.set` para ligar e desligar ferramentas por thread. Os segredos de cabeçalhos e variáveis de ambiente vêm de provedores de segredo, não ficam no estado. Não copiamos: configuração por ambiente e por projeto (não há projetos ainda: tarefa 18), provedores de segredo, login OAuth de servidores MCP.
+
+**A levantar nos CLIs antes de implementar** (anote aqui o que achar e em que versão).
+- Claude Code: o formato do arquivo de `--mcp-config` para servidores `stdio` e `http` (o adaptador já escreve um, para o servidor do motor); o que a linha `init` diz dos servidores (`mcp_servers` com estado); como desligar ferramentas (`--disallowedTools` com nomes `mcp__servidor__ferramenta` e com o servidor inteiro); o que acontece com um servidor que não sobe.
+- Codex: as chaves de `mcp_servers.<nome>` nos tipos e na documentação da versão instalada (`command`, `args`, `env`, `url`, `http_headers`, `enabled_tools`, `disabled_tools`, `startup_timeout_sec`); a notificação `mcpServer/startupStatus/updated`; `mcpServerStatus/list`.
+
+**O que fazer.**
+
+*Servidores por agente*
+- `McpServer` em `src/types.ts`: `{ type: 'stdio', command, args?, env? }` ou `{ type: 'http', url, headers? }`. Os valores de `env` e `headers` são um texto ou `{ fromEnv: 'NOME' }`, que o motor resolve na variável de ambiente do processo dele na hora de abrir a sessão: é o jeito de passar um token sem gravá-lo no estado. Um valor em texto é gravado como veio; o README diz isso com todas as letras.
+- O agente ganha `mcpServers?: Record<nome, McpServer>` e `userMcp?: boolean` (padrão `true`: os servidores que o usuário configurou no CLI também valem, como hoje; `false`: só os listados e o do motor). Entram em `agent.add`, `agent.update`, no config da CLI e no registro. `isolated` no Claude continua existindo e equivale a `userMcp: false`.
+- Capacidade nova `mcp: { stdio: boolean, http: boolean, userMcp: boolean }`. Um servidor de um tipo que o adaptador não declara faz o agente ser recusado (`checkSpec`), com mensagem clara.
+- Tradução: no Claude, os servidores entram no arquivo de `--mcp-config` que o adaptador já escreve por sessão (com `--strict-mcp-config` quando `userMcp` é `false`); no Codex, viram chaves `mcp_servers.<nome>.*` da configuração enviada.
+- O nome do servidor do motor continua reservado (tarefa 13). Nomes de servidor: letras, números, `_` e `-`.
+- Um agente filho (tarefa 15) usa os servidores do pai, como usa os modos: `mcpServers` e `userMcp` de um filho derivam do pai, e `agent.update` num filho não os aceita.
+- A troca vale a partir do próximo turno, pelo caminho de `agent.update` (reabre o processo).
+
+*Ferramentas*
+- O agente ganha `tools?: { deny?: string[] }`: nomes de ferramenta a desligar, no nome que o CLI usa, ou `mcp:<servidor>` para um servidor inteiro, ou `mcp:<servidor>:<ferramenta>`. As ferramentas do motor (`ask`, `send`, `list_agents` e as demais da ponte) não podem ser desligadas por aqui.
+- Capacidade `toolDeny: boolean`. No Claude, vira `--disallowedTools`; no Codex, `disabled_tools` do servidor (só para ferramentas MCP; uma ferramenta nativa do Codex na lista é recusada pelo `checkSpec`, com a explicação).
+- Com `mode` ou plano (tarefa 13), `tools.deny` é permitido: só restringe. As conferências de argumentos de permissão continuam valendo, e a tradução de `mcpServers` e `tools` não pode ser contradita por `extraArgs` ou `config` (os argumentos e chaves correspondentes entram na lista dos recusados quando `mcpServers` ou `tools` são dados).
+
+*Estado dos servidores*
+- `AgentStatus` ganha `mcp?: Array<{ name, status: 'starting' | 'ready' | 'failed', error? }>`, com o que o CLI informa (a linha `init` do Claude; `mcpServer/startupStatus/updated` no Codex). Só os servidores, não a lista de ferramentas.
+- Um servidor que falha ao subir não falha o turno (é o comportamento dos CLIs); o cliente vê pelo status.
+
+*Segurança, a dizer no README.* Um servidor `stdio` é um comando que roda na máquina com os direitos do usuário: `agent.add` e `agent.update` com `mcpServers` são tão poderosos quanto rodar um programa. O motor não confere o comando. Um agente não cria nem muda servidores (não há ferramenta na ponte para isso), e um filho só herda.
+
+*Contrato.* `McpServer`, os campos novos do agente e do status, as capacidades. Versão a seguinte à que estiver na `main` no merge final. `PROTOCOL_VERSION` não sobe. Uma linha em "Pendências do staticCore".
+
+**Fora do escopo.** Servidores por projeto ou globais do motor; ferramentas para um agente configurar servidores; login OAuth de servidores; lista de ferramentas de cada servidor; aprovar por servidor.
+
+**Pronto quando.**
+- CLIs falsas e testes: o arquivo e as chaves enviados em cada adaptador, para `stdio` e `http`, com `userMcp` verdadeiro e falso; `{ fromEnv }` resolvido na abertura e nunca gravado em registro, evento nem log (o teste procura o valor em tudo, como no teste de segredos da tarefa 19, se ela já estiver na `main`); variável ausente (o turno falha com explicação, sem abrir processo); nomes inválidos e o nome reservado; tipo não declarado; `tools.deny` em cada forma; a recusa de `extraArgs` e `config` que contradizem; o status dos servidores; filho herdando; `agent.update` trocando servidores e mantendo a conversa.
+- `test/server.test.ts` (ou arquivo novo): `agent.add` e `agent.update` com os campos novos; `auth` anuncia as capacidades.
+- Verificação com agentes reais (tarefas pequenas, `haiku`): nos dois CLIs, um servidor MCP `stdio` de teste, escrito para a verificação (uma ferramenta que devolve uma palavra fixa), é chamado pelo agente; com a ferramenta em `tools.deny`, não é; o status mostra `ready`. Diga o que foi e o que não foi conferido.
 - `npm run typecheck`, `npm test` e `npm run build` passam.
 
 ---
