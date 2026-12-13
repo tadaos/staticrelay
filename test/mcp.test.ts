@@ -303,6 +303,29 @@ describe('the session gets the servers, values read as it opens', () => {
     expect(opens).toHaveLength(1);
   });
 
+  test('a failure that quotes a value read for the session is stored without it; an answer is the agent\'s', async () => {
+    setEnv('STRELAY_TEST_QUOTED', 'quoted-value-77');
+    const engine = engineFor();
+    const { adapter } = recorder(FULL);
+    const read = (input: SessionInput) => (input.mcpServers!.word as { env: Record<string, string> }).env.K;
+    adapter.open = ((open) => (input: SessionInput) => {
+      const session = open(input);
+      return {
+        ...session,
+        alive: true,
+        runTurn: async (prompt: string) =>
+          prompt.endsWith('fail')
+            ? { text: `could not start with K=${read(input)}`, isError: true, failure: { kind: 'transport' as const } }
+            : { text: `the server said ${read(input)}`, isError: false },
+      };
+    })(adapter.open.bind(adapter));
+    engine.addAgent({ name: 'a', adapter, mcpServers: { word: { type: 'stdio', command: 'x', env: { K: { fromEnv: 'STRELAY_TEST_QUOTED' } } } } });
+    await expect(engine.ask(USER, 'a', 'fail')).rejects.toThrow('could not start with K=[secret]');
+    expect(await engine.ask(USER, 'a', 'answer')).toBe('the server said quoted-value-77');
+    const texts = engine.snapshot().turns.map((turn) => turn.text);
+    expect(texts).toEqual(['could not start with K=[secret]', 'the server said quoted-value-77']);
+  });
+
   test('a change of servers reopens the session, keeps the conversation, and null clears', async () => {
     const engine = engineFor();
     const { adapter, opens, closed } = recorder();

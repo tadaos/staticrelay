@@ -3367,8 +3367,9 @@ export class Engine {
     // The first outcome decided for it stands (an interrupt asked: anything short of an answer is an interruption).
     result = Engine.outcome(current, result);
     // A failure may quote what the CLI was started with (a refused configuration): never the values read for it.
+    // An answer is the agent's, as are its items: a server may give it the value, and the agent say it.
     const secrets = current.context?.secrets ?? [];
-    if (secrets.length) result = { ...result, text: scrub(result.text, secrets) };
+    if (result.isError && secrets.length) result = { ...result, text: scrub(result.text, secrets) };
     const failure = failureOf(result);
     if (agent.session && !agent.session.alive) this.closeSession(agent);
     if (agent.session && agent.inbox.length === 0) {
