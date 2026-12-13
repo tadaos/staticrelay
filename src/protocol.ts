@@ -12,6 +12,7 @@
 import type {
   AdapterCapabilities,
   ApprovalDecision,
+  Attachment,
   Delivery,
   DeliveryMode,
   EngineEvent,
@@ -32,6 +33,9 @@ export const PROTOCOL_VERSION = 1;
 
 export type {
   AdapterCapabilities,
+  Attachment,
+  AttachmentCapabilities,
+  MessageAttachment,
   AgentCommand,
   AgentRecord,
   AgentStatus,
@@ -87,9 +91,21 @@ export type Command =
    * `/name`, `name` being one of the agent's commands, runs that command of
    * the agent's CLI instead (e.g. "/compact"). `mode` (default `queue`) says
    * what to do when the agent is busy; see `DeliveryMode`. A message of the
-   * user also lets a held agent go on.
+   * user also lets a held agent go on. `attachments` are ids `attachment.add`
+   * gave; refused with a command (a text that starts with "/").
    */
-  | { type: 'message.send'; to: string; text: string; kind?: MessageKind; mode?: DeliveryMode }
+  | { type: 'message.send'; to: string; text: string; kind?: MessageKind; mode?: DeliveryMode; attachments?: string[] }
+  /**
+   * Keeps a file for messages to attach (`message.send`): `data` is its content
+   * in base64. The answer gives its id. One that no message uses within an hour
+   * is deleted. Refused when too large or of a type its content does not match.
+   */
+  | { type: 'attachment.add'; name: string; mimeType: string; data: string }
+  /**
+   * An attachment of this engine and its content in base64, to show one of a
+   * message. Not remembered by `commandId`: reading twice changes nothing.
+   */
+  | { type: 'attachment.read'; id: string }
   /** Changes the text of a queued message of the user. */
   | { type: 'message.edit'; messageId: number; text: string }
   /** Takes a queued message out of the queue; an agent that asked it is told so. */
@@ -200,7 +216,9 @@ export interface Methods {
 export type CommandResult =
   | { type: 'message.send'; messageId: number; delivery: Delivery }
   | { type: 'turn.interrupt'; interrupted: number }
-  | { type: Exclude<Command['type'], 'message.send' | 'turn.interrupt'> };
+  | { type: 'attachment.add'; attachment: Attachment }
+  | { type: 'attachment.read'; attachment: Attachment; data: string }
+  | { type: Exclude<Command['type'], 'message.send' | 'turn.interrupt' | 'attachment.add' | 'attachment.read'> };
 
 export type Request = {
   [M in keyof Methods]: { id: number | string; method: M; params: Methods[M]['params'] };

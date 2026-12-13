@@ -119,6 +119,7 @@ Não confie na memória: os protocolos mudam de versão para versão.
 - **`result` atrasado no Claude:** todo `result` nomeia as mensagens que responde (`user_message_uuids`, `user_message_uuid`; o do `/clear` também). O adaptador ignora um que nomeia mensagens e nenhuma é do turno corrente; um sem nomes conta como do turno.
 - **Custo depois de `/clear`:** o Claude zera o `total_cost_usd` ao começar a conversa nova; o adaptador trata um total menor que o anterior como recomeço.
 - **Descrições de comandos:** são cortadas em 200 caracteres. A lista inteira vai em cada evento `commands`, e o Claude lista perto de cem.
+- **Anexos no Codex:** um `localImage` cujo caminho não existe, ou que não é imagem, não dá erro: o turno termina e o modelo diz que não viu imagem. Por isso o motor confere os arquivos dos anexos antes do turno.
 - **`node:sqlite`** emite um aviso de recurso experimental. A CLI o silencia pelo shebang.
 - **Vite e `ws`:** quem empacota o motor com um bundler precisa resolver pacotes como o Node faz (`mainFields: ['module', 'main']`, `conditions: ['node']`), senão o `ws` vem na versão de navegador, que não tem servidor.
 

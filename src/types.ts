@@ -64,6 +64,40 @@ export interface TokenUsage {
   reasoningTokens?: number;
 }
 
+/** Image types an attachment can be sent to an agent as: the content is checked against the type. */
+export const IMAGE_TYPES: readonly string[] = ['image/gif', 'image/jpeg', 'image/png', 'image/webp'];
+
+/**
+ * A file the user attached to messages. The engine keeps its content in its own
+ * folder of attachments, never in an agent's working directory. `kind` is
+ * `image` for the types of `IMAGE_TYPES`, `file` for anything else.
+ */
+export interface Attachment {
+  /** Made by the engine (32 hex digits); the only name the file has on disk. */
+  id: string;
+  kind: 'image' | 'file';
+  /** What the client called it: a label, never a path. */
+  name: string;
+  mimeType: string;
+  /** Bytes. */
+  size: number;
+}
+
+/**
+ * An attachment as a message carries it. `delivery` says how the agent got it,
+ * once the message was handed to the agent: `inline` in the message itself
+ * (an image or document block, an image input), `path` as a line with its path
+ * in the text, for the agent to read from disk.
+ */
+export interface MessageAttachment extends Attachment {
+  delivery?: 'inline' | 'path';
+}
+
+/** An attachment an adapter puts in the message itself (`delivery: 'inline'`); its content is at `path`. */
+export interface TurnAttachment extends Attachment {
+  path: string;
+}
+
 /** Normalized events an adapter emits while a turn is running. */
 export type AdapterEvent =
   | { type: 'session'; sessionId: string }
@@ -226,8 +260,13 @@ export interface AgentSession {
    * `interruptGraceMs` passed. Absent: nothing to wait for.
    */
   readonly exited?: Promise<void>;
-  /** One prompt in, one final answer out. Resolves, never rejects, on agent failure. */
-  runTurn(prompt: string, onEvent: (event: AdapterEvent) => void): Promise<TurnResult>;
+  /**
+   * One prompt in, one final answer out. Resolves, never rejects, on agent failure.
+   * `attachments` go in the message itself, as the adapter declared it takes them
+   * (`capabilities.attachments`); the engine already wrote the paths of the others
+   * into `prompt`.
+   */
+  runTurn(prompt: string, onEvent: (event: AdapterEvent) => void, attachments?: TurnAttachment[]): Promise<TurnResult>;
   /**
    * Runs `text` (which starts with "/") as a command of the agent itself, such
    * as "/compact", in place of a turn: same rules as `runTurn`. Returns
@@ -244,8 +283,10 @@ export interface AgentSession {
    * answers a text taken in, so `runTurn` does not settle before the CLI is
    * done with it. Where the agent takes it in, the adapter emits
    * `{ type: 'steered', id }`. Offered when `capabilities.steer` is declared.
+   * `attachments` as in `runTurn`; given only when `capabilities.attachments.steer`
+   * is declared.
    */
-  steer?(text: string, id: string): Promise<boolean>;
+  steer?(text: string, id: string, attachments?: TurnAttachment[]): Promise<boolean>;
   /**
    * Asks the running turn to stop; `runTurn` then settles with `interrupted`.
    * Texts handed to it with `steer` that the agent has not read yet are dropped.
@@ -295,6 +336,23 @@ export interface AdapterCapabilities {
   /** Reports the tokens of each turn (`usage`). */
   usage?: boolean;
   /** Takes a message into the turn that is running (`steer`). */
+  steer?: boolean;
+  /**
+   * What it takes in the message itself (`TurnAttachment`); any other attachment
+   * reaches the agent as its path in the text.
+   */
+  attachments?: AttachmentCapabilities;
+}
+
+export interface AttachmentCapabilities {
+  /** Images of every type of `IMAGE_TYPES`. */
+  images?: boolean;
+  /** Types of files (not images), by MIME type, e.g. `application/pdf`. */
+  files?: string[];
+  /**
+   * Takes these in a message that goes into a running turn too. Without it, a
+   * message with attachments waits for a turn of its own.
+   */
   steer?: boolean;
 }
 
@@ -479,6 +537,8 @@ export interface MessageRecord {
   order?: number;
   /** Went into turn `turn` while it was running. */
   steered?: boolean;
+  /** What the user attached, without the content (`Engine.readAttachment`). Only messages of the user have them. */
+  attachments?: MessageAttachment[];
 }
 
 export interface TurnRecord {

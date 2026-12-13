@@ -76,7 +76,10 @@ function render(event: EngineEvent): string | undefined {
       if (message.steered) return `  [${message.to}] recebeu no meio do turno ${message.turn}`;
       // "started" is the same message again, now taken by a turn.
       if (message.status === 'started') return undefined;
-      return `\n${message.from} → ${message.to} (${message.kind}): ${short(message.text, 600)}`;
+      const attached = message.attachments?.length
+        ? ` [anexos: ${message.attachments.map((attachment) => short(attachment.name, 60)).join(', ')}]`
+        : '';
+      return `\n${message.from} → ${message.to} (${message.kind}): ${short(message.text, 600)}${attached}`;
     }
     case 'turn':
       return renderTurn(event.record);

@@ -3,4 +3,4 @@
  * that it holds when the engine is bundled into another program. A test keeps
  * it equal to the one in `package.json`.
  */
-export const VERSION = '0.7.0';
+export const VERSION = '0.9.0';

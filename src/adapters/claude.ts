@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   RUN_MODES,
@@ -16,6 +16,7 @@ import {
   type TokenUsage,
   type ToolDetail,
   type TurnFailure,
+  type TurnAttachment,
   type TurnResult,
   type UsageWindow,
   type UserQuestion,
@@ -264,6 +265,21 @@ interface StreamEvent {
 }
 
 /**
+ * The content of a user message: the text, then a block per attachment, read
+ * from its file as it goes (nothing of it is kept here). Images go as `image`
+ * blocks and PDFs as `document` blocks, in base64. Throws if a file cannot be read.
+ */
+function userContent(text: string, attachments: TurnAttachment[] = []): Array<Record<string, unknown>> {
+  return [
+    { type: 'text', text },
+    ...attachments.map((attachment) => {
+      const source = { type: 'base64', media_type: attachment.mimeType, data: readFileSync(attachment.path).toString('base64') };
+      return { type: attachment.kind === 'image' ? 'image' : 'document', source };
+    }),
+  ];
+}
+
+/**
  * Drives Claude Code headless: one `claude -p` process per session, fed one
  * user message per turn over stream-json stdin. A new process continues the
  * conversation with `--resume <session id>`.
@@ -286,6 +302,8 @@ export class ClaudeAdapter implements AgentAdapter {
     streaming: true, // --include-partial-messages
     usage: true, // usage of the result line
     steer: true, // a user message written during the turn; only on CLIs that report its lifecycle
+    // image blocks (gif, jpeg, png, webp) and document blocks (PDF) in base64, also in a steered message
+    attachments: { images: true, files: ['application/pdf'], steer: true },
   } satisfies Required<AdapterCapabilities>;
   private readonly command: string;
   private readonly baseArgs: string[];
@@ -1022,7 +1040,7 @@ export class ClaudeAdapter implements AgentAdapter {
         return alive && child.running;
       },
       exited: child.exited,
-      runTurn(prompt, onEvent) {
+      runTurn(prompt, onEvent, attachments) {
         if (planRefused) {
           return Promise.resolve({ sessionId, text: planRefused, isError: true, failure: { kind: 'permission', sessionReusable: true } });
         }
@@ -1032,6 +1050,17 @@ export class ClaudeAdapter implements AgentAdapter {
             text: 'claude is not running',
             isError: true,
             failure: { kind: 'transport' },
+          });
+        }
+        let content: Array<Record<string, unknown>>;
+        try {
+          content = userContent(prompt, attachments);
+        } catch (error) {
+          return Promise.resolve({
+            sessionId,
+            text: `could not read an attachment: ${error instanceof Error ? error.message : String(error)}`,
+            isError: true,
+            failure: { kind: 'unknown' },
           });
         }
         const uuid = randomUUID();
@@ -1048,11 +1077,7 @@ export class ClaudeAdapter implements AgentAdapter {
             spent: {},
             withdraw: new AbortController(),
           };
-          child.write({
-            type: 'user',
-            message: { role: 'user', content: [{ type: 'text', text: prompt }] },
-            uuid,
-          });
+          child.write({ type: 'user', message: { role: 'user', content }, uuid });
         });
       },
       runCommand(text, onEvent) {
@@ -1065,9 +1090,15 @@ export class ClaudeAdapter implements AgentAdapter {
           result.isError || result.text ? result : { ...result, text: `Ran /${name}.` },
         );
       },
-      steer(text, id) {
+      steer(text, id, attachments) {
         const current = turn;
         if (!alive || !current || current.interrupting || !steerable) return Promise.resolve(false);
+        let content: Array<Record<string, unknown>>;
+        try {
+          content = userContent(text, attachments);
+        } catch {
+          return Promise.resolve(false); // Not written: surely not delivered.
+        }
         const uuid = randomUUID();
         return new Promise<boolean>((resolve) => {
           const steer: Steer = {
@@ -1088,7 +1119,7 @@ export class ClaudeAdapter implements AgentAdapter {
             steer.answer(false);
             if (turn === current) settleIfDone(current);
           };
-          const message = { type: 'user', message: { role: 'user', content: [{ type: 'text', text }] }, uuid };
+          const message = { type: 'user', message: { role: 'user', content }, uuid };
           if (!child.write(message, notWritten)) notWritten();
         });
       },

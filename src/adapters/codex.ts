@@ -12,6 +12,7 @@ import {
   type TodoStep,
   type TokenUsage,
   type ToolDetail,
+  type TurnAttachment,
   type TurnFailure,
   type TurnResult,
   type UsageWindow,
@@ -252,6 +253,18 @@ function sandboxPolicy(mode: NonNullable<CodexOptions['sandbox']>): { type: stri
 }
 
 /**
+ * The input of a user message: the text, then each image as a `localImage`,
+ * which the Codex server reads from its path itself (not the agent's sandbox).
+ * Codex has no input for other files: the engine sends them as paths.
+ */
+function userInput(text: string, attachments: TurnAttachment[] = []): Array<Record<string, unknown>> {
+  return [
+    { type: 'text', text, text_elements: [] },
+    ...attachments.filter((attachment) => attachment.kind === 'image').map((attachment) => ({ type: 'localImage', path: attachment.path })),
+  ];
+}
+
+/**
  * On Windows `codex` is an npm shim (.cmd), which only a shell can start, and
  * a shell-started server cannot be detached from the console. The shim only
  * runs a script with node, so do that directly when the script can be found.
@@ -466,6 +479,8 @@ export class CodexAdapter implements AgentAdapter {
     streaming: true, // item/agentMessage/delta, item/reasoning/*Delta
     usage: true, // thread/tokenUsage/updated
     steer: true, // turn/steer
+    // localImage in turn/start and turn/steer; no input for other files
+    attachments: { images: true, files: [], steer: true },
   } satisfies Required<AdapterCapabilities>;
   private readonly command: string;
   private readonly args: string[];
@@ -1061,6 +1076,11 @@ export class CodexAdapter implements AgentAdapter {
       reportModes();
       input.onStatus?.({ permissionMode: permissionMode() });
     };
+    /** The server refused `localImage` (a version without it): what it says is a guess, never seen. */
+    const refusedImages = (error: unknown, attachments: TurnAttachment[] | undefined) =>
+      !(error instanceof RequestFailure) &&
+      (attachments?.some((attachment) => attachment.kind === 'image') ?? false) &&
+      /localImage|local_image/i.test(error instanceof Error ? error.message : String(error));
     const refusedPlan = (error: unknown) =>
       !(error instanceof RequestFailure) &&
       collaborating &&
@@ -1260,7 +1280,7 @@ export class CodexAdapter implements AgentAdapter {
         return alive && child.running;
       },
       exited: child.exited,
-      runTurn(prompt, onEvent) {
+      runTurn(prompt, onEvent, attachments) {
         const params = (threadId: string) => {
           // The mode stays with the thread until a turn says another: state both, every turn.
           const collaborationMode =
@@ -1272,7 +1292,7 @@ export class CodexAdapter implements AgentAdapter {
               : undefined;
           return {
             threadId,
-            input: [{ type: 'text', text: prompt, text_elements: [] }],
+            input: userInput(prompt, attachments),
             // A resumed thread only takes a coarse mode; state the policies every turn.
             approvalPolicy: approvalPolicy(),
             sandboxPolicy: sandboxPolicy(sandbox()),
@@ -1297,6 +1317,15 @@ export class CodexAdapter implements AgentAdapter {
               if (planning()) throw new RequestFailure(PLANLESS, { kind: 'permission', sessionReusable: true });
               return attempt(threadId, answered);
             }
+            // A Codex without image inputs: this message fails (its images cannot go as they were
+            // to), and the next ones get theirs as paths in the text.
+            if (refusedImages(error, attachments)) {
+              input.onCapabilities?.({ attachments: { images: false, files: [], steer: false } });
+              throw new RequestFailure(
+                `this Codex does not take images in a message (${error instanceof Error ? error.message : String(error)}); send the message again: its images will go as paths`,
+                { kind: 'unknown', sessionReusable: true },
+              );
+            }
             throw error;
           });
         return run(onEvent, '', attempt);
@@ -1306,7 +1335,7 @@ export class CodexAdapter implements AgentAdapter {
         // The server runs the compaction as a turn of its own.
         return run(onEvent, 'Context compacted.', (threadId) => request('thread/compact/start', { threadId }), true);
       },
-      steer(text, id) {
+      steer(text, id, attachments) {
         const current = turn;
         // Only into a turn whose id is known: `turn/steer` names the turn it expects.
         if (!alive || !current || !current.answered || !current.id || !sessionId || current.interrupting) {
@@ -1338,7 +1367,7 @@ export class CodexAdapter implements AgentAdapter {
               threadId: sessionId,
               expectedTurnId: current.id,
               clientUserMessageId: clientId,
-              input: [{ type: 'text', text, text_elements: [] }],
+              input: userInput(text, attachments),
             },
             undefined,
             // Accepted is not delivered: only the `userMessage` item says that, and a turn that
