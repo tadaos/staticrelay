@@ -167,8 +167,6 @@ interface Message {
   task?: TaskState;
   /** Of a `task_result` message: the tasks whose results it carries, as they ended. */
   results?: TaskRecord[];
-  /** Taken into a turn, but that could not be written. */
-  unsaved?: boolean;
 }
 
 /** A task that has not ended yet. */
@@ -196,8 +194,12 @@ interface CurrentTurn {
    * gives afterwards changes no record.
    */
   settled: boolean;
-  /** The task it carries was cancelled: it ends interrupted, whatever answer comes. */
-  cancelled: boolean;
+  /**
+   * The first outcome decided for it (an interrupt asked, its task cancelled, an
+   * abandon): it ends with that, whatever comes later. `soft` (an interrupt):
+   * an answer that still comes stands over it; anything short of one does not.
+   */
+  decision?: { result: TurnResult; soft: boolean };
   /** Set once the process is open; a stop asked before then means the turn never runs. */
   session?: AgentSession;
   /** The turn runs a command of the agent's CLI. */
@@ -346,6 +348,23 @@ interface TaskOutcome {
   failure?: TaskRecord['failure'];
 }
 
+/** How a turn asked to stop ends, short of an answer. */
+const INTERRUPTED: TurnResult = { text: 'interrupted', isError: true, interrupted: true };
+
+/** The failure a turn's result records; undefined for an answer. */
+function failureOf(result: TurnResult): TurnRecord['failure'] {
+  if (!result.isError) return undefined;
+  if (result.interrupted) return { kind: 'interrupted', sessionReusable: true };
+  return {
+    kind: result.failure?.kind ?? 'unknown',
+    retryAt: result.failure?.retryAt,
+    sessionReusable: result.failure?.sessionReusable ?? true,
+  };
+}
+
+const turnStatus = (failure: TurnRecord['failure']): TurnRecord['status'] =>
+  !failure ? 'completed' : failure.kind === 'interrupted' ? 'interrupted' : 'failed';
+
 /** Whether run mode `a` lets the agent do less than `b`. */
 const narrower = (a: RunMode, b: RunMode) => RUN_MODES.indexOf(a) < RUN_MODES.indexOf(b);
 
@@ -442,6 +461,8 @@ export class Engine {
   /** Stopped and the outbox handed on: nothing more goes to the listeners. */
   private silent = false;
   private stopped = false;
+  /** Removed agents whose turn and process are still to be ended (after the removal's write). */
+  private readonly departed = new Set<AgentState>();
   /** Writes asked for so far, made or not: see `saved`. */
   private attempts = 0;
   /** The writes and the steps of the batch under way: see `batch`. */
@@ -736,7 +757,8 @@ export class Engine {
     const deadline = Date.now() + this.exitCapMs;
     for (const giveUp of [...this.haltListeners]) giveUp();
     const reason = this.failed ?? new Error('engine stopped');
-    for (const agent of this.agents.values()) {
+    // Removed agents whose turn and process their removal had not ended yet (a write failed first) end here too.
+    for (const agent of [...this.agents.values(), ...this.departed]) {
       for (const message of this.drain(agent)) {
         message.record = { ...message.record, status: 'dropped', reason: reason.message };
         const ended = message.task && this.endTask(message.task, { status: 'interrupted', result: reason.message });
@@ -747,6 +769,7 @@ export class Engine {
       agent.current?.abandon(reason.message);
       this.closeSession(agent);
     }
+    this.departed.clear();
     await this.idle(); // Let the abandoned turns record their end.
     // Every task ended with its message or its turn; one that did not, ends here.
     for (const task of [...this.tasks.values()]) {
@@ -1037,7 +1060,10 @@ export class Engine {
     this.agents.delete(name);
     // Its turn, if any, ends abandoned and no longer writes this record.
     agent.record = { ...agent.record, removed: true, busy: false };
-    for (const message of this.drain(agent)) {
+    // All of its queue, the messages on their way into its turn too: the turn ends in this write, and what
+    // the adapter answers for them afterwards writes nothing (they are no longer steering).
+    for (const message of agent.inbox.splice(0)) {
+      message.steering = false;
       message.record = { ...message.record, status: 'dropped', reason: 'agent removed' };
       const ended =
         message.task &&
@@ -1052,28 +1078,33 @@ export class Engine {
     }
     // Now, not when the turn ends: an agent added under the same name meanwhile must not answer them.
     this.expireRequests(agent);
-    // Its turn ends now in the state, as abandoned, and the task it carried with it.
+    // Its turn ends now in the state, with the outcome already decided for it, else as abandoned by the
+    // removal; and the task it carried with it. What its end gives later is the same.
     const current = agent.current;
     if (current && !current.settled) {
       current.settled = true;
-      const failure = { kind: 'unknown' as const, sessionReusable: true };
+      Engine.decide(current, { text: 'agent removed', isError: true }, false);
+      const result = Engine.outcome(current, { text: 'agent removed', isError: true });
+      const failure = failureOf(result);
       this.commit({
         type: 'turn',
-        record: { ...current.record(), status: 'failed', endedAt: Date.now(), text: 'agent removed', failure },
+        record: { ...current.record(), status: turnStatus(failure), endedAt: Date.now(), text: result.text, failure },
       });
       const task = current.message.task;
       if (task) {
-        const ended = this.endTask(task, this.taskOutcome(name, { text: 'agent removed', isError: true }, failure));
+        const ended = this.endTask(task, this.taskOutcome(name, result, failure));
         this.commit(...ended.changes);
         ended.after();
       }
     }
     // Recorded now, for good: the end of its turn writes nothing more.
     this.commit({ type: 'agent', record: agent.record });
+    this.departed.add(agent);
     this.later(() => {
+      this.departed.delete(agent);
       agent.current?.abandon('agent removed');
       this.closeSession(agent);
-    }, true);
+    });
   }
 
   /**
@@ -1212,8 +1243,10 @@ export class Engine {
     const offered = parent.record.capabilities?.modes;
     let mode =
       above.mode === undefined || offered === undefined || offered.includes(above.mode) ? above.mode : 'approval-required';
-    // Only a session that is still there says what the parent runs with: a closed one's status is history.
-    const said = parent.session?.alive && parent.context ? parent.record.status?.mode : undefined;
+    // Only a session that is still there (or opening: its context is set first) says what the parent runs with;
+    // a closed one's status is history.
+    const live = parent.context !== undefined && (parent.session === undefined || parent.session.alive);
+    const said = live ? parent.record.status?.mode : undefined;
     if (said !== undefined && (mode === undefined || narrower(said, mode))) mode = said;
     return { mode, interaction: above.interaction, options: above.options };
   }
@@ -1303,7 +1336,7 @@ export class Engine {
         if (!serving()) throw gone();
         return this.peersOf(name);
       },
-      ask: (to, text) => (serving() ? this.askAs(name, to, text, 'queue', context) : Promise.reject(gone())),
+      ask: (to, text) => (serving() ? this.answer(this.askAs(name, to, text, 'queue', context)) : Promise.reject(gone())),
       send: (to, text) => {
         if (!serving()) throw gone();
         this.send(name, to, text);
@@ -1340,7 +1373,8 @@ export class Engine {
     if (!known) delete next.modes;
     if (JSON.stringify(next) === JSON.stringify(agent.record.capabilities ?? {})) return;
     agent.record = { ...agent.record, capabilities: next };
-    this.commit({ type: 'agent', record: agent.record });
+    // What it offers bounds the mode its children run with.
+    this.commit({ type: 'agent', record: agent.record }, ...this.familyChanges(agent));
   }
 
   private setCommands(agent: AgentState, commands: AgentCommand[]): void {
@@ -1381,7 +1415,7 @@ export class Engine {
    * that goes into a running turn gets that turn's answer.
    */
   ask(from: string, to: string, text: string, mode: DeliveryMode = 'queue'): Promise<string> {
-    return this.askAs(from, to, text, mode);
+    return this.answer(this.askAs(from, to, text, mode));
   }
 
   /** `ask`; from the bridge, `context` is the session that asked. */
@@ -1437,7 +1471,7 @@ export class Engine {
     options: { kind?: MessageKind; mode?: DeliveryMode } = {},
   ): Promise<Dispatched> {
     const { message, delivery } = this.deliver(to, text, options.kind ?? 'ask', options.mode ?? 'queue');
-    return { delivery: await delivery, message: message.record };
+    return this.answer(delivery.then((how) => ({ delivery: how, message: message.record })));
   }
 
   private deliver(
@@ -1458,11 +1492,7 @@ export class Engine {
     const message: Message = { record: this.message(USER, to, kind, text, 'queued'), ...waiter };
     const current = agent.current;
     if ((mode === 'steer' || mode === 'auto') && current && this.canSteer(agent, text)) {
-      // How it went into the turn stands only if that was written.
-      const delivery = this.steer(agent, current, message).then((how) => {
-        if (message.unsaved) throw this.failed!;
-        return how;
-      });
+      const delivery = this.steer(agent, current, message);
       this.saved(attempts);
       return { record: message.record, message, delivery };
     }
@@ -1549,9 +1579,7 @@ export class Engine {
     if (index >= 0) agent.inbox.splice(index, 1);
     message.record = { ...message.record, status: 'started', turn: current.turn, steered: true };
     current.steered.push(message);
-    const attempts = this.attempts;
     this.commit({ type: 'message', record: message.record }, ...this.deliveredChanges(message));
-    if (this.failed && this.attempts > attempts) message.unsaved = true;
   }
 
   /** The tasks whose results `message` carries, now that it reached its receiver. */
@@ -1778,7 +1806,7 @@ export class Engine {
     try {
       const record = this.batch(() => this.stopTask(id, quiet, new Set()));
       this.saved(attempts);
-      return Promise.resolve(record);
+      return this.answer(Promise.resolve(record));
     } catch (error) {
       return Promise.reject(error);
     }
@@ -1811,7 +1839,8 @@ export class Engine {
     this.commit(...end.changes);
     end.after();
     if (to?.current && to.current.turn === message.record.turn) {
-      to.current.cancelled = true;
+      // Decided: the turn ends interrupted, whatever answer comes after.
+      Engine.decide(to.current, INTERRUPTED, false);
       this.stopTurn(to, to.current, { tasks: true, seen });
     }
     return task.record;
@@ -1920,6 +1949,23 @@ export class Engine {
     return count;
   }
 
+  /**
+   * Decides how `current` ends, unless that was decided already: the first
+   * outcome decided stands. A hard decision after a soft one (a cancel after an
+   * interrupt) keeps the first outcome and no longer lets an answer stand over it.
+   */
+  private static decide(current: CurrentTurn, result: TurnResult, soft: boolean): void {
+    if (!current.decision) current.decision = { result, soft };
+    else if (!soft) current.decision.soft = false;
+  }
+
+  /** How `current` ends, given what its adapter (or its stop) gave: the outcome decided first, if any. */
+  private static outcome(current: CurrentTurn, given: TurnResult): TurnResult {
+    const decided = current.decision;
+    if (!decided || (decided.soft && !given.isError)) return given;
+    return { ...decided.result, costUsd: given.costUsd, usage: given.usage };
+  }
+
   /** Asks a running turn to stop; with `tasks`, cancels quietly what it delegated (`seen` against loops). */
   private stopTurn(
     agent: AgentState,
@@ -1928,6 +1974,7 @@ export class Engine {
   ): void {
     // Stopping before anyone hears of it: no message may steer into it, and it delegates nothing more.
     current.interrupting = true;
+    Engine.decide(current, INTERRUPTED, true);
     if (options.hold && !agent.record.held) {
       agent.record = { ...agent.record, held: true };
       this.commit({ type: 'agent', record: agent.record });
@@ -2173,7 +2220,7 @@ export class Engine {
     this.later(() => {
       if (pending.kind === 'approval') pending.settle({ type: 'decline', message: 'the turn ended' });
       else pending.settle(undefined);
-    }, true);
+    });
   }
 
   /**
@@ -2379,6 +2426,7 @@ export class Engine {
       abandon = (result) => {
         if (abandonedWith) return;
         abandonedWith = result;
+        Engine.decide(current, result, false);
         // Before closing: an adapter may still emit while it shuts down, or settle the turn.
         end();
         this.closeSession(agent);
@@ -2442,7 +2490,6 @@ export class Engine {
       message,
       record: () => ({ ...record }),
       settled: false,
-      cancelled: false,
       command: false,
       interrupting: false,
       ending: false,
@@ -2613,10 +2660,8 @@ export class Engine {
           ? error.result
           : { text: error instanceof Error ? error.message : String(error), isError: true };
     } finally {
-      // Abandoned: that is how the turn ends, but what the agent reported spending still counts.
+      // Abandoned: what the agent reported spending still counts.
       if (abandonedWith) result = { ...abandonedWith, costUsd: settledWith?.costUsd, usage: settledWith?.usage };
-      // Stopped before the process was even asked.
-      else if (!current.session && current.interrupting) result = { text: 'interrupted', isError: true, interrupted: true };
       end();
       this.clearTimer(timer);
       this.clearTimer(grace);
@@ -2628,22 +2673,9 @@ export class Engine {
       this.expireRequests(agent);
     }
 
-    // However the turn stopped after an interrupt was requested (the agent may
-    // have died of the same Ctrl+C), short of finishing, it was interrupted.
-    if (grace && result.isError) result = { ...result, text: 'interrupted', interrupted: true };
-    // Its task was cancelled: the cancel stands over an answer that came after it.
-    if (current.cancelled && !result.interrupted) {
-      result = { text: 'interrupted', isError: true, interrupted: true, costUsd: result.costUsd, usage: result.usage };
-    }
-    const failure = !result.isError
-      ? undefined
-      : result.interrupted
-        ? { kind: 'interrupted' as const, sessionReusable: true }
-        : {
-            kind: result.failure?.kind ?? 'unknown',
-            retryAt: result.failure?.retryAt,
-            sessionReusable: result.failure?.sessionReusable ?? true,
-          };
+    // The first outcome decided for it stands (an interrupt asked: anything short of an answer is an interruption).
+    result = Engine.outcome(current, result);
+    const failure = failureOf(result);
     if (agent.session && !agent.session.alive) this.closeSession(agent);
     if (agent.session && agent.inbox.length === 0) {
       agent.idleTimer = this.setTimer(() => this.closeSession(agent), this.options.idleCloseMs);
@@ -2687,7 +2719,7 @@ export class Engine {
         type: 'turn',
         record: {
           ...record,
-          status: !failure ? 'completed' : failure.kind === 'interrupted' ? 'interrupted' : 'failed',
+          status: turnStatus(failure),
           endedAt: Date.now(),
           text: result.text,
           failure,
@@ -2919,8 +2951,11 @@ export class Engine {
     const session = agent.session;
     agent.session = undefined;
     // What the closed session calls back on from now on is refused, the bridge included.
-    if (agent.context) this.secrets.delete(agent.context.secret);
+    const context = agent.context;
+    if (context) this.secrets.delete(context.secret);
     agent.context = undefined;
+    // What the session said of its mode no longer bounds the children: their records say what they run with now.
+    if (context && !this.stopped && this.agents.get(agent.spec.name) === agent) this.commit(...this.familyChanges(agent));
     if (session) this.closeOnce(session);
   }
 
@@ -3111,10 +3146,10 @@ export class Engine {
       this.batching = undefined;
       const attempts = this.attempts;
       this.commit(...batch.changes);
-      // Not written: nothing reaches the adapters (the shutdown of the engine takes care of their processes);
-      // only what lets go of whoever waits, and what ends a removed agent's turn, still runs.
-      const written = !(this.failed && this.attempts > attempts);
-      for (const { step, always } of batch.after) if (written || always) step();
+      void attempts;
+      // Each step looks at the engine as it runs: once a write failed (this one or one a step made), what is
+      // left is dropped but for what lets go of whoever waits; the shutdown takes care of the processes.
+      for (const { step, always } of batch.after) if (always || !this.failed) step();
     }
   }
 
@@ -3125,7 +3160,19 @@ export class Engine {
    */
   private later(step: () => void, always = false): void {
     if (this.batching) this.batching.after.push({ step, always });
-    else step();
+    else if (always || !this.failed) step();
+  }
+
+  /**
+   * What a method of the engine resolves with, once known: after a failed
+   * write, whatever it would have said was not stored, so it rejects with the
+   * failure instead. Every promise a public method gives goes through here.
+   */
+  private answer<T>(promise: Promise<T>): Promise<T> {
+    return promise.then((value) => {
+      if (this.failed) throw this.failed;
+      return value;
+    });
   }
 
   /**

@@ -1070,6 +1070,67 @@ describe('tasks across runs (task 15)', () => {
     expect(after.snapshot().messages.filter((message) => message.kind === 'task_result')).toEqual([]);
   });
 
+  describe('what the third review of task 15 found', () => {
+    test('1. once a write failed, a deferred interrupt reaches no adapter', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      const base = delegating(() => engine);
+      let interrupts = 0;
+      const adapter: AgentAdapter = {
+        ...base,
+        open: (input) => {
+          const session = base.open(input);
+          const interrupt = session.interrupt.bind(session);
+          return Object.assign(session, { interrupt: () => (interrupts++, interrupt()) });
+        },
+      };
+      engine.addAgent({ name: 'a', adapter });
+      engine.addAgent({ name: 'b', adapter });
+      await engine.ask(USER, 'a', 'to b hang');
+      // b is in its task; a is idle.
+      await new Promise((res) => setTimeout(res, 20));
+      const [task] = engine.snapshot().tasks;
+      // The cancel is written; the wake-up of a then fails to start its turn.
+      failWrites(dbPath, `NEW.type = 'turn' AND json_extract(NEW.data, '$.status') = 'running'`);
+      await expect(engine.cancelTask(task!.id)).rejects.toBeInstanceOf(StateFailure);
+      expect(interrupts).toBe(0);
+      await engine.stop();
+    });
+
+    test('2. dispatch does not answer with a drop that could not be written', async () => {
+      const dbPath = join(tempDir(), 'state.db');
+      const engine = open({ dbPath, onFailure: () => {} });
+      let refuse!: (taken: boolean) => void;
+      engine.addAgent({
+        name: 'a',
+        adapter: {
+          kind: 'fake',
+          capabilities: { steer: true },
+          open: () => {
+            let stop: (() => void) | undefined;
+            return {
+              alive: true,
+              runTurn: () => new Promise<TurnResult>((res) => (stop = () => res({ text: 'closed', isError: true }))),
+              steer: () => new Promise<boolean>((res) => (refuse = res)),
+              interrupt: () => stop?.(),
+              close: () => stop?.(),
+            };
+          },
+        },
+      });
+      const asked = engine.ask(USER, 'a', 'go').catch(() => {});
+      await new Promise((res) => setTimeout(res, 20));
+      const sent = engine.dispatch('a', 'more', { mode: 'steer' });
+      await new Promise((res) => setTimeout(res, 5));
+      failWrites(dbPath, `NEW.type = 'message' AND json_extract(NEW.data, '$.status') = 'dropped'`);
+      expect(() => engine.removeAgent('a')).toThrow(StateFailure);
+      refuse(false);
+      await expect(sent).rejects.toBeInstanceOf(StateFailure);
+      await engine.stop();
+      await asked;
+    });
+  });
+
   describe('what the second review of task 15 found', () => {
     test('5. a cancel whose write failed reaches no adapter', async () => {
       const dbPath = join(tempDir(), 'state.db');
