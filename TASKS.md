@@ -278,7 +278,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 | 17 | Transferência de contexto entre conversas; troca de adaptador com a conversa | 14, 16 | pendente |
 | 18 | Projetos, worktrees e checkpoints | 14 | pendente |
 | 19 | Pedidos novos: segredos e saída estruturada | 9 | em andamento |
-| 20 | Segundo plano: agendamento, compactação automática e continuação após reinício | 12 | pendente |
+| 20 | Segundo plano: agendamento, compactação automática e continuação após reinício | 12 | em andamento |
 | 21 | Servidores MCP e ferramentas por agente | 9 | em andamento |
 | 22 | Mais provedores: adaptador ACP | 9, 13 | pendente |
 | 23 | Acesso por rede: autenticação por pareamento e permissões por cliente | 9 | pendente |
@@ -1220,6 +1220,64 @@ Verificado de novo com agentes reais depois desta revisão: nada (os adaptadores
 4. **Modo publicado do filho quando a sessão do pai deixa de valer.** A abertura que falha grava as mudanças dos descendentes junto com a limpeza do contexto; o processo que sai sozinho entre turnos fecha a sessão na hora (`track`), e o fechamento já gravava as dos descendentes. Ociosidade e `close` passam pelo fechamento.
 5. **Ponte estrita.** Os esquemas das seis ferramentas são `z.object(...).strict()`: um argumento desconhecido é recusado (o SDK devolve o erro de validação), não descartado.
 6. **`null` não é padrão.** `dispatch` só põe `ask`/`queue` quando o campo está ausente; `null` chega à conferência e é recusado (`not null`), também pelo servidor, que deixou de trocar `null` pelo padrão.
+
+---
+
+## 20. Segundo plano: agendamento, continuação após reinício, trabalho que sobrevive ao turno e compactação automática
+
+**Problema.** O motor só faz algo quando alguém manda uma mensagem. Não há como pedir "rode isto todo dia às 9h" ou "me acorde em dez minutos"; um turno cortado por um reinício fica interrompido até alguém mandar "continue"; um agente que deixou um comando rodando em segundo plano tem o processo fechado por ociosidade aos dez minutos, e o comando morre junto; e uma conversa cresce até o CLI compactar na hora que ele quiser, no meio do trabalho.
+
+**No T3** (commit c7c6075; levantamento em `notes/levantamento-t3.md`, seções 8 e 9).
+- *Agendamento*: `ScheduledTask` com agendas `interval` (mínimo 60 s), `fixed_time` (hora e dias da semana, no fuso do servidor) e `once`; a mensagem leva uma nota dizendo que veio de uma tarefa agendada, não do usuário; modos `continue` (mesma conversa) e `fresh_session`; `nextRunAt` nunca conta antes de `lastRunAt` (relógio que volta não reexecuta); um horário fixo perdido ainda roda se estiver dentro de uma tolerância; um prompt agendado cujo início derruba o servidor é reenviado no máximo 3 vezes. Os agentes agendam por ferramentas (`schedule_task` e afins).
+- *Continuação após reinício* (`RestartContinuation.ts`): o servidor manda ao agente "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.", com teto de 3 em 5 minutos, e não continua um turno que esperava um pedido, nem um que o usuário mandou parar.
+- *Trabalho em segundo plano*: o adaptador informa as tarefas vivas (`pendingBackgroundTasks`), e a sessão não é fechada por ociosidade enquanto houver uma (com teto de 4 horas). A regra de `03_providers.md`: "report pending background work so idle cleanup does not kill the session".
+- *Compactação*: além do `/compact` por comando, o T3 compacta quando a thread fica ociosa antes de o cache de prompt expirar, só no Claude e acima de 100 mil tokens.
+- Não copiamos: webhooks, `gateScript`, criação de thread por execução, a compactação preparada numa cópia da sessão, a janela pelo cache de prompt, `t3_background_wait`.
+
+**A levantar nos CLIs antes de implementar** (anote aqui o que achar e em que versão).
+- Claude Code em `stream-json`: o que sai quando o agente põe um comando em segundo plano (linhas `system` com `task_started`, `task_progress`, `task_notification`; a ferramenta `Bash` com `run_in_background`); se o término de uma tarefa em segundo plano, com o turno já encerrado, faz o CLI começar trabalho sozinho (um `result` novo sem mensagem do usuário) e como o adaptador de hoje trata isso; o que acontece com a tarefa quando o processo fecha.
+- Codex: `thread/backgroundTerminals/list` e `terminate` nos tipos experimentais; o que o `app-server` informa de um comando que continua depois do turno.
+
+**O que fazer.** São quatro partes independentes; faça e confirme uma de cada vez, nesta ordem.
+
+*1. Mensagens agendadas*
+- Registro novo `schedule`: `{ id, agent, text, when, fresh?, enabled, nextRunAt?, lastRunAt?, lastStatus?: 'started' | 'skipped' | 'failed', lastError?, runs, createdBy }`. `when` é `{ type: 'once', at }` (instante), `{ type: 'interval', everyMs }` (mínimo 60 000) ou `{ type: 'daily', time: 'HH:MM', weekdays?: number[] }` (fuso da máquina).
+- Quando vence, o motor entrega `text` ao agente como uma mensagem nova (`kind` novo: `scheduled`, `from` igual a `schedule`), com uma linha no cabeçalho dizendo que veio de um agendamento, não do usuário digitando. Vai para a fila como qualquer mensagem (nunca entra no meio de um turno, nunca roda como comando, não leva anexos). Com `fresh`, a conversa do agente é reiniciada antes (`resetSession`). Se o agente não existe mais ou está removido, a execução é `skipped` e o agendamento `once` é desligado.
+- Regras de tempo: `nextRunAt` nunca é anterior a `lastRunAt`; depois de o motor ficar parado, um `once` vencido roda na subida, um `interval` roda uma vez (não uma por período perdido), um `daily` perdido roda se o horário passou há menos de uma hora, senão espera o próximo. O relógio é injetável para os testes.
+- Um agendamento cuja mensagem não consegue começar (motor falha ao gravar, agente recusado) não entra em laço: três falhas seguidas o desligam, com `lastError`.
+- O temporizador é um só, para o próximo vencimento de todos os agendamentos, no registro de temporizadores do motor; nada roda depois de `stop()`.
+- Host: `schedule.add`, `schedule.update`, `schedule.remove`, `schedule.run` (roda agora) no servidor, e os métodos do `Engine`. `Snapshot.schedules`, evento `schedule`.
+- Agentes: ferramenta nova na ponte, `schedule_message { text, inSeconds?, at? }`, que cria um `once` para o próprio agente (é o "me acorde depois"), e `list_schedules` / `cancel_schedule` só dos que ele criou. Um agente não cria agendamento recorrente nem para outro agente. Limite de agendamentos vivos por agente (16).
+- Remover um agente remove os agendamentos dele, no mesmo `commit`.
+
+*2. Continuação depois de um reinício*
+- `engine.recovered` já lista os turnos cortados. Novo: `engine.continueInterrupted(agent?)` e o comando `turn.continue { agent }`, que mandam ao agente a mensagem de continuação (o texto do T3, em inglês, como mensagem `kind: 'continuation'`, `from: 'engine'`), ligada ao turno cortado.
+- Opção do motor `autoContinue` (padrão `false`): na subida, continua sozinho cada turno cortado. Não continua: um turno que esperava um pedido (aprovação, pergunta, segredo) quando caiu; um turno que tinha uma interrupção pedida; um agente removido; uma tarefa cujo delegante não existe mais.
+- Teto: no máximo 3 continuações de um mesmo turno original em 5 minutos (uma continuação que também é cortada conta), para um turno que derruba o motor não rodar para sempre. O contador é gravado.
+
+*3. Trabalho que sobrevive ao turno*
+- O adaptador informa as tarefas em segundo plano vivas do agente: `SessionInput.onBackground?(lista)`, com `{ id, kind: 'command' | 'subagent' | 'other', description? }`. Capacidade `background`. O que o CLI informar que cabe nisso, e só isso (não invente a partir da saída de comandos).
+- `AgentStatus.background` com a lista. Enquanto ela não está vazia, o motor não fecha o processo por ociosidade, até um teto (`backgroundIdleMaxMs`, padrão 4 horas). Fechar a sessão por outro motivo (`agent.update`, `stop()`, remoção) mata as tarefas, e isso fica dito.
+- Se o CLI começa trabalho sozinho depois de uma tarefa terminar (levante), o adaptador não pode perder nem misturar isso com o turno seguinte: decida, pelo que a sonda mostrar, entre tratar como um turno iniciado pelo CLI (um turno novo, com uma mensagem `kind: 'background'` criada pelo motor para ser a origem dele) ou ignorar com um aviso. Anote a decisão.
+
+*4. Compactação automática*
+- Opção por agente `autoCompact?: number` (fração de 0,5 a 0,95 da janela de contexto; ausente quer dizer desligado). Quando um turno termina, o agente não tem nada na fila e `status.context.usedTokens / maxTokens` passou da fração, o motor enfileira um `/compact` (o comando do agente, pelo caminho que já existe), marcado como automático. Só para adaptadores que têm o comando; nunca dois seguidos; nunca com um pedido pendente; não conta para `maxTurns`.
+- O cliente vê pelo `notice` de compactação que já existe (tarefa 10).
+
+*Contrato.* Os registros e eventos novos, os tipos de mensagem novos (`scheduled`, `continuation`, `background`), os comandos, as capacidades. Versão a seguinte à que estiver na `main` no merge final. `PROTOCOL_VERSION` não sobe. Uma linha em "Pendências do staticCore".
+
+*CLI.* `strelay run --continue` (continua o que foi cortado, em vez de mandar uma mensagem nova). Os agendamentos valem no `strelay serve`, que fica de pé.
+
+**Fora do escopo.** Webhooks; script de condição antes de rodar; agendamento que cria agente; espera declarada pelo agente (`background_wait`); compactar pela expiração do cache de prompt; continuar um turno que esperava pedido.
+
+**Pronto quando.**
+- Agendamento, com adaptador falso e relógio injetado: os três tipos de `when`; motor parado e religado em cada caso; relógio que volta; `fresh`; agente removido; três falhas desligam; `schedule.run`; as ferramentas da ponte e os limites; nada depois de `stop()`; recuperação do estado.
+- Continuação: manual e automática; cada caso em que não continua; o teto de 3 em 5 minutos, inclusive atravessando reinícios (`test/state.test.ts`, com o processo filho morto).
+- Segundo plano: as CLIs falsas informam tarefas; o processo não fecha por ociosidade com tarefa viva e fecha no teto; o status; o caso do trabalho iniciado pelo CLI, conforme a decisão.
+- Compactação: enfileira acima da fração e só nas condições; nunca dois seguidos.
+- Servidor: os comandos novos.
+- Verificação com agentes reais (tarefas pequenas, `haiku`): um `once` para daqui a alguns segundos entrega a mensagem e o agente responde; um agente usa `schedule_message` para se acordar; um turno cortado matando o processo do motor é continuado na subida com `autoContinue`; no Claude, um comando em segundo plano aparece em `status.background`. Diga o que foi e o que não foi conferido.
+- `npm run typecheck`, `npm test` e `npm run build` passam.
 
 ---
 
