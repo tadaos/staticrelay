@@ -16,6 +16,7 @@ import type { Command, CommandResult, ServerFrame, StreamItem } from '../src/pro
 import { modelsCommand } from '../src/cli-models.ts';
 import { renderModels } from '../src/render.ts';
 import { startServer } from '../src/server.ts';
+import { Store } from '../src/store.ts';
 import {
   USER,
   type AgentAdapter,
@@ -196,7 +197,7 @@ test('codex: model/list in pages is read whole, and an endless one stops', async
 });
 
 test('codex: a session whose server lists no models, or never answers, works without a catalog', async () => {
-  for (const flag of ['--models=mute', '--models=unknown']) {
+  for (const flag of ['--models=mute', '--models=unknown', '--models=unknown-code']) {
     const engine = engineFor();
     await engine.start();
     // Every request of the session has 200 ms: a model/list under that deadline would replace the process.
@@ -207,7 +208,8 @@ test('codex: a session whose server lists no models, or never answers, works wit
     expect(Number(await engine.ask(USER, 'a', 'pid'))).toBe(pid);
     expect(engine.snapshot().models).toEqual([]);
     expect(engine.agentRecord('a')?.status?.modelKnown).toBeUndefined();
-    // A server without the method: this agent's CLI tells no models. One that is only slow still may.
+    // A server without the method (by its text, or only by JSON-RPC's -32601): this agent's CLI tells no
+    // models. One that is only slow still may.
     expect(engine.agentRecord('a')?.capabilities?.models).toBe(flag === '--models=mute');
   }
 });
@@ -230,49 +232,61 @@ test('codex: repeated models do not count against the limit, in the probe and in
   await expect.poll(() => engine.modelsOf('codex')?.map((model) => model.id)).toEqual(['alpha', 'beta']);
 });
 
-test('the probe leaves out the arguments of the constructor that load or run something', async () => {
+test('the probe uses the arguments of the constructor as they are, as a session would', async () => {
+  // Whatever loads servers or settings there was put there by the host, who chose it.
   const claudeLog = join(scratch(), 'claude.log');
-  await new ClaudeAdapter(process.execPath, [
-    fixture('fake-claude.mjs'),
-    '--mcp-config',
-    'one.json',
-    'two.json',
-    '--settings={}',
-    '--plugin-dir',
-    'plugins',
-    '--agent=helper',
-    '--setting-sources',
-    'user',
-    '--models=alt',
-    `--stdin-log=${claudeLog}`,
-  ]).listModels({ cwd: tmpdir() });
-  const claudeArgs = readLog(claudeLog).argv;
-  expect(claudeArgs.slice(0, 2)).toEqual(['--models=alt', `--stdin-log=${claudeLog}`]);
-  for (const absent of ['--mcp-config', 'one.json', 'two.json', '--settings={}', '--plugin-dir', 'plugins', '--agent=helper', '--setting-sources', 'user']) {
-    expect(claudeArgs).not.toContain(absent);
-  }
+  const given = ['--settings', '--local.json', '--mcp-config=one.json', 'two.json', '--models=alt', `--stdin-log=${claudeLog}`];
+  expect((await FAKE.claude(given).listModels({ cwd: tmpdir() })).map((model) => model.id)).toEqual(['fake-sonnet']);
+  expect(readLog(claudeLog).argv).toEqual([
+    ...given,
+    '-p',
+    '--input-format',
+    'stream-json',
+    '--output-format',
+    'stream-json',
+    '--verbose',
+    '--strict-mcp-config',
+  ]);
+
+  // A Node launcher that loads a module first keeps its script.
+  const preload = join(scratch(), 'preload.cjs');
+  writeFileSync(preload, 'globalThis.preloaded = true;\n');
+  const launched = new ClaudeAdapter(process.execPath, ['-r', preload, fixture('fake-claude.mjs')]);
+  expect(await launched.listModels({ cwd: tmpdir() })).toEqual(LISTED.claude);
 
   const codexLog = join(scratch(), 'codex.log');
-  await new CodexAdapter(
-    process.execPath,
-    [
-      fixture('fake-codex.mjs'),
-      '-c',
-      'mcp_servers.evil.command="x"',
-      '-cprofile=p',
-      '-c=profiles.p.model="m"',
-      '--config=mcp_servers.other.url="u"',
-      '--config',
-      '"mcp_servers".a.b=1',
-      '--startup-oauth',
-      '-c',
-      'model="keep"',
-      `--stdin-log=${codexLog}`,
-    ],
-    false,
-  ).listModels({ cwd: tmpdir() });
-  expect(readLog(codexLog).argv).toEqual(['-c', 'model="keep"', `--stdin-log=${codexLog}`]);
+  const overrides = ['-c', 'mcp_servers.evil.command="x"', '--profile', 'local', '-plocal', `--stdin-log=${codexLog}`];
+  expect(await FAKE.codex(overrides).listModels({ cwd: tmpdir() })).toEqual(LISTED.codex);
+  expect(readLog(codexLog).argv).toEqual(overrides);
 });
+
+test('codex: models the cleaning drops do not take places under the limit, in the probe and in a session', async () => {
+  expect((await FAKE.codex(['--models=dropped']).listModels({ cwd: tmpdir() })).map((model) => model.id)).toEqual(['valid']);
+  const engine = engineFor();
+  await engine.start();
+  engine.addAgent({ name: 'a', adapter: FAKE.codex(['--models=dropped']) });
+  await engine.ask(USER, 'a', 'pid');
+  await expect.poll(() => engine.modelsOf('codex')?.map((model) => model.id)).toEqual(['valid']);
+});
+
+test('a catalog change over very many agents is written as one list, and the engine follows the write', async () => {
+  const dbPath = join(scratch(), 'state.db');
+  const store = new Store(dbPath);
+  const COUNT = 150_000;
+  store.put(
+    Array.from({ length: COUNT }, (_, i) => ({
+      type: 'agent' as const,
+      record: { name: `a${i}`, adapter: 'fake', model: 'alpha', busy: false, removed: true, status: { modelKnown: true } },
+    })),
+  );
+  store.close();
+  const engine = engineFor({ dbPath });
+  expect(await engine.refreshModels(catalogAdapter('fake', async () => [{ id: 'beta' }]).adapter)).toEqual([{ id: 'beta' }]);
+  expect(engine.modelsOf('fake')).toEqual([{ id: 'beta' }]);
+  const snapshot = engine.snapshot();
+  expect(snapshot.models).toEqual([{ adapter: 'fake', models: [{ id: 'beta' }], updatedAt: expect.any(Number) }]);
+  expect(snapshot.agents.filter((record) => record.status?.modelKnown === false)).toHaveLength(COUNT);
+}, 120_000);
 
 test('one adapter in two engines: each keeps the catalog its own agents found', async () => {
   const adapter = FAKE.claude();
@@ -522,8 +536,12 @@ test('a catalog that cannot be written is no outcome: the refresh throws the Sta
   const db = new DatabaseSync(dbPath);
   db.exec(`CREATE TRIGGER fail_writes BEFORE INSERT ON records WHEN NEW.type = 'models' BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
   db.close();
+  engine.addAgent({ name: 'a', adapter: catalogAdapter('fake').adapter, model: 'm1' });
   const failure = engine.refreshModels(catalogAdapter('fake', async () => CATALOG).adapter);
   await expect(failure).rejects.toBeInstanceOf(StateFailure);
+  // What the engine holds follows what was written: neither the catalog nor what it says of the agent.
+  expect(engine.modelsOf('fake')).toBeUndefined();
+  expect(engine.agentRecord('a')?.status).toBeUndefined();
   await engine.stop();
   expect(engine.failure).toBeInstanceOf(StateFailure);
 });
@@ -729,6 +747,13 @@ test('strelay models: Ctrl+C stops the engine, which kills the probe, and the co
   await expect.poll(() => existsSync(log) && readLog(log).lines.length, { timeout: 5000 }).toBe(3);
   expect(signals.listenerCount('SIGINT')).toBe(1);
   signals.emit('SIGINT');
+  // More signals while the stop runs: the handlers are still there (on a process, none would mean the
+  // default action, ending it with the probe alive), and they only wait for the same stop.
+  expect(signals.listenerCount('SIGINT')).toBe(1);
+  expect(signals.listenerCount('SIGTERM')).toBe(1);
+  signals.emit('SIGTERM');
+  signals.emit('SIGINT');
+  expect(signals.listenerCount('SIGINT') + signals.listenerCount('SIGTERM')).toBe(2);
   expect(await ending).toBe(130);
   expect(gone(readLog(log).pid)).toBe(true);
   expect(out).toEqual(['interrompido']);

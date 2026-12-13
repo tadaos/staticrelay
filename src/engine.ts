@@ -1892,8 +1892,8 @@ export class Engine {
    * `record` with what the catalog of its adapter says of its model and effort
    * (`AgentStatus.modelKnown`, `effortKnown`); the same object when that is what it says already.
    */
-  private withKnown(record: AgentRecord): AgentRecord {
-    const flags = knownFlags(this.catalogs.get(record.adapter)?.models, record.model, record.options?.effort);
+  private withKnown(record: AgentRecord, catalog = this.catalogs.get(record.adapter)?.models): AgentRecord {
+    const flags = knownFlags(catalog, record.model, record.options?.effort);
     const { modelKnown, effortKnown, ...rest } = record.status ?? {};
     if (modelKnown === flags.modelKnown && effortKnown === flags.effortKnown) return record;
     const status = { ...rest, ...flags };
@@ -1910,20 +1910,26 @@ export class Engine {
     if (previous && JSON.stringify(previous.models) === JSON.stringify(models)) return;
     // A copy: what the adapter (or a caller) holds can change without the engine knowing.
     const record: ModelsRecord = { adapter: kind, models: structuredClone(models), updatedAt: Date.now() };
-    this.catalogs.set(kind, record);
-    const agents: RecordChange[] = [];
+    // A list, never spread into arguments: the state may hold any number of agents.
+    const changes: RecordChange[] = [{ type: 'models', record }];
+    const live: Array<[AgentState, AgentRecord]> = [];
     // Every agent of the kind the state knows, those not in the engine (removed, or of an earlier run) included.
     for (const stored of this.store.all<AgentRecord>('agent')) {
       if (stored.adapter !== kind) continue;
-      const live = this.agents.get(stored.name);
-      const record = live ? live.record : stored;
-      if (live && record.adapter !== kind) continue;
-      const checked = this.withKnown(record);
-      if (checked === record) continue;
-      if (live) live.record = checked;
-      agents.push({ type: 'agent', record: checked });
+      const agent = this.agents.get(stored.name);
+      const current = agent ? agent.record : stored;
+      if (agent && current.adapter !== kind) continue;
+      const checked = this.withKnown(current, record.models);
+      if (checked === current) continue;
+      if (agent) live.push([agent, checked]);
+      changes.push({ type: 'agent', record: checked });
     }
-    this.commit({ type: 'models', record }, ...agents);
+    this.write(changes, []);
+    // What the engine holds follows what was written, and only that.
+    this.later(() => {
+      this.catalogs.set(kind, record);
+      for (const [agent, checked] of live) agent.record = checked;
+    });
   }
 
   /** The catalog of a kind of adapter, as stored (a copy); undefined when there is none. */
@@ -3876,8 +3882,8 @@ export class Engine {
   private write(changes: RecordChange[], internal: InternalChange[]): void {
     if (changes.length === 0 && internal.length === 0) return;
     if (this.batching) {
-      this.batching.changes.push(...changes);
-      this.batching.internal.push(...internal);
+      for (const change of changes) this.batching.changes.push(change);
+      for (const change of internal) this.batching.internal.push(change);
       return;
     }
     this.attempts++;

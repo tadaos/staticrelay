@@ -274,8 +274,9 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
   // Whoever started us reads the port here.
   console.log(JSON.stringify({ listening: server.port }));
 
-  process.once('SIGINT', finish);
-  process.once('SIGTERM', finish);
+  // Not once: a second signal during the shutdown waits for it instead of ending the process.
+  process.on('SIGINT', finish);
+  process.on('SIGTERM', finish);
   // Started by another program: when it goes away, so do we.
   if (flags['token-stdin']) input.once('close', finish);
   await finished;

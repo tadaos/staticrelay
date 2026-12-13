@@ -104,7 +104,9 @@
 // running one is refused and changes nothing.
 // `model/list` answers with two models and a hidden one; with --models=pages in three pages,
 // --models=alt another list, --models=many 5000 models with long texts, --models=junk a text
-// instead of a list (after lines that are not the answer), --models=repeats a first page of 200
+// instead of a list (after lines that are not the answer), --models=unknown-code the JSON-RPC
+// refusal of a method that does not exist (-32601, "unknown method"), --models=dropped 200 models
+// whose ids are too long and then a valid one, --models=repeats a first page of 200
 // copies of one model and a second page with another, --models=endless a cursor on every page, --models=unknown an error, as a
 // Codex without the method, --models=mute never. --mute-initialize, as above. --stdin-log=<file>
 // appends to <file> the command line, as it starts, and every line that comes in.
@@ -201,6 +203,13 @@ const modelList = (message) => {
       });
     case 'alt':
       return send({ id: message.id, result: { data: [fakeModel('fake-6', { isDefault: true })], nextCursor: null } });
+    case 'unknown-code':
+      return send({ id: message.id, error: { code: -32601, message: 'unknown method' } });
+    case 'dropped':
+      return send({
+        id: message.id,
+        result: { data: [...Array.from({ length: 200 }, (_, i) => fakeModel(`${'x'.repeat(300)}-${i}`)), fakeModel('valid')], nextCursor: null },
+      });
     case 'repeats':
       return send({
         id: message.id,

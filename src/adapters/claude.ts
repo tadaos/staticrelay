@@ -146,63 +146,6 @@ const DESCRIPTION_LIMIT = 200;
 const PROBE_TIMEOUT_MS = 30_000;
 
 /**
- * Options of `claude` (`claude --help` of 2.1.346) that load or run something
- * as it starts (MCP servers, plugins, agents, settings that carry hooks, files
- * to download, an IDE or browser to connect to, a worktree, a session to
- * resume): never passed to a probe, from the constructor's arguments either.
- */
-const PROBE_UNSAFE_ARGS = new Set([
-  '--mcp-config',
-  '--plugin-dir',
-  '--plugin-url',
-  '--settings',
-  '--setting-sources',
-  '--agents',
-  '--agent',
-  '--add-dir',
-  '--file',
-  '--ide',
-  '--chrome',
-  '--remote-control',
-  '--remote-control-session-name-prefix',
-  '--worktree',
-  '-w',
-  '--tmux',
-  '--cloud',
-  '--teleport',
-  '--from-pr',
-  '--environment',
-  '--resume',
-  '-r',
-  '--continue',
-  '-c',
-  '--session-id',
-  '--fork-session',
-  '--bg',
-  '--background',
-  '--desktop',
-]);
-
-/**
- * The constructor's arguments, for a probe: without `PROBE_UNSAFE_ARGS`, as
- * `--x=value` or as `--x` and the values that follow it (some take several).
- */
-function probeArgs(args: string[]): string[] {
-  const kept: string[] = [];
-  let skipping = false;
-  for (const arg of args) {
-    if (arg.startsWith('-')) {
-      const unsafe = PROBE_UNSAFE_ARGS.has(arg.split('=')[0]!);
-      // `--x=value` holds its value; `--x` takes the arguments after it.
-      skipping = unsafe && !arg.includes('=');
-      if (unsafe) continue;
-    } else if (skipping) continue;
-    kept.push(arg);
-  }
-  return kept;
-}
-
-/**
  * The models of the answer to `initialize` (Claude Code 2.1.346): `value` is
  * what `--model` takes, `resolvedModel` the full id it stands for. The entry
  * `default` is the CLI's choice when none is given. Undefined when the answer
@@ -446,15 +389,16 @@ export class ClaudeAdapter implements AgentAdapter {
 
   /**
    * `initialize` and nothing more: no prompt, so no turn and no session file; no
-   * MCP server (`--strict-mcp-config` with no config); none of an agent's options,
-   * and none of the constructor's arguments that load or run something (`probeArgs`).
+   * MCP server of the user's (`--strict-mcp-config`); none of an agent's options.
+   * The constructor's arguments go as a session would use them: they are the
+   * host's, who chose what they load.
    */
   listModels(options: ListModelsOptions): Promise<AgentModel[]> {
     const request_id = 'models-1';
     return probeJsonl({
       command: this.command,
       args: [
-        ...probeArgs(this.baseArgs),
+        ...this.baseArgs,
         '-p',
         '--input-format', 'stream-json',
         '--output-format', 'stream-json',

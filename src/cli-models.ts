@@ -7,7 +7,7 @@ export interface ModelsCommandIo {
   log(text: string): void;
   error(text: string): void;
   /** Where Ctrl+C comes from: `process` in the CLI. */
-  signals: { once(event: 'SIGINT' | 'SIGTERM', listener: () => void): unknown; off(event: 'SIGINT' | 'SIGTERM', listener: () => void): unknown };
+  signals: { on(event: 'SIGINT' | 'SIGTERM', listener: () => void): unknown; off(event: 'SIGINT' | 'SIGTERM', listener: () => void): unknown };
   usage: string;
 }
 
@@ -15,7 +15,9 @@ export interface ModelsCommandIo {
  * `strelay models <adapter>`: the probe, in an engine of its own that keeps
  * nothing. Ctrl+C stops the engine, which kills the probe's CLI and waits for
  * it to go, before the command ends (130); without that the CLI, started on its
- * own console group, would outlive it.
+ * own console group, would outlive it. The handlers stay until the command is
+ * over: a signal during the stop waits for that stop (it has the cap of
+ * `stop()`), instead of ending the process with the default action.
  */
 export async function modelsCommand(
   name: string | undefined,
@@ -33,8 +35,8 @@ export async function modelsCommand(
     interrupted = true;
     void engine.stop();
   };
-  io.signals.once('SIGINT', interrupt);
-  io.signals.once('SIGTERM', interrupt);
+  io.signals.on('SIGINT', interrupt);
+  io.signals.on('SIGTERM', interrupt);
   try {
     io.log(renderModels(await engine.refreshModels(make())));
     return 0;
@@ -46,8 +48,8 @@ export async function modelsCommand(
     io.error(`falhou: ${error instanceof Error ? error.message : String(error)}`);
     return 1;
   } finally {
+    await engine.stop();
     io.signals.off('SIGINT', interrupt);
     io.signals.off('SIGTERM', interrupt);
-    await engine.stop();
   }
 }

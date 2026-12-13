@@ -382,64 +382,44 @@ interface Incoming {
   method?: string;
   params?: Record<string, unknown>;
   result?: Record<string, unknown>;
-  error?: { message?: string };
+  error?: { code?: number; message?: string };
 }
 
 /** How Codex refuses a method it does not have (as for `thread/fork`). */
 const UNKNOWN_METHOD = /unknown variant `model\/list`|method not found/i;
+/** JSON-RPC's code for a method the server does not have. */
+const METHOD_NOT_FOUND = -32601;
 
 /** Pages of `model/list` read at most: what comes from the server is not trusted. */
 const MODEL_PAGES = 5;
 
 /**
  * Takes one page of the answer to `model/list` (Codex 0.175.0, `ModelListResponse`)
- * into `found`, by id, as `AgentModel`s to be cleaned, up to `MODEL_LIMIT`
- * different ids: repeated ones do not count. Returns the cursor of the next page.
+ * into `found`, by id, as cleaned `AgentModel`s, up to `MODEL_LIMIT` different
+ * ids: repeated ones, and ones the cleaning drops, do not count. Returns the cursor of the next page.
  * `model` is what `thread/start` takes; hidden models are left out.
  */
-function addPage(result: Record<string, unknown>, found: Map<string, unknown>): string | undefined {
+function addPage(result: Record<string, unknown>, found: Map<string, AgentModel>): string | undefined {
   if (!Array.isArray(result.data)) throw new Error('codex answered model/list without a list of models');
   for (const raw of result.data as unknown[]) {
     if (found.size >= MODEL_LIMIT) break;
     if (typeof raw !== 'object' || raw === null) continue;
     const model = raw as Record<string, unknown>;
     if (model.hidden === true) continue;
-    const id = typeof model.model === 'string' && model.model ? model.model : model.id;
-    if (typeof id !== 'string' || !id || found.has(id)) continue;
     const efforts = Array.isArray(model.supportedReasoningEfforts)
       ? model.supportedReasoningEfforts.map((option: unknown) =>
           typeof option === 'object' && option !== null ? (option as Record<string, unknown>).reasoningEffort : undefined,
         )
       : undefined;
-    found.set(id, { id, aliases: [model.id], name: model.displayName, description: model.description, efforts, default: model.isDefault === true });
+    const id = typeof model.model === 'string' && model.model ? model.model : model.id;
+    // Cleaned here, one by one: only a model that survives the cleaning takes a place under the limit.
+    const [kept] = cleanModels([
+      { id, aliases: [model.id], name: model.displayName, description: model.description, efforts, default: model.isDefault === true },
+    ]);
+    if (!kept || found.has(kept.id)) continue;
+    found.set(kept.id, kept);
   }
   return typeof result.nextCursor === 'string' && result.nextCursor ? result.nextCursor : undefined;
-}
-
-/** Keys of `-c` overrides that start something of the user's (MCP servers) or bring in a profile. */
-const PROBE_UNSAFE_KEYS = new Set(['mcp_servers', 'profile', 'profiles']);
-/** Options of `codex app-server` that sign in or out as it starts. */
-const PROBE_UNSAFE_FLAGS = new Set(['--startup-sign-out', '--startup-oauth']);
-
-/**
- * The constructor's arguments, for a probe: without the overrides of
- * `PROBE_UNSAFE_KEYS` (in every form Codex takes: `-c k=v`, `-ck=v`, `-c=k=v`,
- * `--config k=v`, `--config=k=v`) and the options of `PROBE_UNSAFE_FLAGS`.
- */
-function probeArgs(args: string[]): string[] {
-  const kept: string[] = [];
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!;
-    if (PROBE_UNSAFE_FLAGS.has(arg.split('=')[0]!)) continue;
-    const separate = arg === '-c' || arg === '--config';
-    const value = separate ? args[index + 1] : (/^--config=(.*)$/.exec(arg)?.[1] ?? /^-c=?(.+)$/.exec(arg)?.[1]);
-    if (value === undefined || !PROBE_UNSAFE_KEYS.has(keySegments(value.split('=')[0]!)[0] ?? '')) {
-      kept.push(arg);
-      continue;
-    }
-    if (separate) index++;
-  }
-  return kept;
 }
 
 const debug = process.env.STRELAY_DEBUG ? (line: unknown) => console.error('[codex]', JSON.stringify(line)) : undefined;
@@ -628,14 +608,14 @@ export class CodexAdapter implements AgentAdapter {
     let nextId = 1;
     let waiting = 0;
     let pages = 0;
-    const found = new Map<string, unknown>();
+    const found = new Map<string, AgentModel>();
     const ask = (child: { write(value: unknown): boolean }, method: string, params: unknown) => {
       waiting = nextId++;
       child.write({ method, id: waiting, params });
     };
     return probeJsonl({
       command: this.command,
-      args: probeArgs(this.args),
+      args: this.args,
       cwd: options.cwd,
       shell: this.shell,
       signal: options.signal,
@@ -865,7 +845,8 @@ export class CodexAdapter implements AgentAdapter {
           const waiter = typeof message.id === 'number' ? pending.get(message.id) : undefined;
           if (!waiter) return;
           pending.delete(message.id as number);
-          if (message.error) waiter.reject(new Error(message.error.message ?? 'codex error'));
+          // The JSON-RPC code goes with it: what a refusal means may be only there (-32601).
+          if (message.error) waiter.reject(Object.assign(new Error(message.error.message ?? 'codex error'), { code: message.error.code }));
           else waiter.resolve(message.result ?? {});
           return;
         }
@@ -1216,7 +1197,7 @@ export class CodexAdapter implements AgentAdapter {
       });
     /** The catalog, for the host; nothing depends on it, so a failure only means no catalog. */
     const listModels = async () => {
-      const found = new Map<string, unknown>();
+      const found = new Map<string, AgentModel>();
       let cursor: string | undefined;
       try {
         for (let page = 0; page < MODEL_PAGES && found.size < MODEL_LIMIT; page++) {
@@ -1226,7 +1207,11 @@ export class CodexAdapter implements AgentAdapter {
         }
       } catch (error) {
         // A Codex without the method: this agent's CLI tells no models.
-        if (alive && error instanceof Error && !(error instanceof RequestFailure) && UNKNOWN_METHOD.test(error.message)) {
+        const unknown =
+          error instanceof Error &&
+          !(error instanceof RequestFailure) &&
+          ((error as { code?: unknown }).code === METHOD_NOT_FOUND || UNKNOWN_METHOD.test(error.message));
+        if (alive && unknown) {
           input.onCapabilities?.({ models: false });
         }
         // Part of a list would call models unknown that are not: nothing rather than that.
