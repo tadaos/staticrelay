@@ -339,10 +339,13 @@ describe('a message with attachments into the running turn', () => {
     const text = engine.addAttachment({ name: 'a.txt', mimeType: 'text/plain', data: bytes('a') });
     const running = engine.ask(USER, 'a', 'hang');
     await tick();
-    const { delivery, message } = await engine.dispatch('a', 'look', { mode: 'steer', attachments: [image.id, text.id] });
-    expect(delivery).toBe('steered');
+    const sent = engine.dispatch('a', 'look', { mode: 'steer', attachments: [image.id, text.id] });
+    await tick();
+    // Taken by the adapter, it is stored as in the turn when the agent reads it, or, never said, as the turn ends.
     end('both');
     expect(await running).toBe('both');
+    const { delivery, message } = await sent;
+    expect(delivery).toBe('steered');
     expect(calls.map((call) => call.kind)).toEqual(['turn', 'steer']);
     expect(calls[1]!.attachments).toEqual([{ ...image, path: expect.any(String) }]);
     expect(calls[1]!.contents).toEqual([Buffer.from(PNG).toString('hex')]);
@@ -371,9 +374,11 @@ describe('a message with attachments into the running turn', () => {
     const { delivery } = await engine.dispatch('a', 'look', { mode: 'steer', attachments: [image.id] });
     expect(delivery).toBe('queued');
     // Without attachments, the same steer goes in.
-    expect((await engine.dispatch('a', 'plain', { mode: 'steer' })).delivery).toBe('steered');
+    const plain = engine.dispatch('a', 'plain', { mode: 'steer' });
+    await tick();
     end();
     await running;
+    expect((await plain).delivery).toBe('steered');
     await waitFor(() => turnsEnded(events).length === 2);
     expect(calls.map((call) => [call.kind, call.prompt.split('\n').at(-1)])).toEqual([
       ['turn', 'hang'],
@@ -410,7 +415,7 @@ describe('a message with attachments into the running turn', () => {
     expect(messagesOf(events, 'look').at(-1)).toMatchObject({ status: 'started', attachments: [{ ...image, delivery: 'inline' }] });
   });
 
-  test('handed over and the turn abandoned before the adapter said, it ends with the turn, as delivered', async () => {
+  test('handed over and its agent removed before the adapter said, it is dropped with the removal, and keeps them', async () => {
     const engine = open();
     const events = watch(engine);
     let answer!: (taken: boolean) => void;
@@ -421,11 +426,15 @@ describe('a message with attachments into the running turn', () => {
     await tick();
     const steered = engine.dispatch('a', 'look', { mode: 'steer', attachments: [image.id] });
     await tick();
+    // The removal ends what was on its way into the turn in its own write (task 15), and answers dispatch.
     engine.removeAgent('a');
-    expect((await steered).delivery).toBe('steered');
+    expect(await steered).toMatchObject({ delivery: 'queued', message: { status: 'dropped', reason: 'agent removed' } });
     await running;
+    const before = messagesOf(events, 'look').length;
     answer(true);
-    expect(messagesOf(events, 'look').at(-1)).toMatchObject({ status: 'started', steered: true, attachments: [{ ...image, delivery: 'inline' }] });
+    await tick();
+    expect(messagesOf(events, 'look')).toHaveLength(before);
+    expect(messagesOf(events, 'look').at(-1)).toMatchObject({ status: 'dropped', attachments: [image] });
     // Still there for a client to show.
     expect(engine.readAttachment(image.id).data).toEqual(PNG);
   });

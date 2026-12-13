@@ -1,5 +1,5 @@
 /** How `strelay` shows the engine's events on the terminal. */
-import type { AgentModel, ApprovalDecision, EngineEvent, FailureKind, TurnRecord } from './types.ts';
+import type { AgentModel, ApprovalDecision, EngineEvent, FailureKind, TaskRecord, TurnRecord } from './types.ts';
 
 export function short(value: unknown, max = 300): string {
   const text = typeof value === 'string' ? value : JSON.stringify(value);
@@ -24,6 +24,20 @@ const DECISION_LABEL: Record<ApprovalDecision['type'], string> = {
 };
 
 const NOTICE_MARK = { info: 'i', warning: '!', error: '✗' } as const;
+
+const TASK_LABEL: Record<Exclude<TaskRecord['status'], 'running'>, string> = {
+  completed: 'concluida',
+  failed: 'falhou',
+  interrupted: 'interrompida',
+  cancelled: 'cancelada',
+};
+
+function renderTask(task: TaskRecord): string {
+  if (task.status === 'running') {
+    return `  [tarefa ${task.id}] ${task.from} → ${task.to}${task.child ? ' (agente novo)' : ''}: ${short(task.text, 300)}`;
+  }
+  return `  [tarefa ${task.id}] ${TASK_LABEL[task.status]}: ${short(task.result ?? '', 300)}`;
+}
 
 function renderTurn(turn: TurnRecord): string {
   if (turn.status === 'running') return `  [${turn.agent}] turno ${turn.id} iniciado`;
@@ -51,7 +65,21 @@ function renderTurn(turn: TurnRecord): string {
  */
 export function createRenderer(): (event: EngineEvent) => string | undefined {
   const announced = new Set<number>();
+  /** Tasks shown running, until they end: a record stored again (a new text) says nothing new. */
+  const running = new Set<number>();
   return (event) => {
+    if (event.type === 'task') {
+      const { id, status, delivered } = event.record;
+      if (status === 'running') {
+        if (running.has(id)) return undefined;
+        running.add(id);
+      } else {
+        running.delete(id);
+        // An end is stored once with `delivered` false; stored again, it only says the result reached its delegator.
+        if (delivered) return undefined;
+      }
+      return renderTask(event.record);
+    }
     if (event.type === 'turn' && event.record.status === 'running') {
       if (announced.has(event.record.id)) return undefined;
       announced.add(event.record.id);
@@ -74,8 +102,8 @@ function render(event: EngineEvent): string | undefined {
       }
       if (message.status === 'cancelled') return `  ✗ ${message.from} → ${message.to} cancelada`;
       if (message.steered) return `  [${message.to}] recebeu no meio do turno ${message.turn}`;
-      // "started" is the same message again, now taken by a turn.
-      if (message.status === 'started') return undefined;
+      // "started" is the same message again, now taken by a turn; a task shows as a task.
+      if (message.status === 'started' || message.kind === 'task') return undefined;
       const attached = message.attachments?.length
         ? ` [anexos: ${message.attachments.map((attachment) => short(attachment.name, 60)).join(', ')}]`
         : '';

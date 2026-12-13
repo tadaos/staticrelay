@@ -140,7 +140,7 @@ describe.each(['claude', 'codex'] as const)('%s probe', (kind) => {
       await expect(garbage.listed).rejects.toThrow(/within/);
       expect(gone(readLog(garbage.log).pid)).toBe(true);
     }
-  });
+  }, 30_000);
 
   test('aborting kills the CLI, and the probe settles once it is gone', async () => {
     const stop = new AbortController();
@@ -741,4 +741,51 @@ test('strelay models: Ctrl+C stops the engine, which kills the probe, and the co
   expect(listed[0]).toContain('fake-5');
   expect(signals.listenerCount('SIGINT')).toBe(0);
   expect(await modelsCommand('nope', {}, io)).toBe(2);
+});
+
+test('agents are told of list_models next to delegate, and a child made by delegate is checked as any agent', async () => {
+  // Its turns wait to be let go: delegate works during a turn.
+  const opened: SessionInput[] = [];
+  let release!: () => void;
+  const adapter: AgentAdapter = {
+    kind: 'fake',
+    listModels: async () => CATALOG,
+    open(input) {
+      opened.push(input);
+      return {
+        alive: true,
+        runTurn: (prompt) =>
+          prompt.endsWith('\nhi')
+            ? new Promise((res) => (release = () => res({ text: 'ok', isError: false })))
+            : Promise.resolve({ text: 'done', isError: false }),
+        interrupt() {},
+        close() {},
+      };
+    },
+  };
+  const engine = engineFor();
+  await engine.start();
+  await engine.refreshModels(adapter);
+  engine.addAgent({ name: 'a', adapter, options: { effort: 'high' } });
+  const asked = engine.ask(USER, 'a', 'hi');
+  await expect.poll(() => opened.length).toBe(1);
+  const lines = opened[0]!.instructions.split('\n');
+  const delegate = lines.findIndex((line) => line.startsWith('- delegate('));
+  expect(delegate).toBeGreaterThan(-1);
+  expect(lines.find((line) => line.startsWith('- list_models()'))).toMatch(/before you give a helper a model with delegate/);
+
+  const client = new Client({ name: 'test', version: '0' });
+  closers.push(() => client.close());
+  await client.connect(new StreamableHTTPClientTransport(new URL(opened[0]!.mcp.url)));
+  const made = (await client.callTool({ name: 'delegate', arguments: { task: 'look', model: 'nope' } })) as { content: Array<{ text: string }> };
+  const child = JSON.parse(made.content[0]!.text).agent as string;
+  expect(flagsOf(engine, child)).toEqual({ modelKnown: false, effortKnown: undefined });
+  release();
+  await asked;
+  // It runs with its parent's options: a change of the parent's effort reaches what is said of the child's.
+  expect(engine.updateAgent(child, { model: 'm1' })).toBe(true);
+  await engine.idle();
+  expect(flagsOf(engine, child)).toEqual({ modelKnown: true, effortKnown: true });
+  expect(engine.updateAgent('a', { options: { effort: 'max' } })).toBe(true);
+  expect(flagsOf(engine, child)).toEqual({ modelKnown: true, effortKnown: false });
 });

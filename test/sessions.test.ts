@@ -845,7 +845,12 @@ test('claude: an interrupt drops a steered message the CLI has not taken in yet'
   const hanging = engine.ask(USER, 'a', 'steer-hang').catch((error: Error) => error.message);
   await waitFor(() => items(events).some(({ event }) => event.type === 'text' && event.text === 'waiting'));
   const steered = engine.ask(USER, 'a', 'resume', 'steer').catch((error: Error) => error.message);
-  await waitFor(() => events.some((event) => event.type === 'message' && event.record.steered === true));
+  // Taken by the CLI (queued in it) and not read yet: nothing of it is stored as in the turn before it reads it.
+  const internal = engine as unknown as {
+    agents: Map<string, { current?: { steers: Map<string, { decided: Promise<unknown> }> } }>;
+  };
+  await waitFor(() => (internal.agents.get('a')?.current?.steers.size ?? 0) > 0);
+  expect(await [...internal.agents.get('a')!.current!.steers.values()][0]!.decided).toBe(true);
   engine.interrupt('a');
   expect(await hanging).toMatch(/interrupted/);
   expect(await steered).toMatch(/interrupted/);

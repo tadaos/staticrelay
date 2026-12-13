@@ -24,6 +24,8 @@ import {
 interface Config {
   maxTurns?: number;
   turnTimeoutMs?: number;
+  maxDepth?: number;
+  maxChildren?: number;
   agents: Array<{
     name: string;
     adapter: string;
@@ -197,6 +199,8 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
   const engine: Engine = new Engine({
     maxTurns: config.maxTurns,
     turnTimeoutMs: config.turnTimeoutMs,
+    maxDepth: config.maxDepth,
+    maxChildren: config.maxChildren,
     workDir,
     dbPath,
     approvals: true,
@@ -315,6 +319,8 @@ async function main(): Promise<number> {
   const engine = new Engine({
     maxTurns: config.maxTurns,
     turnTimeoutMs: config.turnTimeoutMs,
+    maxDepth: config.maxDepth,
+    maxChildren: config.maxChildren,
     workDir,
     dbPath,
     approvals: true,

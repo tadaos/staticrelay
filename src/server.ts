@@ -117,7 +117,8 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
       case 'message.send': {
         const { to, text, kind, mode, attachments } = command;
         return engine
-          .dispatch(to, text, { kind: kind ?? 'ask', mode: mode ?? 'queue', ...(attachments !== undefined ? { attachments } : {}) })
+          // Absent fields take their defaults in the engine; null is refused there.
+          .dispatch(to, text, { kind, mode, ...(attachments !== undefined ? { attachments } : {}) })
           .then(({ message, delivery }) => ({ type: command.type, messageId: message.id, delivery }));
       }
       case 'attachment.add': {
@@ -171,7 +172,18 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         }
         return { type: command.type };
       case 'turn.interrupt':
-        return { type: command.type, interrupted: engine.interrupt(command.agent, { hold: command.hold === true }) };
+        return {
+          type: command.type,
+          interrupted: engine.interrupt(command.agent, { hold: command.hold === true, tasks: command.tasks === true }),
+        };
+      case 'task.start': {
+        if ('attachments' in command) throw new Refusal('bad_request', 'a task carries no attachments');
+        const task = engine.delegate(text(command.to, 'to'), text(command.text, 'text'));
+        return { type: command.type, taskId: task.id, messageId: task.messageId };
+      }
+      case 'task.cancel':
+        if (typeof command.taskId !== 'number') throw new Refusal('bad_request', 'taskId must be a number');
+        return engine.cancelTask(command.taskId).then((task) => ({ type: command.type, task }));
       case 'agent.add': {
         const { adapter, cwd, ...spec } = command.agent;
         const make = Object.hasOwn(options.adapters, adapter) ? options.adapters[adapter] : undefined;
@@ -270,7 +282,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     }
   };
 
-  /** Runs a command once per id; one that settles later (`message.send`) is remembered as it runs. */
+  /** Runs a command once per id; one that settles later (`message.send`, `task.cancel`) is remembered as it runs. */
   const runOnce = (commandId: string, command: Command): CommandResult | Promise<CommandResult> => {
     // A read changes nothing, and its outcome holds the whole content: not kept.
     if (command.type === 'attachment.read') {
