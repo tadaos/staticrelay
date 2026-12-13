@@ -1,11 +1,19 @@
 import { spawn } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, test, vi } from 'vitest';
-import { Engine, MAX_CONVERSATIONS } from '../src/engine.ts';
+import type { BridgeCaller } from '../src/bridge.ts';
+import { Engine, MAX_CONVERSATIONS, WAKE_RESULT_BYTES } from '../src/engine.ts';
+import { createRenderer } from '../src/render.ts';
 import {
+  type AdapterCapabilities,
+  type TaskRecord,
   AgentFailure,
   USER,
   type AgentAdapter,
+  type AgentSession,
   type EngineEvent,
   type SessionInput,
   type TurnResult,
@@ -2939,5 +2947,1715 @@ describe('waits for an earlier process: what the sixth review of task 14 found',
     exit();
     await tick();
     await engine.stop();
+  });
+});
+
+describe('delegation: tasks, children and wake-ups (task 15)', () => {
+  interface Turn {
+    agent: string;
+    prompt: string;
+    /** The prompt without its header line. */
+    body: string;
+    input: SessionInput;
+    onEvent: (event: AdapterEvent) => void;
+    /** The next text handed to the turn with `steer`. */
+    next(): Promise<string>;
+    /** Resolves once the engine asks the turn to stop. */
+    stopped: Promise<void>;
+    /** The bridge, as the agent's session reaches it. */
+    bridge(): BridgeCaller;
+  }
+
+  /** The tools the bridge gives the live session of `agent`. */
+  function bridgeOf(engine: Engine, agent: string): BridgeCaller {
+    const internal = engine as unknown as {
+      agents: Map<string, { context?: { secret: string } }>;
+      callerFor(secret: string): BridgeCaller | undefined;
+    };
+    const secret = internal.agents.get(agent)?.context?.secret;
+    const caller = secret === undefined ? undefined : internal.callerFor(secret);
+    if (!caller) throw new Error(`no live session of ${agent}`);
+    return caller;
+  }
+
+  /**
+   * Adapter whose turns run `script`, which uses the bridge as the agent would. A
+   * turn asked to stop ends interrupted at once; with `steer`, texts handed in
+   * are taken (and `steered` emitted) while a turn runs.
+   */
+  function tasky(
+    engine: Engine,
+    script: (turn: Turn) => Promise<string | TurnResult>,
+    options: {
+      /** `hold`: a text handed in waits for `releaseSteers()` before it is taken. */
+      steer?: boolean | 'refuse' | 'hold';
+      capabilities?: AdapterCapabilities;
+      checkSpec?: AgentAdapter['checkSpec'];
+      /** Sessions have `exited`: for these agents only `exits[i]()` settles it; for others, `close()`. */
+      exits?: string[];
+      runCommand?: AgentSession['runCommand'];
+      /** What the session says of itself while it opens. */
+      statusOnOpen?: (input: SessionInput) => Partial<import('../src/types.ts').AgentStatus> | undefined;
+      /** Opening throws (after saying its status) for these. */
+      openFails?: (input: SessionInput) => boolean;
+    } = {},
+  ) {
+    const opens: SessionInput[] = [];
+    const exits: Array<() => void> = [];
+    const held = new Set(options.exits ?? []);
+    let releaseSteers!: () => void;
+    const steersReleased = new Promise<void>((res) => (releaseSteers = res));
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      capabilities: { ...options.capabilities, ...(options.steer ? { steer: true } : {}) },
+      ...(options.checkSpec ? { checkSpec: options.checkSpec } : {}),
+      open(input) {
+        opens.push(input);
+        const said = options.statusOnOpen?.(input);
+        if (said) input.onStatus?.(said);
+        if (options.openFails?.(input)) throw new Error('the CLI did not start');
+        let running: { stop(): void; take(text: string, id: string): void } | undefined;
+        let exit!: () => void;
+        const exited = new Promise<void>((res) => (exit = res));
+        if (held.has(input.agent)) exits.push(exit);
+        const session = {
+          alive: true,
+          ...(options.exits ? { exited } : {}),
+          ...(options.runCommand ? { runCommand: options.runCommand } : {}),
+          async runTurn(prompt: string, onEvent: (event: AdapterEvent) => void): Promise<TurnResult> {
+            onEvent({ type: 'session', sessionId: `s-${input.agent}` });
+            let stop!: () => void;
+            let halted = false;
+            const stopped = new Promise<void>((res) => (stop = () => ((halted = true), res())));
+            const taken: string[] = [];
+            const waiting: Array<(text: string) => void> = [];
+            running = {
+              stop,
+              take(text, id) {
+                // Read where it comes in: the engine stores its item here.
+                onEvent({ type: 'steered', id });
+                const waiter = waiting.shift();
+                if (waiter) waiter(text);
+                else taken.push(text);
+              },
+            };
+            const turn: Turn = {
+              agent: input.agent,
+              prompt,
+              body: prompt.split('\n').slice(1).join('\n'),
+              input,
+              onEvent,
+              next: () => (taken.length ? Promise.resolve(taken.shift()!) : new Promise((res) => waiting.push(res))),
+              stopped,
+              bridge: () => bridgeOf(engine, input.agent),
+            };
+            try {
+              const out = await Promise.race([script(turn), stopped.then(() => undefined)]);
+              // Asked to stop, the turn ends interrupted, whatever the script said after.
+              if (out === undefined || halted) return { text: 'interrupted', isError: true, interrupted: true };
+              return typeof out === 'string' ? { sessionId: `s-${input.agent}`, text: out, isError: false } : out;
+            } finally {
+              running = undefined;
+            }
+          },
+          ...(options.steer
+            ? {
+                async steer(text: string, id: string) {
+                  if (!running || options.steer === 'refuse') return false;
+                  const into = running;
+                  if (options.steer === 'hold') await steersReleased;
+                  into.take(text, id);
+                  return true;
+                },
+              }
+            : {}),
+          interrupt() {
+            running?.stop();
+          },
+          close() {
+            session.alive = false;
+            running?.stop();
+            if (!held.has(input.agent)) exit();
+          },
+        };
+        return session;
+      },
+    };
+    return { adapter, opens, exits, releaseSteers };
+  }
+
+  const tasksOf = (engine: Engine) => engine.snapshot().tasks;
+  /** Each task as its last event left it: what a client knows, also once the engine stopped. */
+  function tracked(engine: Engine): Map<number, TaskRecord> {
+    const latest = new Map<number, TaskRecord>();
+    engine.on((event) => {
+      if (event.type === 'task') latest.set(event.record.id, event.record);
+    });
+    return latest;
+  }
+  const taskOf = (engine: Engine, id: number) => tasksOf(engine).find((task) => task.id === id)!;
+  const wakes = (engine: Engine) => engine.snapshot().messages.filter((message) => message.kind === 'task_result');
+  /** A promise and what settles it. */
+  function deferred<T = void>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((res) => (resolve = res));
+    return { promise, resolve };
+  }
+  /** Resolves once an event passes `test`. */
+  const seen = (engine: Engine, test: (event: EngineEvent) => boolean) =>
+    new Promise<EngineEvent>((res) => {
+      const off = engine.on((event) => {
+        if (!test(event)) return;
+        off();
+        res(event);
+      });
+    });
+  const taskEnded = (engine: Engine, id?: number) =>
+    seen(engine, (event) => event.type === 'task' && event.record.status !== 'running' && (id === undefined || event.record.id === id));
+
+  test('an agent delegates to a peer, goes on, and is woken with the result', async () => {
+    const engine = new Engine();
+    const prompts: string[] = [];
+    let taskId = 0;
+    const { adapter } = tasky(engine, async (turn) => {
+      prompts.push(`${turn.agent}: ${turn.prompt}`);
+      if (turn.agent === 'b') return String(eval(turn.body));
+      if (turn.prompt.includes('kind=task_result')) return 'used it';
+      const out = turn.bridge().delegate({ task: '2 + 3', agent: 'b' });
+      taskId = out.taskId;
+      expect(out.agent).toBe('b');
+      // The task ends while this turn still runs: the result waits in the queue, nothing is lost.
+      await taskEnded(engine, taskId);
+      return 'delegated';
+    });
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter });
+    expect(await engine.ask(USER, 'a', 'go')).toBe('delegated');
+    await engine.idle();
+
+    const firstTurn = engine.snapshot().turns.find((turn) => turn.agent === 'a')!;
+    const [wake] = wakes(engine);
+    expect(taskOf(engine, taskId)).toMatchObject({
+      from: 'a',
+      to: 'b',
+      text: '2 + 3',
+      status: 'completed',
+      result: '5',
+      delivered: true,
+      turn: firstTurn.id,
+      wake: wake!.id,
+    });
+    expect(taskOf(engine, taskId).child).toBeUndefined();
+    expect(wake).toMatchObject({ from: 'b', to: 'a', kind: 'task_result', status: 'started', tasks: [taskId] });
+    expect(prompts).toContain('b: [relay from=a kind=task]\n2 + 3');
+    expect(prompts.at(-1)).toMatch(/^a: \[relay from=b kind=task_result\]\nA task you delegated has ended\./);
+    expect(prompts.at(-1)).toContain(`Task ${taskId}, delegated to b: 2 + 3\nCompleted. Result:\n5`);
+    // A task makes nobody wait: no ask is blocked, and the wake-up's answer goes nowhere.
+    expect(engine.snapshot().turns.map((turn) => [turn.agent, turn.status])).toEqual([
+      ['a', 'completed'],
+      ['b', 'completed'],
+      ['a', 'completed'],
+    ]);
+    await engine.stop();
+  });
+
+  test('without an agent, a child is made for the task: its parent\'s adapter and directory, its parent only as peer', async () => {
+    const engine = new Engine();
+    const dir = mkdtempSync(join(tmpdir(), 'strelay-'));
+    const out: Array<{ taskId: number; agent: string }> = [];
+    const { adapter, opens } = tasky(engine, async (turn) => {
+      if (turn.agent !== 'a') return `done by ${turn.agent}`;
+      if (turn.prompt.includes('kind=task_result')) return 'ok';
+      out.push(turn.bridge().delegate({ task: 'one', model: 'model-2', role: 'adds numbers' }));
+      out.push(turn.bridge().delegate({ task: 'two', name: 'helper' }));
+      return 'delegated';
+    });
+    engine.addAgent({ name: 'a', adapter, cwd: dir, model: 'model-1', peers: ['b'], role: 'lead', options: { effort: 'low' } });
+    engine.addAgent({ name: 'b', adapter });
+    // A name the state knows is never generated: it would be that agent, with its conversation.
+    engine.addAgent({ name: 'a-1', adapter });
+    engine.removeAgent('a-1');
+    await engine.ask(USER, 'a', 'go');
+    await engine.idle();
+
+    expect(out.map((task) => task.agent)).toEqual(['a-2', 'helper']);
+    const child = engine.agentRecord('a-2')!;
+    expect(child).toMatchObject({
+      adapter: 'fake',
+      parent: 'a',
+      peers: ['a'],
+      model: 'model-2',
+      role: 'adds numbers',
+      cwd: dir,
+      options: { effort: 'low' },
+    });
+    expect(engine.agentRecord('helper')).toMatchObject({ parent: 'a', peers: ['a'], model: 'model-1' });
+    expect(engine.agentRecord('helper')!.role).toMatch(/Helper of a/);
+    // The parent may now reach them.
+    expect(engine.agentRecord('a')!.peers).toEqual(['b', 'a-2', 'helper']);
+    expect(engine.peersOf('a-2').map((peer) => peer.name)).toEqual(['a']);
+    expect(opens.find((input) => input.agent === 'a-2')!.cwd).toBe(dir);
+    expect(opens.find((input) => input.agent === 'a-2')!.model).toBe('model-2');
+    expect(tasksOf(engine).map((task) => [task.to, task.child, task.status, task.result])).toEqual([
+      ['a-2', true, 'completed', 'done by a-2'],
+      ['helper', true, 'completed', 'done by helper'],
+    ]);
+    await engine.stop();
+  });
+
+  test('what an agent asks of a child is checked; mode, directory and options are never its to choose', async () => {
+    const engine = new Engine();
+    const errors: string[] = [];
+    const { adapter } = tasky(engine, async (turn) => {
+      if (turn.agent !== 'a' || turn.prompt.includes('kind=task_result')) return 'ok';
+      for (const request of [
+        { task: 'x', model: '--dangerously-skip-permissions' },
+        { task: 'x', model: 'a model' },
+        { task: 'x', name: 'bad name' },
+        { task: 'x', name: 'user' },
+        { task: 'x', name: 'b' },
+        { task: 'x', name: 'gone' },
+        { task: 'x', name: 'n'.repeat(65) },
+        { task: 'x', role: 'r'.repeat(2001) },
+        { task: '' },
+        { task: 'x', agent: 'b', model: 'm' },
+        { task: 'x', agent: 'user' },
+        { task: 'x', agent: 'a' },
+        { task: 'x', agent: 'nobody' },
+      ]) {
+        try {
+          turn.bridge().delegate(request);
+          errors.push('accepted');
+        } catch (error) {
+          errors.push((error as Error).message);
+        }
+      }
+      // Fields beyond the tool's are ignored: the child runs as its parent.
+      turn.bridge().delegate({ task: 'x', mode: 'full-access', cwd: '/', options: { extraArgs: ['--x'] } } as never);
+      return 'done';
+    });
+    engine.addAgent({ name: 'gone', adapter });
+    engine.removeAgent('gone');
+    engine.addAgent({ name: 'a', adapter, mode: 'approval-required', options: { k: 1 } });
+    engine.addAgent({ name: 'b', adapter });
+    await engine.ask(USER, 'a', 'go');
+    await engine.idle();
+    expect(errors).toEqual([
+      'invalid model "--dangerously-skip-permissions"',
+      'invalid model "a model"',
+      'invalid agent name "bad name"',
+      '"user" is reserved',
+      'agent "b" already exists',
+      '"gone" is the name of an agent the engine knows; choose another',
+      'name must have at most 64 characters',
+      'role must have at most 2000 characters',
+      'task must be a non-empty string',
+      'name, role and model describe a helper to create; leave them out when you name an agent',
+      'the user takes no tasks; use send to tell them something',
+      'you cannot message yourself',
+      expect.stringMatching(/^unknown agent "nobody"/),
+    ]);
+    expect(engine.agentRecord('a-1')).toMatchObject({ mode: 'approval-required', options: { k: 1 }, parent: 'a' });
+    expect(engine.agentRecord('a-1')!.cwd).toBeUndefined();
+    // A refused delegation to an agent is recorded, as a refused ask or send is.
+    expect(engine.snapshot().messages.filter((message) => message.status === 'rejected').map((message) => message.kind)).toEqual([
+      'task',
+      'task',
+      'task',
+    ]);
+    await engine.stop();
+  });
+
+  test('a child runs with its parent\'s modes, as far as the parent\'s CLI was found to offer them, and passes checkSpec', async () => {
+    const engine = new Engine();
+    const checked: unknown[] = [];
+    const { adapter, opens } = tasky(
+      engine,
+      async (turn) => {
+        if (turn.agent !== 'a' || turn.prompt.includes('kind=task_result')) return 'planned';
+        // The parent's session found its CLI without `auto`: its child knows it from the start.
+        turn.input.onCapabilities?.({ modes: ['approval-required', 'auto-accept-edits'] });
+        await handedOut();
+        turn.bridge().delegate({ task: 'x' });
+        return 'done';
+      },
+      {
+        capabilities: { modes: ['approval-required', 'auto-accept-edits', 'auto', 'full-access'], planMode: true },
+        checkSpec: (spec) => void checked.push({ mode: spec.mode, interaction: spec.interaction, options: spec.options }),
+      },
+    );
+    engine.addAgent({ name: 'a', adapter, mode: 'auto', interaction: 'plan', options: { effort: 'high' } });
+    await engine.ask(USER, 'a', 'go');
+    await engine.idle();
+    // Made while its parent's session still ran in `auto`; the parent's next session runs as the floor, and so does the child.
+    const child = engine.agentRecord('a-1')!;
+    expect(child).toMatchObject({ mode: 'approval-required', interaction: 'plan', options: { effort: 'high' } });
+    expect(child.capabilities!.modes).toEqual(['approval-required', 'auto-accept-edits']);
+    const opened = opens.find((input) => input.agent === 'a-1')!;
+    expect([opened.mode, opened.interaction]).toEqual(['approval-required', 'plan']);
+    expect(opens.find((input) => input.agent === 'a')!.mode).toBe('auto');
+    // Checked as the parent was added, as the child was made, and before each of the child's sessions opens.
+    expect(checked[0]).toEqual({ mode: 'auto', interaction: 'plan', options: { effort: 'high' } });
+    // Made as the parent would open now: its CLI was found without `auto`.
+    expect(checked[1]).toEqual({ mode: 'approval-required', interaction: 'plan', options: { effort: 'high' } });
+    expect(checked.length).toBeGreaterThan(2);
+    expect(checked.every((spec) => JSON.stringify((spec as { options: unknown }).options) === '{"effort":"high"}')).toBe(true);
+    await engine.stop();
+  });
+
+  test('a child never runs wider than the agents above it, also once they were narrowed after it was made', async () => {
+    const engine = new Engine();
+    const script = async (turn: Turn) => {
+      if (turn.agent === 'a' && turn.body === 'make') turn.bridge().delegate({ task: 'first' });
+      return 'ok';
+    };
+    const planning = tasky(engine, script, {
+      capabilities: { modes: ['approval-required', 'auto-accept-edits', 'auto', 'full-access'], planMode: true },
+    });
+    engine.addAgent({ name: 'a', adapter: planning.adapter, mode: 'full-access' });
+    await engine.ask(USER, 'a', 'make');
+    await engine.idle();
+    const childOpens = () => planning.opens.filter((input) => input.agent === 'a-1');
+    expect(childOpens().map((input) => [input.mode, input.interaction])).toEqual([['full-access', undefined]]);
+
+    // Narrowed after the child was made: the child's next turn opens a new session within the parent's modes.
+    expect(engine.updateAgent('a', { mode: 'approval-required' })).toBe(true);
+    await engine.ask(USER, 'a-1', 'again');
+    expect(childOpens().map((input) => input.mode)).toEqual(['full-access', 'approval-required']);
+    // Its record says what it runs with: its parent's.
+    expect(engine.agentRecord('a-1')).toMatchObject({ mode: 'approval-required', status: { mode: 'approval-required' } });
+    expect(engine.updateAgent('a', { interaction: 'plan' })).toBe(true);
+    await engine.ask(USER, 'a-1', 'again');
+    expect(childOpens().at(-1)).toMatchObject({ mode: 'approval-required', interaction: 'plan' });
+    // Unchanged above, the session goes on.
+    await engine.ask(USER, 'a-1', 'again');
+    expect(childOpens()).toHaveLength(3);
+
+    // A parent set to plan whose CLI has no plan mode: its child carries nothing out either.
+    const planless = tasky(engine, async (turn) => {
+      if (turn.agent === 'c' && turn.body === 'make') turn.bridge().delegate({ task: 'x' });
+      return 'ok';
+    });
+    engine.addAgent({ name: 'c', adapter: planless.adapter });
+    await engine.ask(USER, 'c', 'make');
+    await engine.idle();
+    expect(engine.updateAgent('c', { interaction: 'plan' })).toBe(true);
+    await expect(engine.ask(USER, 'c-1', 'do it')).rejects.toMatchObject({
+      kind: 'permission',
+      message: expect.stringContaining('no plan mode'),
+    });
+    await engine.stop();
+  });
+
+  test('a child whose parent\'s options contradict the mode in effect for the parent runs nothing', async () => {
+    const engine = new Engine();
+    const { adapter, opens } = tasky(
+      engine,
+      async (turn) => {
+        // A parent with no mode whose CLI says what it runs in.
+        if (turn.agent === 'a' && turn.body === 'say') turn.input.onStatus?.({ mode: 'approval-required' });
+        if (turn.agent === 'a' && turn.body === 'make') turn.bridge().delegate({ task: 'first' });
+        return 'ok';
+      },
+      {
+        capabilities: { modes: ['approval-required', 'full-access'] },
+        checkSpec: ({ mode, interaction, options }) => {
+          if ((mode || interaction === 'plan') && options.unsafe) throw new Error('"unsafe" contradicts a mode');
+        },
+      },
+    );
+    engine.addAgent({ name: 'a', adapter, options: { unsafe: true } });
+    await engine.ask(USER, 'a', 'make');
+    await engine.idle();
+    expect(engine.agentRecord('a-1')!.options).toEqual({ unsafe: true });
+    await engine.ask(USER, 'a', 'say');
+    const opened = opens.length;
+    await expect(engine.ask(USER, 'a-1', 'again')).rejects.toMatchObject({
+      kind: 'permission',
+      message: expect.stringContaining('runs with the modes and options of a, which its adapter refuses: "unsafe" contradicts a mode'),
+    });
+    expect(opens).toHaveLength(opened);
+    // Fixed on the parent, the child runs.
+    expect(engine.updateAgent('a', { options: null })).toBe(true);
+    expect(engine.agentRecord('a-1')!.options).toBeUndefined();
+    expect(await engine.ask(USER, 'a-1', 'again')).toBe('ok');
+    await engine.stop();
+  });
+
+  test('a child whose checkSpec fails is not made, and nothing of the task stays', async () => {
+    const engine = new Engine();
+    let refusal = '';
+    let calls = 0;
+    const { adapter } = tasky(
+      engine,
+      async (turn) => {
+        try {
+          turn.bridge().delegate({ task: 'x' });
+        } catch (error) {
+          refusal = (error as Error).message;
+        }
+        return 'done';
+      },
+      {
+        checkSpec: () => {
+          if (++calls > 1) throw new Error('options contradict the mode');
+        },
+      },
+    );
+    engine.addAgent({ name: 'a', adapter, peers: [] });
+    await engine.ask(USER, 'a', 'go');
+    expect(refusal).toBe('options contradict the mode');
+    expect(engine.agentRecord('a-1')).toBeUndefined();
+    expect(engine.agentRecord('a')!.peers).toEqual([]);
+    expect(tasksOf(engine)).toEqual([]);
+    expect(engine.snapshot().messages.map((message) => message.kind)).toEqual(['ask']);
+    await engine.stop();
+  });
+
+  test('maxDepth and maxChildren: removed children free their place, tasks to peers make none, and nothing past them is made', async () => {
+    const engine = new Engine({ maxDepth: 2, maxChildren: 2 });
+    const refusals: string[] = [];
+    const delegate = (turn: Turn, request: Parameters<BridgeCaller['delegate']>[0]) => {
+      try {
+        return turn.bridge().delegate(request).agent;
+      } catch (error) {
+        refusals.push(`${turn.agent}: ${(error as Error).message}`);
+        return undefined;
+      }
+    };
+    const { adapter } = tasky(engine, async (turn) => {
+      if (turn.body === 'deeper') return delegate(turn, { task: 'deeper' }) ?? 'bottom';
+      if (turn.agent !== 'a' || turn.prompt.includes('kind=task_result')) return 'ok';
+      if (turn.body === 'two') return [delegate(turn, { task: 'x' }), delegate(turn, { task: 'x' }), delegate(turn, { task: 'x', agent: 'b' })].join(',');
+      return [delegate(turn, { task: 'deeper' }), delegate(turn, { task: 'x' }), delegate(turn, { task: 'x' }), delegate(turn, { task: 'x', agent: 'b' })].join(',');
+    });
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter });
+    expect(await engine.ask(USER, 'a', 'one')).toBe('a-1,a-2,,b');
+    await engine.idle();
+    // a-1 made a-1-1 (depth 2); a-1-1 could not go deeper.
+    expect(engine.agentRecord('a-1-1')!.parent).toBe('a-1');
+    expect(engine.hasAgent('a-1-1-1')).toBe(false);
+    expect(refusals.sort()).toEqual([
+      expect.stringMatching(/^a-1-1: you cannot create a helper: it would be 3 levels below .* the limit is 2/),
+      expect.stringMatching(/^a: you already have 2 helpers, the most allowed/),
+    ].sort((x, y) => (String(x) < String(y) ? -1 : 1)));
+    // Removed, a child no longer counts; a removed child's children went with it.
+    engine.removeAgent('a-1');
+    expect(engine.hasAgent('a-1-1')).toBe(false);
+    refusals.length = 0;
+    expect(await engine.ask(USER, 'a', 'two')).toBe('a-3,,b');
+    expect(refusals).toEqual([expect.stringMatching(/^a: you already have 2 helpers/)]);
+    await engine.stop();
+  });
+
+  test('the turn budget counts tasks: delegating past it is refused', async () => {
+    const engine = new Engine({ maxTurns: 2 });
+    const refusals: string[] = [];
+    const { adapter } = tasky(engine, async (turn) => {
+      if (turn.agent !== 'a' || turn.prompt.includes('kind=task_result')) return 'ok';
+      turn.bridge().delegate({ task: 'x', agent: 'b' });
+      for (const request of [{ task: 'y', agent: 'b' }, { task: 'z' }]) {
+        try {
+          turn.bridge().delegate(request);
+        } catch (error) {
+          refusals.push((error as Error).message);
+        }
+      }
+      return 'done';
+    });
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter });
+    await engine.ask(USER, 'a', 'go');
+    await engine.idle();
+    expect(refusals).toEqual([expect.stringMatching(/turn budget .* \(2\) is exhausted/), expect.stringMatching(/turn budget .* \(2\) is exhausted/)]);
+    // The one task that went still wakes its delegator, past the budget: its result is not lost.
+    expect(wakes(engine)).toHaveLength(1);
+    await engine.stop();
+  });
+
+  test('two results that come while the delegator is busy wake it once', async () => {
+    const engine = new Engine();
+    const prompts: string[] = [];
+    const ids: number[] = [];
+    const { adapter } = tasky(engine, async (turn) => {
+      if (turn.agent !== 'a') return `result of ${turn.body}`;
+      prompts.push(turn.prompt);
+      if (turn.prompt.includes('kind=task_result')) return 'used both';
+      const both = Promise.all([taskEnded(engine, 1), taskEnded(engine, 2)]);
+      ids.push(turn.bridge().delegate({ task: 'first' }).taskId, turn.bridge().delegate({ task: 'second' }).taskId);
+      await both;
+      return 'delegated';
+    });
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'go');
+    await engine.idle();
+    expect(ids).toEqual([1, 2]);
+    const all = wakes(engine);
+    expect(all).toHaveLength(1);
+    expect(all[0]).toMatchObject({ tasks: [1, 2], status: 'started', from: 'a-1' });
+    expect(tasksOf(engine).map((task) => [task.status, task.delivered, task.wake])).toEqual([
+      ['completed', true, all[0]!.id],
+      ['completed', true, all[0]!.id],
+    ]);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toMatch(/2 tasks you delegated have ended/);
+    expect(prompts[1]).toContain('Task 1, delegated to a-1: first\nCompleted. Result:\nresult of first');
+    expect(prompts[1]).toContain('Task 2, delegated to a-2: second\nCompleted. Result:\nresult of second');
+    await engine.stop();
+  });
+
+  test('a result goes into the running turn of the delegator when its CLI takes messages there', async () => {
+    const engine = new Engine();
+    let turns = 0;
+    const { adapter } = tasky(
+      engine,
+      async (turn) => {
+        if (turn.agent !== 'a') return '42';
+        turns++;
+        turn.bridge().delegate({ task: 'the answer' });
+        const result = await turn.next();
+        return `got: ${result}`;
+      },
+      { steer: true },
+    );
+    engine.addAgent({ name: 'a', adapter });
+    const answer = await engine.ask(USER, 'a', 'go');
+    expect(answer).toMatch(/^got: \[relay from=a-1 kind=task_result\]\nA task you delegated has ended/);
+    expect(answer).toContain('Completed. Result:\n42');
+    await engine.idle();
+    expect(turns).toBe(1);
+    const [wake] = wakes(engine);
+    const turnOfA = engine.snapshot().turns.find((turn) => turn.agent === 'a')!;
+    expect(wake).toMatchObject({ status: 'started', steered: true, turn: turnOfA.id, tasks: [1] });
+    expect(taskOf(engine, 1)).toMatchObject({ status: 'completed', delivered: true, wake: wake!.id });
+    await engine.stop();
+  });
+
+  test('a result whose steer the CLI refuses waits in the queue, and is delivered with the next turn', async () => {
+    const engine = new Engine();
+    const prompts: string[] = [];
+    const finishA = deferred();
+    const { adapter } = tasky(
+      engine,
+      async (turn) => {
+        if (turn.agent !== 'a') return 'r';
+        prompts.push(turn.prompt);
+        if (turn.prompt.includes('kind=task_result')) return 'used';
+        turn.bridge().delegate({ task: 't' });
+        await finishA.promise;
+        return 'delegated';
+      },
+      // The CLI refuses every message in the middle of a turn.
+      { steer: 'refuse' },
+    );
+    engine.addAgent({ name: 'a', adapter });
+    const asked = engine.ask(USER, 'a', 'go');
+    await taskEnded(engine, 1);
+    await tick();
+    expect(wakes(engine)[0]).toMatchObject({ status: 'queued' });
+    expect(taskOf(engine, 1).delivered).toBe(false);
+    finishA.resolve();
+    await asked;
+    await engine.idle();
+    expect(wakes(engine)[0]).toMatchObject({ status: 'started' });
+    expect(wakes(engine)[0]!.steered).toBeUndefined();
+    expect(taskOf(engine, 1).delivered).toBe(true);
+    expect(prompts).toHaveLength(2);
+    await engine.stop();
+  });
+
+  test('a failure or an interruption of the child reaches the delegator explained', async () => {
+    const engine = new Engine();
+    const prompts: string[] = [];
+    const { adapter } = tasky(engine, async (turn) => {
+      if (turn.body === 'fail') return { text: 'model said no', isError: true, failure: { kind: 'provider' } };
+      if (turn.body === 'hang') {
+        await turn.stopped;
+        return 'never';
+      }
+      if (turn.prompt.includes('kind=task_result')) {
+        prompts.push(turn.body);
+        return 'seen';
+      }
+      turn.bridge().delegate({ task: 'fail' });
+      turn.bridge().delegate({ task: 'hang' });
+      await taskEnded(engine, 1);
+      return 'delegated';
+    });
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'go');
+    await vi.waitFor(() => expect(engine.snapshot().turns.some((turn) => turn.agent === 'a-2' && turn.status === 'running')).toBe(true));
+    engine.interrupt('a-2');
+    await engine.idle();
+    expect(tasksOf(engine).map((task) => [task.status, task.failure?.kind])).toEqual([
+      ['failed', 'provider'],
+      ['interrupted', 'interrupted'],
+    ]);
+    expect(taskOf(engine, 1).result).toBe(
+      'a-1 failed: its model provider returned an error (model said no). Asking again later may work.',
+    );
+    expect(prompts.join('\n')).toContain('Failed, with no result: a-1 failed: its model provider returned an error');
+    expect(prompts.join('\n')).toContain('Interrupted, with no result: a-2 was interrupted before answering');
+    await engine.stop();
+  });
+
+  test('task_cancel: a queued task leaves the queue, a running one is interrupted with what its turn delegated, nothing of other turns', async () => {
+    const engine = new Engine();
+    const results: TaskRecord[] = [];
+    const grandchildren = deferred();
+    const { adapter } = tasky(engine, async (turn) => {
+      if (turn.body === 'hang') {
+        await turn.stopped;
+        return 'never';
+      }
+      if (turn.body === 'spawn') {
+        // Two tasks of its own, then waits: cancelling its task cancels them too.
+        turn.bridge().delegate({ task: 'hang' });
+        turn.bridge().delegate({ task: 'hang' });
+        grandchildren.resolve();
+        await turn.stopped;
+        return 'never';
+      }
+      if (turn.agent === 'c') {
+        // Another turn, of another agent, with a task of its own: no cancel reaches it.
+        turn.bridge().delegate({ task: 'hang' });
+        return 'c is done';
+      }
+      if (turn.agent === 'b') {
+        await turn.stopped;
+        return 'never';
+      }
+      // a: one task queued behind b's turn, one to a child that delegates further.
+      const queued = turn.bridge().delegate({ task: 'later', agent: 'b' });
+      const spawned = turn.bridge().delegate({ task: 'spawn' });
+      results.push(await turn.bridge().taskCancel(queued.taskId));
+      await grandchildren.promise;
+      results.push(await turn.bridge().taskCancel(spawned.taskId));
+      // Cancelling it again, or one that ended, gives it as it ended.
+      results.push(await turn.bridge().taskCancel(spawned.taskId));
+      return 'cancelled both';
+    });
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter });
+    engine.addAgent({ name: 'c', adapter });
+    const latest = tracked(engine);
+    const busy = engine.ask(USER, 'b', 'stay busy').catch(() => 'interrupted');
+    await engine.ask(USER, 'c', 'go');
+    expect(await engine.ask(USER, 'a', 'go')).toBe('cancelled both');
+    await tick();
+
+    expect(results.map((task) => [task.to, task.status, task.result])).toEqual([
+      ['b', 'cancelled', 'cancelled before it started'],
+      ['a-1', 'cancelled', 'cancelled while a-1 worked on it; it gave no result'],
+      ['a-1', 'cancelled', 'cancelled while a-1 worked on it; it gave no result'],
+    ]);
+    const message = engine.snapshot().messages.find((m) => m.id === results[0]!.messageId)!;
+    expect(message).toMatchObject({ status: 'cancelled', reason: 'task cancelled' });
+    const byTo = (to: string) => [...latest.values()].filter((task) => task.to.startsWith(to));
+    await vi.waitFor(() => expect(byTo('a-1-').map((task) => task.status)).toEqual(['cancelled', 'cancelled']));
+    // c's task, delegated in another turn, still runs.
+    expect(byTo('c-').map((task) => task.status)).toEqual(['running']);
+    // Cancelled by whoever delegated them, or with the turn that did: nobody is woken.
+    expect(wakes(engine)).toEqual([]);
+    engine.interrupt('b');
+    await busy;
+    await engine.stop();
+    expect(byTo('c-').map((task) => task.status)).toEqual(['interrupted']);
+  });
+
+  test('a task cancelled at the instant it ends has one outcome', async () => {
+    for (const order of ['cancel first', 'end first'] as const) {
+      const engine = new Engine();
+      const release = deferred();
+      const { adapter } = tasky(engine, async (turn) => {
+        if (turn.agent === 'b') {
+          await release.promise;
+          return 'finished';
+        }
+        return 'ok';
+      });
+      engine.addAgent({ name: 'b', adapter });
+      const ends: TaskRecord[] = [];
+      engine.on((event) => {
+        if (event.type === 'task' && event.record.status !== 'running') ends.push(event.record);
+      });
+      const task = engine.delegate('b', 'work');
+      await vi.waitFor(() => expect(engine.snapshot().turns).toHaveLength(1));
+      let cancelled: Promise<TaskRecord>;
+      if (order === 'cancel first') {
+        cancelled = engine.cancelTask(task.id);
+        release.resolve();
+      } else {
+        release.resolve();
+        for (let i = 0; i < 3; i++) await Promise.resolve();
+        cancelled = engine.cancelTask(task.id);
+      }
+      const final = await cancelled;
+      await engine.idle();
+      await handedOut();
+      expect(ends.filter((record) => record.id === task.id)).toHaveLength(1);
+      expect(taskOf(engine, task.id)).toEqual(final);
+      expect(['completed', 'cancelled']).toContain(final.status);
+      await engine.stop();
+    }
+  });
+
+  test('turn.interrupt with tasks cancels what the turn delegated; without it the tasks go on', async () => {
+    const engine = new Engine();
+    const { adapter } = tasky(engine, async (turn) => {
+      if (turn.body === 'hang') {
+        await turn.stopped;
+        return 'never';
+      }
+      if (turn.prompt.includes('kind=task_result')) return 'seen';
+      turn.bridge().delegate({ task: 'hang' });
+      await turn.stopped;
+      return 'never';
+    });
+    engine.addAgent({ name: 'a', adapter });
+    const latest = tracked(engine);
+    const first = engine.ask(USER, 'a', 'go').catch((error: Error) => error.message);
+    await vi.waitFor(() => expect(engine.snapshot().turns.filter((turn) => turn.status === 'running')).toHaveLength(2));
+    expect(engine.interrupt('a')).toBe(1);
+    await first;
+    expect(taskOf(engine, 1).status).toBe('running');
+
+    const second = engine.ask(USER, 'a', 'again').catch((error: Error) => error.message);
+    await vi.waitFor(() => expect(tasksOf(engine)).toHaveLength(2));
+    expect(engine.interrupt('a', { tasks: true })).toBe(1);
+    await second;
+    await vi.waitFor(() => expect(taskOf(engine, 2).status).toBe('cancelled'));
+    // The task of the other turn is not this one's.
+    expect(taskOf(engine, 1).status).toBe('running');
+    expect(wakes(engine)).toEqual([]);
+    await engine.stop();
+    expect([...latest.values()].map((task) => task.status)).toEqual(['interrupted', 'cancelled']);
+  });
+
+  test('removing the parent removes its children and ends their tasks and the ones it delegated; nobody is woken', async () => {
+    const engine = new Engine();
+    const { adapter } = tasky(engine, async (turn) => {
+      if (turn.body === 'hang') {
+        await turn.stopped;
+        return 'never';
+      }
+      if (turn.agent === 'a') {
+        turn.bridge().delegate({ task: 'hang' });
+        turn.bridge().delegate({ task: 'deeper' });
+        turn.bridge().delegate({ task: 'hang', agent: 'b' });
+        return 'delegated';
+      }
+      if (turn.body === 'deeper') {
+        turn.bridge().delegate({ task: 'hang' });
+        await turn.stopped;
+        return 'never';
+      }
+      return 'ok';
+    });
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter });
+    await engine.ask(USER, 'a', 'go');
+    await vi.waitFor(() => expect(engine.snapshot().turns.filter((turn) => turn.status === 'running')).toHaveLength(4));
+    expect(engine.removeAgent('a')).toBe(true);
+    expect([engine.hasAgent('a-1'), engine.hasAgent('a-2'), engine.hasAgent('a-2-1')]).toEqual([false, false, false]);
+    expect(engine.agentRecord('a-2-1')).toMatchObject({ removed: true, parent: 'a-2' });
+    // In the removal's one write: the children's tasks fail with them, the one a gave its peer is cancelled.
+    const statuses = () => Object.fromEntries(tasksOf(engine).map((task) => [task.to, task.status]));
+    expect(statuses()).toEqual({ 'a-1': 'failed', 'a-2': 'failed', 'a-2-1': 'failed', b: 'cancelled' });
+    await engine.idle();
+    expect(engine.snapshot().turns.filter((turn) => turn.agent === 'b').map((turn) => turn.status)).toEqual(['interrupted']);
+    expect(wakes(engine)).toEqual([]);
+    await engine.stop();
+  });
+
+  test('no task is left without an end: removed executor, abandoned turn, stop', async () => {
+    const engine = new Engine({ turnTimeoutMs: 200 });
+    const prompts: string[] = [];
+    const { adapter } = tasky(engine, async (turn) => {
+      if (turn.body === 'hang') {
+        await turn.stopped;
+        return 'never';
+      }
+      if (turn.body === 'deaf') return new Promise<string>(() => {});
+      if (turn.prompt.includes('kind=task_result')) {
+        prompts.push(turn.body);
+        return 'seen';
+      }
+      if (turn.agent === 'a') {
+        turn.bridge().delegate({ task: 'hang', agent: 'b' });
+        turn.bridge().delegate({ task: 'deaf', agent: 'c' });
+        // Queued behind b's task: dropped with b's queue.
+        turn.bridge().delegate({ task: 'hang', agent: 'b' });
+        return 'delegated';
+      }
+      return 'ok';
+    });
+    for (const name of ['a', 'b', 'c']) engine.addAgent({ name, adapter });
+    await engine.ask(USER, 'a', 'go');
+    await vi.waitFor(() => expect(engine.snapshot().turns.filter((turn) => turn.status === 'running')).toHaveLength(2));
+    engine.removeAgent('b');
+    // c's turn times out and is abandoned.
+    await vi.waitFor(() => expect(taskOf(engine, 2).status).toBe('failed'), { timeout: 2000 });
+    await engine.idle();
+    expect(tasksOf(engine).map((task) => [task.to, task.status, task.result])).toEqual([
+      ['b', 'failed', 'b failed: agent removed'],
+      ['c', 'failed', 'c failed: its process stopped working (turn timed out after 200 ms). You may ask again; it keeps the conversation.'],
+      ['b', 'failed', 'b was removed before it started the task'],
+    ]);
+    expect(prompts.join('\n')).toContain('b failed: agent removed');
+
+    await engine.stop();
+  });
+
+  test('stop ends running and queued tasks as interrupted, and wakes nobody', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'strelay-'));
+    const dbPath = join(dir, 'state.db');
+    const engine = new Engine({ dbPath, workDir: dir });
+    const { adapter } = tasky(engine, async (turn) => {
+      if (turn.body === 'hang') {
+        await turn.stopped;
+        return 'never';
+      }
+      turn.bridge().delegate({ task: 'hang', agent: 'b' });
+      turn.bridge().delegate({ task: 'hang', agent: 'b' });
+      await turn.stopped;
+      return 'never';
+    });
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter });
+    const asked = engine.ask(USER, 'a', 'go').catch(() => 'stopped');
+    await vi.waitFor(() => expect(engine.snapshot().turns.filter((turn) => turn.status === 'running')).toHaveLength(2));
+    await engine.stop();
+    await asked;
+    const reopened = new Engine({ dbPath, workDir: dir });
+    expect(reopened.recovered.tasks).toEqual([]);
+    expect(reopened.snapshot().tasks.map((task) => [task.status, task.failure?.kind, task.delivered])).toEqual([
+      ['interrupted', 'interrupted', false],
+      ['interrupted', 'interrupted', false],
+    ]);
+    expect(reopened.snapshot().messages.filter((message) => message.kind === 'task_result')).toEqual([]);
+    await reopened.stop();
+  });
+
+  test('a task belongs to the agent object that delegated it: a successor under the name neither sees, cancels, nor is woken by it', async () => {
+    const engine = new Engine();
+    const outcomes: string[] = [];
+    let oldBridge: BridgeCaller | undefined;
+    const { adapter } = tasky(engine, async (turn) => {
+      if (turn.agent === 'b') {
+        await turn.stopped;
+        return 'never';
+      }
+      if (turn.prompt.includes('kind=task_result')) return 'woken';
+      const tryIt = async (what: string, run: () => unknown) => {
+        try {
+          await run();
+          outcomes.push(`${turn.agent} ${what}: ok`);
+        } catch (error) {
+          outcomes.push(`${turn.agent} ${what}: ${(error as Error).message}`);
+        }
+      };
+      if (turn.body === 'delegate') {
+        oldBridge = turn.bridge();
+        turn.bridge().delegate({ task: 'work', agent: 'b' });
+        return 'delegated';
+      }
+      // The successor of a, and c, ask after task 1.
+      await tryIt('status', () => turn.bridge().taskStatus(1));
+      await tryIt('cancel', () => turn.bridge().taskCancel(1));
+      await tryIt('status of 99', () => turn.bridge().taskStatus(99));
+      return 'asked';
+    });
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter });
+    engine.addAgent({ name: 'c', adapter });
+    await engine.ask(USER, 'a', 'delegate');
+    engine.removeAgent('a');
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'ask');
+    await engine.ask(USER, 'c', 'ask');
+    // The session the old a had is over.
+    expect(() => oldBridge!.taskStatus(1)).toThrow(/session of the agent is over/);
+    expect(outcomes).toEqual([
+      'a status: task 1 is not one you delegated',
+      'a cancel: task 1 is not one you delegated',
+      'a status of 99: task 99 is not one you delegated',
+      'c status: task 1 is not one you delegated',
+      'c cancel: task 1 is not one you delegated',
+      'c status of 99: task 99 is not one you delegated',
+    ]);
+    // The removal of a ended it; nobody under the name a is woken.
+    expect(taskOf(engine, 1).status).toBe('cancelled');
+    await engine.idle();
+    expect(wakes(engine)).toEqual([]);
+    await engine.stop();
+  });
+
+  test('an agent reads its own tasks; it delegates only within a turn that is not stopping', async () => {
+    const engine = new Engine();
+    const seenStatus: TaskRecord[] = [];
+    const refusals: string[] = [];
+    const { adapter } = tasky(engine, async (turn) => {
+      if (turn.agent === 'b') return 'b answer';
+      if (turn.prompt.includes('kind=task_result')) {
+        seenStatus.push(turn.bridge().taskStatus(1));
+        return 'seen';
+      }
+      const { taskId } = turn.bridge().delegate({ task: 'x', agent: 'b' });
+      seenStatus.push(turn.bridge().taskStatus(taskId));
+      engine.interrupt('a');
+      try {
+        turn.bridge().delegate({ task: 'y', agent: 'b' });
+      } catch (error) {
+        refusals.push((error as Error).message);
+      }
+      return 'done';
+    });
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter });
+    await engine.ask(USER, 'a', 'go').catch(() => {});
+    await engine.idle();
+    expect(seenStatus.map((task) => task.status)).toEqual(['running', 'completed']);
+    expect(seenStatus[1]!.result).toBe('b answer');
+    expect(refusals).toEqual(['your turn is ending or being stopped; delegate nothing more']);
+    // Between turns the session is still open, but nothing is delegated outside a turn.
+    expect(() => bridgeOf(engine, 'a').delegate({ task: 'z', agent: 'b' })).toThrow('tasks are delegated during a turn');
+    expect(tasksOf(engine)).toHaveLength(1);
+    await engine.stop();
+  });
+
+  test('the user delegates: the result stays in the record; a held agent goes on; cancelling an agent\'s task wakes it', async () => {
+    const engine = new Engine();
+    const prompts: string[] = [];
+    const { adapter } = tasky(engine, async (turn) => {
+      prompts.push(`${turn.agent}: ${turn.prompt}`);
+      if (turn.body === 'hang') {
+        await turn.stopped;
+        return 'never';
+      }
+      if (turn.agent === 'a' && turn.body === 'go') {
+        turn.bridge().delegate({ task: 'queued work', agent: 'b' });
+        return 'delegated';
+      }
+      return `answer to ${turn.body}`;
+    });
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter });
+    const task = engine.delegate('b', 'sum');
+    expect(task).toMatchObject({ from: 'user', to: 'b', status: 'running', delivered: false });
+    expect(task.turn).toBeUndefined();
+    await engine.idle();
+    expect(taskOf(engine, task.id)).toMatchObject({ status: 'completed', result: 'answer to sum', delivered: false });
+    expect(prompts).toEqual(['b: [relay from=user kind=task]\nsum']);
+    expect(wakes(engine)).toEqual([]);
+
+    // A held agent goes on with a task of the user.
+    const hung = engine.ask(USER, 'b', 'hang').catch(() => 'stopped');
+    await vi.waitFor(() => expect(engine.snapshot().turns.filter((turn) => turn.status === 'running')).toHaveLength(1));
+    engine.interrupt('b', { hold: true });
+    await hung;
+    expect(engine.agentRecord('b')!.held).toBe(true);
+    // a delegates to b, whose queue is held: the task waits. The user cancels it: a is told.
+    await engine.ask(USER, 'a', 'go');
+    const own = tasksOf(engine).find((record) => record.from === 'a')!;
+    expect(own.status).toBe('running');
+    expect((await engine.cancelTask(own.id)).status).toBe('cancelled');
+    await engine.idle();
+    expect(prompts.at(-1)).toMatch(/^a: \[relay from=b kind=task_result\][\s\S]*Cancelled: cancelled before it started/);
+    // Cancelling one that ended gives it as it is; an unknown one is refused.
+    expect((await engine.cancelTask(task.id)).status).toBe('completed');
+    await expect(engine.cancelTask(999)).rejects.toThrow('unknown task 999');
+    const again = engine.delegate('b', 'after the hold');
+    expect(engine.agentRecord('b')!.held).toBeUndefined();
+    await engine.idle();
+    expect(taskOf(engine, again.id).status).toBe('completed');
+    await engine.stop();
+  });
+
+  test('a listener that removes the delegator when its task ends leaves nothing pending', async () => {
+    for (const steer of [false, true]) {
+      const engine = new Engine();
+      const finishA = deferred();
+      const { adapter } = tasky(
+        engine,
+        async (turn) => {
+          if (turn.agent !== 'a') return 'child result';
+          turn.bridge().delegate({ task: 'x' });
+          await finishA.promise;
+          return 'delegated';
+        },
+        { steer },
+      );
+      engine.addAgent({ name: 'a', adapter });
+      engine.on((event) => {
+        if (event.type === 'task' && event.record.status === 'completed') engine.removeAgent('a');
+      });
+      const asked = engine.ask(USER, 'a', 'go').catch((error: Error) => error.message);
+      expect(await asked).toMatch(/agent removed/);
+      finishA.resolve();
+      await engine.idle();
+      expect(engine.hasAgent('a')).toBe(false);
+      expect(engine.hasAgent('a-1')).toBe(false);
+      const [wake] = wakes(engine);
+      // Queued, it was dropped with a's queue; on its way into a's turn, it ended with that turn.
+      expect(wake!.status).toBe(steer ? 'started' : 'dropped');
+      expect(engine.snapshot().turns.every((turn) => turn.status !== 'running')).toBe(true);
+      await engine.stop();
+    }
+  });
+
+  test('a result that comes once the wake-up before it started gets a wake-up of its own', async () => {
+    const engine = new Engine();
+    const second = deferred();
+    const prompts: string[] = [];
+    const { adapter } = tasky(engine, async (turn) => {
+      if (turn.body === 'first') return 'one';
+      if (turn.body === 'second') {
+        await second.promise;
+        return 'two';
+      }
+      prompts.push(turn.body);
+      if (turn.prompt.includes('kind=task_result')) {
+        if (prompts.length === 2) second.resolve();
+        await tick(20);
+        return 'seen';
+      }
+      turn.bridge().delegate({ task: 'first' });
+      turn.bridge().delegate({ task: 'second' });
+      return 'delegated';
+    });
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'go');
+    await engine.idle();
+    const all = wakes(engine);
+    expect(all.map((wake) => [wake.tasks, wake.status])).toEqual([
+      [[1], 'started'],
+      [[2], 'started'],
+    ]);
+    expect(tasksOf(engine).map((task) => [task.delivered, task.wake])).toEqual([
+      [true, all[0]!.id],
+      [true, all[1]!.id],
+    ]);
+    await engine.stop();
+  });
+
+  describe('what the review of task 15 found', () => {
+    const PLAN_CAPS: AdapterCapabilities = { modes: ['approval-required', 'auto-accept-edits', 'auto', 'full-access'], planMode: true };
+    const makeChild = (turn: Turn) => {
+      if (turn.body === 'make') turn.bridge().delegate({ task: 'first' });
+      return Promise.resolve('ok');
+    };
+
+    test('2. a child that left plan mode in its session goes back to plan on its next turn while its parent plans', async () => {
+      const engine = new Engine();
+      const { adapter, opens } = tasky(
+        engine,
+        async (turn) => {
+          if (turn.agent === 'a-1' && turn.body === 'leave') turn.onEvent({ type: 'interaction', interaction: 'default' });
+          return makeChild(turn);
+        },
+        { capabilities: PLAN_CAPS },
+      );
+      engine.addAgent({ name: 'a', adapter, interaction: 'plan' });
+      await engine.ask(USER, 'a', 'make');
+      await engine.idle();
+      await engine.ask(USER, 'a-1', 'leave');
+      expect(engine.agentRecord('a-1')!.status!.interaction).toBe('default');
+      await engine.ask(USER, 'a-1', 'again');
+      const child = opens.filter((input) => input.agent === 'a-1');
+      expect(child.map((input) => input.interaction)).toEqual(['plan', 'plan']);
+      await engine.stop();
+    });
+
+    test('3. the checks of the modes run after the wait for an earlier process, right before the session opens', async () => {
+      const engine = new Engine({ interruptGraceMs: 60_000, exitCapMs: 10 });
+      const { adapter, opens, exits } = tasky(engine, makeChild, { exits: ['a-1'] });
+      engine.addAgent({ name: 'a', adapter });
+      await engine.ask(USER, 'a', 'make');
+      await engine.idle();
+      const childOpens = () => opens.filter((input) => input.agent === 'a-1');
+      expect(childOpens()).toHaveLength(1);
+      // New instructions: the child's next turn closes its session and waits for that process.
+      engine.setPeers('a-1', ['a', 'user']);
+      const asked = engine.ask(USER, 'a-1', 'work').catch((error: AgentFailure) => error);
+      await vi.waitFor(() => expect(engine.agentRecord('a-1')!.busy).toBe(true));
+      // Meanwhile the parent is set to plan, and its CLI has no plan mode.
+      expect(engine.updateAgent('a', { interaction: 'plan' })).toBe(true);
+      exits[0]!();
+      const outcome = await asked;
+      expect(outcome).toMatchObject({ kind: 'permission', message: expect.stringContaining('no plan mode') });
+      expect(childOpens()).toHaveLength(1);
+      await engine.stop();
+    });
+
+    test('4. a child takes its modes and options from its parent as they are now; agent.update on a child changes only model and role', async () => {
+      const engine = new Engine();
+      const { adapter, opens } = tasky(
+        engine,
+        async (turn) => {
+          if (turn.agent === 'a' && turn.body === 'downgrade') {
+            // The parent's session finds its CLI without `auto`.
+            turn.input.onCapabilities?.({ modes: ['approval-required', 'auto-accept-edits', 'full-access'] });
+            turn.input.onStatus?.({ mode: 'approval-required' });
+          }
+          return makeChild(turn);
+        },
+        { capabilities: PLAN_CAPS },
+      );
+      engine.addAgent({ name: 'a', adapter, mode: 'auto', options: { k: 1 } });
+      await engine.ask(USER, 'a', 'make');
+      await engine.idle();
+      await engine.ask(USER, 'a', 'downgrade');
+      const child = () => opens.filter((input) => input.agent === 'a-1');
+      await engine.ask(USER, 'a-1', 'again');
+      expect(child().at(-1)!.mode).toBe('approval-required');
+      expect(engine.updateAgent('a', { options: { k: 2 } })).toBe(true);
+      await engine.ask(USER, 'a-1', 'again');
+      expect(child().at(-1)!.options).toEqual({ k: 2 });
+      expect(engine.agentRecord('a-1')!.options).toEqual({ k: 2 });
+      for (const change of [{ mode: 'full-access' as const }, { interaction: 'default' as const }, { options: { k: 3 } }]) {
+        expect(() => engine.updateAgent('a-1', change)).toThrow(/child of a.*change .* on a/);
+      }
+      expect(engine.updateAgent('a-1', { model: 'other', role: 'new role' })).toBe(true);
+      await engine.stop();
+    });
+
+    test('5. tasks and their results are made by the engine only', async () => {
+      const engine = new Engine();
+      const { adapter } = tasky(engine, async () => 'ok');
+      engine.addAgent({ name: 'a', adapter });
+      for (const kind of ['task', 'task_result'] as const) {
+        expect(() => engine.submit('a', 'x', kind as never)).toThrow(`not "${kind}"`);
+        await expect(engine.dispatch('a', 'x', { kind: kind as never })).rejects.toThrow(`not "${kind}"`);
+      }
+      expect(engine.snapshot().messages).toEqual([]);
+      await engine.stop();
+    });
+
+    test('7. task_cancel decides at once, also while the turn waits for an earlier process to end', async () => {
+      const engine = new Engine({ interruptGraceMs: 60_000, exitCapMs: 10 });
+      const { adapter, exits } = tasky(engine, makeChild, { exits: ['a-1'] });
+      engine.addAgent({ name: 'a', adapter });
+      await engine.ask(USER, 'a', 'make');
+      await engine.idle();
+      // New instructions: the child's next turn waits for the process of its session to end.
+      engine.setPeers('a-1', ['a', 'user']);
+      const task = engine.delegate('a-1', 'work');
+      await vi.waitFor(() => expect(engine.agentRecord('a-1')!.busy).toBe(true));
+      let settled: TaskRecord | undefined;
+      void engine.cancelTask(task.id).then((record) => (settled = record));
+      await handedOut();
+      expect(settled).toMatchObject({ id: task.id, status: 'cancelled' });
+      exits[0]!();
+      await engine.idle();
+      expect(taskOf(engine, task.id).status).toBe('cancelled');
+      await engine.stop();
+    });
+
+    test('8. a child keeps its parent through any re-adding, and does not come back without it', async () => {
+      const engine = new Engine();
+      const first = tasky(engine, async (turn) => {
+        if (turn.agent === 'a' && turn.body === 'make') turn.bridge().delegate({ task: 'x' });
+        if (turn.agent === 'a-1' && turn.body === 'x') turn.bridge().delegate({ task: 'y' });
+        return 'ok';
+      });
+      const other = { ...tasky(engine, async () => 'ok').adapter, kind: 'other' };
+      engine.addAgent({ name: 'a', adapter: first.adapter });
+      await engine.ask(USER, 'a', 'make');
+      await engine.idle();
+      expect(engine.agentRecord('a-1-1')!.parent).toBe('a-1');
+      // Added again with another adapter, a-1 is still a's child.
+      engine.removeAgent('a-1');
+      engine.addAgent({ name: 'a-1', adapter: other });
+      expect(engine.agentRecord('a-1')!.parent).toBe('a');
+      engine.restoreAgent('a-1-1', first.adapter);
+      // Removing a takes every level, found by the records.
+      engine.removeAgent('a');
+      expect([engine.hasAgent('a-1'), engine.hasAgent('a-1-1')]).toEqual([false, false]);
+      // Without its parent, a child does not come back.
+      expect(() => engine.restoreAgent('a-1', other)).toThrow(/created by a, which is not in the engine/);
+      expect(() => engine.addAgent({ name: 'a-1-1', adapter: first.adapter })).toThrow(/created by a-1/);
+      await engine.stop();
+    });
+
+    test('9. a task never runs as a command of the CLI', async () => {
+      const engine = new Engine();
+      const prompts: string[] = [];
+      let commands = 0;
+      const { adapter } = tasky(
+        engine,
+        async (turn) => {
+          prompts.push(turn.prompt);
+          return 'answered';
+        },
+        { runCommand: () => (commands++, Promise.resolve({ text: 'compacted', isError: false })) },
+      );
+      engine.addAgent({ name: 'a', adapter });
+      const task = engine.delegate('a', '/compact');
+      await engine.idle();
+      expect(commands).toBe(0);
+      expect(prompts).toEqual(['[relay from=user kind=task]\n/compact']);
+      expect(taskOf(engine, task.id).result).toBe('answered');
+      // The user's own message still runs it.
+      await engine.ask(USER, 'a', '/compact');
+      expect(commands).toBe(1);
+      await engine.stop();
+    });
+
+    test('10. a generated name keeps to the limit of a given one, and does not collide', async () => {
+      const engine = new Engine();
+      const parent = 'p'.repeat(64);
+      const names: string[] = [];
+      const { adapter } = tasky(engine, async (turn) => {
+        if (turn.agent === parent && turn.body === 'make') {
+          for (let i = 0; i < 2; i++) names.push(turn.bridge().delegate({ task: 'x' }).agent);
+        }
+        return 'ok';
+      });
+      engine.addAgent({ name: parent, adapter });
+      await engine.ask(USER, parent, 'make');
+      await engine.idle();
+      expect(names).toEqual([`${'p'.repeat(62)}-1`, `${'p'.repeat(62)}-2`]);
+      await engine.stop();
+    });
+
+    test('11. a wake-up carries at most 16 KiB of each result; the task keeps it whole', async () => {
+      const engine = new Engine();
+      const big = 'é'.repeat(256 * 1024);
+      const prompts: string[] = [];
+      const { adapter } = tasky(engine, async (turn) => {
+        if (turn.agent !== 'a') return big;
+        if (turn.prompt.includes('kind=task_result')) {
+          prompts.push(turn.body);
+          return 'seen';
+        }
+        const both = Promise.all([taskEnded(engine, 1), taskEnded(engine, 2)]);
+        turn.bridge().delegate({ task: 'one' });
+        turn.bridge().delegate({ task: 'two' });
+        await both;
+        return 'delegated';
+      });
+      engine.addAgent({ name: 'a', adapter });
+      await engine.ask(USER, 'a', 'go');
+      await engine.idle();
+      expect(prompts).toHaveLength(1);
+      expect(Buffer.byteLength(prompts[0]!)).toBeLessThan(2 * WAKE_RESULT_BYTES + 2048);
+      expect(prompts[0]).toContain('[cut at 16 KiB: task_status 1 gives the whole result]');
+      expect(prompts[0]).toContain('[cut at 16 KiB: task_status 2 gives the whole result]');
+      expect(prompts[0]).not.toContain('�');
+      expect(taskOf(engine, 1).result).toBe(big);
+      await engine.stop();
+    });
+
+    test('11. the terminal shows a task as it starts and as it ends, once, keeping nothing of it after', () => {
+      const render = createRenderer();
+      const task: TaskRecord = { id: 1, from: 'a', to: 'b', messageId: 1, text: 'sum', status: 'running', createdAt: 0, delivered: false };
+      const at = (seq: number, record: TaskRecord) => render({ seq, ts: 0, type: 'task', record });
+      expect(at(1, task)).toMatch(/tarefa 1\] a → b: sum/);
+      expect(at(2, { ...task, text: 'sum!' })).toBeUndefined();
+      expect(at(3, { ...task, status: 'completed', result: '5', wake: 9 })).toMatch(/tarefa 1\] concluida: 5/);
+      expect(at(4, { ...task, status: 'completed', result: '5', wake: 9, delivered: true })).toBeUndefined();
+    });
+
+  describe('what the second review of task 15 found', () => {
+    const ALL_MODES: AdapterCapabilities = { modes: ['approval-required', 'auto-accept-edits', 'auto', 'full-access'] };
+
+    /** a (full-access) made a-1, which made a-1-1; every session opened in full-access. */
+    async function threeLevels() {
+      const engine = new Engine();
+      const { adapter, opens } = tasky(
+        engine,
+        async (turn) => {
+          if (turn.agent === 'a' && turn.body === 'make') turn.bridge().delegate({ task: 'deeper' });
+          if (turn.agent === 'a-1' && turn.body === 'deeper') turn.bridge().delegate({ task: 'leaf' });
+          return 'ok';
+        },
+        { capabilities: ALL_MODES },
+      );
+      engine.addAgent({ name: 'a', adapter, mode: 'full-access' });
+      await engine.ask(USER, 'a', 'make');
+      await engine.idle();
+      const leaf = () => opens.filter((input) => input.agent === 'a-1-1');
+      expect(leaf().map((input) => input.mode)).toEqual(['full-access']);
+      return { engine, leaf };
+    }
+
+    for (const [alive, close] of [
+      ['none', ['a-1', 'a-1-1']],
+      ['all', []],
+      ['the middle one', ['a-1-1']],
+    ] as const) {
+      test(`1. a grandchild opens within its root narrowed, with ${alive} of the sessions below alive`, async () => {
+        const { engine, leaf } = await threeLevels();
+        expect(engine.updateAgent('a', { mode: 'approval-required' })).toBe(true);
+        for (const name of close) expect(engine.updateAgent(name, { role: 'closed' })).toBe(true);
+        await engine.ask(USER, 'a-1-1', 'again');
+        expect(leaf().map((input) => input.mode)).toEqual(['full-access', 'approval-required']);
+        await engine.stop();
+      });
+    }
+
+    test('2. a wake-up dropped by a removal is not handed to a turn afterwards', async () => {
+      const engine = new Engine();
+      const { adapter } = tasky(
+        engine,
+        async (turn) => {
+          if (turn.agent === 'a' && turn.body === 'make') {
+            turn.bridge().delegate({ task: 'hang' });
+            turn.bridge().delegate({ task: 'idle' });
+            return 'made';
+          }
+          if (turn.body === 'hang') {
+            await turn.stopped;
+            return 'never';
+          }
+          if (turn.body === 'go') {
+            // a-2 hands a task to its busy sibling, and waits in its turn.
+            turn.bridge().delegate({ task: 'queued', agent: 'a-1' });
+            await turn.stopped;
+            return 'never';
+          }
+          return 'ok';
+        },
+        { steer: true },
+      );
+      engine.addAgent({ name: 'a', adapter });
+      await engine.ask(USER, 'a', 'make');
+      await vi.waitFor(() => expect(engine.snapshot().tasks.map((task) => task.status)).toEqual(['running', 'completed']));
+      engine.setPeers('a-2', ['a', 'a-1']);
+      const going = engine.ask(USER, 'a-2', 'go').catch(() => 'removed');
+      await vi.waitFor(() => expect(engine.snapshot().tasks).toHaveLength(3));
+      engine.removeAgent('a');
+      await going;
+      await engine.idle();
+      const queued = engine.snapshot().tasks[2]!;
+      expect(queued).toMatchObject({ to: 'a-1', delivered: false });
+      for (const wake of wakes(engine).filter((message) => message.to === 'a-2')) expect(wake.status).toBe('dropped');
+      await engine.stop();
+    });
+
+    test('3. a removal ends, in its one write, the turns, tasks, requests and queue of what it removes', async () => {
+      const engine = new Engine({ approvals: true });
+      const { adapter } = tasky(engine, async (turn) => {
+        if (turn.agent === 'a') {
+          turn.bridge().delegate({ task: 'ask' });
+          await turn.stopped;
+          return 'never';
+        }
+        await turn.input.requestApproval!('Bash', { command: 'ls' });
+        await turn.stopped;
+        return 'never';
+      });
+      engine.addAgent({ name: 'a', adapter });
+      engine.addAgent({ name: 'b', adapter });
+      const asked = engine.ask(USER, 'a', 'go').catch(() => 'removed');
+      await vi.waitFor(() => expect(engine.snapshot().requests).toHaveLength(1));
+      const byPeer = engine.delegate('a-1', 'later');
+      engine.removeAgent('a');
+      // Right away, before any adapter answers.
+      const snapshot = engine.snapshot();
+      expect(snapshot.turns.filter((turn) => turn.status === 'running')).toEqual([]);
+      expect(snapshot.tasks.map((task) => [task.to, task.status])).toEqual([
+        ['a-1', 'failed'],
+        ['a-1', 'failed'],
+      ]);
+      expect(snapshot.requests.map((request) => request.status)).toEqual(['expired']);
+      expect(snapshot.messages.find((message) => message.id === byPeer.messageId)!.status).toBe('dropped');
+      // A cancel now finds them ended.
+      expect((await engine.cancelTask(1)).status).toBe('failed');
+      await asked;
+      await engine.idle();
+      expect(engine.snapshot().turns.map((turn) => turn.status)).toEqual(['failed', 'failed']);
+      expect(engine.snapshot().tasks.map((task) => task.status)).toEqual(['failed', 'failed']);
+      await engine.stop();
+    });
+
+    test('6. a child restored or added again has its parent\'s settings in its record at once', async () => {
+      const engine = new Engine();
+      const { adapter } = tasky(engine, async (turn) => {
+        if (turn.agent === 'a' && turn.body === 'make') turn.bridge().delegate({ task: 'x' });
+        return 'ok';
+      });
+      engine.addAgent({ name: 'a', adapter, options: { k: 1 } });
+      await engine.ask(USER, 'a', 'make');
+      await engine.idle();
+      engine.removeAgent('a-1');
+      expect(engine.updateAgent('a', { options: { k: 2 } })).toBe(true);
+      engine.restoreAgent('a-1', adapter);
+      expect(engine.agentRecord('a-1')!.options).toEqual({ k: 2 });
+      engine.removeAgent('a-1');
+      engine.addAgent({ name: 'a-1', adapter, options: { k: 9 }, mode: 'full-access' });
+      expect(engine.agentRecord('a-1')).toMatchObject({ options: { k: 2 } });
+      expect(engine.agentRecord('a-1')!.mode).toBeUndefined();
+      await engine.stop();
+    });
+
+    test('8. a task cancelled while its turn ends: the turn ends interrupted, and nobody is woken with the answer', async () => {
+      const engine = new Engine();
+      const finish = deferred();
+      const { adapter, releaseSteers } = tasky(
+        engine,
+        async (turn) => {
+          if (turn.agent === 'b') {
+            await finish.promise;
+            return 'the answer';
+          }
+          if (turn.agent === 'a' && turn.body === 'go') {
+            turn.bridge().delegate({ task: 'work', agent: 'b' });
+            return 'delegated';
+          }
+          return 'woken';
+        },
+        { steer: 'hold' },
+      );
+      engine.addAgent({ name: 'a', adapter });
+      engine.addAgent({ name: 'b', adapter });
+      await engine.ask(USER, 'a', 'go');
+      await vi.waitFor(() => expect(engine.agentRecord('b')!.busy).toBe(true));
+      // A message of the user on its way into b's turn holds the turn open once b answered.
+      void engine.dispatch('b', 'also this', { mode: 'steer' }).catch(() => {});
+      finish.resolve();
+      await tick();
+      const cancelled = await engine.cancelTask(1);
+      releaseSteers();
+      await engine.idle();
+      expect(cancelled.status).toBe('cancelled');
+      const turnOfB = engine.snapshot().turns.find((turn) => turn.agent === 'b')!;
+      expect(turnOfB.status).toBe('interrupted');
+      expect(taskOf(engine, 1).status).toBe('cancelled');
+      expect(wakes(engine).map((wake) => wake.text)).toEqual([expect.stringContaining('Cancelled')]);
+      expect(wakes(engine)[0]!.text).not.toContain('the answer');
+      await engine.stop();
+    });
+  });
+
+  describe('what the third review of task 15 found', () => {
+    test('3. a wake-up on its way into the turn of a removed delegator ends in the removal\'s write', async () => {
+      const engine = new Engine();
+      const { adapter, releaseSteers } = tasky(
+        engine,
+        async (turn) => {
+          if (turn.agent !== 'a') return 'result';
+          turn.bridge().delegate({ task: 'x' });
+          await turn.stopped;
+          return 'never';
+        },
+        { steer: 'hold' },
+      );
+      engine.addAgent({ name: 'a', adapter });
+      const asked = engine.ask(USER, 'a', 'go').catch(() => 'removed');
+      await vi.waitFor(() => expect(wakes(engine)).toHaveLength(1));
+      engine.removeAgent('a');
+      expect(wakes(engine)[0]!.status).toBe('dropped');
+      expect(engine.snapshot().turns.find((turn) => turn.agent === 'a')!.status).toBe('failed');
+      const seq = engine.snapshot().seq;
+      releaseSteers();
+      await asked;
+      await engine.idle();
+      await handedOut();
+      // What the adapter said afterwards wrote nothing of the wake-up.
+      expect(engine.eventsAfter(seq)!.filter((event) => event.type === 'message')).toEqual([]);
+      expect(taskOf(engine, 1).delivered).toBe(false);
+      await engine.stop();
+    });
+
+    test('4. a cancelled task\'s turn ends interrupted, removed before it stops', async () => {
+      const engine = new Engine();
+      const { adapter } = tasky(engine, async () => new Promise<string>(() => {}));
+      engine.addAgent({ name: 'b', adapter });
+      const task = engine.delegate('b', 'work');
+      await vi.waitFor(() => expect(engine.agentRecord('b')!.busy).toBe(true));
+      const cancelled = engine.cancelTask(task.id);
+      engine.removeAgent('b');
+      expect((await cancelled).status).toBe('cancelled');
+      expect(engine.snapshot().turns[0]).toMatchObject({ status: 'interrupted', text: 'interrupted' });
+      expect(taskOf(engine, task.id).status).toBe('cancelled');
+      await engine.idle();
+      expect(engine.snapshot().turns[0]!.status).toBe('interrupted');
+      await engine.stop();
+    });
+
+    test('4. an ask interrupted, then removed in the grace: the record and the asker say the same', async () => {
+      const engine = new Engine();
+      const { adapter } = tasky(engine, async () => new Promise<string>(() => {}));
+      engine.addAgent({ name: 'b', adapter });
+      const asked = engine.ask(USER, 'b', 'work').catch((error: AgentFailure) => error);
+      await vi.waitFor(() => expect(engine.agentRecord('b')!.busy).toBe(true));
+      engine.interrupt('b');
+      engine.removeAgent('b');
+      const error = (await asked) as AgentFailure;
+      expect(error.kind).toBe('interrupted');
+      expect(error.message).toBe('b was interrupted before answering; it gave no answer');
+      await engine.idle();
+      expect(engine.snapshot().turns[0]).toMatchObject({ status: 'interrupted', failure: { kind: 'interrupted' } });
+      await engine.stop();
+    });
+
+    test('5. what a parent says of its mode as its session opens reaches its children\'s records in the same write', async () => {
+      const engine = new Engine();
+      let narrow = false;
+      const { adapter } = tasky(
+        engine,
+        async (turn) => {
+          if (turn.agent === 'a' && turn.body === 'make') turn.bridge().delegate({ task: 'x' });
+          return 'ok';
+        },
+        {
+          capabilities: { modes: ['approval-required', 'full-access'] },
+          statusOnOpen: (input) => (narrow && input.agent === 'a' ? { mode: 'approval-required' } : undefined),
+        },
+      );
+      engine.addAgent({ name: 'a', adapter, mode: 'full-access' });
+      await engine.ask(USER, 'a', 'make');
+      await engine.idle();
+      expect(engine.agentRecord('a-1')!.mode).toBe('full-access');
+      narrow = true;
+      expect(engine.updateAgent('a', { role: 'reopen' })).toBe(true);
+      const events: EngineEvent[] = [];
+      engine.on((event) => events.push(event));
+      await engine.ask(USER, 'a', 'again');
+      expect(engine.agentRecord('a-1')!.mode).toBe('approval-required');
+      const parent = events.find((event) => event.type === 'agent' && event.record.name === 'a' && event.record.status?.mode === 'approval-required')!;
+      const child = events.find((event) => event.type === 'agent' && event.record.name === 'a-1' && event.record.mode === 'approval-required')!;
+      expect(child.seq).toBe(parent.seq + 1);
+      expect(child.ts).toBe(parent.ts);
+      await engine.stop();
+    });
+  });
+
+  describe('task 15 with the attachments of task 11', () => {
+    test('a task and its wake-up are text only', async () => {
+      const engine = new Engine({ workDir: mkdtempSync(join(tmpdir(), 'strelay-')) });
+      const refusals: string[] = [];
+      const { adapter } = tasky(engine, async (turn) => {
+        if (turn.agent === 'a' && turn.body === 'go') {
+          try {
+            turn.bridge().delegate({ task: 'x', agent: 'b', attachments: ['0'.repeat(32)] } as never);
+          } catch (error) {
+            refusals.push((error as Error).message);
+          }
+          turn.bridge().delegate({ task: 'y', agent: 'b' });
+        }
+        return 'ok';
+      });
+      engine.addAgent({ name: 'a', adapter });
+      engine.addAgent({ name: 'b', adapter });
+      await engine.ask(USER, 'a', 'go');
+      await engine.idle();
+      expect(refusals).toEqual(['a task carries no attachments']);
+      const [wake] = wakes(engine);
+      expect(wake).toBeDefined();
+      expect(wake!.attachments).toBeUndefined();
+      for (const message of engine.snapshot().messages.filter((m) => m.kind === 'task')) expect(message.attachments).toBeUndefined();
+      await engine.stop();
+    });
+
+    test('ask, submit and dispatch refuse a mode that is not one of the four', async () => {
+      const engine = new Engine();
+      const { adapter } = tasky(engine, async () => 'ok');
+      engine.addAgent({ name: 'a', adapter });
+      const options = { attachments: [] } as never;
+      await expect(engine.ask(USER, 'a', 'x', options)).rejects.toThrow('mode must be one of queue, steer, auto, interrupt, not object');
+      expect(() => engine.submit('a', 'x', 'ask', 'later' as never)).toThrow('not "later"');
+      await expect(engine.dispatch('a', 'x', { mode: 'now' as never })).rejects.toThrow('not "now"');
+      expect(engine.snapshot().messages).toEqual([]);
+      await engine.stop();
+    });
+  });
+
+  describe('what the fourth review of task 15 found', () => {
+    test('2. an interrupted turn keeps the conversation id its result gave', async () => {
+      const engine = new Engine();
+      engine.addAgent({
+        name: 'a',
+        adapter: {
+          kind: 'fake',
+          open: () => {
+            let stop: (() => void) | undefined;
+            return {
+              alive: true,
+              runTurn: () =>
+                new Promise<TurnResult>(
+                  (res) => (stop = () => res({ sessionId: 's-said', text: 'interrupted', isError: true, interrupted: true })),
+                ),
+              interrupt: () => stop?.(),
+              close: () => stop?.(),
+            };
+          },
+        },
+      });
+      const asked = engine.ask(USER, 'a', 'work').catch((error: AgentFailure) => error.kind);
+      await vi.waitFor(() => expect(engine.agentRecord('a')!.busy).toBe(true));
+      engine.interrupt('a');
+      expect(await asked).toBe('interrupted');
+      expect(engine.snapshot().turns[0]).toMatchObject({ status: 'interrupted', sessionId: 's-said' });
+      expect(engine.agentRecord('a')!.sessionId).toBe('s-said');
+      await engine.stop();
+    });
+
+    /** a (full-access, its CLI saying approval-required as it opens) made a-1. */
+    async function narrowedParent(options: Parameters<typeof tasky>[2] = {}) {
+      const engine = new Engine({ exitCapMs: 10 });
+      const made = tasky(
+        engine,
+        async (turn) => {
+          if (turn.agent === 'a' && turn.body === 'make') turn.bridge().delegate({ task: 'x' });
+          return 'ok';
+        },
+        {
+          capabilities: { modes: ['approval-required', 'full-access'] },
+          statusOnOpen: (input) => (input.agent === 'a' ? { mode: 'approval-required' } : undefined),
+          ...options,
+        },
+      );
+      engine.addAgent({ name: 'a', adapter: made.adapter, mode: 'full-access' });
+      await engine.ask(USER, 'a', 'make');
+      // Held processes of a are let go while the wake-up reopens its session; then a session of a opens and stays.
+      let idle = false;
+      void engine.idle().then(() => (idle = true));
+      await vi.waitFor(() => {
+        for (const exit of made.exits) exit();
+        expect(idle).toBe(true);
+      });
+      await engine.ask(USER, 'a', 'stay');
+      expect(engine.agentRecord('a-1')!.mode).toBe('approval-required');
+      return { engine, ...made };
+    }
+
+    test('4. the process of a parent that exits between turns: its children\'s records follow at once', async () => {
+      const { engine, exits } = await narrowedParent({ exits: ['a'] });
+      const seq = engine.snapshot().seq;
+      exits.at(-1)!();
+      await vi.waitFor(() => expect(engine.agentRecord('a-1')!.mode).toBe('full-access'));
+      expect(engine.eventsAfter(seq)!.filter((event) => event.type === 'agent' && event.record.name === 'a-1')).toHaveLength(1);
+      await engine.stop();
+    });
+
+    test('4. a session of the parent that fails to open says nothing of the children\'s mode', async () => {
+      let failing = false;
+      const { engine } = await narrowedParent({ openFails: (input) => failing && input.agent === 'a' });
+      failing = true;
+      expect(engine.updateAgent('a', { role: 'reopen' })).toBe(true);
+      expect(engine.agentRecord('a-1')!.mode).toBe('full-access');
+      await expect(engine.ask(USER, 'a', 'again')).rejects.toThrow(/did not start/);
+      // It said approval-required as it opened, then failed: that holds for nothing.
+      expect(engine.agentRecord('a-1')!.mode).toBe('full-access');
+      await engine.stop();
+    });
+
+    test('6. null is not a mode, nor a kind: only an absent one takes the default', async () => {
+      const engine = new Engine();
+      const { adapter } = tasky(engine, async () => 'ok');
+      engine.addAgent({ name: 'a', adapter });
+      await expect(engine.dispatch('a', 'x', { mode: null as never })).rejects.toThrow('not null');
+      await expect(engine.dispatch('a', 'x', { kind: null as never })).rejects.toThrow('not "null"');
+      await expect(engine.ask(USER, 'a', 'x', null as never)).rejects.toThrow('not null');
+      expect(() => engine.submit('a', 'x', 'ask', null as never)).toThrow('not null');
+      expect(engine.snapshot().messages).toEqual([]);
+      expect((await engine.dispatch('a', 'x')).delivery).toBe('started');
+      await engine.stop();
+    });
+  });
   });
 });

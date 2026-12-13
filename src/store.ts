@@ -3,7 +3,7 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { EngineEvent, RecordChange } from './types.ts';
 
 /** The record types of the contract; the snapshot and the catch-up hand out these only. */
-const RECORD_TYPES = ['agent', 'message', 'turn', 'request', 'item', 'commands', 'conversation'] as const satisfies readonly RecordChange['type'][];
+const RECORD_TYPES = ['agent', 'message', 'turn', 'request', 'item', 'commands', 'conversation', 'task'] as const satisfies readonly RecordChange['type'][];
 // A type of record the contract gains and this list lacks would never reach a client: caught here.
 const everyType: [Exclude<RecordChange['type'], (typeof RECORD_TYPES)[number]>] extends [never] ? true : never = true;
 void everyType;
@@ -215,6 +215,13 @@ export class Store {
       .prepare('SELECT data FROM records WHERE type = ? ORDER BY rowid')
       .all(type)
       .map((row) => JSON.parse(row.data as string) as T);
+  }
+
+  /** The record of a type with this key (the id, as text, for numbered ones). */
+  get<T>(type: RecordChange['type'], id: string): T | undefined {
+    if (!this.open) return undefined;
+    const row = this.db.prepare('SELECT data FROM records WHERE type = ? AND id = ?').get(type, id);
+    return row ? (JSON.parse(row.data as string) as T) : undefined;
   }
 
   /** Highest numeric id in use for a type; 0 when there is none. */

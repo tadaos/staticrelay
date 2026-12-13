@@ -656,7 +656,10 @@ test('a command still running is not forgotten, however many finish after it', a
   await Promise.all(Array.from({ length: 2001 }, () => client.command({ type: 'turn.interrupt', agent: 'nobody' })));
   const again = client.command(steer, 'slow-1');
   release(true);
+  // Taken, it is stored as in the turn when the turn ends (the adapter never says where it read it).
+  await client.command({ type: 'turn.interrupt', agent: 'a' });
   expect(await again).toEqual(await pending);
+  expect(await pending).toMatchObject({ delivery: 'steered' });
   expect(handed).toHaveLength(1);
 });
 
@@ -861,6 +864,80 @@ test('an agent whose adapter the server does not have cannot be restored', async
   });
 });
 
+test('task.start, task.cancel and turn.interrupt with tasks', async () => {
+  const engine = new Engine();
+  /** Hangs until stopped; on "delegate", hands "hang" to a new child first. */
+  const worker: AgentAdapter = {
+    kind: 'worker',
+    capabilities: { interrupt: true },
+    open: (input) => {
+      let stop: (() => void) | undefined;
+      return {
+        alive: true,
+        runTurn(prompt) {
+          const body = prompt.split('\n').slice(1).join('\n');
+          if (body === 'quick') return Promise.resolve({ text: 'quick answer', isError: false });
+          if (body === 'delegate') {
+            const internal = engine as unknown as {
+              agents: Map<string, { context?: { secret: string } }>;
+              callerFor(secret: string): { delegate(request: { task: string }): unknown } | undefined;
+            };
+            internal.callerFor(internal.agents.get(input.agent)!.context!.secret)!.delegate({ task: 'hang' });
+          }
+          return new Promise((res) => (stop = () => res({ text: 'interrupted', isError: true, interrupted: true })));
+        },
+        interrupt: () => stop?.(),
+        close: () => stop?.(),
+      };
+    },
+  };
+  const { server } = await serve({ worker: () => worker }, engine);
+  const client = await connect(server);
+  await client.call('subscribe', {});
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'worker' } });
+  const taskDone = (id: number) => (event: EngineEvent) =>
+    event.type === 'task' && event.record.id === id && event.record.status !== 'running' ? event.record : undefined;
+
+  const quick = await client.command({ type: 'task.start', to: 'a', text: 'quick' });
+  expect(quick).toEqual({ type: 'task.start', taskId: 1, messageId: expect.any(Number) });
+  expect(await client.waitFor(taskDone(1))).toMatchObject({ from: 'user', to: 'a', status: 'completed', result: 'quick answer' });
+
+  const hanging = (await client.command({ type: 'task.start', to: 'a', text: 'hang' })) as { taskId: number };
+  await client.waitFor((event) => event.type === 'turn' && event.record.status === 'running' && event.record.id === 2);
+  expect(await client.command({ type: 'task.cancel', taskId: hanging.taskId })).toMatchObject({
+    type: 'task.cancel',
+    task: { id: hanging.taskId, status: 'cancelled' },
+  });
+  await expect(client.command({ type: 'task.cancel', taskId: 99 })).rejects.toMatchObject({ code: 'rejected', message: 'unknown task 99' });
+  await expect(client.command({ type: 'task.start', to: 'nobody', text: 'x' })).rejects.toMatchObject({ code: 'rejected' });
+  await expect(client.command({ type: 'task.start', to: 'a', text: '' } as Command)).rejects.toMatchObject({ code: 'bad_request' });
+  await expect(
+    client.command({ type: 'task.start', to: 'a', text: 'x', attachments: ['0'.repeat(32)] } as unknown as Command),
+  ).rejects.toMatchObject({ code: 'bad_request', message: 'a task carries no attachments' });
+
+  // The turn of a delegated "hang" to a-1: interrupted with tasks, both stop.
+  await client.command({ type: 'message.send', to: 'a', text: 'delegate' });
+  const child = await client.waitFor((event) => (event.type === 'task' && event.record.to === 'a-1' ? event.record : undefined));
+  await client.waitFor((event) => event.type === 'turn' && event.record.agent === 'a-1' && event.record.status === 'running');
+  expect(await client.command({ type: 'turn.interrupt', agent: 'a', tasks: true })).toEqual({ type: 'turn.interrupt', interrupted: 1 });
+  expect(await client.waitFor(taskDone(child.id))).toMatchObject({ status: 'cancelled', child: true });
+  await engine.idle();
+  expect(engine.snapshot().tasks.map((task) => task.status)).toEqual(['completed', 'cancelled', 'cancelled']);
+  expect(engine.snapshot().messages.filter((message) => message.kind === 'task_result')).toEqual([]);
+});
+
+test('message.send refuses the kinds only the engine makes', async () => {
+  const { server, engine } = await serve();
+  const client = await connect(server);
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'asker' } });
+  for (const kind of ['task', 'task_result']) {
+    await expect(
+      client.command({ type: 'message.send', to: 'a', text: 'x', kind } as unknown as Command),
+    ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining(`not "${kind}"`) });
+  }
+  expect(engine.snapshot().messages).toEqual([]);
+});
+
 test('attachments: add, send with a message, read back', async () => {
   const echo: AgentAdapter = {
     kind: 'echo',
@@ -1024,4 +1101,16 @@ test('attachments: long fields are refused before anything reads them, and no re
     };
   });
   expect(unknownMethod.message.length).toBeLessThan(300);
+});
+
+test('message.send refuses a null mode or kind; only an absent one takes the default', async () => {
+  const { server, engine } = await serve();
+  const client = await connect(server);
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'asker' } });
+  for (const field of [{ mode: null }, { kind: null }]) {
+    await expect(
+      client.command({ type: 'message.send', to: 'a', text: 'x', ...field } as unknown as Command),
+    ).rejects.toMatchObject({ code: 'rejected', message: expect.stringMatching(/not "?null"?/) });
+  }
+  expect(engine.snapshot().messages).toEqual([]);
 });

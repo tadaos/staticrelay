@@ -25,7 +25,7 @@ Uma mudança só está pronta com `typecheck` e `test` passando.
 | `src/types.ts` | Todos os tipos compartilhados: adaptador, registros, eventos, decisões, falhas. |
 | `src/engine.ts` | O núcleo: caixas de entrada, turnos, pedidos, interrupção, recuperação. |
 | `src/store.ts` | SQLite: a tabela de registros, o log de eventos, a versão do esquema e as migrações. |
-| `src/bridge.ts` | Servidor MCP local que dá `ask`, `send` e `list_agents` a cada agente. |
+| `src/bridge.ts` | Servidor MCP local que dá `ask`, `send`, `list_agents`, `delegate`, `task_status` e `task_cancel` a cada agente. |
 | `src/adapters/claude.ts` | Claude Code por `stream-json` no stdin e stdout. |
 | `src/adapters/codex.ts` | Codex por `codex app-server` (JSON-RPC). |
 | `src/adapters/process.ts` | Sobe um processo que fala uma linha de JSON por vez; mata a árvore inteira. |
