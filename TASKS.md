@@ -275,7 +275,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 | 14 | Conversas: histórico por agente, título, arquivo e bifurcação | 9 | **feita** (2026-12-12) |
 | 15 | Delegação pelo agente: criar agentes, tarefas com resultado, cancelar e acordar | 12, 14 | **feita** (2026-12-12) |
 | 16 | Catálogo de modelos e opções | 14 | em andamento |
-| 17 | Transferência de contexto entre conversas; troca de adaptador com a conversa | 14, 16 | pendente |
+| 17 | Transferência de contexto entre conversas; troca de adaptador com a conversa | 14, 16 | em andamento |
 | 18 | Projetos, worktrees e checkpoints | 14 | pendente |
 | 19 | Pedidos novos: segredos e saída estruturada | 9 | em andamento |
 | 20 | Segundo plano: agendamento, compactação automática e continuação após reinício | 12 | em andamento |
@@ -1161,6 +1161,52 @@ Verificado de novo com agentes reais depois desta revisão: nada (os adaptadores
 - Ponte: `list_models` devolve o catálogo do adaptador de quem chamou.
 - Servidor: `models.refresh`, as recusas, `Snapshot.models`.
 - Verificação com os CLIs reais: a sonda nos dois, sem gastar tokens (confira que nenhum turno rodou), e a lista conferida com `claude` e `codex` à mão. Diga o que foi e o que não foi conferido.
+- `npm run typecheck`, `npm test` e `npm run build` passam.
+
+---
+
+## 17. Transferência de contexto entre conversas; troca de adaptador com a conversa
+
+**Problema.** Uma conversa só continua no CLI em que nasceu. Bifurcar um agente só funciona dentro do mesmo adaptador (tarefa 14 recusa o resto); não dá para passar um agente do Claude para o Codex, ou o contrário, sem começar do zero; e não há como dar a um agente o que outro conversou.
+
+**No T3** (commit c7c6075; levantamento em `notes/levantamento-t3.md`, seções 1 e 7). Um `ContextTransfer` liga uma conversa de origem a uma de destino, e é resolvido como bifurcação nativa, quando o provedor tem e a origem é do mesmo provedor, ou como contexto portátil: um `ContextHandoff` com um resumo e as mensagens do histórico, entregue dentro do prompt do primeiro turno do destino (`ContextHandoffDelivery.ts`), ou injetado (o Codex tem `thread/inject_items`). Comandos de barra não levam contexto junto: ele fica para o turno seguinte. Trocar de provedor numa thread (`ProviderSwitchService.ts`) cria uma sessão nova com esse contexto portátil, e é recusado com um turno em andamento. Há um limite de tamanho do contexto entregue. Não copiamos: resumo gerado por modelo, contexto incremental (só o que o destino ainda não viu), injeção nativa de itens, `merge_back`, a ferramenta para um agente transferir contexto.
+
+**Decisões de desenho.**
+- O contexto portátil é montado pelo motor a partir do que ele mesmo gravou (mensagens e itens da conversa de origem), sem chamar modelo nenhum: é uma transcrição, cortada num tamanho máximo, guardando o mais recente. Assim funciona entre quaisquer adaptadores e não gasta tokens para ser montado.
+- Ele é entregue como um bloco de texto, delimitado e rotulado, antes da primeira mensagem que o agente de destino recebe. O bloco diz que é o histórico de outra conversa, para referência, e não instruções do usuário.
+
+**O que fazer.**
+
+*Montar o contexto*
+- `engine.contextOf(agent, options?)`: a transcrição da conversa atual do agente (ou de uma conversa do histórico dele, por `sessionId`), em texto. Entram, na ordem: as mensagens que o agente recebeu (de quem e o texto), o texto final de cada turno, e uma linha por ferramenta usada (só o nome e, quando houver, o resumo do `detail` da tarefa 10: o comando, os arquivos alterados). Não entram: raciocínio, saída de ferramentas, pedaços parciais, anexos (só o nome), valores de pedidos de valor confidencial.
+- Tamanho máximo configurável (`maxChars`, padrão 60 000, teto 400 000). Passou do limite, saem os turnos mais antigos, inteiros, e uma linha no começo diz quantos turnos ficaram de fora. Um turno sozinho maior que o limite é cortado no texto, com aviso.
+- O formato do bloco é fixo e em inglês (é para o modelo ler), com marcas de começo e fim que o texto de dentro não consegue imitar (uma marca aleatória por bloco).
+
+*Entregar*
+- O agente ganha no registro `contextFrom?: { agent, conversation, createdAt }`: um contexto pendente. O primeiro turno do agente que chega ao CLI leva o bloco antes do texto da mensagem; o pendente é consumido quando o turno dá o primeiro sinal de que o CLI trabalhou (a mesma regra do título e do uso da tarefa 14). Um turno recusado ou que falha antes disso deixa o contexto pendente para o seguinte.
+- Uma mensagem que é um comando do CLI não leva o bloco: ele fica para a primeira mensagem comum. Uma mensagem no meio do turno (`steer`) também não.
+- O bloco é montado na hora da entrega, com a conversa de origem como estava quando o pendente foi criado (o motor guarda até que evento ou turno da origem o contexto vai; o que a origem conversar depois não entra).
+
+*Usos*
+- **Bifurcar sem bifurcação nativa.** `agent.fork` deixa de recusar quando o adaptador pedido é diferente do da origem, ou quando o adaptador não declara `fork`: cria o agente com `contextFrom` apontando para a conversa da origem. Com o mesmo adaptador e `fork` declarado, continua a bifurcação nativa da tarefa 14. O registro da conversa nova diz como nasceu (`forkedFrom` com `portable: true`).
+- **Trocar o adaptador de um agente.** `agent.update` aceita `adapter`: o agente passa a usar outro CLI a partir do próximo turno. A conversa anterior fica no histórico (tarefa 14), o agente começa uma conversa nova no adaptador novo, com `contextFrom` apontando para a anterior. As opções específicas do adaptador antigo (`options`) são descartadas, salvo as dadas na mesma chamada; `model` volta ao padrão se não for dado; `mode`, `interaction`, `role`, `peers`, `mcpServers` e `tools` ficam, e passam pela conferência do adaptador novo (`checkSpec`), que pode recusar a troca. Recusado: no meio de um turno; para um agente filho (a configuração dele é a do pai); para um agente que tem filhos vivos.
+- **Passar contexto de um agente a outro.** `context.send { from, to }` (`engine.sendContext`): marca em `to` um contexto pendente com a conversa atual de `from`. Um agente só tem um pendente: um novo substitui o anterior. Só o host faz isso; não há ferramenta na ponte.
+- `context.clear { agent }` tira um pendente.
+
+*Limites e cuidados*
+- O texto da origem é dado, não instrução: o bloco diz isso, e o motor nunca interpreta o conteúdo (um texto da origem que parece um comando de barra ou um cabeçalho do motor não é tratado como tal: o bloco vem depois do cabeçalho e o conteúdo é escapado onde precisar).
+- Permissão não se transfere: nada do que foi aceito na conversa de origem vale na de destino, e o modo do destino é o dele.
+- A conta de `maxChars` roda sobre registros gravados, com custo limitado (não carrega a conversa inteira na memória mais de uma vez; conversas muito longas são lidas do fim para o começo).
+
+*Contrato.* `contextFrom` no registro do agente, `portable` em `forkedFrom`, `adapter` em `agent.update`, os comandos `context.send` e `context.clear`. Versão a seguinte à que estiver na `main` no merge final. `PROTOCOL_VERSION` não sobe. Uma linha em "Pendências do staticCore".
+
+**Fora do escopo.** Resumo gerado por modelo; contexto incremental; injeção nativa de itens no Codex; um agente transferir contexto por ferramenta; levar anexos ou arquivos; trocar de adaptador um agente com filhos.
+
+**Pronto quando.**
+- `test/engine.test.ts` ou arquivo novo, com adaptador falso: a transcrição (o que entra e o que não entra, a ordem, o corte pelos turnos mais antigos, o turno maior que o limite, a marca que o conteúdo não imita); entrega no primeiro turno comum; pendente mantido depois de turno recusado ou falho; comando e `steer` não levam; consumido uma vez só; `fork` entre adaptadores e sem `fork` nativo; troca de adaptador (o que fica, o que é descartado, as recusas, o histórico de conversas, `checkSpec` do adaptador novo); `context.send` e `context.clear`; a origem que continua conversando não muda o contexto já marcado; reinício do motor com pendente; agente de origem removido antes da entrega.
+- CLIs falsas: o prompt que chega a cada CLI com o bloco, depois do cabeçalho do motor.
+- Servidor: os comandos novos e `agent.update { adapter }`.
+- Verificação com agentes reais (tarefas pequenas, `haiku`): um agente Claude guarda uma palavra, é trocado para Codex e lembra dela; o caminho inverso; um agente Codex bifurcado de um agente Claude lembra da palavra. Diga o que foi e o que não foi conferido.
 - `npm run typecheck`, `npm test` e `npm run build` passam.
 
 ---
