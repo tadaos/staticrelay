@@ -200,8 +200,10 @@ test('codex: a session whose server lists no models, or never answers, works wit
   for (const flag of ['--models=mute', '--models=unknown', '--models=unknown-code']) {
     const engine = engineFor();
     await engine.start();
-    // Every request of the session has 200 ms: a model/list under that deadline would replace the process.
-    engine.addAgent({ name: 'a', adapter: FAKE.codex([flag]), options: { requestTimeoutMs: 200 } });
+    // A short deadline for model/list only, which the session ignores by design (it has none of its own);
+    // the requests that must work keep their default ones (30 s, 2 min). Were model/list to take the
+    // deadline of the requests, the process would be replaced after 200 ms and the pid would change.
+    engine.addAgent({ name: 'a', adapter: FAKE.codex([flag]), options: { requestTimeoutMs: { 'model/list': 200 } } });
     const pid = Number(await engine.ask(USER, 'a', 'pid'));
     expect(pid).toBeGreaterThan(0);
     await new Promise((res) => setTimeout(res, 600));
