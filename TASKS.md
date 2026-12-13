@@ -274,7 +274,7 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 | 13 | Modos de execução e de interação unificados | 9 | **feita** (2026-12-12) |
 | 14 | Conversas: histórico por agente, título, arquivo e bifurcação | 9 | **feita** (2026-12-12) |
 | 15 | Delegação pelo agente: criar agentes, tarefas com resultado, cancelar e acordar | 12, 14 | em andamento |
-| 16 | Catálogo de modelos e opções | 14 | em andamento |
+| 16 | Catálogo de modelos e opções | 14 | **feita** (2026-12-12) |
 | 17 | Transferência de contexto entre conversas; troca de adaptador com a conversa | 14, 16 | pendente |
 | 18 | Projetos, worktrees e checkpoints | 14 | pendente |
 | 19 | Pedidos novos: segredos e saída estruturada | 9 | em andamento |
@@ -1096,6 +1096,38 @@ Descartado por decisão da coordenação: um `close()` de adaptador que chama `s
 - Verificação com os CLIs reais: a sonda nos dois, sem gastar tokens (confira que nenhum turno rodou), e a lista conferida com `claude` e `codex` à mão. Diga o que foi e o que não foi conferido.
 - `npm run typecheck`, `npm test` e `npm run build` passam.
 
+**Feita em 2026-12-12 (versão 0.12.0, acertada no merge com as tarefas 15 e 19).** `PROTOCOL_VERSION` continua 1; o esquema continua na versão 1.
+
+*Conferido antes de implementar* (Claude Code 2.1.346, Codex 0.175.0).
+- Codex, nos tipos gerados (`codex app-server generate-ts`): `ModelListParams { modelProvider?, cursor?, limit?, includeHidden? }`; `ModelListResponse { data: Model[], nextCursor: string | null }`; `Model` tem `id`, `model`, `displayName`, `description`, `hidden`, `supportedReasoningEfforts: { reasoningEffort, description }[]`, `defaultReasoningEffort`, `isDefault` e outros (camadas de serviço, modalidades, `upgrade`). O padrão é `isDefault`; oculto é `hidden`, e sem `includeHidden` o servidor já não os manda. `id` e `model` são iguais nos 8 modelos desta conta; o adaptador usa `model` (o que `thread/start` recebe) como `id` e põe o `id` do catálogo em `aliases` quando difere.
+- Claude: a resposta ao `initialize` não tem campo de padrão; o padrão é a entrada `value: "default"` ("Default (recommended)"), que o adaptador marca `default: true`. `overflow` marca os modelos fora do seletor principal; eles ficam na lista. Um modelo sem `supportsEffort` (Haiku 4.5) dá `efforts: []`: o CLI diz que ele não aceita esforço.
+- Sonda real do Claude (`-p --input-format stream-json --output-format stream-json --verbose --strict-mcp-config`, só o `initialize`): uma linha só na saída, a resposta (47 KB), em 0,7 s; nenhuma linha `system`, de hook ou de `init`, e nenhum arquivo novo em `~/.claude/projects`. Sonda real do Codex (`initialize`, `initialized`, `model/list`): 8 modelos em 0,9 s, nenhum arquivo novo em `~/.codex/sessions`. As listas batem com as de `sondas/d8-*.json` (14 e 8 modelos, mesmos ids, esforços e padrão).
+
+*O que entrou.*
+- `AgentModel { id, aliases?, name?, description?, efforts?, default? }`, `ModelsRecord { adapter, models, updatedAt }` (um por `kind`), `Snapshot.models`, evento `models`, `SessionInput.onModels`, `AgentAdapter.listModels(options)`, `ListModelsOptions { cwd, signal?, timeoutMs? }`, capacidade `models` (Claude e Codex), `AgentStatus.modelKnown` e `effortKnown`, `engine.refreshModels(adaptador)`, `engine.modelsOf(tipo)`, comando `models.refresh { adapter }` (resultado `{ models }`), ferramenta `list_models` na ponte e `strelay models <adaptador>`.
+- `src/models.ts`: `cleanModels` limpa toda lista que chega ao motor, da sessão ou da sonda (id texto não vazio de até 200 caracteres, sem repetir; nome e descrição cortados em 200; até 16 aliases e 16 esforços de até 64 caracteres; até 200 modelos; um padrão só). `knownFlags` faz a conferência.
+- `probeJsonl` (`src/adapters/process.ts`): sobe o CLI, escreve o pedido, lê as linhas e mata o processo em todo caminho (resposta, recusa, saída do processo, prazo, `signal`); só resolve depois de o processo sair, ou 5 s depois de matá-lo. Os dois adaptadores usam.
+- Sessão: o Claude informa o catálogo na resposta ao `initialize`; o Codex pede `model/list` logo depois do `initialized`, em paralelo com o `thread/start`.
+
+*Decisões (onde a especificação não dizia, ou foi mudada).*
+- **`aliases`**, fora da especificação. Sem ele, `claude-opus-5-5` (o nome que o próprio `status.model` do Claude mostra, e que o `--model` aceita) seria um modelo desconhecido, porque o catálogo do Claude lista `opus`. A conferência aceita o `id` ou qualquer alias.
+- **`modelKnown` sem `model`** vale `true` (o agente usa o padrão do CLI). **`effortKnown`** fica ausente quando o modelo não está no catálogo ou o catálogo não diz que esforços ele aceita; com `efforts: []`, qualquer esforço é `false`. Os dois são calculados pelo motor em `addAgent` (e `restoreAgent`, `forkAgent`), `updateAgent` e a cada mudança do catálogo do tipo, numa gravação só junto com o registro `models`. O adaptador nunca os manda.
+- **Compartilhar por tipo.** Duas chamadas de `refreshModels` compartilham a sonda pelo `kind` do adaptador, não pelo objeto: o servidor cria um adaptador por comando. Dois nomes registrados no servidor com o mesmo `kind` (dois Claude com comandos diferentes) dividem a sonda e o registro; é a consequência de o registro ser por tipo. Uma falha não fica guardada: a chamada seguinte sonda de novo.
+- **O que a sonda leva do adaptador.** Os argumentos do construtor (`baseArgs` do Claude; `args` do Codex, inclusive o atalho `.cmd` resolvido no Windows), porque são como o adaptador acha o seu CLI; nada de agente nenhum (`extraArgs`, `config`, modos, `effort`, `model`, `isolated`). O motor passa o seu `workDir` como `cwd`; `strelay models` usa a pasta temporária do sistema, num motor em memória que não grava nada.
+- **Prazo.** 30 s nos dois (o do `initialize` do Codex); `timeoutMs` muda isso, e os testes o usam. O motor não passa prazo: o do adaptador vale.
+- **`model/list` na sessão do Codex** não usa o pedido com prazo do adaptador, que troca o processo quando o servidor não responde: um servidor que não responde à lista não perde o turno por isso. O pedido pendente é solto quando o processo morre. Uma lista que falha no meio (uma página com erro) não é informada: parte da lista marcaria como desconhecidos modelos que existem. Até 5 páginas; a sonda segue a mesma regra.
+- **`updatedAt`** é quando a lista mudou, não a última conferência: o registro só é regravado quando muda.
+- **Lista vazia** é um catálogo (o CLI disse que não há nenhum); resposta sem lista é falha da sonda (`without a list of models`).
+- **`stop()`** aborta as sondas em andamento logo no começo e espera que terminem (o processo saiu), dentro do mesmo teto de 5 s dos processos dos agentes. `refreshModels` depois de `stop()`, ou que termina depois dele, rejeita com "the engine is stopped" e não grava. Um catálogo que não pôde ser gravado faz `refreshModels` rejeitar com o `StateFailure`.
+- **Migração: nenhuma.** O registro `models` é um tipo novo na mesma tabela, e os campos novos do `status` são opcionais: um arquivo antigo abre sem nada disso, e o código novo lê tudo dele. Um arquivo novo aberto por uma versão anterior também abre (a versão do esquema é a mesma); os registros `models` ficam lá sem uso, e a lista de tipos do contrato da versão anterior os filtra da recuperação de eventos.
+- **Ganchos de teste:** nenhum. As CLIs falsas ganharam `--models=…`, `--mute-initialize`, `--refuse-initialize`, `--exit-on-initialize`, `--garbage-initialize` (Claude) e `--stdin-log=<arquivo>` (as duas), que grava a linha de comando, o pid e tudo o que chega.
+
+*Pendente.* A menção a `list_models` nas instruções do motor, junto de `delegate`, entra quando a tarefa 15 estiver na `main`. Hoje a ferramenta existe e se descreve sozinha na lista de ferramentas MCP.
+
+*Verificado de verdade.* A sonda nos dois CLIs, pelo motor e por `strelay models`: as listas acima, nenhum turno (nenhuma linha de turno na saída do Claude, nenhum arquivo de sessão novo nos dois), nenhum processo sobrando; duas chamadas ao mesmo tempo compartilhando a sonda do Codex; `stop()` no meio de uma sonda do Claude (rejeitada, processo encerrado). Com um turno mínimo em cada CLI (haiku no Claude, `gpt-6-luna` com esforço `low` no Codex): o catálogo chegou pela sessão nos dois, `modelKnown: true` pelo nome `haiku`, `effortKnown: true`; um agente novo sem turno recebeu `modelKnown: false` para um modelo inventado e `effortKnown: false` para `ultra` no `gpt-6-luna`.
+
+*Não verificado.* Um hook `SessionStart` ou um login pendente configurados de propósito durante a sonda do Claude (não apareceu nenhum, mas a conta não tinha um para provar); a paginação real do `model/list` (o Codex devolveu `nextCursor` nulo); o catálogo de outra conta ou plano; o Codex sem `model/list` (versão antiga).
+
 ---
 
 ## 19. Pedidos novos: segredos e saída estruturada
@@ -1212,3 +1244,7 @@ O staticCore não é alterado durante este trabalho. Ele importa os tipos do con
   - Para mandar imagens e arquivos pelo card: `attachment.add { name, mimeType, data }` (base64) para cada arquivo, depois `message.send { to, text, attachments: [ids] }` (hoje `AgentCard.tsx` manda só `{ to, text }`). Um texto que começa com `/` não pode levar anexos (`rejected`). Limites padrão: 10 MiB por imagem (gif, jpeg, png, webp, com o conteúdo conferido), 20 MiB por arquivo, 10 por mensagem; um quadro maior que o aceito fecha a conexão com 1009, e o cliente já reconecta.
   - `conversation()` em `model.ts` (~109) pode mostrar os anexos de cada mensagem (`message.attachments`: `name`, `kind`, `mimeType`, `size`, `delivery`) e, para mostrar uma imagem, pedir `attachment.read { id }` (base64). Um anexo não usado some depois de uma hora: mande a mensagem logo depois de guardar.
   - `AgentRecord.capabilities.attachments` diz o que vai na própria mensagem; o resto chega ao agente como caminho, e um agente em sandbox pode não conseguir lê-lo (o card pode avisar isso quando a capacidade falta para o tipo).
+- **Tarefa 16 (0.12.0).** Lido em `src/renderer/engine/client.ts` e `model.ts` do staticCore (sem alterar nada lá). Nada quebra na compilação nem em tempo de execução: `applyEvent` (~20) ignora o tipo novo `models`, `fromSnapshot` (~9) ignora `Snapshot.models`, `models.refresh` só acrescenta variantes a `Command` e a `CommandResult`, e `modelKnown`, `effortKnown` e a capacidade `models` são opcionais.
+  - `package.json`: subir `staticrelay` para `#v0.12.0` e empacotar de novo.
+  - Opcional: o campo de modelo do card (`AgentData.model`, hoje texto livre) pode virar uma lista tirada de `Snapshot.models` e dos eventos `models`, pelo `adapter` do card (`claude` ou `codex`, que é o `kind`); para tê-la antes do primeiro turno, `models.refresh { adapter }` quando o card abre (sobe o CLI por um segundo, sem gastar tokens). O esforço (`OPTIONS`, ~35) pode oferecer os `efforts` do modelo escolhido.
+  - Opcional: `statusView` (~157) pode avisar quando `status.modelKnown === false` ("modelo fora do catálogo do CLI") ou `status.effortKnown === false`. Não são erros: o agente roda, e o CLI é quem decide.

@@ -25,14 +25,15 @@ Uma mudança só está pronta com `typecheck` e `test` passando.
 | `src/types.ts` | Todos os tipos compartilhados: adaptador, registros, eventos, decisões, falhas. |
 | `src/engine.ts` | O núcleo: caixas de entrada, turnos, pedidos, interrupção, recuperação. |
 | `src/store.ts` | SQLite: a tabela de registros, o log de eventos, a versão do esquema e as migrações. |
-| `src/bridge.ts` | Servidor MCP local que dá `ask`, `send` e `list_agents` a cada agente. |
+| `src/bridge.ts` | Servidor MCP local que dá `ask`, `send`, `list_agents` e `list_models` a cada agente. |
+| `src/models.ts` | Limpeza do catálogo de modelos (o que vem do CLI não é confiável) e a conferência de `modelKnown` e `effortKnown`. |
 | `src/adapters/claude.ts` | Claude Code por `stream-json` no stdin e stdout. |
 | `src/adapters/codex.ts` | Codex por `codex app-server` (JSON-RPC). |
 | `src/adapters/process.ts` | Sobe um processo que fala uma linha de JSON por vez; mata a árvore inteira. |
 | `src/server.ts` | Servidor WebSocket sobre um `Engine`. |
 | `src/protocol.ts` | Contrato do servidor e `PROTOCOL_VERSION`. Só tipos e essa constante; clientes o importam. |
 | `src/version.ts` | `VERSION`, a versão do pacote, que o servidor anuncia no `auth`. |
-| `src/cli.ts` | `strelay run` e `strelay serve`, e o registro de adaptadores por nome. |
+| `src/cli.ts` | `strelay run`, `strelay serve` e `strelay models`, e o registro de adaptadores por nome. |
 | `test/fixtures/fake-claude.mjs`, `fake-codex.mjs` | CLIs falsas. A última linha do prompt escolhe o que o turno faz. |
 | `test/helpers.ts` | Seletores de eventos para os testes. |
 
@@ -63,6 +64,7 @@ Estas são as invariantes. Uma mudança que quebre uma delas precisa de um motiv
 - `onStatus` e `onCommands` podem ser chamados fora de um turno. O motor ignora o que chega depois de `stop()` ou da remoção do agente.
 - `capabilities` só declara o que o CLI garante, conferido no código do adaptador. Na dúvida, fica de fora (ausente quer dizer "não"). Uma capacidade nova entra em `AdapterCapabilities` junto com o recurso que ela descreve, nunca antes.
 - O motor e os clientes decidem pelas capacidades, nunca pelo nome do adaptador.
+- `listModels` é uma sonda passiva: sobe o CLI sem turno, sem gastar tokens, sem servidores MCP do usuário e sem as opções de nenhum agente; tem prazo curto e só resolve depois de o processo sair, em todo caminho. O adaptador não guarda o catálogo: ele é do motor, um registro por tipo de adaptador.
 
 **Núcleo**
 
