@@ -22,6 +22,8 @@ import {
 
 interface Config {
   maxTurns?: number;
+  /** `strelay serve` goes on by itself with the turns a stop of the engine cut short. */
+  autoContinue?: boolean;
   turnTimeoutMs?: number;
   maxDepth?: number;
   maxChildren?: number;
@@ -44,9 +46,12 @@ const adapters: Record<string, () => AgentAdapter> = {
 };
 
 const USAGE = `uso: strelay run <config.json> [--to <agente>] [--resume] "<mensagem>"
+     strelay run <config.json> --continue
 
-  --to      agente que recebe a mensagem (padrao: o primeiro do config)
-  --resume  continua as conversas da execucao anterior deste config
+  --to        agente que recebe a mensagem (padrao: o primeiro do config)
+  --resume    continua as conversas da execucao anterior deste config
+  --continue  em vez de uma mensagem nova, retoma os turnos que a execucao
+              anterior deixou cortados (o motor caiu ou foi morto no meio)
 
 O estado fica em .relay/state.db, ao lado do config.
 
@@ -57,7 +62,9 @@ Ctrl+C interrompe os turnos em andamento; Ctrl+C de novo encerra.
   Sobe o motor como servidor WebSocket local (127.0.0.1) para interfaces se
   ligarem. Os agentes do config sao criados na subida; os clientes podem criar
   outros. O estado fica em <pasta>/.relay/state.db e os agentes criados antes
-  voltam com suas conversas.
+  voltam com suas conversas. Os agendamentos rodam enquanto o servidor esta
+  de pe. Com "autoContinue": true no config, os turnos cortados por uma queda
+  sao retomados na subida.
 
   --dir          pasta base (padrao: a do config, ou a atual)
   --port         porta (padrao: uma livre)
@@ -195,6 +202,7 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
     turnTimeoutMs: config.turnTimeoutMs,
     maxDepth: config.maxDepth,
     maxChildren: config.maxChildren,
+    autoContinue: config.autoContinue === true,
     workDir,
     dbPath,
     approvals: true,
@@ -287,6 +295,7 @@ async function main(): Promise<number> {
     options: {
       to: { type: 'string' },
       resume: { type: 'boolean' },
+      continue: { type: 'boolean' },
       dir: { type: 'string' },
       port: { type: 'string' },
       'token-stdin': { type: 'boolean' },
@@ -295,7 +304,8 @@ async function main(): Promise<number> {
   const [command, configArg, ...rest] = positionals;
   if (command === 'serve') return serve(configArg, values);
   const prompt = rest.join(' ');
-  if (command !== 'run' || !configArg || !prompt) {
+  const continuing = values.continue === true;
+  if (command !== 'run' || !configArg || (!prompt && !continuing) || (prompt && continuing)) {
     console.error(USAGE);
     return 2;
   }
@@ -328,8 +338,8 @@ async function main(): Promise<number> {
       adapter: make(),
       cwd: resolve(dirname(configPath), agent.cwd ?? '.'),
     });
-    // The state remembers each agent's conversation; without --resume start a new one.
-    if (!values.resume) engine.resetSession(agent.name);
+    // The state remembers each agent's conversation; without --resume (or --continue) start a new one.
+    if (!values.resume && !continuing) engine.resetSession(agent.name);
   }
 
   const render = createRenderer();
@@ -353,6 +363,22 @@ async function main(): Promise<number> {
   });
 
   let exit = 0;
+  if (continuing) {
+    try {
+      const sent = engine.continueInterrupted();
+      if (sent.length === 0) console.log('nada a retomar: nenhum turno da execucao anterior ficou cortado (ou pode ser retomado)');
+      // The answers come in the events; wait for every turn they start.
+      await engine.idle();
+    } catch (error) {
+      console.error(`\nfalhou: ${error instanceof Error ? error.message : String(error)}`);
+      exit = 1;
+    } finally {
+      await engine.stop();
+      approver.close();
+    }
+    console.log(`\nlog: ${logPath}\nestado: ${dbPath}`);
+    return exit;
+  }
   try {
     const answer = await engine.ask(USER, to, prompt);
     await engine.idle(); // Let any `send` still in flight finish.

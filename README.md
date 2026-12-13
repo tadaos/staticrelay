@@ -44,11 +44,13 @@ Um arquivo JSON descreve os agentes (veja [Configuração](#configuração)), e 
 ```
 npx strelay run examples/duo.json "Pergunte ao beto quanto é 12 vezes 12 e me diga só o número."
 npx strelay run examples/duo.json --resume "continue de onde paramos"
+npx strelay run examples/duo.json --continue
 npx strelay run examples/misto.json --to caio "..."
 ```
 
 - `--to <agente>`: quem recebe a mensagem (padrão: o primeiro do config).
 - `--resume`: continua as conversas da execução anterior. Sem ele, cada agente começa uma conversa nova.
+- `--continue` (sem mensagem): retoma os turnos que a execução anterior deixou cortados (o motor caiu ou foi morto no meio), com a mensagem de continuação (veja [Continuação depois de um reinício](#continuação-depois-de-um-reinício)); as conversas continuam, como com `--resume`.
 - Pedidos de aprovação aparecem no terminal: `[s] sim`, `[t] sempre nesta sessão`, `[n] não` (com motivo opcional na mesma linha) e `[c] cancelar o turno`. Perguntas do agente são respondidas pelo número da opção ou com texto livre.
 - Ctrl+C uma vez interrompe os turnos em andamento; outra vez encerra.
 - O raciocínio do agente e os avisos do CLI (compactação, troca de modelo) aparecem em uma linha cada; os tokens do turno aparecem junto do custo. O texto parcial não aparece no terminal.
@@ -179,6 +181,7 @@ No topo do arquivo, `maxTurns`, `turnTimeoutMs`, `maxDepth` e `maxChildren` vale
 | `turnTimeoutMs` | 30 min | Tempo-limite de um turno. |
 | `interruptGraceMs` | 10 s | Quanto um turno interrompido pode demorar a parar antes de o processo ser morto. |
 | `idleCloseMs` | 10 min | Ociosidade depois da qual o processo do agente é fechado. |
+| `autoContinue` | `false` | Em `start()`, continua os turnos que a queda anterior cortou (veja [Continuação](#continuação-depois-de-um-reinício)). |
 | `onUserAsk` | — | Responde um `ask` de um agente ao usuário: `(de, texto, sessão)`, em que `sessão.askUser(perguntas)` abre um pedido de pergunta preso à sessão e ao turno em que o agente chamou `ask`. Depois que esse turno termina, `askUser` resolve com `undefined` sem abrir pedido: a pergunta nunca é registrada no turno seguinte. |
 
 ## Aprovações e perguntas
@@ -296,7 +299,7 @@ Um agente entrega trabalho a outro e segue com o seu: o resultado chega sozinho 
 
 **A tarefa.** O registro `task { id, from, to, messageId, text, status, result?, failure?, createdAt, endedAt?, delivered, turn?, child?, wake? }`. Ela é um turno comum de `to`, começado por uma mensagem de `kind: "task"` de `from`, e termina quando esse turno termina: `completed` com a resposta em `result`; `failed` ou `interrupted` com a explicação em `result` (a mesma que um `ask` daria) e a classe em `failure`; `cancelled` quando foi parada. `turn` é o turno de `from` em que foi delegada (ausente quando foi o usuário). Uma tarefa não deixa ninguém esperando: a proteção contra ciclo de `ask` não entra. `maxTurns` conta os turnos de tarefas e de despertares como os outros.
 
-Uma tarefa nunca roda como comando do CLI: um texto que começa com `/` vai como mensagem comum, venha de um agente ou do usuário. E só o motor cria mensagens `task`, `task_result` e `scheduled`: `message.send`, `submit`, `dispatch` e `ask` aceitam só `ask` e `send`. Tarefas e avisos são só texto: `delegate` e `task.start` recusam anexos.
+Uma tarefa nunca roda como comando do CLI: um texto que começa com `/` vai como mensagem comum, venha de um agente ou do usuário. E só o motor cria mensagens `task`, `task_result`, `scheduled` e `continuation`: `message.send`, `submit`, `dispatch` e `ask` aceitam só `ask` e `send`. Tarefas e avisos são só texto: `delegate` e `task.start` recusam anexos.
 
 Toda tarefa termina, por qualquer caminho: mensagem descartada da fila (a parada do motor, a remoção de quem executa), turno abandonado (tempo-limite, remoção, parada), processo morto. Parada pelo motor, ela termina `interrupted`; depois de um pedido de cancelamento, um fim sem resposta conta como `cancelled`. Uma tarefa tem um desfecho só, mesmo cancelada no instante em que termina.
 
@@ -378,7 +381,28 @@ As respostas dos comandos trazem `{ schedule }`. Recusas (`rejected`): agente de
 
 Um agente não agenda para outro, não agenda recorrência, e tem no máximo 16 agendamentos ligados. Não vê nem cancela os do usuário nem os de outro agente.
 
-**Remoção.** Remover um agente (ou marcá-lo removido com `retireAgent`) tira os agendamentos dele, na mesma gravação. Um agente adicionado de novo com o nome não herda nenhum. Os nomes `user` e `schedule` são reservados.
+**Remoção.** Remover um agente (ou marcá-lo removido com `retireAgent`) tira os agendamentos dele, na mesma gravação. Um agente adicionado de novo com o nome não herda nenhum. Os nomes `user`, `schedule` e `engine` são reservados.
+
+## Continuação depois de um reinício
+
+Um turno que o motor deixou no meio ao cair (ou ao ser morto) fica `interrupted` com `cut` no registro. `engine.continueInterrupted(agente?)` (`turn.continue { agent? }` no servidor) manda ao agente uma mensagem de `kind: "continuation"`, `from: "engine"`, com o texto:
+
+> Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.
+
+A mensagem leva `continues { turn, origin }`: o turno cortado e o primeiro turno daquela linha (uma continuação que também é cortada continua o mesmo trabalho). Ela vai para a fila como as outras (nunca entra no meio de um turno, nunca é comando, não dá título) e roda na conversa que o agente tinha. Ninguém espera a resposta, a não ser quem delegou a tarefa que o turno executava: a tarefa volta a `running` com a continuação, e o resultado do turno dela chega a quem delegou como antes.
+
+**O que não é continuado** (com o agente dado, a recusa diz o motivo; sem agente, os outros seguem):
+- um turno que não é o último do agente, ou que não foi cortado por um reinício;
+- um turno que esperava a resposta a um pedido (aprovação, pergunta) quando caiu (`cut: "waiting"`): o que ele esperava não existe mais;
+- um turno que já tinha sido mandado parar (o registro do turno guarda `interrupting` desde o pedido de interrupção, ou o cancelamento da tarefa dele);
+- o turno de um agente que não está no motor;
+- o turno de uma tarefa cujo delegante não está no motor;
+- um turno já continuado (a continuação dele está na fila ou rodou);
+- uma linha de turnos já continuada 3 vezes nos últimos 5 minutos, contando as continuações gravadas (vale atravessando reinícios): um turno que derruba o motor não roda para sempre.
+
+**Sozinho.** Com a opção `autoContinue` (padrão `false`; `"autoContinue": true` no config do `strelay serve`), o motor continua na subida, em `start()`, cada turno que a queda anterior cortou, pelas mesmas regras. `strelay run --continue` faz o mesmo uma vez, à mão.
+
+Uma continuação manual do usuário recomeça a contagem de `maxTurns`, como uma mensagem dele. O nome `engine` é reservado.
 
 ## Anexos
 
@@ -520,7 +544,7 @@ Tudo o que o motor sabe são registros de nove tipos:
 - **Ordem:** `seq` cresce de um em um no motor inteiro, inclusive entre reinícios, e os ouvintes (`engine.on`) recebem nessa ordem.
 - **Quando chegam:** os eventos chegam aos ouvintes depois da operação que os causou, não de dentro dela (quando o trabalho síncrono em curso termina). Um ouvinte pode chamar o motor de volta (`stop`, `interrupt`, `removeAgent`, `submit`…) sem pegá-lo pela metade. `stop()` entrega o que ainda esperava antes de resolver; depois dele não chega mais nada. Os pedaços de texto (`onDelta`) seguem a mesma regra.
 - **Sincronização:** `engine.snapshot()` devolve o estado e o `seq` em que ele está; `engine.eventsAfter(seq)` devolve o que um cliente perdeu, ou `undefined` se o log já foi podado além desse ponto. `engine.pruneEvents(n)` mantém só os `n` últimos eventos, sem tocar nos registros.
-- **Recuperação:** ao abrir um arquivo que uma execução anterior deixou no meio, os turnos em andamento viram `interrupted`, os pedidos pendentes viram `expired`, as mensagens na fila viram `dropped` (e nenhum agente fica `held`) e as tarefas que não tinham terminado viram `interrupted`, sem despertar ninguém. Os ids de sessão ficam, então um agente adicionado com o mesmo nome continua a conversa. `engine.recovered` lista o que foi fechado. O motor não reenvia nada sozinho.
+- **Recuperação:** ao abrir um arquivo que uma execução anterior deixou no meio, os turnos em andamento viram `interrupted` (com `cut`: `running`, ou `waiting` se esperavam a resposta a um pedido), os pedidos pendentes viram `expired`, as mensagens na fila viram `dropped` (e nenhum agente fica `held`) e as tarefas que não tinham terminado viram `interrupted`, sem despertar ninguém. Os ids de sessão ficam, então um agente adicionado com o mesmo nome continua a conversa. `engine.recovered` lista o que foi fechado. O motor só reenvia por conta própria a mensagem de um agendamento que se perdeu (veja [Agendamentos](#agendamentos)) e, com `autoContinue`, a continuação dos turnos cortados (veja [Continuação depois de um reinício](#continuação-depois-de-um-reinício)).
 - **Histórico de um arquivo antigo:** um arquivo gravado antes da 0.7.0 não tem registros de conversa. Ao abrir, cada agente que está numa conversa e não tem o registro dela ganha um, com as datas e o título tirados dos turnos que rodaram nela. Não é uma migração (o formato não mudou, e o arquivo continua abrindo numa versão anterior); abrir de novo não acrescenta nada.
 
 **Versão do esquema.** O arquivo de estado guarda a versão do seu formato numa tabela `meta`. Ao abrir:
@@ -618,6 +642,7 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 | `schedule.update { scheduleId, text?, when?, fresh?, enabled? }` | Muda um agendamento. |
 | `schedule.remove { scheduleId }` | Tira um agendamento. |
 | `schedule.run { scheduleId }` | Roda um agendamento agora. |
+| `turn.continue { agent? }` | Continua o último turno que um reinício cortou, de um agente ou de todos. A resposta é `{ messageIds }`. Veja [Continuação](#continuação-depois-de-um-reinício). |
 
 **Erros:** `unauthorized`, `incompatible` (o cliente fala outra versão do protocolo; o texto traz as duas), `bad_request`, `rejected` (o motor recusou: agente desconhecido, nome em uso, limite de turnos) e `already_settled` (o pedido já foi respondido, por este ou por outro cliente, ou expirou; ou a mensagem não está mais na fila, ou está entrando num turno).
 
@@ -709,6 +734,7 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 | `addAttachment({ name, mimeType, data })` / `readAttachment(id)` | Guardam um anexo e o leem de volta (veja [Anexos](#anexos)); lançam erro com o motivo quando recusam. `attachmentLimits` diz os limites em vigor, e `attachmentLimitFor(tipo)` o de um tipo MIME. |
 | `editMessage(id, texto)` / `cancelMessage(id)` / `moveMessage(id, antes)` | Mexem na fila; `false` se a mensagem não está mais nela. |
 | `interrupt(nome?, { hold?, tasks? })` | Interrompe turnos; devolve quantos. Com `hold`, retém a fila; com `tasks`, cancela o que os turnos delegaram. |
+| `continueInterrupted(nome?)` | Continua o último turno cortado por um reinício (de um agente, ou de todos); devolve as mensagens de continuação. Veja [Continuação](#continuação-depois-de-um-reinício). |
 | `addSchedule(...)` / `updateSchedule(id, ...)` / `removeSchedule(id)` / `runSchedule(id)` | Agendamentos (veja [Agendamentos](#agendamentos)); lançam erro com o motivo quando recusam. |
 | `delegate(para, texto)` / `cancelTask(id)` | O usuário entrega uma tarefa (devolve o registro) e para uma (resolve com o registro como terminou); veja [Tarefas](#tarefas-e-agentes-filhos). |
 | `resume(nome)` | Solta a fila retida. |

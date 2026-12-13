@@ -252,6 +252,10 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         });
         return { type: command.type };
       }
+      case 'turn.continue': {
+        const agent = command.agent === undefined ? undefined : text(command.agent, 'agent');
+        return { type: command.type, messageIds: engine.continueInterrupted(agent).map((message) => message.id) };
+      }
       case 'schedule.add': {
         const { agent, text: body, when, fresh, enabled } = command;
         return { type: command.type, schedule: engine.addSchedule({ agent, text: body, when, fresh, enabled }) };

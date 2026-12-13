@@ -5,6 +5,8 @@ import { startBridge, type Bridge, type BridgeCaller, type DelegateRequest } fro
 import { Store, type InternalChange, type Migration } from './store.ts';
 import {
   AgentFailure,
+  CONTINUATION_TEXT,
+  ENGINE,
   IMAGE_TYPES,
   INTERACTION_MODES,
   PLANLESS,
@@ -100,6 +102,11 @@ export interface EngineOptions {
   exitCapMs?: number;
   /** @internal What the schedules read the time from and wait with; for tests, kept out of the published types. */
   clock?: Clock;
+  /**
+   * At `start()`, goes on with each turn the last stop of the engine cut short
+   * (see `continueInterrupted`), as far as it may be. Default false.
+   */
+  autoContinue?: boolean;
   /**
    * Answers `ask` calls addressed to the user. Without it they are refused.
    * `session` puts questions to the user for the session that asked (as a
@@ -269,6 +276,8 @@ interface CurrentTurn {
   item(event: ItemEvent): RecordChange[];
   interrupt(): void;
   abandon(reason: string): void;
+  /** Marks its record as asked to stop, and gives what stores that; undefined if it already was. */
+  stopping(): RecordChange | undefined;
 }
 
 /** What `dispatch` tells of a message of the user. */
@@ -598,6 +607,10 @@ function describeWhen(when: ScheduleWhen): string {
   }
 }
 
+/** Continuations of one line of turns allowed within `CONTINUATION_WINDOW_MS`. */
+export const MAX_CONTINUATIONS = 3;
+export const CONTINUATION_WINDOW_MS = 5 * 60_000;
+
 /** What the engine makes an attachment's id: the only name its file has. */
 const ATTACHMENT_ID = /^[0-9a-f]{32}$/;
 /** An attachment no message used is deleted after this long. */
@@ -849,6 +862,7 @@ export class Engine {
       idleCloseMs: options.idleCloseMs ?? 10 * 60_000,
       maxDepth: options.maxDepth ?? 3,
       maxChildren: options.maxChildren ?? 8,
+      autoContinue: options.autoContinue ?? false,
       workDir: resolve(options.workDir ?? '.relay'),
       onUserAsk: options.onUserAsk,
       onFailure: options.onFailure,
@@ -1146,6 +1160,12 @@ export class Engine {
   /** Closes what a previous run left open; nothing of it is running anymore. */
   private recover(): Engine['recovered'] {
     const now = Date.now();
+    const requests = this.store
+      .all<RequestRecord>('request')
+      .filter((request) => request.status === 'pending')
+      .map((request): RequestRecord => ({ ...request, status: 'expired' }));
+    // A turn that waited for the host is not one to go on with by itself: what it waited for is gone.
+    const waiting = new Set(requests.map((request) => request.turn));
     const turns = this.store
       .all<TurnRecord>('turn')
       .filter((turn) => turn.status === 'running')
@@ -1155,11 +1175,8 @@ export class Engine {
         endedAt: now,
         text: 'interrupted by a restart',
         failure: { kind: 'interrupted', sessionReusable: true },
+        cut: waiting.has(turn.id) ? 'waiting' : 'running',
       }));
-    const requests = this.store
-      .all<RequestRecord>('request')
-      .filter((request) => request.status === 'pending')
-      .map((request): RequestRecord => ({ ...request, status: 'expired' }));
     const allMessages = this.store.all<MessageRecord>('message');
     const messages = allMessages
       .filter((message) => message.status === 'queued')
@@ -1367,6 +1384,7 @@ export class Engine {
     if (!this.scheduling && !this.stopped) {
       this.scheduling = true;
       this.armSchedules();
+      if (this.options.autoContinue) this.continueRecovered();
     }
   }
 
@@ -1513,7 +1531,7 @@ export class Engine {
 
   private checkName(name: unknown): void {
     if (this.stopped) throw new Error(this.stoppedReason());
-    if (name === USER || name === SCHEDULE) throw new Error(`"${name}" is reserved`);
+    if (name === USER || name === SCHEDULE || name === ENGINE) throw new Error(`"${name}" is reserved`);
     if (typeof name !== 'string' || !/^[\w-]+$/.test(name)) throw new Error(`invalid agent name ${shown(name)}`);
     if (this.agents.has(name)) throw new Error(`agent "${name}" already exists`);
   }
@@ -2732,6 +2750,9 @@ export class Engine {
     // Stopping before anyone hears of it: no message may steer into it, and it delegates nothing more.
     current.interrupting = true;
     Engine.decide(current, INTERRUPTED, true);
+    // Stored: a turn asked to stop is not one to go on with after a restart.
+    const stopping = current.settled ? undefined : current.stopping();
+    if (stopping) this.commit(stopping);
     if (options.hold && !agent.record.held) {
       agent.record = { ...agent.record, held: true };
       this.commit({ type: 'agent', record: agent.record });
@@ -3308,6 +3329,11 @@ export class Engine {
         }
       },
       abandon: (reason) => abandon({ text: reason, isError: true }),
+      stopping: () => {
+        if (record.interrupting) return undefined;
+        record.interrupting = true;
+        return { type: 'turn', record: { ...record } };
+      },
     });
     // The message of a schedule reached a turn: the schedule's failures in a row are over.
     const fromSchedule = message.record.schedule !== undefined ? this.schedules.get(message.record.schedule) : undefined;
@@ -3680,6 +3706,116 @@ export class Engine {
     const target = this.historyEntry(record, sessionId, adapter);
     if (target.title === text) return;
     this.commit(...this.putConversations([{ ...target, title: text }]));
+  }
+
+  /**
+   * Goes on with the last turn of `agent` (of every agent in the engine when
+   * omitted) if a restart of the engine cut it short: queues a message of kind
+   * `continuation` that asks the agent to go on, carefully, with what it was
+   * doing. Not for a turn that waited for an answer to a request or had been
+   * asked to stop when it was cut, nor one whose task's delegator is gone; the
+   * same turn at most once (unless its continuation never started), and at most
+   * three continuations of a line of turns in five minutes. A task the turn
+   * carried out runs again with it, and its result goes to its delegator.
+   * Returns the messages queued. With `agent`, throws saying why it cannot.
+   */
+  continueInterrupted(agent?: string): MessageRecord[] {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    if (agent !== undefined) checkText(agent, 'agent');
+    const attempts = this.attempts;
+    const names = agent === undefined ? [...this.agents.keys()] : [agent];
+    const queued: MessageRecord[] = [];
+    for (const name of names) {
+      const plan = this.continuable(name);
+      if (typeof plan === 'string') {
+        if (agent !== undefined) throw new Error(plan);
+        continue;
+      }
+      // The user asks for it: as a message of the user, it starts the turn budget again.
+      this.turns = 0;
+      queued.push(this.sendContinuation(plan));
+      if (this.stopped) break;
+    }
+    this.saved(attempts);
+    return queued.map((record) => ({ ...record }));
+  }
+
+  /** `autoContinue`: the turns the restart just cut, and those whose continuation it dropped before they started. */
+  private continueRecovered(): void {
+    const turns = new Set([
+      ...this.recovered.turns.map((turn) => turn.id),
+      ...this.recovered.messages.flatMap((message) => (message.kind === 'continuation' && message.continues ? [message.continues.turn] : [])),
+    ]);
+    for (const name of [...this.agents.keys()]) {
+      if (this.stopped) return;
+      const plan = this.continuable(name);
+      if (typeof plan !== 'string' && turns.has(plan.turn.id)) this.sendContinuation(plan);
+    }
+  }
+
+  /**
+   * What continuing the last turn of `name` takes: that turn, the first of its
+   * line, and the task to carry on with it; or why it cannot be continued.
+   */
+  private continuable(name: string): { agent: AgentState; turn: TurnRecord; origin: number; task?: TaskRecord } | string {
+    const agent = this.agents.get(name);
+    if (!agent) return `unknown agent ${shown(name)}`;
+    if (agent.current || agent.record.busy) return `${name} is in the middle of a turn`;
+    const turns = this.store.all<TurnRecord>('turn').filter((turn) => turn.agent === name);
+    const turn = turns.reduce<TurnRecord | undefined>((last, one) => (!last || one.id > last.id ? one : last), undefined);
+    if (!turn || turn.cut === undefined) return `the last turn of ${name} was not cut short by a restart`;
+    if (turn.cut === 'waiting') return `the last turn of ${name} was waiting for an answer to a request when it was cut short`;
+    if (turn.interrupting) return `the last turn of ${name} had been asked to stop`;
+    const messages = this.store.all<MessageRecord>('message');
+    const continuations = messages.filter((message) => message.kind === 'continuation' && message.continues);
+    // One that reached a turn, or still waits for one, is the continuation: never a second.
+    if (continuations.some((message) => message.continues!.turn === turn.id && (message.status === 'queued' || message.status === 'started'))) {
+      return `the last turn of ${name} was already continued`;
+    }
+    const started = messages.find((message) => message.id === turn.messageId);
+    const origin = started?.kind === 'continuation' && started.continues ? started.continues.origin : turn.id;
+    const since = this.clock.now() - CONTINUATION_WINDOW_MS;
+    const recent = continuations.filter(
+      (message) => message.continues!.origin === origin && message.status !== 'rejected' && message.ts > since,
+    ).length;
+    if (recent >= MAX_CONTINUATIONS) {
+      return `the work of turn ${origin} of ${name} was already continued ${recent} times in ${CONTINUATION_WINDOW_MS / 60_000} minutes; it may be what stops the engine`;
+    }
+    const first = origin === turn.id ? turn : this.store.get<TurnRecord>('turn', String(origin));
+    const task = first && this.store.all<TaskRecord>('task').find((one) => one.messageId === first.messageId);
+    if (task && task.from !== USER && !this.agents.has(task.from)) {
+      return `the last turn of ${name} carried out a task of ${task.from}, which is not in the engine`;
+    }
+    // Only a task the restart ended goes on; one that ended otherwise (cancelled, say) stays as it is.
+    const revived = task?.status === 'interrupted' && task.failure?.kind === 'interrupted' ? task : undefined;
+    return { agent, turn, origin, task: revived };
+  }
+
+  /** Queues the continuation `plan` describes, with the task it carries on, in one write. */
+  private sendContinuation(plan: { agent: AgentState; turn: TurnRecord; origin: number; task?: TaskRecord }): MessageRecord {
+    const { agent, turn, origin } = plan;
+    const message: Message = {
+      record: {
+        ...this.message(ENGINE, agent.spec.name, 'continuation', CONTINUATION_TEXT, 'queued'),
+        // On the clock of the schedules: the limit of continuations in a window goes by it.
+        ts: this.clock.now(),
+        continues: { turn: turn.id, origin },
+      },
+    };
+    const changes: RecordChange[] = [this.place(agent, message)];
+    if (plan.task) {
+      // Running again, as the turn that carries it out; its end wakes its delegator, as before the restart.
+      const { result: _result, failure: _failure, endedAt: _ended, wake: _wake, ...rest } = plan.task;
+      const record: TaskRecord = { ...rest, status: 'running', delivered: false };
+      const owner = record.from === USER ? undefined : this.agents.get(record.from);
+      const task: TaskState = { record, owner, message };
+      message.task = task;
+      this.tasks.set(record.id, task);
+      changes.push({ type: 'task', record });
+    }
+    this.commit(...changes);
+    this.pump(agent);
+    return message.record;
   }
 
   /**
@@ -4219,13 +4355,14 @@ export class Engine {
       '- task_cancel(taskId): stops a task you delegated (and what it delegated in turn); returns how it ended.',
       '- schedule_message(text, inSeconds? | at?): has the text come back to you as a new message later, in inSeconds seconds or at the instant at (ISO 8601); for "wake me up later". Returns its scheduleId. End your turn after it if nothing else is left.',
       '- list_schedules() and cancel_schedule(scheduleId): the messages you scheduled for yourself, and taking one back.',
-      'Every turn you receive starts with a header line "[relay from=<sender> kind=<ask|send|task|task_result|scheduled>]".',
+      'Every turn you receive starts with a header line "[relay from=<sender> kind=<ask|send|task|task_result|scheduled|continuation>]".',
       'A line "[relay attachments]" right after it lists files the user attached, with their paths on disk.',
       'kind=ask: the sender is blocked waiting. Your final message of the turn is returned to it verbatim, so make it the complete answer and do not call ask/send just to reply.',
       'kind=send: nobody is waiting. If the sender needs to hear back, use send.',
       'kind=task: the sender delegated this task to you and is not waiting. Your final message of the turn is the task\'s result, delivered to it by itself: make it complete, and do not call ask/send just to reply.',
       'kind=task_result: the results of tasks you delegated. Nobody waits for your answer; use them in your work.',
       'kind=scheduled: a message the user or you scheduled earlier, come due now; a line "[relay schedule]" says which. Nobody waits for your answer.',
+      'kind=continuation: the engine restarted while you worked on your last turn; go on with it as the message says. Whoever was waiting for that turn is no longer waiting, except the agent that delegated a task to you: it gets your final message as the task\'s result.',
       'A turn without that header is a command the user ran on you directly; your final message goes to the user.',
       'The other agents do not see your conversation: put all the context they need in the message itself.',
     ]

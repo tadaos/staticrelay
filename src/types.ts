@@ -406,14 +406,23 @@ export interface AgentSpec {
  *   delegated (`tasks`); from the agent that carried out the first of them.
  * - scheduled: the text of a schedule (`ScheduleRecord`) that came due; from
  *   `schedule`. Nobody waits.
+ * - continuation: the engine asks the agent to go on with a turn a restart
+ *   cut short (`continues`); from `engine`. Nobody waits.
  *
  * Only `ask` and `send` come from clients and agents; the others are made by
  * the engine alone.
  */
-export type MessageKind = 'ask' | 'send' | 'task' | 'task_result' | 'scheduled';
+export type MessageKind = 'ask' | 'send' | 'task' | 'task_result' | 'scheduled' | 'continuation';
 
 /** Who a message of a schedule comes from (`MessageRecord.from`); no agent may have this name. */
 export const SCHEDULE = 'schedule';
+
+/** Who the engine's own messages come from (a continuation); no agent may have this name. */
+export const ENGINE = 'engine';
+
+/** What a message of kind `continuation` says to the agent. */
+export const CONTINUATION_TEXT =
+  'Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.';
 
 /**
  * When a schedule comes due:
@@ -612,6 +621,12 @@ export interface MessageRecord {
   attachments?: MessageAttachment[];
   /** Of a `scheduled` message: the schedule that queued it. */
   schedule?: number;
+  /**
+   * Of a `continuation`: the turn a restart cut short that it goes on with, and
+   * the first turn of that line (the one it continues, unless that one was a
+   * continuation too).
+   */
+  continues?: { turn: number; origin: number };
 }
 
 /**
@@ -673,6 +688,14 @@ export interface TurnRecord {
   costUsd?: number;
   /** Tokens the turn spent, when the agent said. */
   usage?: TokenUsage;
+  /** It was asked to stop (an interrupt, or a cancel of its task) before it ended. */
+  interrupting?: boolean;
+  /**
+   * A restart of the engine ended it while it ran (`running`), or while it
+   * waited for the host to answer a request (`waiting`). Only the first can be
+   * continued (`turn.continue`).
+   */
+  cut?: 'running' | 'waiting';
 }
 
 /**

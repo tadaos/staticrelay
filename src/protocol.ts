@@ -207,7 +207,13 @@ export type Command =
   /** Takes a schedule out (`removed`): it never runs again. */
   | { type: 'schedule.remove'; scheduleId: number }
   /** Runs a schedule now, as if it came due; its next run counts from now (a `once` is then off). */
-  | { type: 'schedule.run'; scheduleId: number };
+  | { type: 'schedule.run'; scheduleId: number }
+  /**
+   * Goes on with the last turn of `agent` (of every agent when omitted) that a
+   * restart of the engine cut short: queues a message of kind `continuation`.
+   * With `agent`, refused saying why when it cannot.
+   */
+  | { type: 'turn.continue'; agent?: string };
 
 export interface Methods {
   /**
@@ -254,6 +260,8 @@ export type CommandResult =
   | { type: 'attachment.add'; attachment: Attachment }
   | { type: 'attachment.read'; attachment: Attachment; data: string }
   | { type: 'schedule.add' | 'schedule.update' | 'schedule.remove' | 'schedule.run'; schedule: ScheduleRecord }
+  /** The continuation messages queued. */
+  | { type: 'turn.continue'; messageIds: number[] }
   | {
       type: Exclude<
         Command['type'],
@@ -267,6 +275,7 @@ export type CommandResult =
         | 'schedule.update'
         | 'schedule.remove'
         | 'schedule.run'
+        | 'turn.continue'
       >;
     };
 
