@@ -11,6 +11,7 @@
  */
 import type {
   AdapterCapabilities,
+  AgentModel,
   ApprovalDecision,
   Attachment,
   Delivery,
@@ -41,6 +42,8 @@ export type {
   AgentRecord,
   AgentStatus,
   CommandsRecord,
+  AgentModel,
+  ModelsRecord,
   ConversationRecord,
   ConversationRef,
   InteractionMode,
@@ -188,7 +191,15 @@ export type Command =
    */
   | { type: 'session.forget'; agent: string; sessionId: string; adapter?: string }
   /** Gives a conversation of the agent's history a title (one line, at most 200 characters); `adapter` as in `session.forget`. */
-  | { type: 'session.rename'; agent: string; sessionId: string; title: string; adapter?: string };
+  | { type: 'session.rename'; agent: string; sessionId: string; title: string; adapter?: string }
+  /**
+   * Starts the CLI of the adapter the server knows by the name `adapter` only to
+   * read the models it offers (no turn, no tokens), stores them as the catalog
+   * of its kind (`ModelsRecord`, `models` event) and answers with them. Refused
+   * for an adapter the server does not know or that cannot list its models, and
+   * when the CLI fails. Two at once for the same kind share one run of the CLI.
+   */
+  | { type: 'models.refresh'; adapter: string };
 
 export interface Methods {
   /**
@@ -234,10 +245,17 @@ export type CommandResult =
   | { type: 'task.cancel'; task: TaskRecord }
   | { type: 'attachment.add'; attachment: Attachment }
   | { type: 'attachment.read'; attachment: Attachment; data: string }
+  | { type: 'models.refresh'; models: AgentModel[] }
   | {
       type: Exclude<
         Command['type'],
-        'message.send' | 'turn.interrupt' | 'task.start' | 'task.cancel' | 'attachment.add' | 'attachment.read'
+        | 'message.send'
+        | 'turn.interrupt'
+        | 'task.start'
+        | 'task.cancel'
+        | 'attachment.add'
+        | 'attachment.read'
+        | 'models.refresh'
       >;
     };
 
