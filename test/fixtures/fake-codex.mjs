@@ -104,7 +104,7 @@
 // running one is refused and changes nothing.
 // `model/list` answers with two models and a hidden one; with --models=pages in three pages,
 // --models=alt another list, --models=many 5000 models with long texts, --models=junk a text
-// instead of a list, --models=endless a cursor on every page, --models=unknown an error, as a
+// instead of a list (after lines that are not the answer), --models=endless a cursor on every page, --models=unknown an error, as a
 // Codex without the method, --models=mute never. --mute-initialize, as above. --stdin-log=<file>
 // appends to <file> the command line, as it starts, and every line that comes in.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -163,7 +163,7 @@ const finished = (turnId, item) => send({ method: 'item/completed', params: { tu
 const inputLog = process.argv.find((arg) => arg.startsWith('--input-log='))?.slice(12);
 
 const stdinLog = process.argv.find((arg) => arg.startsWith('--stdin-log='))?.slice(12);
-if (stdinLog) appendFileSync(stdinLog, `${JSON.stringify({ argv: process.argv.slice(2) })}\n`);
+if (stdinLog) appendFileSync(stdinLog, `${JSON.stringify({ argv: process.argv.slice(2), pid: process.pid })}\n`);
 const modelsArg = process.argv.find((arg) => arg.startsWith('--models='))?.slice(9);
 const fakeModel = (model, extra = {}) => ({
   id: model,
@@ -189,6 +189,9 @@ const modelList = (message) => {
     case 'unknown':
       return send({ id: message.id, error: { code: -32600, message: 'Invalid request: unknown variant `model/list`' } });
     case 'junk':
+      // Lines that are not the answer come first.
+      process.stdout.write('null\n[1]\nnot json\n');
+      send({ id: message.id + 100, result: { data: [] } });
       return send({ id: message.id, result: { data: 'junk', nextCursor: null } });
     case 'many':
       return send({

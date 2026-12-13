@@ -195,7 +195,7 @@ const logInput = (message) => {
 };
 
 const stdinLog = process.argv.find((arg) => arg.startsWith('--stdin-log='))?.slice(12);
-if (stdinLog) appendFileSync(stdinLog, `${JSON.stringify({ argv: process.argv.slice(2) })}\n`);
+if (stdinLog) appendFileSync(stdinLog, `${JSON.stringify({ argv: process.argv.slice(2), pid: process.pid })}\n`);
 const modelsArg = process.argv.find((arg) => arg.startsWith('--models='))?.slice(9);
 const models =
   modelsArg === 'none'

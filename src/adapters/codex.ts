@@ -613,8 +613,8 @@ export class CodexAdapter implements AgentAdapter {
       begin: (child) =>
         ask(child, 'initialize', { clientInfo: { name: 'staticrelay', title: 'staticRelay', version: '0.2.0' }, capabilities: null }),
       onJson: (value, child) => {
-        const message = value as Incoming;
-        if (message?.method !== undefined || message.id !== waiting) return undefined;
+        const message = value as Incoming | null;
+        if (typeof message !== 'object' || message === null || message.method !== undefined || message.id !== waiting) return undefined;
         const method = waiting === 1 ? 'initialize' : 'model/list';
         if (message.error || typeof message.result !== 'object' || message.result === null) {
           throw new Error(`codex app-server refused ${method}: ${String(message.error?.message ?? 'no result')}`.slice(0, 500));
