@@ -153,8 +153,15 @@ const refusesReviewer = (message, turn) => {
 const started = (turnId, item) => send({ method: 'item/started', params: { turnId, item } });
 const finished = (turnId, item) => send({ method: 'item/completed', params: { turnId, item } });
 
+// With --input-log=<file> the input of every turn/start and turn/steer is appended to <file>.
+// With --no-images a turn/start with a localImage is refused.
+const inputLog = process.argv.find((arg) => arg.startsWith('--input-log='))?.slice(12);
+
 createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line);
+  if (inputLog && (message.method === 'turn/start' || message.method === 'turn/steer')) {
+    appendFileSync(inputLog, `${JSON.stringify({ method: message.method, input: message.params.input })}\n`);
+  }
   switch (message.method) {
     case 'initialize':
       if (process.argv.includes('--mute-initialize')) break;
@@ -344,6 +351,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     }
     case 'turn/start': {
       const refuse = (text) => send({ id: message.id, error: { code: -32600, message: text } });
+      // --no-images: a version without image inputs (the wording is a guess).
+      if (process.argv.includes('--no-images') && message.params.input.some((item) => item.type === 'localImage')) {
+        refuse('Invalid request: unknown variant `localImage`, expected one of `text`, `image`');
+        break;
+      }
       const { collaborationMode, approvalsReviewer } = message.params;
       if (refusesReviewer(message, true)) break;
       if (collaborationMode && (!experimental || process.argv.includes('--no-plan'))) {
