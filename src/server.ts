@@ -191,7 +191,11 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         };
       case 'task.start': {
         if ('attachments' in command) throw new Refusal('bad_request', 'a task carries no attachments');
-        const task = engine.delegate(text(command.to, 'to'), text(command.text, 'text'));
+        const task = engine.delegate(
+          text(command.to, 'to'),
+          text(command.text, 'text'),
+          command.outputSchema !== undefined ? { outputSchema: command.outputSchema } : {},
+        );
         return { type: command.type, taskId: task.id, messageId: task.messageId };
       }
       case 'task.cancel':

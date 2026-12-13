@@ -149,9 +149,11 @@ export type Command =
   | { type: 'turn.interrupt'; agent?: string; hold?: boolean; tasks?: boolean }
   /**
    * The user hands `text` to agent `to` as a task (`TaskRecord`): a turn of it
-   * whose answer is the task's result. Also lets a held agent go on.
+   * whose answer is the task's result. Also lets a held agent go on. With
+   * `outputSchema`, as in `message.send`: the task ends with the value its turn
+   * handed to `submit_output` in `TaskRecord.output`, or fails as `output`.
    */
-  | { type: 'task.start'; to: string; text: string }
+  | { type: 'task.start'; to: string; text: string; outputSchema?: JsonSchema }
   /**
    * Stops a task: taken out of the queue, or its turn interrupted along with
    * what that turn delegated. The answer comes once it ended, with the task as

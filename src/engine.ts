@@ -480,7 +480,7 @@ function checkRole(value: unknown): string {
 export const WAKE_RESULT_BYTES = 16 * 1024;
 
 /** `text` cut to `WAKE_RESULT_BYTES`, never inside a character, saying so where it was cut. */
-function clipped(text: string, task: number): string {
+function clipped(text: string, task: number, what = 'result'): string {
   if (Buffer.byteLength(text) <= WAKE_RESULT_BYTES) return text;
   let bytes = 0;
   let end = 0;
@@ -489,7 +489,7 @@ function clipped(text: string, task: number): string {
     if (bytes > WAKE_RESULT_BYTES) break;
     end += char.length;
   }
-  return `${text.slice(0, end)}\n[cut at ${WAKE_RESULT_BYTES / 1024} KiB: task_status ${task} gives the whole result]`;
+  return `${text.slice(0, end)}\n[cut at ${WAKE_RESULT_BYTES / 1024} KiB: task_status ${task} gives the whole ${what}]`;
 }
 
 /** What wakes the agent that delegated tasks: which ones, what was asked, and how each ended. */
@@ -497,9 +497,11 @@ function wakeText(results: TaskRecord[]): string {
   const blocks = results.map((task) => {
     const head = `Task ${task.id}, delegated to ${task.to}: ${titleOf(task.text, 160) ?? ''}`;
     const result = clipped(task.result ?? '', task.id);
+    // The structured output, as JSON, under the same cut as the result.
+    const output = 'output' in task ? `\nStructured output (JSON):\n${clipped(JSON.stringify(task.output), task.id, 'output')}` : '';
     switch (task.status) {
       case 'completed':
-        return `${head}\nCompleted. Result:\n${result}`;
+        return `${head}\nCompleted. Result:\n${result}${output}`;
       case 'cancelled':
         return `${head}\nCancelled: ${result}`;
       case 'interrupted':
@@ -2311,9 +2313,13 @@ export class Engine {
    * is the task's result (nobody is woken with it: it stays in the record).
    * Returns the task as it is now. Throws if it cannot be delivered.
    */
-  delegate(to: string, text: string): TaskRecord {
+  delegate(to: string, text: string, options: { outputSchema?: JsonSchema } = {}): TaskRecord {
     this.turns = 0;
-    return this.delegateAs(undefined, { task: text, agent: to }).record;
+    return this.delegateAs(undefined, {
+      task: text,
+      agent: to,
+      ...(options.outputSchema !== undefined ? { outputSchema: options.outputSchema } : {}),
+    }).record;
   }
 
   /**
@@ -2328,6 +2334,9 @@ export class Engine {
     // A task is text only: attachments are for messages of the user.
     if ('attachments' in request) throw new Error('a task carries no attachments');
     const text = checkText(request.task, 'task');
+    // The same check and limits as a schema the user gives: before anything is stored.
+    const outputSchema = request.outputSchema;
+    if (outputSchema !== undefined) checkSchema(outputSchema);
     const from = owner?.spec.name ?? USER;
     let turn: number | undefined;
     if (owner) {
@@ -2362,7 +2371,8 @@ export class Engine {
       target.record = { ...target.record, held: undefined };
       changes.push({ type: 'agent', record: target.record });
     }
-    const message: Message = { record: this.message(from, target.spec.name, 'task', text, 'queued') };
+    const fresh = this.message(from, target.spec.name, 'task', text, 'queued');
+    const message: Message = { record: outputSchema !== undefined ? { ...fresh, outputSchema } : fresh };
     const record: TaskRecord = {
       id: this.nextTaskId++,
       from,
@@ -3336,7 +3346,10 @@ export class Engine {
       setOutput: (value) => {
         if (over) return false;
         record.output = value;
-        this.commit({ type: 'turn', record: { ...record } });
+        // The task the turn carries out has it too, in the same write.
+        const task = message.task;
+        if (task && !task.ended) task.record = { ...task.record, output: value };
+        this.commit({ type: 'turn', record: { ...record } }, ...(task && !task.ended ? [{ type: 'task' as const, record: task.record }] : []));
         return true;
       },
       note: (event) => {

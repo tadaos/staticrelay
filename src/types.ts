@@ -602,6 +602,11 @@ export interface TaskRecord {
   child?: boolean;
   /** The `task_result` message that carries its result to `from`, once there is one. */
   wake?: number;
+  /**
+   * The structured output its turn handed to `submit_output`, when the task was
+   * given an `outputSchema` (in its message's `outputSchema`). Stored as it comes.
+   */
+  output?: unknown;
 }
 
 export interface TurnRecord {
