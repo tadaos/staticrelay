@@ -31,7 +31,7 @@ const secretAsked = (event: EngineEvent): Secret | undefined =>
 
 function open(options: ConstructorParameters<typeof Engine>[0] = {}) {
   const workDir = options.workDir ?? tempDir();
-  const engine = new Engine({ approvals: true, ...options, workDir });
+  const engine = new Engine({ approvals: true, secretRequests: true, ...options, workDir });
   engines.push(engine);
   const events: EngineEvent[] = [];
   engine.on((event) => events.push(event));

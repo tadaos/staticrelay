@@ -9,6 +9,7 @@ import { CodexAdapter } from './adapters/codex.ts';
 import { Engine } from './engine.ts';
 import { PROTOCOL_VERSION, type ConnectionFile } from './protocol.ts';
 import { createRenderer, short } from './render.ts';
+import { terminalReader } from './terminal.ts';
 import { startServer } from './server.ts';
 import {
   USER,
@@ -23,6 +24,8 @@ import {
 
 interface Config {
   maxTurns?: number;
+  /** `strelay serve`: the clients answer secret requests (see `EngineOptions.secretRequests`). */
+  secretRequests?: boolean;
   turnTimeoutMs?: number;
   maxDepth?: number;
   maxChildren?: number;
@@ -64,6 +67,9 @@ Ctrl+C interrompe os turnos em andamento; Ctrl+C de novo encerra.
 
   --dir          pasta base (padrao: a do config, ou a atual)
   --port         porta (padrao: uma livre)
+  --secret-requests  os clientes respondem pedidos de segredo (o mesmo que
+                 "secretRequests": true no config); sem isso, o agente que pede
+                 um segredo e recusado na hora
   --token-stdin  le o token de acesso da primeira linha do stdin e encerra
                  quando o stdin fechar; sem isso, gera um token e o grava com
                  a porta em <pasta>/.relay/server.json`;
@@ -87,54 +93,14 @@ function parseAnswer(answer: string, question: UserQuestion): string[] {
 
 /** Answers approval requests and agent questions on the terminal, one at a time. */
 function terminalHost(engine: Engine): { close(): void } {
-  const rl = createInterface({ input: process.stdin });
-  const buffered: string[] = [];
-  let waiter: ((line: string | undefined) => void) | undefined;
-  let closed = false;
-
-  rl.on('line', (line) => {
-    if (waiter) waiter(line);
-    else buffered.push(line);
-  });
-  rl.on('close', () => {
-    closed = true;
-    waiter?.(undefined);
-  });
-
-  const nextLine = (): Promise<string | undefined> => {
-    if (buffered.length > 0) return Promise.resolve(buffered.shift());
-    if (closed) return Promise.resolve(undefined);
-    return new Promise((res) => {
-      waiter = (line) => {
-        waiter = undefined;
-        res(line);
-      };
-    });
-  };
-
-  /**
-   * A line typed without showing it. On a terminal the echo is turned off (raw
-   * mode) and backspace is applied here; piped, nothing is echoed anyway.
-   */
+  // Ctrl+C typed while a secret is read (raw mode, no signal): refused, then handled as any Ctrl+C.
+  const reader = terminalReader(process.stdin, () => process.emit('SIGINT'));
+  const { nextLine } = reader;
   const hiddenLine = async (): Promise<string | undefined> => {
-    const tty = process.stdin.isTTY === true;
-    if (tty) process.stdin.setRawMode(true);
     try {
-      const line = await nextLine();
-      if (line === undefined || !tty) return line;
-      // Ctrl+C in raw mode comes as a character: it means no.
-      if (line.includes('\u0003')) return undefined;
-      let typed = '';
-      for (const char of line) {
-        if (char === '\u007f' || char === '\b') typed = typed.slice(0, -1);
-        else typed += char;
-      }
-      return typed;
+      return await reader.hiddenLine();
     } finally {
-      if (tty) {
-        process.stdin.setRawMode(false);
-        process.stdout.write('\n');
-      }
+      if (process.stdin.isTTY) process.stdout.write('\n');
     }
   };
 
@@ -203,13 +169,14 @@ function terminalHost(engine: Engine): { close(): void } {
     }
   });
 
-  return { close: () => rl.close() };
+  return { close: () => reader.close() };
 }
 
 interface ServeFlags {
   dir?: string;
   port?: string;
   'token-stdin'?: boolean;
+  'secret-requests'?: boolean;
 }
 
 async function serve(configArg: string | undefined, flags: ServeFlags): Promise<number> {
@@ -243,6 +210,7 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
     workDir,
     dbPath,
     approvals: true,
+    secretRequests: flags['secret-requests'] === true || config.secretRequests === true,
     onFailure: (failure) => {
       failed = failure;
       console.error(`o estado nao pode ser gravado; encerrando: ${failure.message}`);
@@ -336,6 +304,7 @@ async function main(): Promise<number> {
       dir: { type: 'string' },
       port: { type: 'string' },
       'token-stdin': { type: 'boolean' },
+      'secret-requests': { type: 'boolean' },
     },
   });
   const [command, configArg, ...rest] = positionals;
@@ -361,6 +330,8 @@ async function main(): Promise<number> {
     workDir,
     dbPath,
     approvals: true,
+    // The terminal answers secret requests itself.
+    secretRequests: true,
   });
   for (const turn of engine.recovered.turns) {
     console.log(`  [${turn.agent}] turno ${turn.id} estava em andamento quando o motor parou: interrompido pelo reinicio`);

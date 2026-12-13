@@ -203,7 +203,7 @@ test('task.start with an outputSchema in the server; an unsupported one is rejec
 });
 
 test('request_secret and submit_output refuse arguments they do not know', async () => {
-  const { engine, events } = await open({ approvals: true });
+  const { engine, events } = await open({ approvals: true, secretRequests: true });
   const answers: ToolAnswer[] = [];
   let url = '';
   const { adapter } = bridged(async ({ input, tool }) => {
@@ -222,7 +222,7 @@ test('request_secret and submit_output refuse arguments they do not know', async
 });
 
 test('removing an agent expires its pending secret request with it and removes the files of its turn', async () => {
-  const { engine, events } = await open({ approvals: true });
+  const { engine, events } = await open({ approvals: true, secretRequests: true });
   const answers: ToolAnswer[] = [];
   let path: string | undefined;
   const { adapter } = bridged(async ({ tool }) => {

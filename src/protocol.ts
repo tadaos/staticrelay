@@ -229,6 +229,12 @@ export interface Methods {
       version: string;
       /** What each adapter a client may create agents with does, by name. */
       adapters: Record<string, AdapterCapabilities>;
+      /**
+       * The host takes secret requests: requests of `kind: "secret"` may come,
+       * to answer with `request.secret` or refuse with `request.answer`. Absent
+       * or false: none ever comes (the agent's `request_secret` is refused).
+       */
+      secretRequests?: boolean;
     };
   };
   /**

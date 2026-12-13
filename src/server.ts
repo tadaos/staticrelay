@@ -98,7 +98,13 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
       }
     }),
   );
-  const welcome: Methods['auth']['result'] = { ok: true, protocol: PROTOCOL_VERSION, version: VERSION, adapters: capabilities };
+  const welcome: Methods['auth']['result'] = {
+    ok: true,
+    protocol: PROTOCOL_VERSION,
+    version: VERSION,
+    adapters: capabilities,
+    secretRequests: engine.secretRequests,
+  };
 
   /** A field a client must give as a non-empty string. */
   const text = (value: unknown, field: string): string => {

@@ -5,7 +5,7 @@ import { USER } from '../../src/types.ts';
 import { bridged } from '../bridged.ts';
 
 const [workDir] = process.argv.slice(2);
-const engine = new Engine({ workDir, approvals: true });
+const engine = new Engine({ workDir, approvals: true, secretRequests: true });
 await engine.start();
 const { adapter } = bridged(async ({ tool }) => {
   const answer = await tool('request_secret', { label: 'k', reason: 'r' });

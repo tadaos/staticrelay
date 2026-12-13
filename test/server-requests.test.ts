@@ -19,7 +19,7 @@ afterEach(async () => {
 async function setup(script: Parameters<typeof bridged>[0]) {
   const workDir = mkdtempSync(join(tmpdir(), 'strelay-'));
   closers.push(() => rmSync(workDir, { recursive: true, force: true }));
-  const engine = new Engine({ approvals: true, workDir, dbPath: join(workDir, 'state.db') });
+  const engine = new Engine({ approvals: true, secretRequests: true, workDir, dbPath: join(workDir, 'state.db') });
   await engine.start();
   const { adapter } = bridged(script);
   const server = await startServer(engine, { token: TOKEN, adapters: { fake: () => adapter } });
