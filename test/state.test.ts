@@ -77,6 +77,7 @@ function replica() {
         commands: of('commands'),
         conversations: of('conversation'),
         tasks: of('task'),
+        schedules: of('schedule'),
       } as Snapshot;
     },
   };

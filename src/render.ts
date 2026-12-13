@@ -1,5 +1,5 @@
 /** How `strelay` shows the engine's events on the terminal. */
-import type { ApprovalDecision, EngineEvent, FailureKind, TaskRecord, TurnRecord } from './types.ts';
+import type { ApprovalDecision, EngineEvent, FailureKind, ScheduleRecord, TaskRecord, TurnRecord } from './types.ts';
 
 export function short(value: unknown, max = 300): string {
   const text = typeof value === 'string' ? value : JSON.stringify(value);
@@ -59,6 +59,19 @@ function renderTurn(turn: TurnRecord): string {
   return `  [${turn.agent}] turno ${turn.id} ${status} (${seconds}s${cost}${tokens}): ${short(turn.text ?? '', 600)}`;
 }
 
+function renderSchedule(schedule: ScheduleRecord, known: boolean): string | undefined {
+  const head = `  [agendamento ${schedule.id}] ${schedule.agent}`;
+  if (schedule.removed) return `${head}: removido`;
+  if (!known) {
+    const next = schedule.nextRunAt === undefined ? 'desligado' : `proximo em ${new Date(schedule.nextRunAt).toLocaleString('pt-BR')}`;
+    return `${head} (${schedule.createdBy}, ${next}): ${short(schedule.text, 200)}`;
+  }
+  // A run that queued its message shows as the message.
+  if (schedule.lastStatus === 'skipped') return `${head}: pulado: ${schedule.lastError ?? ''}`;
+  if (schedule.lastStatus === 'failed') return `${head}: falhou: ${schedule.lastError ?? ''}`;
+  return undefined;
+}
+
 /**
  * What the terminal shows of each event, as one line or nothing. Keeps what it
  * already announced: a running turn may come again (once it knows its conversation).
@@ -67,7 +80,17 @@ export function createRenderer(): (event: EngineEvent) => string | undefined {
   const announced = new Set<number>();
   /** Tasks shown running, until they end: a record stored again (a new text) says nothing new. */
   const running = new Set<number>();
+  /** Schedules already shown, with the run last shown of each: a record stored again for nothing new says nothing. */
+  const schedules = new Map<number, string>();
   return (event) => {
+    if (event.type === 'schedule') {
+      const { id, lastRunAt, lastStatus, removed } = event.record;
+      const mark = `${lastRunAt}/${lastStatus}/${removed}`;
+      const seen = schedules.get(id);
+      if (seen === mark) return undefined;
+      schedules.set(id, mark);
+      return renderSchedule(event.record, seen !== undefined);
+    }
     if (event.type === 'task') {
       const { id, status, delivered } = event.record;
       if (status === 'running') {

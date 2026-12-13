@@ -98,6 +98,7 @@ O `node:sqlite` ainda emite um aviso de recurso experimental. A CLI o silencia; 
 - **Usuário:** o pseudoagente `user`. Um `send` para ele vira uma mensagem entregue; um `ask` para ele só funciona se o host responder (`onUserAsk`, ou um pedido de pergunta no modo servidor).
 - **Pares:** `peers` limita com quem um agente pode falar. Sem `peers`, ele alcança todos.
 - **Sessão viva:** o processo de cada agente fica de pé entre os turnos, então só o primeiro turno paga o arranque. Ele é fechado depois de 10 minutos sem turno e reaberto na mensagem seguinte; se morrer, o motor abre outro. Em todos os casos a conversa continua pelo id de sessão. Um agente nunca tem dois processos ao mesmo tempo. Uma sessão nova com o mesmo nome (inclusive a de um agente restaurado ou adicionado de novo) só abre depois de confirmada a saída do processo da anterior, termine ela como terminar: fechada pelo motor (remoção, troca de conversa, `agent.update`), encerrada pelo próprio adaptador, ou com o processo morto sozinho. A mensagem espera na fila enquanto isso, e `idle()` conta essa espera. Passado o prazo de graça da interrupção (10 s), o motor mata a árvore do processo antigo e espera mais até 5 s; se nem assim ele sair, a mensagem não abre sessão: o turno falha como `transport`, dizendo que o processo anterior do agente não encerrou (a seguinte tenta de novo). `stop()` abandona na hora qualquer espera dessas (a mensagem que esperava é descartada, como o resto da fila), mata de uma vez todos os processos ainda vivos e espera a saída de todos juntos, com um teto só de 5 s contado do começo do `stop()`. Depois que `stop()` resolve, não sobra temporizador do motor segurando o Node, nem trabalho dele agendado (como a interrupção que segue uma recusa `cancel`). Se um processo não sair nem depois desse teto, `stop()` resolve mesmo assim e ele pode continuar vivo (e segurar o programa, se for filho dele): o motor já tentou matá-lo e não tem mais o que fazer.
+- **Agendamento:** uma mensagem que o motor entrega sozinho a um agente quando chega a hora: uma vez, a cada intervalo ou todo dia num horário. O host agenda para qualquer agente; um agente agenda só para si, uma vez ("me acorde depois"). Veja [Agendamentos](#agendamentos).
 - **Comandos do agente:** uma mensagem do usuário que começa com `/nome` roda o comando do próprio CLI do agente (veja "Comandos e status do agente").
 - **Conversa:** o que o CLI do agente lembra, guardado pelo próprio CLI e achado pelo id de sessão. Um agente está numa conversa de cada vez e guarda as anteriores num histórico, ao qual pode voltar; outro agente pode começar com uma cópia dela (veja [Conversas](#conversas)).
 - **Proteções:**
@@ -295,7 +296,7 @@ Um agente entrega trabalho a outro e segue com o seu: o resultado chega sozinho 
 
 **A tarefa.** O registro `task { id, from, to, messageId, text, status, result?, failure?, createdAt, endedAt?, delivered, turn?, child?, wake? }`. Ela é um turno comum de `to`, começado por uma mensagem de `kind: "task"` de `from`, e termina quando esse turno termina: `completed` com a resposta em `result`; `failed` ou `interrupted` com a explicação em `result` (a mesma que um `ask` daria) e a classe em `failure`; `cancelled` quando foi parada. `turn` é o turno de `from` em que foi delegada (ausente quando foi o usuário). Uma tarefa não deixa ninguém esperando: a proteção contra ciclo de `ask` não entra. `maxTurns` conta os turnos de tarefas e de despertares como os outros.
 
-Uma tarefa nunca roda como comando do CLI: um texto que começa com `/` vai como mensagem comum, venha de um agente ou do usuário. E só o motor cria mensagens `task` e `task_result`: `message.send`, `submit`, `dispatch` e `ask` aceitam só `ask` e `send`. Tarefas e avisos são só texto: `delegate` e `task.start` recusam anexos.
+Uma tarefa nunca roda como comando do CLI: um texto que começa com `/` vai como mensagem comum, venha de um agente ou do usuário. E só o motor cria mensagens `task`, `task_result` e `scheduled`: `message.send`, `submit`, `dispatch` e `ask` aceitam só `ask` e `send`. Tarefas e avisos são só texto: `delegate` e `task.start` recusam anexos.
 
 Toda tarefa termina, por qualquer caminho: mensagem descartada da fila (a parada do motor, a remoção de quem executa), turno abandonado (tempo-limite, remoção, parada), processo morto. Parada pelo motor, ela termina `interrupted`; depois de um pedido de cancelamento, um fim sem resposta conta como `cancelled`. Uma tarefa tem um desfecho só, mesmo cancelada no instante em que termina.
 
@@ -331,6 +332,53 @@ Tudo isso vai numa gravação só: o filho, a mensagem e a tarefa (e a lista nov
 **Gravação.** O que o motor adia para depois de uma gravação (entregar um aviso, um `steer`, interromper um turno, começar o próximo) só roda enquanto nenhuma gravação falhou: a partir da falha, o que sobra é descartado, menos o que solta quem espera (as rejeições e a recusa de fim de turno aos pedidos pendentes, aprovações e perguntas, que o adaptador recebe gravada ou não a expiração), e os processos ficam por conta do encerramento; e confere, na hora, que ainda vale: o agente existe, a mensagem está como estava, o motor não parou. Depois de uma falha de gravação, nenhuma sessão abre e nenhum turno começa. Um método nunca devolve um desfecho que não foi gravado (inclusive uma recusa: se a gravação dela falhou, vem o `StateFailure`); toda promessa de um método público que resolveria depois de uma falha de gravação rejeita com ela: se a gravação de `delegate`, `cancelTask`, `interrupt`, `removeAgent`, `updateAgent`, `submit`/`dispatch`/`ask` do usuário, `editMessage` ou `cancelMessage` falha, o método lança (ou rejeita com) o `StateFailure`, e pela ponte a ferramenta devolve erro com a causa. Ao parar, a ponte espera (até 1 s) as respostas em curso saírem antes de fechar as conexões. `interrupt` com `tasks` grava a retenção e todos os cancelamentos juntos; a remoção de um agente com filhos também.
 
 **Depois de uma queda**, a tarefa que não tinha terminado vira `interrupted`, sem despertar (o motor não reenvia nada sozinho); `engine.recovered.tasks` as lista.
+
+## Agendamentos
+
+Uma mensagem que o motor entrega sozinho a um agente quando chega a hora. O registro `schedule { id, agent, text, when, fresh?, enabled, nextRunAt?, lastRunAt?, lastStatus?, lastError?, runs, failures?, createdBy, createdAt, removed? }` guarda o agendamento e como foi a última execução; a fotografia o traz em `schedules`, e cada mudança vem como evento `schedule`.
+
+**Quando** (`when`):
+
+| `type` | Campos | Vence |
+|---|---|---|
+| `once` | `at`: instante (ms desde 1970) | Uma vez, em `at`; depois fica desligado. Um `at` no passado roda logo. |
+| `interval` | `everyMs`: de 60 000 a um ano | A cada `everyMs`, contado da última execução (ou de quando foi criado ou religado). |
+| `daily` | `time`: `"HH:MM"`; `weekdays?`: dias da semana, de 0 (domingo) a 6 | Todo dia (ou só nos dias dados) naquele horário, no fuso da máquina. |
+
+**A mensagem.** Quando vence, o motor põe na fila do agente uma mensagem de `kind: "scheduled"`, `from: "schedule"` e `schedule` igual ao id do agendamento, com o texto. Ela espera a vez como qualquer outra: nunca entra no meio de um turno, nunca roda como comando do CLI (mesmo que comece com `/`), não leva anexos e não dá título à conversa. O agente recebe, logo depois do cabeçalho, uma linha `[relay schedule]` dizendo que a mensagem veio de um agendamento (qual, quando, de quem) e não de alguém digitando agora. Com `fresh`, a conversa do agente é reiniciada logo antes do turno dessa mensagem, como num `session.reset` (a antiga fica no histórico). Ninguém espera a resposta. Uma fila retida (`held`) não é solta por ela.
+
+**Turnos.** A mensagem de um agendamento do usuário conta como mensagem do usuário: recomeça a contagem de `maxTurns`. A de um agendamento que o próprio agente fez conta junto com os turnos desde a última mensagem do usuário.
+
+**Como foi** (`lastStatus`): `started` (a mensagem entrou na fila; `runs` sobe), `skipped` (o agente não está no motor, ou um `daily` perdeu o horário: veja abaixo) ou `failed` (a mensagem não pôde entrar na fila, hoje só pelo limite de turnos; o motivo em `lastError`). Um `once` desliga depois de `started` ou `skipped`; um que falhou tenta de novo um minuto depois. Três falhas seguidas (`failures`) desligam qualquer agendamento, com o motivo em `lastError`. A contagem volta a zero quando uma mensagem do agendamento começa um turno.
+
+**Tempo.**
+- `nextRunAt` nunca é anterior a `lastRunAt`: um relógio que volta não faz nada rodar duas vezes.
+- Depois de o motor ficar parado: um `once` vencido roda na subida; um `interval` roda uma vez (não uma por período perdido) e conta o seguinte dali; um `daily` que passou do horário há menos de uma hora roda, senão fica `skipped` e espera o próximo.
+- Um temporizador só, para o próximo vencimento de todos, que olha de novo pelo menos a cada hora. Os agendamentos rodam a partir de `engine.start()` (assim quem recria os agentes de uma execução anterior faz isso antes, e o agendamento vencido os encontra) até o `stop()`; nada roda depois.
+- Se o motor cai com a mensagem de um agendamento ainda na fila, a subida seguinte a roda de novo (um `once` religa), contando uma falha: um agendamento cuja mensagem nunca consegue começar não entra em laço.
+
+**Do host.**
+
+| Método / comando | O que faz |
+|---|---|
+| `addSchedule({ agent, text, when, fresh?, enabled? })` / `schedule.add` | Cria; devolve o registro. O agente tem de estar no motor. |
+| `updateSchedule(id, { text?, when?, fresh?, enabled? })` / `schedule.update { scheduleId, ... }` | Muda só o que for dado. Um `when` novo, ou religar, conta o próximo vencimento a partir de agora; religar zera as falhas. |
+| `removeSchedule(id)` / `schedule.remove { scheduleId }` | Tira (`removed: true`): não roda mais. O registro fica. |
+| `runSchedule(id)` / `schedule.run { scheduleId }` | Roda agora, ligado ou não, como se tivesse vencido: o próximo vencimento conta dali (um `once` desliga). Devolve o registro com `lastStatus`. |
+
+As respostas dos comandos trazem `{ schedule }`. Recusas (`rejected`): agente desconhecido, `when` de tipo desconhecido ou com campo a mais, `at` que não é um instante inteiro, `everyMs` fora da faixa, `time` fora de `"HH:MM"`, `weekdays` vazio, repetido ou fora de 0 a 6, texto vazio ou com mais de 16 384 caracteres, `fresh` ou `enabled` que não é booleano (`null` inclusive), mais de 1 000 agendamentos ligados.
+
+**Dos agentes.** Três ferramentas da ponte, pela sessão que chamou, como as outras:
+
+| Ferramenta | O que faz |
+|---|---|
+| `schedule_message { text, inSeconds?, at? }` | Um `once` para o próprio agente, em `inSeconds` segundos (de 1 a 30 dias) ou no instante `at` (ISO 8601, no futuro, até 30 dias). Devolve `{ scheduleId, at, next }`. |
+| `list_schedules {}` | Os que o próprio agente fez e que ainda existem. |
+| `cancel_schedule { scheduleId }` | Tira um dos que ele fez. |
+
+Um agente não agenda para outro, não agenda recorrência, e tem no máximo 16 agendamentos ligados. Não vê nem cancela os do usuário nem os de outro agente.
+
+**Remoção.** Remover um agente (ou marcá-lo removido com `retireAgent`) tira os agendamentos dele, na mesma gravação. Um agente adicionado de novo com o nome não herda nenhum. Os nomes `user` e `schedule` são reservados.
 
 ## Anexos
 
@@ -454,7 +502,7 @@ Cada conversa de um agente tem um registro `conversation`: `{ id, agent, adapter
 
 ## Estado e eventos
 
-Tudo o que o motor sabe são registros de oito tipos:
+Tudo o que o motor sabe são registros de nove tipos:
 
 | Tipo | O que é | Estados |
 |---|---|---|
@@ -466,6 +514,7 @@ Tudo o que o motor sabe são registros de oito tipos:
 | `commands` | Os comandos que um agente aceita. | trocado quando a lista muda |
 | `conversation` | Uma conversa de um agente (veja [Conversas](#conversas)). | `forgotten` |
 | `task` | Uma tarefa entregue a um agente (veja [Tarefas](#tarefas-e-agentes-filhos)). | `running` → `completed`, `failed`, `interrupted` ou `cancelled`; `delivered` |
+| `schedule` | Uma mensagem agendada (veja [Agendamentos](#agendamentos)). | `enabled`, `lastStatus`, `removed` |
 
 - **Evento:** cada mudança gera `{ seq, ts, type, record }` com o registro inteiro depois da mudança, gravado na mesma transação. Aplicar o mesmo evento duas vezes não causa dano.
 - **Ordem:** `seq` cresce de um em um no motor inteiro, inclusive entre reinícios, e os ouvintes (`engine.on`) recebem nessa ordem.
@@ -565,6 +614,10 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 | `session.rename { agent, sessionId, title, adapter? }` | Dá título a uma conversa. |
 | `agent.restore { name }` | Traz de volta um agente removido, como era. |
 | `agent.fork { from, agent }` | Cria um agente com uma cópia da conversa de outro. Veja [Conversas](#conversas). |
+| `schedule.add { agent, text, when, fresh?, enabled? }` | Cria um agendamento. Veja [Agendamentos](#agendamentos). |
+| `schedule.update { scheduleId, text?, when?, fresh?, enabled? }` | Muda um agendamento. |
+| `schedule.remove { scheduleId }` | Tira um agendamento. |
+| `schedule.run { scheduleId }` | Roda um agendamento agora. |
 
 **Erros:** `unauthorized`, `incompatible` (o cliente fala outra versão do protocolo; o texto traz as duas), `bad_request`, `rejected` (o motor recusou: agente desconhecido, nome em uso, limite de turnos) e `already_settled` (o pedido já foi respondido, por este ou por outro cliente, ou expirou; ou a mensagem não está mais na fila, ou está entrando num turno).
 
@@ -645,7 +698,7 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 
 | Método do `Engine` | O que faz |
 |---|---|
-| `start()` / `stop()` | Sobe o servidor MCP local / encerra turnos, processos e o estado. |
+| `start()` / `stop()` | Sobe o servidor MCP local e liga os agendamentos / encerra turnos, processos, agendamentos e o estado. |
 | `addAgent(spec)` / `removeAgent(nome)` | Cria ou remove um agente. |
 | `retireAgent(nome)` | Marca como removido um agente que o estado conhece de uma execução anterior e que não está no motor (um que não pôde ser recriado). |
 | `setPeers(nome, pares)` | Muda com quem o agente fala. |
@@ -656,6 +709,7 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 | `addAttachment({ name, mimeType, data })` / `readAttachment(id)` | Guardam um anexo e o leem de volta (veja [Anexos](#anexos)); lançam erro com o motivo quando recusam. `attachmentLimits` diz os limites em vigor, e `attachmentLimitFor(tipo)` o de um tipo MIME. |
 | `editMessage(id, texto)` / `cancelMessage(id)` / `moveMessage(id, antes)` | Mexem na fila; `false` se a mensagem não está mais nela. |
 | `interrupt(nome?, { hold?, tasks? })` | Interrompe turnos; devolve quantos. Com `hold`, retém a fila; com `tasks`, cancela o que os turnos delegaram. |
+| `addSchedule(...)` / `updateSchedule(id, ...)` / `removeSchedule(id)` / `runSchedule(id)` | Agendamentos (veja [Agendamentos](#agendamentos)); lançam erro com o motivo quando recusam. |
 | `delegate(para, texto)` / `cancelTask(id)` | O usuário entrega uma tarefa (devolve o registro) e para uma (resolve com o registro como terminou); veja [Tarefas](#tarefas-e-agentes-filhos). |
 | `resume(nome)` | Solta a fila retida. |
 | `resolveApproval(id, decisão)` / `answerQuestion(id, respostas)` | Respondem pedidos; `false` se já estavam resolvidos. |
@@ -687,7 +741,7 @@ O Node 24 roda os `.ts` da fonte sem build; o `dist/` existe só para o pacote, 
 |---|---|
 | `src/engine.ts` | O núcleo: filas, turnos, pedidos, recuperação. |
 | `src/store.ts` | Registros e log de eventos em SQLite. |
-| `src/bridge.ts` | Servidor MCP local com `ask`, `send`, `list_agents`, `delegate`, `task_status` e `task_cancel`. |
+| `src/bridge.ts` | Servidor MCP local com `ask`, `send`, `list_agents`, `delegate`, `task_status`, `task_cancel`, `schedule_message`, `list_schedules` e `cancel_schedule`. |
 | `src/adapters/` | Claude, Codex e o utilitário de processo. |
 | `src/server.ts`, `src/protocol.ts` | Servidor WebSocket e o seu contrato. |
 | `src/cli.ts` | `strelay run` e `strelay serve`. |

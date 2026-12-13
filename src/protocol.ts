@@ -19,6 +19,8 @@ import type {
   InteractionMode,
   MessageKind,
   RunMode,
+  ScheduleRecord,
+  ScheduleWhen,
   Snapshot,
   TaskRecord,
   TextDelta,
@@ -57,6 +59,8 @@ export type {
   MessageRecord,
   RequestRecord,
   Snapshot,
+  ScheduleRecord,
+  ScheduleWhen,
   TaskRecord,
   TurnRecord,
   UserAnswers,
@@ -188,7 +192,22 @@ export type Command =
    */
   | { type: 'session.forget'; agent: string; sessionId: string; adapter?: string }
   /** Gives a conversation of the agent's history a title (one line, at most 200 characters); `adapter` as in `session.forget`. */
-  | { type: 'session.rename'; agent: string; sessionId: string; title: string; adapter?: string };
+  | { type: 'session.rename'; agent: string; sessionId: string; title: string; adapter?: string }
+  /**
+   * Sets a message for `agent` to get when `when` comes due (`ScheduleRecord`),
+   * as a message of kind `scheduled`. `fresh`: its conversation starts anew
+   * before each run. `enabled: false` sets it off. The answer gives the schedule.
+   */
+  | { type: 'schedule.add'; agent: string; text: string; when: ScheduleWhen; fresh?: boolean; enabled?: boolean }
+  /**
+   * Changes a schedule: only the fields given. A new `when`, or setting it on,
+   * counts the next run from now.
+   */
+  | { type: 'schedule.update'; scheduleId: number; text?: string; when?: ScheduleWhen; fresh?: boolean; enabled?: boolean }
+  /** Takes a schedule out (`removed`): it never runs again. */
+  | { type: 'schedule.remove'; scheduleId: number }
+  /** Runs a schedule now, as if it came due; its next run counts from now (a `once` is then off). */
+  | { type: 'schedule.run'; scheduleId: number };
 
 export interface Methods {
   /**
@@ -234,10 +253,20 @@ export type CommandResult =
   | { type: 'task.cancel'; task: TaskRecord }
   | { type: 'attachment.add'; attachment: Attachment }
   | { type: 'attachment.read'; attachment: Attachment; data: string }
+  | { type: 'schedule.add' | 'schedule.update' | 'schedule.remove' | 'schedule.run'; schedule: ScheduleRecord }
   | {
       type: Exclude<
         Command['type'],
-        'message.send' | 'turn.interrupt' | 'task.start' | 'task.cancel' | 'attachment.add' | 'attachment.read'
+        | 'message.send'
+        | 'turn.interrupt'
+        | 'task.start'
+        | 'task.cancel'
+        | 'attachment.add'
+        | 'attachment.read'
+        | 'schedule.add'
+        | 'schedule.update'
+        | 'schedule.remove'
+        | 'schedule.run'
       >;
     };
 

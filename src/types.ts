@@ -404,8 +404,64 @@ export interface AgentSpec {
  *   answer of the turn it starts is the task's result.
  * - task_result: the engine's message with the results of tasks the receiver
  *   delegated (`tasks`); from the agent that carried out the first of them.
+ * - scheduled: the text of a schedule (`ScheduleRecord`) that came due; from
+ *   `schedule`. Nobody waits.
+ *
+ * Only `ask` and `send` come from clients and agents; the others are made by
+ * the engine alone.
  */
-export type MessageKind = 'ask' | 'send' | 'task' | 'task_result';
+export type MessageKind = 'ask' | 'send' | 'task' | 'task_result' | 'scheduled';
+
+/** Who a message of a schedule comes from (`MessageRecord.from`); no agent may have this name. */
+export const SCHEDULE = 'schedule';
+
+/**
+ * When a schedule comes due:
+ * - once: at the instant `at` (epoch ms).
+ * - interval: every `everyMs` (at least 60 000) from when it was set or last ran.
+ * - daily: at `time` ("HH:MM", 24 h) of the machine's time zone, on `weekdays`
+ *   only when given (0 is Sunday, as `Date.getDay`).
+ */
+export type ScheduleWhen =
+  | { type: 'once'; at: number }
+  | { type: 'interval'; everyMs: number }
+  | { type: 'daily'; time: string; weekdays?: number[] };
+
+/**
+ * A message the engine hands to an agent by itself when it comes due, as a
+ * message of kind `scheduled`.
+ */
+export interface ScheduleRecord {
+  id: number;
+  /** Who gets the message. */
+  agent: string;
+  text: string;
+  when: ScheduleWhen;
+  /** The agent's conversation starts anew before each run's message. */
+  fresh?: boolean;
+  /** Off: it never comes due (a `once` that ran is off). */
+  enabled: boolean;
+  /** When it comes due next; absent when off. Never before `lastRunAt`. */
+  nextRunAt?: number;
+  /** When it last ran (or was skipped, or failed). */
+  lastRunAt?: number;
+  /**
+   * How the last run went: its message was queued (`started`), there was no
+   * agent to take it or the time was missed (`skipped`), or it could not be
+   * queued (`failed`, with `lastError`).
+   */
+  lastStatus?: 'started' | 'skipped' | 'failed';
+  lastError?: string;
+  /** Messages it queued so far. */
+  runs: number;
+  /** Failures in a row; three turn it off. Absent when none. */
+  failures?: number;
+  /** `user`, or the agent that set it (for itself). */
+  createdBy: string;
+  createdAt: number;
+  /** Taken out (`schedule.remove`, or its agent was removed); kept for the history that mentions it. */
+  removed?: boolean;
+}
 
 /**
  * How a message of the user is handed to its receiver:
@@ -554,6 +610,8 @@ export interface MessageRecord {
   tasks?: number[];
   /** What the user attached, without the content (`Engine.readAttachment`). Only messages of the user have them. */
   attachments?: MessageAttachment[];
+  /** Of a `scheduled` message: the schedule that queued it. */
+  schedule?: number;
 }
 
 /**
@@ -717,7 +775,8 @@ export type RecordChange =
   | { type: 'item'; record: ItemRecord }
   | { type: 'commands'; record: CommandsRecord }
   | { type: 'conversation'; record: ConversationRecord }
-  | { type: 'task'; record: TaskRecord };
+  | { type: 'task'; record: TaskRecord }
+  | { type: 'schedule'; record: ScheduleRecord };
 
 /**
  * Every event carries the full record after the change, so applying one twice,
@@ -737,6 +796,7 @@ export interface Snapshot {
   commands: CommandsRecord[];
   conversations: ConversationRecord[];
   tasks: TaskRecord[];
+  schedules: ScheduleRecord[];
 }
 
 /** What an `ask` rejects with when the other agent's turn gave no answer. */
