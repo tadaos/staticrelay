@@ -557,6 +557,7 @@ export class Engine {
       items: this.store.all('item'),
       commands: this.store.all('commands'),
       conversations: this.store.all('conversation'),
+      models: this.store.all('models'),
     };
   }
 

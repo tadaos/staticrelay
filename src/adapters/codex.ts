@@ -5,7 +5,9 @@ import {
   type AdapterEvent,
   type ApprovalDecision,
   type AgentAdapter,
+  type AgentModel,
   type AgentSession,
+  type ListModelsOptions,
   type FileChange,
   type RunMode,
   type SessionInput,
@@ -19,7 +21,8 @@ import {
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
-import { openJsonl } from './process.ts';
+import { MODEL_LIMIT, cleanModels } from '../models.ts';
+import { openJsonl, probeJsonl } from './process.ts';
 
 /**
  * Options accepted in the agent spec (`options`):
@@ -369,6 +372,32 @@ interface Incoming {
   error?: { message?: string };
 }
 
+/** Pages of `model/list` read at most: what comes from the server is not trusted. */
+const MODEL_PAGES = 5;
+
+/**
+ * One page of the answer to `model/list` (Codex 0.175.0, `ModelListResponse`):
+ * the models, as `AgentModel`s to be cleaned, and the cursor of the next page.
+ * `model` is what `thread/start` takes; hidden models are left out.
+ */
+function modelPage(result: Record<string, unknown>): { models: unknown[]; next?: string } {
+  if (!Array.isArray(result.data)) throw new Error('codex answered model/list without a list of models');
+  const models = result.data.slice(0, MODEL_LIMIT).flatMap((raw: unknown) => {
+    if (typeof raw !== 'object' || raw === null) return [];
+    const model = raw as Record<string, unknown>;
+    if (model.hidden === true) return [];
+    const id = typeof model.model === 'string' && model.model ? model.model : model.id;
+    const efforts = Array.isArray(model.supportedReasoningEfforts)
+      ? model.supportedReasoningEfforts.map((option: unknown) =>
+          typeof option === 'object' && option !== null ? (option as Record<string, unknown>).reasoningEffort : undefined,
+        )
+      : undefined;
+    return [{ id, aliases: [model.id], name: model.displayName, description: model.description, efforts, default: model.isDefault === true }];
+  });
+  const next = typeof result.nextCursor === 'string' && result.nextCursor ? result.nextCursor : undefined;
+  return { models, ...(next ? { next } : {}) };
+}
+
 const debug = process.env.STRELAY_DEBUG ? (line: unknown) => console.error('[codex]', JSON.stringify(line)) : undefined;
 
 function toolUse(item: Item): AdapterEvent | undefined {
@@ -466,6 +495,7 @@ export class CodexAdapter implements AgentAdapter {
     streaming: true, // item/agentMessage/delta, item/reasoning/*Delta
     usage: true, // thread/tokenUsage/updated
     steer: true, // turn/steer
+    models: true, // model/list
   } satisfies Required<AdapterCapabilities>;
   private readonly command: string;
   private readonly args: string[];
@@ -542,6 +572,53 @@ export class CodexAdapter implements AgentAdapter {
     this.args = [...(shim?.args ?? []), ...args];
     // Last resort for a shim we could not resolve: let the shell start it.
     this.shell = shell ?? (!shim && process.platform === 'win32' && command === 'codex');
+  }
+
+  /**
+   * `initialize` and `model/list`, no thread: nothing runs, no MCP server
+   * starts. None of an agent's options (`config`, policies) goes to it.
+   */
+  listModels(options: ListModelsOptions): Promise<AgentModel[]> {
+    let nextId = 1;
+    let waiting = 0;
+    let pages = 0;
+    const found: unknown[] = [];
+    const ask = (child: { write(value: unknown): boolean }, method: string, params: unknown) => {
+      waiting = nextId++;
+      child.write({ method, id: waiting, params });
+    };
+    return probeJsonl({
+      command: this.command,
+      args: this.args,
+      cwd: options.cwd,
+      shell: this.shell,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs ?? INITIALIZE_TIMEOUT_MS,
+      name: 'codex app-server',
+      begin: (child) =>
+        ask(child, 'initialize', { clientInfo: { name: 'staticrelay', title: 'staticRelay', version: '0.2.0' }, capabilities: null }),
+      onJson: (value, child) => {
+        const message = value as Incoming;
+        if (message?.method !== undefined || message.id !== waiting) return undefined;
+        const method = waiting === 1 ? 'initialize' : 'model/list';
+        if (message.error || typeof message.result !== 'object' || message.result === null) {
+          throw new Error(`codex app-server refused ${method}: ${String(message.error?.message ?? 'no result')}`.slice(0, 500));
+        }
+        if (waiting === 1) {
+          child.write({ method: 'initialized' });
+          ask(child, 'model/list', {});
+          return undefined;
+        }
+        const page = modelPage(message.result);
+        found.push(...page.models);
+        pages++;
+        if (page.next && pages < MODEL_PAGES && found.length < MODEL_LIMIT) {
+          ask(child, 'model/list', { cursor: page.next });
+          return undefined;
+        }
+        return cleanModels(found);
+      },
+    });
   }
 
   open(input: SessionInput): AgentSession {
@@ -1072,6 +1149,39 @@ export class CodexAdapter implements AgentAdapter {
       input.onStatus?.({ permissionMode: permissionMode() });
     };
 
+    /**
+     * A request with no timeout: a server that does not answer it is not
+     * replaced for that. What it waits for is let go when the process dies.
+     */
+    const ask = (method: string, params: unknown): Promise<Record<string, unknown>> =>
+      new Promise((resolve, reject) => {
+        if (!alive) return reject(new Error('codex app-server is not running'));
+        const id = nextId++;
+        pending.set(id, { resolve, reject, forget: () => {} });
+        const notWritten = () => {
+          if (!pending.delete(id)) return;
+          reject(new Error(`could not write ${method} to codex app-server`));
+        };
+        if (!child.write({ method, id, params }, notWritten)) notWritten();
+      });
+    /** The catalog, for the host; nothing depends on it, so a failure only means no catalog. */
+    const listModels = async () => {
+      const found: unknown[] = [];
+      let cursor: string | undefined;
+      try {
+        for (let page = 0; page < MODEL_PAGES && found.length < MODEL_LIMIT; page++) {
+          const { models, next } = modelPage(await ask('model/list', cursor ? { cursor } : {}));
+          found.push(...models);
+          if (!next) break;
+          cursor = next;
+        }
+      } catch {
+        // Part of a list would call models unknown that are not: nothing rather than that.
+        return;
+      }
+      if (alive) input.onModels?.(cleanModels(found));
+    };
+
     const start = async (): Promise<string> => {
       const initialize = (experimentalApi: boolean) =>
         request(
@@ -1091,6 +1201,7 @@ export class CodexAdapter implements AgentAdapter {
         return initialize(false);
       });
       child.write({ method: 'initialized' });
+      void listModels();
 
       const settings = () => ({
         cwd: input.cwd,

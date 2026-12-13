@@ -59,7 +59,9 @@ function replica() {
           ? event.record.name
           : event.type === 'commands'
             ? event.record.agent
-            : event.record.id;
+            : event.type === 'models'
+              ? event.record.adapter
+              : event.record.id;
       records.set(`${event.type}:${id}`, event.record);
       seq = Math.max(seq, event.seq);
     },
@@ -74,6 +76,7 @@ function replica() {
         items: of('item'),
         commands: of('commands'),
         conversations: of('conversation'),
+        models: of('models'),
       } as Snapshot;
     },
   };
