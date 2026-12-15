@@ -2741,8 +2741,7 @@ export class Engine {
    */
   cancelTask(id: number): Promise<TaskRecord> {
     if (this.stopped) return Promise.reject(new Error(this.stoppedReason()));
-    // A deep copy: the record is the engine's, and its output an object it may still write.
-    return this.cancelling(id, false).then((record) => structuredClone(record));
+    return this.cancelling(id, false);
   }
 
   /** `cancelTask`, as one write; `quiet` ends it waking nobody. */
@@ -2751,7 +2750,8 @@ export class Engine {
     try {
       const record = this.batch(() => this.stopTask(id, quiet, new Set()));
       this.saved(attempts);
-      return this.answer(Promise.resolve(record));
+      // A deep copy: the record is the engine's, and its output an object it may still write.
+      return this.answer(Promise.resolve(structuredClone(record)));
     } catch (error) {
       return Promise.reject(error);
     }
