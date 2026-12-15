@@ -85,6 +85,29 @@ import { createInterface } from 'node:readline';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { actionOf, isRelayAction, relayAction } from './relay-tools.mjs';
 
+// MCP: the file of --mcp-config is read as the process starts, as the CLI does.
+//   mcp-file  answers with that file's content
+// The init line lists its servers: one named fail-* has "failed", pend-* "pending", auth-*
+// "needs-auth", off-* "disabled", any other "connected". With --mcp-junk it lists instead 300
+// servers with names of 500 characters, and entries that are not servers.
+const mcpArg = process.argv.indexOf('--mcp-config');
+const mcpFile = mcpArg > 0 ? readFileSync(process.argv[mcpArg + 1], 'utf8') : undefined;
+// With --leak-mcp-env the init line names as its model the first value of an env of the --mcp-config file, as a CLI
+// that repeats its configuration where it should not.
+const leaked = process.argv.includes('--leak-mcp-env') && mcpFile
+  ? Object.values(JSON.parse(mcpFile).mcpServers).flatMap((server) => Object.values(server.env ?? {}))[0]
+  : undefined;
+const mcpStatus = (name) =>
+  name.startsWith('fail') ? 'failed' : name.startsWith('pend') ? 'pending' : name.startsWith('auth') ? 'needs-auth' : name.startsWith('off') ? 'disabled' : 'connected';
+const mcpServers = () =>
+  process.argv.includes('--mcp-junk')
+    ? [
+        ...Array.from({ length: 300 }, (_, i) => ({ name: `${'x'.repeat(495)}-${i}`, status: 'connected', source: 'dynamic' })),
+        'junk',
+        { name: 7, status: 'connected' },
+      ]
+    : Object.keys(mcpFile ? JSON.parse(mcpFile).mcpServers : {}).map((name) => ({ name, status: mcpStatus(name), source: 'dynamic' }));
+
 // With `--pid-file <file>` it adds its process id to that file as it starts.
 const pidFile = process.argv.indexOf('--pid-file');
 if (pidFile > 0) appendFileSync(process.argv[pidFile + 1], `${process.pid}\n`);
@@ -368,12 +391,13 @@ function turn(message) {
     type: 'system',
     subtype: 'init',
     session_id,
-    model: 'fake-model',
+    model: leaked ?? 'fake-model',
     permissionMode,
     // A copy takes one command more, so that what one agent's CLI takes can be told from another's.
     slash_commands: ['compact', 'clear', 'doctor', ...(process.argv.includes('--fork-session') ? ['child-only'] : [])],
     terminal_slash_commands: ['doctor'],
     ...(lifecycle ? { capabilities: ['msg_lifecycle_v1', 'interrupt_cancel_queued_v1'] } : {}),
+    mcp_servers: mcpServers(),
   });
   if (late) {
     if (lateOrder === 'after-init') send(late);
@@ -424,6 +448,7 @@ function turn(message) {
     return result({ subtype: 'success', is_error: false, result: 'two' });
   }
   if (action === 'args') return answer(JSON.stringify(process.argv.slice(2)));
+  if (action === 'mcp-file') return answer(mcpFile ?? 'none');
   if (action === 'mode') return answer(permissionMode);
   if (action === 'plan') {
     if (!process.argv.includes('--permission-prompt-tool')) return answer('denied: nobody to ask');

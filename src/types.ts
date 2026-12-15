@@ -26,6 +26,44 @@ export type InteractionMode = 'default' | 'plan';
 export const INTERACTION_MODES: readonly InteractionMode[] = ['default', 'plan'];
 
 /**
+ * A value of an MCP server's environment variable or HTTP header: the text
+ * itself, which is stored as given, or `{ fromEnv }`, the name of a variable of
+ * the engine's own environment, read when the agent's session opens and never
+ * stored.
+ */
+export type McpValue = string | { fromEnv: string };
+
+/**
+ * An MCP server an agent gets besides the engine's own. `stdio` runs `command`
+ * on this machine, with the user's rights; `http` reaches `url`.
+ */
+export type McpServer =
+  | { type: 'stdio'; command: string; args?: string[]; env?: Record<string, McpValue> }
+  | { type: 'http'; url: string; headers?: Record<string, McpValue> };
+
+/** An MCP server as the adapter gets it: every `{ fromEnv }` replaced by the variable's value. */
+export type ResolvedMcpServer =
+  | { type: 'stdio'; command: string; args?: string[]; env?: Record<string, string> }
+  | { type: 'http'; url: string; headers?: Record<string, string> };
+
+/**
+ * Tools an agent does without. Each entry of `deny` is a tool's name as its CLI
+ * names it, `mcp:<server>` for every tool of a server, or `mcp:<server>:<tool>`.
+ * The engine's own tools are never among them.
+ */
+export interface ToolRules {
+  deny?: string[];
+}
+
+/** An MCP server of an agent's session, as its CLI last said. */
+export interface McpServerState {
+  name: string;
+  status: 'starting' | 'ready' | 'failed';
+  /** Why it failed, as the CLI said (cut short). */
+  error?: string;
+}
+
+/**
  * What a tool call does, in terms every adapter shares, so that a client shows
  * a Bash of Claude and a command of Codex the same way. The adapter adds it
  * only for tools it recognizes; the raw input stays in `input`.
@@ -184,6 +222,19 @@ export interface SessionInput {
   instructions: string;
   /** MCP endpoint the agent uses to reach the other agents. */
   mcp: { name: string; url: string };
+  /**
+   * MCP servers of the agent's own, values resolved; none is named `mcp.name`.
+   * Given only with servers of the types the adapter declares (`capabilities.mcp`).
+   */
+  mcpServers?: Record<string, ResolvedMcpServer>;
+  /**
+   * False: the servers the user configured in the CLI are left out; only
+   * `mcpServers` and the engine's own count. Given only when the agent says,
+   * and `false` only to an adapter that declares `mcp.userMcp`.
+   */
+  userMcp?: boolean;
+  /** Tools to turn off (`ToolRules`); given only to an adapter that declares `toolDeny`. */
+  tools?: { deny: string[] };
   /**
    * Asks the host whether the agent may use a tool. Set when the host decides
    * approvals; otherwise anything not pre-approved is denied. Refused once the
@@ -356,6 +407,13 @@ export interface AdapterCapabilities {
    * reaches the agent as its path in the text.
    */
   attachments?: AttachmentCapabilities;
+  /**
+   * MCP servers of the agent's own (`SessionInput.mcpServers`), by type; and
+   * `userMcp`: leaves the servers the user configured in the CLI out (`userMcp: false`).
+   */
+  mcp?: { stdio?: boolean; http?: boolean; userMcp?: boolean };
+  /** Turns tools off (`SessionInput.tools`). */
+  toolDeny?: boolean;
 }
 
 /** What `AgentAdapter.listModels` is given. */
@@ -390,15 +448,22 @@ export interface AgentAdapter {
   readonly capabilities?: AdapterCapabilities;
   /**
    * Throws, naming what is wrong, when the options contradict the modes (an
-   * option that changes permissions next to a `mode`) or touch the engine's own
-   * MCP server, `mcpName` (`SessionInput.mcp.name`), whatever the mode. Called
-   * when an agent is added or updated, before anything changes.
+   * option that changes permissions next to a `mode`), the agent's MCP servers
+   * or the tools it does without (an option that sets them next to
+   * `mcpServers`, `userMcp` or `tools`), or touch the engine's own MCP server,
+   * `mcpName` (`SessionInput.mcp.name`), whatever the mode; and when `tools`
+   * names what the CLI cannot turn off. Called when an agent is added or
+   * updated, before anything changes.
    */
   checkSpec?(spec: {
     mode?: RunMode;
     interaction?: InteractionMode;
     options: Record<string, unknown>;
     mcpName: string;
+    /** As the agent gives them, values unresolved; the engine already checked their form. */
+    mcpServers?: Record<string, McpServer>;
+    userMcp?: boolean;
+    tools?: ToolRules;
   }): void;
   open(input: SessionInput): AgentSession;
   /**
@@ -426,6 +491,12 @@ export interface AgentSpec {
   mode?: RunMode;
   /** Whether it carries out messages or only plans. */
   interaction?: InteractionMode;
+  /** MCP servers of its own, by name (letters, digits, `_` and `-`). */
+  mcpServers?: Record<string, McpServer>;
+  /** False: the MCP servers the user configured in the CLI are left out. Default true. */
+  userMcp?: boolean;
+  /** Tools it does without. */
+  tools?: ToolRules;
   options?: Record<string, unknown>;
 }
 
@@ -539,6 +610,8 @@ export interface AgentStatus {
   /** Tokens of the conversation that the next request carries, and the model's window. */
   context?: { usedTokens: number; maxTokens?: number };
   limits?: UsageWindow[];
+  /** The MCP servers of its live session, as its CLI said; absent while no open session has said. */
+  mcp?: McpServerState[];
   /**
    * Whether the agent's `model` (the CLI's default, without one) is in the
    * catalog of its adapter (`ModelsRecord`). Absent without a catalog. A model
@@ -568,6 +641,15 @@ export interface AgentRecord {
   mode?: RunMode;
   /** Interaction mode asked for; `status.interaction` says the one in effect. */
   interaction?: InteractionMode;
+  /**
+   * MCP servers of its own, as given: a `{ fromEnv }` stays a name, its value is
+   * never stored. `status.mcp` says how they are.
+   */
+  mcpServers?: Record<string, McpServer>;
+  /** False: the user's own MCP servers are left out. */
+  userMcp?: boolean;
+  /** Tools it does without. */
+  tools?: ToolRules;
   /** Agents it may contact; absent means everyone. */
   peers?: string[];
   /** Conversation the next turn continues. */
