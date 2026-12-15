@@ -244,7 +244,8 @@ describe('the transcript', () => {
     expect(text).toMatch(/^\[\d+ earlier turns of it left out/);
     // Far below what reading the whole state would take; generous for a loaded machine.
     expect(ms).toBeLessThan(3_000);
-  });
+    // Writing the 50 000 records takes most of it.
+  }, 60_000);
 });
 
 describe('delivery', () => {
