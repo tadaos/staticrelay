@@ -88,6 +88,8 @@ export interface AgentDefinition {
   mode?: RunMode;
   /** `plan`: it only proposes plans, when the adapter has a plan mode. */
   interaction?: InteractionMode;
+  /** Compacts its conversation by itself past this fraction of the context window (0.5 to 0.95). */
+  autoCompact?: number;
   options?: Record<string, unknown>;
 }
 
@@ -160,6 +162,7 @@ export type Command =
       options?: Record<string, unknown> | null;
       mode?: RunMode | null;
       interaction?: InteractionMode | null;
+      autoCompact?: number | null;
     }
   /**
    * Brings back an agent the engine has a record of and is not running (removed,

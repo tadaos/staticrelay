@@ -36,6 +36,7 @@ interface Config {
     peers?: string[];
     mode?: RunMode;
     interaction?: InteractionMode;
+    autoCompact?: number;
     options?: Record<string, unknown>;
   }>;
 }
@@ -236,7 +237,7 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
       console.error(`  agente ${agent.name} ignorado: adaptador desconhecido "${agent.adapter}"`);
       continue;
     }
-    const { name, role, model, peers, mode, interaction, options } = agent;
+    const { name, role, model, peers, mode, interaction, autoCompact, options } = agent;
     try {
       engine.addAgent({
         name,
@@ -245,6 +246,7 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
         peers,
         mode,
         interaction,
+        autoCompact,
         options,
         adapter: make(),
         cwd: resolve(baseDir, agent.cwd ?? '.'),

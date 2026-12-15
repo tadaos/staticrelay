@@ -236,7 +236,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
             ],
             ...(process.argv.includes('--no-initial-mode') ? {} : { current_permission_mode: permissionMode }),
           }
-        : { totalTokens: 1000 * turns, maxTokens: 200000 };
+        : { totalTokens: contextTokens ?? 1000 * turns, maxTokens: 200000 };
     const answer = () => {
       send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } });
       if (message.request.subtype === 'initialize' && process.argv.includes('--plan-then-default')) {
@@ -305,6 +305,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   stage(message.uuid, 'started');
   turn(message);
 });
+
+// With --context-tokens=<n> it reports <n> tokens of context in use, whatever the turn.
+const contextArg = process.argv.find((arg) => arg.startsWith('--context-tokens='));
+const contextTokens = contextArg ? Number(contextArg.slice(17)) : undefined;
 
 /** The CLI is in a turn of its own, begun by a background task that ended. */
 let selfTurn = false;

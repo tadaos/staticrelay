@@ -411,6 +411,12 @@ export interface AgentSpec {
   mode?: RunMode;
   /** Whether it carries out messages or only plans. */
   interaction?: InteractionMode;
+  /**
+   * Compacts its conversation by itself (its CLI's `/compact`) when a turn ends
+   * with more than this fraction of the context window in use: from 0.5 to 0.95.
+   * Absent: never.
+   */
+  autoCompact?: number;
   options?: Record<string, unknown>;
 }
 
@@ -586,6 +592,8 @@ export interface AgentRecord {
   mode?: RunMode;
   /** Interaction mode asked for; `status.interaction` says the one in effect. */
   interaction?: InteractionMode;
+  /** Fraction of the context window past which the engine compacts its conversation (see `AgentSpec.autoCompact`). */
+  autoCompact?: number;
   /** Agents it may contact; absent means everyone. */
   peers?: string[];
   /** Conversation the next turn continues. */
@@ -644,6 +652,11 @@ export interface MessageRecord {
   attachments?: MessageAttachment[];
   /** Of a `scheduled` message: the schedule that queued it. */
   schedule?: number;
+  /**
+   * `compact`: the engine's own `/compact`, sent because the context passed
+   * `autoCompact` (from `engine`, kind `send`). It runs as the agent's command.
+   */
+  auto?: 'compact';
   /**
    * Of a `continuation`: the turn a restart cut short that it goes on with, and
    * the first turn of that line (the one it continues, unless that one was a

@@ -142,6 +142,7 @@ O arquivo usado por `strelay run` e `strelay serve`:
 | `peers` | Com quem pode falar. Padrão: todos, mais `user`. |
 | `mode` | O que pode fazer sem perguntar: `approval-required`, `auto-accept-edits`, `auto` ou `full-access` (veja [Modos](#modos)). Padrão: as opções do adaptador decidem. |
 | `interaction` | `plan` para só propor planos; `default` para executar. Padrão: as opções do adaptador decidem. |
+| `autoCompact` | Fração da janela de contexto (de 0,5 a 0,95) acima da qual o motor compacta a conversa sozinho (veja [Compactação automática](#compactação-automática)). Padrão: nunca. |
 | `options` | Opções do adaptador (abaixo). |
 
 No topo do arquivo, `maxTurns`, `turnTimeoutMs`, `maxDepth` e `maxChildren` valem como as opções do motor de mesmo nome (abaixo).
@@ -480,6 +481,8 @@ O `ask` rejeita com um `AgentFailure` que carrega os mesmos campos, e o texto di
 
 ## Comandos e status do agente
 
+**Compactação automática.** Com `autoCompact` no agente (uma fração de 0,5 a 0,95 da janela de contexto), o motor manda ao agente o `/compact` do CLI dele quando um turno termina e `status.context.usedTokens / maxTokens` passou dessa fração. A mensagem é do motor (`from: "engine"`, `kind: "send"`, `text: "/compact"`, `auto: "compact"`) e roda pelo caminho dos comandos: o cliente vê o aviso `compaction` de sempre. Só acontece com o agente parado (nenhum turno, nada na fila, fila não retida, nenhum pedido pendente), num CLI que declara `commands` e lista `compact`, e nunca logo depois de outra compactação (a automática ou um `/compact` do usuário): depois de uma, só um turno de trabalho volta a permitir outra. Ela não conta para `maxTurns`. O Claude diz o contexto logo depois do fim do turno (`get_context_usage`); o motor olha de novo quando esse número chega. Mudar `autoCompact` (`agent.update`, `null` desliga) não reabre o processo.
+
 **Comandos de barra.** Uma mensagem do usuário que começa com `/nome`, sendo `nome` um comando que o agente lista, vai ao CLI do agente como comando, sem o cabeçalho do motor, e roda como um turno. A lista de cada agente fica no registro `commands`.
 
 | Agente | O que roda |
@@ -643,7 +646,7 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 | `agent.add { agent }` | Cria um agente; `agent` tem os campos do config, `mode` e `interaction` inclusive. |
 | `agent.remove { name }` | Remove um agente; a conversa fica guardada. |
 | `agent.setPeers { name, peers }` | Muda com quem ele fala; `null` para todos. |
-| `agent.update { name, model?, role?, options?, mode?, interaction? }` | Muda como o agente roda a partir do próximo turno; a conversa fica. Um modo que não existe é recusado (`rejected`). |
+| `agent.update { name, model?, role?, options?, mode?, interaction?, autoCompact? }` | Muda como o agente roda a partir do próximo turno; a conversa fica. Um modo que não existe é recusado (`rejected`). Mudar só `autoCompact` não reabre o processo. |
 | `session.reset { agent }` | O próximo turno começa uma conversa nova; a atual fica no histórico. |
 | `session.switch { agent, sessionId }` | Volta a uma conversa do histórico. |
 | `session.forget { agent, sessionId, adapter? }` | Tira uma conversa do histórico. |

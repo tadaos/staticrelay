@@ -226,6 +226,9 @@ interface Message {
   fresh?: boolean;
 }
 
+/** An automatic compaction (`MessageRecord.auto`). */
+const autoCompaction = (message: Message) => message.record.auto === 'compact';
+
 /** A task that has not ended yet. */
 interface TaskState {
   record: TaskRecord;
@@ -317,6 +320,8 @@ interface AgentState {
   /** The live session's context; unset while no session is open. */
   context?: SessionContext;
   current?: CurrentTurn;
+  /** Its last turn ran `/compact`: the next one is not an automatic compaction. */
+  compacted?: boolean;
 }
 
 /** The process of a session, until it is seen gone. */
@@ -396,6 +401,14 @@ const autoTitle = (message: MessageRecord): string | undefined =>
 function unforked(record: AgentRecord): AgentRecord {
   const { forkFrom: _forkFrom, ...rest } = record;
   return rest;
+}
+
+/** A fraction of the context window for `autoCompact`; undefined passes. */
+function checkAutoCompact(value: unknown): void {
+  if (value === undefined) return;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0.5 || value > 0.95) {
+    throw new Error(`autoCompact must be a fraction of the context window, from 0.5 to 0.95, not ${shown(value)}`);
+  }
 }
 
 function checkText(value: unknown, what: string): string {
@@ -1564,6 +1577,7 @@ export class Engine {
   ): RecordChange[] {
     this.checkName(spec.name);
     checkModes(spec);
+    checkAutoCompact(spec.autoCompact);
     if (spec.sessionId !== undefined) checkText(spec.sessionId, 'sessionId');
     // An agent known from a previous run continues its conversation.
     const stored = this.store.all<AgentRecord>('agent').find((agent) => agent.name === spec.name);
@@ -1596,6 +1610,7 @@ export class Engine {
       options: spec.options,
       ...(spec.mode ? { mode: spec.mode } : {}),
       ...(spec.interaction ? { interaction: spec.interaction } : {}),
+      ...(spec.autoCompact !== undefined ? { autoCompact: spec.autoCompact } : {}),
       peers: spec.peers,
       sessionId,
       ...(fork ? { forkFrom: fork } : {}),
@@ -1650,8 +1665,8 @@ export class Engine {
     if (adapter.kind !== known.adapter) {
       throw new Error(`${name} ran on a "${known.adapter}" adapter; it cannot be restored on "${adapter.kind}"`);
     }
-    const { role, cwd, model, peers, mode, interaction, options } = known;
-    this.add({ name, adapter, role, cwd, model, peers, mode, interaction, options });
+    const { role, cwd, model, peers, mode, interaction, autoCompact, options } = known;
+    this.add({ name, adapter, role, cwd, model, peers, mode, interaction, autoCompact, options });
   }
 
   /**
@@ -1682,7 +1697,7 @@ export class Engine {
     if (source.record.busy) throw new Error(`${from} is in the middle of a turn`);
     const sessionId = source.record.sessionId;
     if (!sessionId) throw new Error(`${from} has no conversation to fork`);
-    const given = <K extends 'role' | 'cwd' | 'model' | 'peers' | 'mode' | 'interaction' | 'options'>(key: K) =>
+    const given = <K extends 'role' | 'cwd' | 'model' | 'peers' | 'mode' | 'interaction' | 'autoCompact' | 'options'>(key: K) =>
       spec[key] !== undefined ? spec[key] : source.spec[key];
     this.add(
       {
@@ -1694,6 +1709,7 @@ export class Engine {
         peers: given('peers'),
         mode: given('mode'),
         interaction: given('interaction'),
+        autoCompact: given('autoCompact'),
         options: given('options'),
       },
       { agent: from, sessionId },
@@ -1823,9 +1839,11 @@ export class Engine {
       options?: Record<string, unknown> | null;
       mode?: RunMode | null;
       interaction?: InteractionMode | null;
+      autoCompact?: number | null;
     },
   ): boolean {
     checkModes(changes);
+    if (changes.autoCompact !== null) checkAutoCompact(changes.autoCompact);
     const agent = this.agents.get(name);
     if (agent?.record.parent !== undefined && (changes.mode !== undefined || changes.interaction !== undefined || changes.options !== undefined)) {
       const parent = agent.record.parent;
@@ -1834,6 +1852,18 @@ export class Engine {
     if (!agent || agent.record.busy) return false;
     const attempts = this.attempts;
     const spec = { ...agent.spec };
+    if (changes.autoCompact !== undefined) spec.autoCompact = changes.autoCompact ?? undefined;
+    // Only when to compact changes: the process goes on as it is.
+    const only = Object.entries(changes).every(([key, value]) => key === 'autoCompact' || value === undefined);
+    if (only) {
+      agent.spec = spec;
+      const { autoCompact: _old, ...rest } = agent.record;
+      agent.record = { ...rest, ...(spec.autoCompact !== undefined ? { autoCompact: spec.autoCompact } : {}) };
+      this.commit({ type: 'agent', record: agent.record });
+      this.saved(attempts);
+      this.compactSoon(agent);
+      return true;
+    }
     if (changes.model !== undefined) spec.model = changes.model ?? undefined;
     if (changes.role !== undefined) spec.role = changes.role ?? undefined;
     if (changes.mode !== undefined) spec.mode = changes.mode ?? undefined;
@@ -1850,6 +1880,7 @@ export class Engine {
     this.closeSession(agent);
     agent.record = {
       ...agent.record,
+      autoCompact: spec.autoCompact,
       model: spec.model,
       role: spec.role,
       options: spec.options,
@@ -1878,6 +1909,8 @@ export class Engine {
     agent.record = { ...agent.record, status: next };
     // The mode in effect for an agent is the one its children run with.
     this.commit({ type: 'agent', record: agent.record }, ...(modeChanged ? this.familyChanges(agent) : []));
+    // A CLI may say how full the context is only after the turn ended (Claude does).
+    if (status.context) this.compactSoon(agent);
   }
 
   /**
@@ -3070,7 +3103,7 @@ export class Engine {
 
   private queued(): number {
     let n = 0;
-    for (const agent of this.agents.values()) n += agent.inbox.length;
+    for (const agent of this.agents.values()) n += agent.inbox.filter((message) => !autoCompaction(message)).length;
     return n;
   }
 
@@ -3171,7 +3204,8 @@ export class Engine {
 
   private async runTurn(agent: AgentState, message: Message, gaveUp?: ProcessEntry): Promise<void> {
     const { spec } = agent;
-    this.turns++;
+    // An automatic compaction is the engine's: no turn of the budget.
+    if (!autoCompaction(message)) this.turns++;
     // A schedule set to start anew: the conversation the turn would continue stays in the history, as with a
     // reset, and the turn starts a new one (stored with the turn's start).
     if (message.fresh && (agent.record.sessionId !== undefined || agent.record.forkFrom !== undefined)) {
@@ -3263,7 +3297,8 @@ export class Engine {
     let result: TurnResult;
     // Only the user runs the agent's own commands; from another agent the same text is a message.
     // Not a task, even the user's: its text goes as a message.
-    const runsCommand = message.record.from === USER && message.record.kind !== 'task' && isCommand(message.record.text);
+    const runsCommand =
+      autoCompaction(message) || (message.record.from === USER && message.record.kind !== 'task' && isCommand(message.record.text));
     /** What `runTurn` resolved with, also when the turn was abandoned first: its cost still counts. */
     let settledWith: TurnResult | undefined;
     /**
@@ -3498,6 +3533,10 @@ export class Engine {
         if (this.stopped) throw new Error(this.stoppedReason());
       }
       const command = runsCommand ? session.runCommand?.(message.record.text.trim(), onEvent) : undefined;
+      // The engine's /compact never goes to the model as a message.
+      if (!command && autoCompaction(message)) {
+        throw new TurnRefusal({ text: `${spec.name} has no /compact now`, isError: true, failure: { kind: 'unknown', sessionReusable: true } });
+      }
       current.command = command !== undefined;
       const inline = this.inline(message.record.attachments);
       const running = command ?? session.runTurn(this.frame(message), onEvent, ...(inline.length ? [inline] : []));
@@ -3534,6 +3573,8 @@ export class Engine {
     const failure = failureOf(result);
     if (agent.session && !agent.session.alive) this.closeSession(agent);
     if (agent.session && agent.inbox.length === 0) this.armIdle(agent);
+    // Never two compactions in a row: by hand or by the engine.
+    agent.compacted = runsCommand && /^\/compact(\s|$)/.test(message.record.text.trim());
 
     const fork = agent.record.forkFrom;
     // As from a `session` event: never the conversation a copy is made of.
@@ -3596,6 +3637,36 @@ export class Engine {
         answered.resolve?.(result.text);
       }
     }
+    this.compactSoon(agent);
+  }
+
+  /**
+   * Looks, once the work under way is over (never from inside an adapter's
+   * callback), whether `agent` should compact its conversation now.
+   */
+  private compactSoon(agent: AgentState): void {
+    if (agent.record.autoCompact === undefined) return;
+    queueMicrotask(() => this.compactIfFull(agent));
+  }
+
+  /**
+   * Queues the agent's `/compact`, as the engine's, when its last turn left the
+   * context fuller than `autoCompact`: only with nothing else to do (no turn,
+   * nothing queued, not held, no request pending), with a CLI that lists the
+   * command, and never right after a compaction.
+   */
+  private compactIfFull(agent: AgentState): void {
+    const fraction = agent.record.autoCompact;
+    if (fraction === undefined || this.gone(agent) || agent.compacted) return;
+    if (agent.current || agent.record.busy || agent.record.held || agent.inbox.length > 0) return;
+    for (const pending of this.requests.values()) if (pending.context.agent === agent) return;
+    const context = agent.record.status?.context;
+    if (!context?.maxTokens || context.usedTokens / context.maxTokens < fraction) return;
+    if (!agent.record.capabilities?.commands) return;
+    const listed = this.store.get<CommandsRecord>('commands', agent.spec.name)?.commands ?? [];
+    if (!listed.some((command) => command.name === 'compact')) return;
+    const message: Message = { record: { ...this.message(ENGINE, agent.spec.name, 'send', '/compact', 'queued'), auto: 'compact' } };
+    this.enqueue(message);
   }
 
   /** The failure as the asker should read it: what happened and whether asking again helps. */
