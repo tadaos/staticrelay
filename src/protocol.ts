@@ -11,6 +11,7 @@
  */
 import type {
   AdapterCapabilities,
+  AgentModel,
   ApprovalDecision,
   Attachment,
   Delivery,
@@ -44,6 +45,8 @@ export type {
   AgentStatus,
   BackgroundTask,
   CommandsRecord,
+  AgentModel,
+  ModelsRecord,
   ConversationRecord,
   ConversationRef,
   InteractionMode,
@@ -217,7 +220,15 @@ export type Command =
    * restart of the engine cut short: queues a message of kind `continuation`.
    * With `agent`, refused saying why when it cannot.
    */
-  | { type: 'turn.continue'; agent?: string };
+  | { type: 'turn.continue'; agent?: string }
+  /**
+   * Starts the CLI of the adapter the server knows by the name `adapter` only to
+   * read the models it offers (no turn, no tokens), stores them as the catalog
+   * of its kind (`ModelsRecord`, `models` event) and answers with them. Refused
+   * for an adapter the server does not know or that cannot list its models, and
+   * when the CLI fails. Two at once for the same kind share one run of the CLI.
+   */
+  | { type: 'models.refresh'; adapter: string };
 
 export interface Methods {
   /**
@@ -266,6 +277,7 @@ export type CommandResult =
   | { type: 'schedule.add' | 'schedule.update' | 'schedule.remove' | 'schedule.run'; schedule: ScheduleRecord }
   /** The continuation messages queued. */
   | { type: 'turn.continue'; messageIds: number[] }
+  | { type: 'models.refresh'; models: AgentModel[] }
   | {
       type: Exclude<
         Command['type'],
@@ -280,6 +292,7 @@ export type CommandResult =
         | 'schedule.remove'
         | 'schedule.run'
         | 'turn.continue'
+        | 'models.refresh'
       >;
     };
 

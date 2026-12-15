@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { startBridge, type Bridge, type BridgeCaller, type DelegateRequest } from './bridge.ts';
+import { cleanModels, knownFlags } from './models.ts';
 import { Store, type InternalChange, type Migration } from './store.ts';
 import {
   AgentFailure,
@@ -23,6 +24,8 @@ import {
   type InteractionMode,
   type RunMode,
   type AgentCommand,
+  type AgentModel,
+  type ModelsRecord,
   type AgentRecord,
   type AgentSession,
   type AgentStatus,
@@ -876,6 +879,12 @@ export class Engine {
   private scheduling = false;
   /** The one timer of the schedules, for the next that comes due. */
   private scheduleTimer?: unknown;
+  /** The catalog of each kind of adapter, as stored. */
+  private readonly catalogs = new Map<string, ModelsRecord>();
+  /** `refreshModels` under way, by kind of adapter: a second call shares it. */
+  private readonly probes = new Map<string, Promise<AgentModel[]>>();
+  /** What stops each of them; `stop()` aborts them all. */
+  private readonly probeStops = new Set<AbortController>();
 
   constructor(options: EngineOptions = {}) {
     this.options = {
@@ -926,6 +935,7 @@ export class Engine {
       this.nextConversationId = Math.max(this.nextConversationId, record.id + 1);
       this.nextUse = Math.max(this.nextUse, (record.used ?? 0) + 1);
     }
+    for (const record of this.store.all<ModelsRecord>('models')) this.catalogs.set(record.adapter, record);
     this.recovered = this.recover();
     this.loadAttachments();
   }
@@ -1382,6 +1392,7 @@ export class Engine {
       items: this.store.all('item'),
       commands: this.store.all('commands'),
       conversations: this.store.all('conversation'),
+      models: this.store.all('models'),
       tasks: this.store.all('task'),
       schedules: this.store.all('schedule'),
     };
@@ -1431,6 +1442,7 @@ export class Engine {
     // One cap for the whole stop, from now: no grace, no wait already under way, adds to it.
     const deadline = Date.now() + this.exitCapMs;
     for (const giveUp of [...this.haltListeners]) giveUp();
+    for (const probe of this.probeStops) probe.abort();
     const reason = this.failed ?? new Error('engine stopped');
     // Removed agents whose turn and process their removal had not ended yet (a write failed first) end here too.
     for (const agent of [...this.agents.values(), ...this.departed]) {
@@ -1457,7 +1469,10 @@ export class Engine {
     // and all are waited for at once, up to the one cap.
     const running = [...this.unexited];
     for (const entry of running) this.closeOnce(entry.session);
-    await Promise.all(running.map((entry) => this.exitWithin(entry, Math.max(0, deadline - Date.now()), false)));
+    await Promise.all([
+      ...running.map((entry) => this.exitWithin(entry, Math.max(0, deadline - Date.now()), false)),
+      this.probesGone(Math.max(0, deadline - Date.now())),
+    ]);
     try {
       await this.bridge?.close();
     } catch {
@@ -1487,6 +1502,18 @@ export class Engine {
         // Not empty (something the engine did not make), or never made.
       }
     }
+  }
+
+  /** Waits for the model probes under way to settle (their process gone), up to `ms`. */
+  private async probesGone(ms: number): Promise<void> {
+    const probing = [...this.probes.values()];
+    if (probing.length === 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.allSettled(probing),
+      new Promise<void>((done) => (timer = setTimeout(done, ms))),
+    ]);
+    clearTimeout(timer);
   }
 
   /** `setTimeout`, kept where `stop()` can clear it. */
@@ -1621,6 +1648,7 @@ export class Engine {
           ? { ...known.status, mode: undefined, interaction: undefined, permissionMode: undefined }
           : known?.status,
     };
+    const checked = this.withKnown(record);
     const lists = this.store.all<CommandsRecord>('commands');
     // Those of an agent of another kind that had the name are not this one's.
     const commands = stored && !known ? undefined : lists.find((list) => list.agent === spec.name);
@@ -1630,15 +1658,15 @@ export class Engine {
       : lists.find((list) => [...this.agents.values()].some((a) => a.spec.name === list.agent && a.record.adapter === record.adapter));
     this.agents.set(spec.name, {
       spec,
-      record,
+      record: checked,
       since: this.nextTurnId,
       inbox: [],
       busy: false,
       commands: commands && JSON.stringify(commands.commands),
     });
     return [
-      { type: 'agent', record },
-      ...(sessionId ? this.conversationChanges(record, sessionId, {}) : []),
+      { type: 'agent', record: checked },
+      ...(sessionId ? this.conversationChanges(checked, sessionId, {}) : []),
       ...(borrowed ? [{ type: 'commands' as const, record: { agent: spec.name, commands: borrowed.commands } }] : []),
     ];
   }
@@ -1894,6 +1922,7 @@ export class Engine {
         ...(modes ? { mode: undefined, interaction: undefined, permissionMode: undefined } : {}),
       },
     };
+    agent.record = this.withKnown(agent.record);
     // Its children run with what it runs with now: their records say so.
     this.commit({ type: 'agent', record: agent.record }, ...this.familyChanges(agent));
     this.saved(attempts);
@@ -1992,7 +2021,8 @@ export class Engine {
   private settle(agent: AgentState): RecordChange | undefined {
     if (agent.record.parent === undefined) return undefined;
     const { mode, interaction, options } = this.settingsOf(agent);
-    const next: AgentRecord = { ...agent.record, mode, interaction, options };
+    // Its effort comes from its parent's options: what the catalog says of it follows.
+    const next = this.withKnown({ ...agent.record, mode, interaction, options });
     if (JSON.stringify(next) === JSON.stringify(agent.record)) return undefined;
     agent.spec = { ...agent.spec, mode, interaction, options };
     agent.record = next;
@@ -2052,6 +2082,11 @@ export class Engine {
       send: (to, text) => {
         if (!serving()) throw gone();
         this.send(name, to, text);
+      },
+      models: () => {
+        if (!serving()) throw gone();
+        const kind = context!.agent.record.adapter;
+        return { adapter: kind, models: this.modelsOf(kind) };
       },
       delegate: (request) => {
         if (!serving()) throw gone();
@@ -2113,6 +2148,101 @@ export class Engine {
     agent.record = { ...agent.record, capabilities: next };
     // What it offers bounds the mode its children run with.
     this.commit({ type: 'agent', record: agent.record }, ...this.familyChanges(agent));
+  }
+
+  /**
+   * `record` with what the catalog of its adapter says of its model and effort
+   * (`AgentStatus.modelKnown`, `effortKnown`); the same object when that is what it says already.
+   */
+  private withKnown(record: AgentRecord, catalog = this.catalogs.get(record.adapter)?.models): AgentRecord {
+    const flags = knownFlags(catalog, record.model, record.options?.effort);
+    const { modelKnown, effortKnown, ...rest } = record.status ?? {};
+    if (modelKnown === flags.modelKnown && effortKnown === flags.effortKnown) return record;
+    const status = { ...rest, ...flags };
+    return { ...record, status: Object.keys(status).length ? status : undefined };
+  }
+
+  /**
+   * Stores the catalog of `kind` when it changed, and what it now says of the
+   * model and effort of each agent of that kind, in one write.
+   */
+  private setModels(kind: string, models: AgentModel[]): void {
+    if (this.stopped) return;
+    const previous = this.catalogs.get(kind);
+    if (previous && JSON.stringify(previous.models) === JSON.stringify(models)) return;
+    // A copy: what the adapter (or a caller) holds can change without the engine knowing.
+    const record: ModelsRecord = { adapter: kind, models: structuredClone(models), updatedAt: Date.now() };
+    // A list, never spread into arguments: the state may hold any number of agents.
+    const changes: RecordChange[] = [{ type: 'models', record }];
+    const live: Array<[AgentState, AgentRecord]> = [];
+    // Every agent of the kind the state knows, those not in the engine (removed, or of an earlier run) included.
+    for (const stored of this.store.all<AgentRecord>('agent')) {
+      if (stored.adapter !== kind) continue;
+      const agent = this.agents.get(stored.name);
+      const current = agent ? agent.record : stored;
+      if (agent && current.adapter !== kind) continue;
+      const checked = this.withKnown(current, record.models);
+      if (checked === current) continue;
+      if (agent) live.push([agent, checked]);
+      changes.push({ type: 'agent', record: checked });
+    }
+    this.write(changes, []);
+    // What the engine holds follows what was written, and only that.
+    this.later(() => {
+      this.catalogs.set(kind, record);
+      for (const [agent, checked] of live) agent.record = checked;
+    });
+  }
+
+  /** The catalog of a kind of adapter, as stored (a copy); undefined when there is none. */
+  modelsOf(kind: string): AgentModel[] | undefined {
+    const models = this.catalogs.get(kind)?.models;
+    return models && structuredClone(models);
+  }
+
+  /** What a call refused, or left waiting, by a stop gets: the `StateFailure` when that is why. */
+  private stoppedError(): Error {
+    return this.failed ?? new Error(this.stoppedReason());
+  }
+
+  /**
+   * Starts the CLI of `adapter` only to read the models it offers
+   * (`AgentAdapter.listModels`), stores them as the catalog of its kind, and
+   * returns them. Never runs by itself: only when called. A second call for the
+   * same kind while one is under way shares it. Rejects when the adapter cannot
+   * list its models, the CLI fails, or the engine stops meanwhile.
+   */
+  refreshModels(adapter: AgentAdapter): Promise<AgentModel[]> {
+    if (this.stopped) return Promise.reject(this.stoppedError());
+    const kind = adapter.kind;
+    const listModels = adapter.listModels?.bind(adapter);
+    if (!listModels) return Promise.reject(new Error(`the "${kind}" adapter cannot list the models of its CLI`));
+    // Each caller gets a copy of its own: none can change what another, or the engine, holds.
+    const running = this.probes.get(kind);
+    if (running) return this.answer(running.then((models) => structuredClone(models)));
+    const stop = new AbortController();
+    this.probeStops.add(stop);
+    const run = async (): Promise<AgentModel[]> => {
+      let listed: AgentModel[];
+      try {
+        mkdirSync(this.options.workDir, { recursive: true });
+        listed = await listModels({ cwd: this.options.workDir, signal: stop.signal });
+      } catch (error) {
+        if (this.stopped) throw this.stoppedError();
+        throw error;
+      }
+      if (this.stopped) throw this.stoppedError();
+      const models = cleanModels(listed);
+      this.setModels(kind, models);
+      return models;
+    };
+    const probe: Promise<AgentModel[]> = run().finally(() => {
+      this.probeStops.delete(stop);
+      if (this.probes.get(kind) === probe) this.probes.delete(kind);
+    });
+    this.probes.set(kind, probe);
+    // Not stored, no outcome: `answer` turns it into the failure. A probe a stop cut short gets it too (`stoppedError`).
+    return this.answer(probe.then((models) => structuredClone(models)));
   }
 
   private setCommands(agent: AgentState, commands: AgentCommand[]): void {
@@ -4245,6 +4375,7 @@ export class Engine {
         requestUserInput: this.options.approvals ? (questions, options) => this.askUser(context, questions, options) : undefined,
         onStatus: (status) => live() && this.setStatus(agent, status),
         onCommands: (commands) => live() && this.setCommands(agent, commands),
+        onModels: (models) => live() && this.setModels(agent.record.adapter, cleanModels(models)),
         onCapabilities: (capabilities) => live() && this.setCapabilities(agent, capabilities),
         onBackground: (tasks) => live() && this.setBackground(agent, tasks),
         workDir: this.options.workDir,
@@ -4481,6 +4612,7 @@ export class Engine {
       '- send(agent, message): delivers the message and returns immediately; no answer comes back through the tool.',
       '- list_agents(): who is reachable right now.',
       '- delegate(task, agent?, name?, role?, model?): hands a task to an agent you can reach and returns at once with its taskId. Without agent, it creates a helper of your own for the task (same CLI and directory as you; it talks only to you; name, role and model are optional). The result comes back by itself in a message of kind=task_result when the task ends: do not poll or wait for it; go on with your work, and end your turn when nothing else is left.',
+      '- list_models(): the models your own CLI offers, as last known (the id to give as model, the efforts each takes, the default). Check it before you give a helper a model with delegate.',
       '- task_status(taskId): the state of a task you delegated, and its result once it ended.',
       '- task_cancel(taskId): stops a task you delegated (and what it delegated in turn); returns how it ended.',
       '- schedule_message(text, inSeconds? | at?): has the text come back to you as a new message later, in inSeconds seconds or at the instant at (ISO 8601); for "wake me up later". Returns its scheduleId. End your turn after it if nothing else is left.',
@@ -4520,8 +4652,8 @@ export class Engine {
   private write(changes: RecordChange[], internal: InternalChange[]): void {
     if (changes.length === 0 && internal.length === 0) return;
     if (this.batching) {
-      this.batching.changes.push(...changes);
-      this.batching.internal.push(...internal);
+      for (const change of changes) this.batching.changes.push(change);
+      for (const change of internal) this.batching.internal.push(change);
       return;
     }
     this.attempts++;

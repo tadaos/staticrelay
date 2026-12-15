@@ -181,7 +181,18 @@ test('delegate, task_status and task_cancel act for the session the URL names, a
   const json = (result: unknown) => JSON.parse(said(result)) as Record<string, unknown>;
 
   const listed = await a.listTools();
-  expect(listed.tools.map((tool) => tool.name).sort()).toEqual(['ask', 'cancel_schedule', 'delegate', 'list_agents', 'list_schedules', 'schedule_message', 'send', 'task_cancel', 'task_status']);
+  expect(listed.tools.map((tool) => tool.name).sort()).toEqual([
+    'ask',
+    'cancel_schedule',
+    'delegate',
+    'list_agents',
+    'list_models',
+    'list_schedules',
+    'schedule_message',
+    'send',
+    'task_cancel',
+    'task_status',
+  ]);
 
   // To a peer, and to a child made for it: the answer names the task and says not to poll.
   const toPeer = json(await a.callTool({ name: 'delegate', arguments: { task: 'look into x', agent: 'b' } }));

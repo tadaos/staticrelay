@@ -199,6 +199,12 @@ export interface SessionInput {
   /** Tells the host which commands the agent takes. */
   onCommands?: (commands: AgentCommand[]) => void;
   /**
+   * Tells the host the models the agent's CLI offers, when the CLI says. The
+   * catalog is the installed CLI's, not the agent's. May be called at any time
+   * while the session is open.
+   */
+  onModels?: (models: AgentModel[]) => void;
+  /**
    * Corrects what the adapter declared, for this agent, once the session finds
    * that the CLI it runs does not offer something (or does after all). Only the
    * fields given change; may be called at any time while the session is open.
@@ -354,11 +360,23 @@ export interface AdapterCapabilities {
   steer?: boolean;
   /** Reports the work the agent leaves running in the background (`onBackground`). */
   background?: boolean;
+  /** Tells the models of its CLI: from a session (`onModels`) and without one (`listModels`). */
+  models?: boolean;
   /**
    * What it takes in the message itself (`TurnAttachment`); any other attachment
    * reaches the agent as its path in the text.
    */
   attachments?: AttachmentCapabilities;
+}
+
+/** What `AgentAdapter.listModels` is given. */
+export interface ListModelsOptions {
+  /** Directory the CLI starts in. */
+  cwd: string;
+  /** Kills the CLI; the promise then rejects, once the process is gone. */
+  signal?: AbortSignal;
+  /** How long the CLI may take to answer. Default: the adapter's, a short one. */
+  timeoutMs?: number;
 }
 
 export interface AttachmentCapabilities {
@@ -394,6 +412,14 @@ export interface AgentAdapter {
     mcpName: string;
   }): void;
   open(input: SessionInput): AgentSession;
+  /**
+   * Starts the CLI only to read the models it offers, and ends it: no turn, no
+   * tokens spent, nothing of the user's that starts with a session (MCP servers,
+   * hooks, a login). Starts the CLI with the least it needs, none of an agent's
+   * options. Settles once the process is gone, however it ends (answer,
+   * failure, timeout, `signal`); rejects, naming why, without a catalog.
+   */
+  listModels?(options: ListModelsOptions): Promise<AgentModel[]>;
 }
 
 export interface AgentSpec {
@@ -541,6 +567,33 @@ export interface AgentCommand {
   argumentHint?: string;
 }
 
+/** A model an agent's CLI offers. */
+export interface AgentModel {
+  /** What goes in the agent's `model`. */
+  id: string;
+  /** Other names the CLI takes for the same model (Claude's `opus` is also `claude-opus-5-5`). */
+  aliases?: string[];
+  /** Name to show. */
+  name?: string;
+  description?: string;
+  /**
+   * The values `options.effort` takes with this model, when the CLI says; an
+   * empty list when it says the model takes none.
+   */
+  efforts?: string[];
+  /** The model the CLI uses when none is given. */
+  default?: boolean;
+}
+
+/** The models the CLI of one kind of adapter offers, as it last said. Keyed by `adapter`. */
+export interface ModelsRecord {
+  /** Kind of the adapter (`AgentAdapter.kind`). */
+  adapter: string;
+  models: AgentModel[];
+  /** When the list last changed (epoch ms). */
+  updatedAt: number;
+}
+
 /** How much of a usage allowance is spent. */
 export interface UsageWindow {
   /** Which allowance, e.g. "5h" or "7d". */
@@ -574,6 +627,17 @@ export interface AgentStatus {
    * Absent or empty when none.
    */
   background?: BackgroundTask[];
+  /**
+   * Whether the agent's `model` (the CLI's default, without one) is in the
+   * catalog of its adapter (`ModelsRecord`). Absent without a catalog. A model
+   * that is not there still runs: the catalog may be old, and the CLI decides.
+   */
+  modelKnown?: boolean;
+  /**
+   * Whether that model takes the agent's `options.effort`, as the catalog says.
+   * Absent without an effort, or when the catalog does not tell.
+   */
+  effortKnown?: boolean;
 }
 
 /** An agent as the engine knows it. Keyed by `name`. */
@@ -834,6 +898,7 @@ export type RecordChange =
   | { type: 'item'; record: ItemRecord }
   | { type: 'commands'; record: CommandsRecord }
   | { type: 'conversation'; record: ConversationRecord }
+  | { type: 'models'; record: ModelsRecord }
   | { type: 'task'; record: TaskRecord }
   | { type: 'schedule'; record: ScheduleRecord };
 
@@ -856,6 +921,7 @@ export interface Snapshot {
   conversations: ConversationRecord[];
   tasks: TaskRecord[];
   schedules: ScheduleRecord[];
+  models: ModelsRecord[];
 }
 
 /** What an `ask` rejects with when the other agent's turn gave no answer. */

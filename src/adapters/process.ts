@@ -88,7 +88,8 @@ export function openJsonl(options: JsonlOptions): JsonlProcess {
   });
 
   const kill = () => {
-    if (child.pid === undefined || child.exitCode !== null) return;
+    // Once it exited its pid may be another process's, and its tree is no longer reachable by it.
+    if (child.pid === undefined || !running || child.exitCode !== null || child.signalCode !== null) return;
     if (process.platform === 'win32') {
       // child.kill() would leave the CLI's own children (shells, MCP servers) behind.
       spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true });
@@ -148,4 +149,88 @@ export function runJsonl(
   const child = openJsonl(options);
   child.end(options.stdin);
   return child.closed;
+}
+
+/** How long a probe's process may take to go once killed before the probe settles anyway. */
+const PROBE_EXIT_CAP_MS = 5_000;
+
+export interface ProbeOptions<T> {
+  command: string;
+  args: string[];
+  cwd: string;
+  shell?: boolean;
+  /** Kills the CLI; the probe then rejects. */
+  signal?: AbortSignal;
+  timeoutMs: number;
+  /** Names the CLI in the errors. */
+  name: string;
+  /** Writes what the CLI must answer. */
+  begin(child: JsonlProcess): void;
+  /** Each line of the CLI: a value ends the probe with it, a throw ends it with that error. */
+  onJson(value: unknown, child: JsonlProcess): T | undefined;
+}
+
+/**
+ * Starts a CLI to ask it one thing, and ends it: the process is killed on every
+ * path (answer, error, timeout, abort, exit) and the probe settles once it is
+ * gone, or `PROBE_EXIT_CAP_MS` after the kill. Nothing of it is left pending.
+ */
+export function probeJsonl<T>(options: ProbeOptions<T>): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let outcome: { value: T } | { error: Error } | undefined;
+    let child: JsonlProcess | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const { signal } = options;
+    const finish = (settled: { value: T } | { error: Error }) => {
+      if (outcome) return;
+      outcome = settled;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      const done = () => ('value' in settled ? resolve(settled.value) : reject(settled.error));
+      if (!child) return done();
+      child.kill();
+      const cap = setTimeout(done, PROBE_EXIT_CAP_MS);
+      void child.exited.then(() => {
+        clearTimeout(cap);
+        done();
+      });
+    };
+    const fail = (text: string) => finish({ error: new Error(text) });
+    const onAbort = () => fail(`${options.name} was stopped before it listed its models`);
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    timer = setTimeout(
+      () => fail(`${options.name} did not list its models within ${Math.round(options.timeoutMs / 1000)} s`),
+      options.timeoutMs,
+    );
+    try {
+      const started = openJsonl({
+        command: options.command,
+        args: options.args,
+        cwd: options.cwd,
+        shell: options.shell,
+        onJson: (value) => {
+          if (outcome) return;
+          try {
+            const result = options.onJson(value, started);
+            if (result !== undefined) finish({ value: result });
+          } catch (error) {
+            finish({ error: error instanceof Error ? error : new Error(String(error)) });
+          }
+        },
+      });
+      child = started;
+    } catch (error) {
+      return finish({ error: error instanceof Error ? error : new Error(String(error)) });
+    }
+    child.closed.then(
+      ({ code, stderr }) => fail(`${options.name} exited with code ${code} before it listed its models. ${stderr.trim()}`.trim()),
+      (error: Error) => fail(`${options.name} could not run: ${error.message}`),
+    );
+    try {
+      options.begin(child);
+    } catch (error) {
+      finish({ error: error instanceof Error ? error : new Error(String(error)) });
+    }
+  });
 }

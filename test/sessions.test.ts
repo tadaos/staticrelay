@@ -184,6 +184,7 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     usage: true,
     steer: true,
     background: true,
+    models: true,
     attachments: { images: true, files: ['application/pdf'], steer: true },
   });
   expect(adapters.codex!().capabilities).toEqual({
@@ -203,6 +204,7 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     usage: true,
     steer: true,
     background: false,
+    models: true,
     attachments: { images: true, files: [], steer: true },
   });
   for (const kind of ['claude', 'codex']) {
@@ -292,6 +294,8 @@ test('claude: the commands and the status the CLI reports are published', async 
   await waitFor(() => statusOf(engine)?.context !== undefined);
   expect(statusOf(engine)).toEqual({
     model: 'fake-model',
+    // The CLI listed its models, and the agent asked for none: its default.
+    modelKnown: true,
     permissionMode: 'default',
     limits: [{ name: '5h', usedPercent: 25, resetsAt: 2000000000000 }],
     context: { usedTokens: 1000, maxTokens: 200000 },
@@ -344,6 +348,7 @@ test('codex: /compact runs a compaction, and usage and quotas are published', as
   expect(await engine.ask(USER, 'a', 'usage')).toBe('ok');
   expect(statusOf(engine)).toEqual({
     model: 'fake-model',
+    modelKnown: true,
     effort: 'medium',
     permissionMode: 'read-only, never',
     context: { usedTokens: 1234, maxTokens: 100000 },

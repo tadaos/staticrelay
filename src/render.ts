@@ -1,5 +1,5 @@
 /** How `strelay` shows the engine's events on the terminal. */
-import type { ApprovalDecision, EngineEvent, FailureKind, ScheduleRecord, TaskRecord, TurnRecord } from './types.ts';
+import type { AgentModel, ApprovalDecision, EngineEvent, FailureKind, ScheduleRecord, TaskRecord, TurnRecord } from './types.ts';
 
 export function short(value: unknown, max = 300): string {
   const text = typeof value === 'string' ? value : JSON.stringify(value);
@@ -154,4 +154,17 @@ function render(event: EngineEvent): string | undefined {
       return undefined;
     }
   }
+}
+
+/** The catalog as `strelay models` prints it: one model per line. */
+export function renderModels(models: AgentModel[]): string {
+  if (models.length === 0) return '(o CLI nao listou nenhum modelo)';
+  return models
+    .map((model) => {
+      const name = model.name && model.name !== model.id ? ` (${model.name})` : '';
+      const efforts = model.efforts === undefined ? '' : `  esforco: ${model.efforts.join(', ') || 'nenhum'}`;
+      const also = model.aliases?.length ? `  tambem: ${model.aliases.join(', ')}` : '';
+      return `${model.default ? '*' : ' '} ${model.id}${name}${efforts}${also}`;
+    })
+    .join('\n');
 }
