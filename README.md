@@ -715,7 +715,7 @@ Um processo por agente e uma sessão do CLI por processo, como nos outros adapta
 - Modelos, esforço e modo vêm em `configOptions` (sem a API antiga de modelos e sem `session/options`, então não há sonda passiva). O modelo padrão da instalação conferida era gratuito (`opencode/deepseek-v4.1-flash-free`); os ids são os de `opencode models`.
 - Os modos são `build` (padrão: executa as ferramentas conforme as permissões configuradas no OpenCode) e `plan`, mais os agentes que o usuário definir. No turno conferido, em `build`, o OpenCode leu e escreveu arquivos sem pedir permissão: ele só pergunta o que a configuração dele (`permission` no `opencode.json`) manda perguntar. Por isso o perfil não declara `modes` nem `planModeId`: o motor não garante "pergunta antes de agir" com o OpenCode. Use `acpMode` para escolher `build` ou `plan` e configure as permissões no próprio OpenCode.
 - Imagens e comandos não foram conferidos num turno e ficam fora do perfil.
-- O OpenCode 2 sobe um serviço próprio em segundo plano (`opencode serve --service`), compartilhado com as outras sessões dele, que sobrevive ao `opencode acp`. Ele não é da árvore do processo do agente: o motor não o encerra.
+- O OpenCode 2 sobe um serviço próprio em segundo plano (`opencode serve --service`), compartilhado com as outras sessões dele, que sobrevive ao `opencode acp`. Ele não é da árvore do processo do agente: o motor não o encerra (e `opencode acp` não aceita `--standalone`, que o evitaria).
 
 ### Escrever um adaptador
 
