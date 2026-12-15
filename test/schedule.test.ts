@@ -138,7 +138,8 @@ describe('schedules: the three kinds of when', () => {
     const after = engine.snapshot().schedules[0]!;
     expect(after).toMatchObject({ enabled: false, runs: 1, lastStatus: 'started', lastRunAt: T0 + 10 * MIN });
     expect(after.nextRunAt).toBeUndefined();
-    expect(time.pending()).toBe(0);
+    // Only the agent's idle timer is left: none of the schedules.
+    expect(time.pending()).toBe(1);
   });
 
   test('an interval runs every period, counted from the last run', async () => {

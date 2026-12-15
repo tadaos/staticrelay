@@ -8,6 +8,7 @@ import {
   type AgentAdapter,
   type AgentCommand,
   type AgentSession,
+  type BackgroundTask,
   type FileChange,
   type InteractionMode,
   type RunMode,
@@ -139,6 +140,27 @@ const RUN_MODE_OF: Record<string, RunMode> = Object.fromEntries(
   Object.entries(PERMISSION_MODES).map(([mode, permission]) => [permission, mode as RunMode]),
 );
 const DESCRIPTION_LIMIT = 200;
+
+/** Most background tasks passed on, and characters of a description: what the CLI says is not to be trusted. */
+const MAX_BACKGROUND = 32;
+const BACKGROUND_DESCRIPTION = 200;
+
+/** The tasks of a "background_tasks_changed" line, as the engine takes them. */
+function backgroundOf(raw: unknown): BackgroundTask[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((task): BackgroundTask[] => {
+    const entry = task as { task_id?: unknown; task_type?: unknown; description?: unknown };
+    if (typeof entry?.task_id !== 'string' || !entry.task_id) return [];
+    const type = String(entry.task_type ?? '');
+    const kind = type === 'local_bash' ? 'command' : /agent/.test(type) ? 'subagent' : 'other';
+    const description = typeof entry.description === 'string' ? entry.description.slice(0, BACKGROUND_DESCRIPTION) : undefined;
+    return [{ id: entry.task_id.slice(0, 100), kind, ...(description ? { description } : {}) }];
+  }).slice(0, MAX_BACKGROUND);
+}
+
+/** What the next turn says of a turn the CLI took by itself. */
+const ownTurnNotice = (said: string) =>
+  `A task in the background ended and the agent worked on it by itself between turns; the engine kept no turn of that. It said: ${said.length > 2000 ? `${said.slice(0, 2000)}…` : said}`;
 
 function blockText(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -302,6 +324,7 @@ export class ClaudeAdapter implements AgentAdapter {
     streaming: true, // --include-partial-messages
     usage: true, // usage of the result line
     steer: true, // a user message written during the turn; only on CLIs that report its lifecycle
+    background: true, // system lines "background_tasks_changed" (Claude Code 2.1.346)
     // image blocks (gif, jpeg, png, webp) and document blocks (PDF) in base64, also in a steered message
     attachments: { images: true, files: ['application/pdf'], steer: true },
   } satisfies Required<AdapterCapabilities>;
@@ -447,6 +470,8 @@ export class ClaudeAdapter implements AgentAdapter {
       spent: { costUsd?: number; usage?: TokenUsage };
       /** Withdraws the requests made in the turn once it ended: no answer to them may count. */
       withdraw: AbortController;
+      /** Not written yet: the CLI is in a turn of its own, and the message waits for it to end. */
+      held?: boolean;
     }
     interface Steer {
       /** The engine's id for it. */
@@ -468,6 +493,16 @@ export class ClaudeAdapter implements AgentAdapter {
     let alive = true;
     /** The CLI reports the cost of the whole process; turns get the difference. */
     let totalCost = 0;
+    /**
+     * A turn the CLI began by itself, between ours: a task in the background ended and
+     * it told the model (Claude Code 2.1.346: a task_notification line, then an init line,
+     * and a result with origin "task-notification" that answers no message). Its lines are
+     * not a turn of the engine's: they are kept out of ours, and its answer goes, as a
+     * warning, at the start of the next turn. A message of ours waits for it to end.
+     */
+    let own: { text: string; waiting: Array<() => void> } | undefined;
+    /** Answers of the CLI's own turns, for the next turn of ours to say. */
+    const ownAnswers: string[] = [];
     let nextRequest = 1;
     /** Latest quota report of the CLI. */
     let rateLimit: RateLimitInfo | undefined;
@@ -721,7 +756,33 @@ export class ClaudeAdapter implements AgentAdapter {
             state?: string;
             user_message_uuids?: string[];
             user_message_uuid?: string;
+            origin?: { kind?: string };
+            tasks?: unknown;
           };
+
+          if (line.type === 'system' && line.subtype === 'background_tasks_changed') {
+            input.onBackground?.(backgroundOf(line.tasks));
+            return;
+          }
+          if (line.type === 'system' && line.subtype === 'task_notification' && !turn) own ??= { text: '', waiting: [] };
+          // The answer of the CLI's own turn (its origin says so), or anything of it while no turn of ours runs.
+          const ownResult = line.type === 'result' && (line.origin?.kind === 'task-notification' || (!turn && own !== undefined));
+          if (ownResult || (own && !turn)) {
+            if (line.type === 'assistant' && own) {
+              for (const block of line.message?.content ?? []) if (block.type === 'text' && block.text) own.text = block.text;
+            }
+            if (ownResult) {
+              // Its cost is not the next turn's.
+              totalCost = line.total_cost_usd ?? totalCost;
+              const said = line.result || own?.text || '';
+              if (said) ownAnswers.push(said);
+              const waiting = own?.waiting ?? [];
+              own = undefined;
+              for (const go of waiting) go();
+              return;
+            }
+            if (line.type === 'assistant' || line.type === 'user' || line.type === 'stream_event') return;
+          }
 
           // A result says which messages it answers (Claude Code 2.1.346: every one, /clear's
           // included). One that names messages, none of them this turn's, is a late one of an
@@ -1065,7 +1126,7 @@ export class ClaudeAdapter implements AgentAdapter {
         }
         const uuid = randomUUID();
         return new Promise<TurnResult>((finish) => {
-          turn = {
+          const mine: Turn = {
             onEvent,
             finish,
             uuid,
@@ -1077,7 +1138,19 @@ export class ClaudeAdapter implements AgentAdapter {
             spent: {},
             withdraw: new AbortController(),
           };
-          child.write({ type: 'user', message: { role: 'user', content }, uuid });
+          turn = mine;
+          const go = () => {
+            if (turn !== mine || !mine.held) return;
+            mine.held = false;
+            // What the CLI did by itself since the last turn: not this turn's, but not lost.
+            for (const said of ownAnswers.splice(0)) {
+              onEvent({ type: 'notice', level: 'warning', code: 'background_turn', text: ownTurnNotice(said) });
+            }
+            child.write({ type: 'user', message: { role: 'user', content }, uuid });
+          };
+          mine.held = true;
+          if (own) own.waiting.push(go);
+          else go();
         });
       },
       runCommand(text, onEvent) {
@@ -1092,7 +1165,7 @@ export class ClaudeAdapter implements AgentAdapter {
       },
       steer(text, id, attachments) {
         const current = turn;
-        if (!alive || !current || current.interrupting || !steerable) return Promise.resolve(false);
+        if (!alive || !current || current.interrupting || current.held || !steerable) return Promise.resolve(false);
         let content: Array<Record<string, unknown>>;
         try {
           content = userContent(text, attachments);
@@ -1126,6 +1199,11 @@ export class ClaudeAdapter implements AgentAdapter {
       interrupt() {
         if (!turn || turn.interrupting) return;
         turn.interrupting = true;
+        // Not written yet: nothing of it reached the CLI, whose own turn is not ours to stop.
+        if (turn.held) {
+          settle({ sessionId, text: 'interrupted', isError: true, interrupted: true });
+          return;
+        }
         child.write(interruptRequest());
       },
       close() {

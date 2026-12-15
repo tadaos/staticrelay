@@ -26,6 +26,7 @@ import {
   type AgentRecord,
   type AgentSession,
   type AgentStatus,
+  type BackgroundTask,
   type CommandsRecord,
   type AgentSpec,
   type ApprovalDecision,
@@ -77,6 +78,12 @@ export interface EngineOptions {
   interruptGraceMs?: number;
   /** An agent process with no turn for this long is closed; the next message reopens it. Default 10 min. */
   idleCloseMs?: number;
+  /**
+   * How long an idle process is kept open while its agent has work running in
+   * the background (`AgentStatus.background`), counted from the end of its last
+   * turn; past it, the process is closed, and that work with it. Default 4 h.
+   */
+  backgroundIdleMaxMs?: number;
   /**
    * How deep agents may create agents with `delegate`: an agent nobody created
    * is at depth 0, its children at 1, and so on. Default 3.
@@ -303,7 +310,8 @@ interface AgentState {
   sessionInstructions?: string;
   /** The settings the session was opened with (`settingsOf`, as JSON); a change means reopening. */
   sessionSettings?: string;
-  idleTimer?: NodeJS.Timeout;
+  /** Closes the process after a while without a turn (on the clock of `Clock`). */
+  idleTimer?: unknown;
   /** The command list last stored, as JSON, to store it again only when it changes. */
   commands?: string;
   /** The live session's context; unset while no session is open. */
@@ -607,6 +615,9 @@ function describeWhen(when: ScheduleWhen): string {
   }
 }
 
+/** Background tasks of an agent the engine keeps in its status: what a CLI reports is not to be trusted. */
+const MAX_BACKGROUND = 32;
+
 /** Continuations of one line of turns allowed within `CONTINUATION_WINDOW_MS`. */
 export const MAX_CONTINUATIONS = 3;
 export const CONTINUATION_WINDOW_MS = 5 * 60_000;
@@ -860,6 +871,7 @@ export class Engine {
       turnTimeoutMs: options.turnTimeoutMs ?? 30 * 60_000,
       interruptGraceMs: options.interruptGraceMs ?? 10_000,
       idleCloseMs: options.idleCloseMs ?? 10 * 60_000,
+      backgroundIdleMaxMs: options.backgroundIdleMaxMs ?? 4 * 60 * 60_000,
       maxDepth: options.maxDepth ?? 3,
       maxChildren: options.maxChildren ?? 8,
       autoContinue: options.autoContinue ?? false,
@@ -3186,7 +3198,7 @@ export class Engine {
       turn,
     };
     agent.record = { ...agent.record, busy: true };
-    this.clearTimer(agent.idleTimer);
+    this.clearIdle(agent);
 
     let grace: NodeJS.Timeout | undefined;
     let over = false;
@@ -3521,10 +3533,7 @@ export class Engine {
     result = Engine.outcome(current, result);
     const failure = failureOf(result);
     if (agent.session && !agent.session.alive) this.closeSession(agent);
-    if (agent.session && agent.inbox.length === 0) {
-      agent.idleTimer = this.setTimer(() => this.closeSession(agent), this.options.idleCloseMs);
-      agent.idleTimer.unref();
-    }
+    if (agent.session && agent.inbox.length === 0) this.armIdle(agent);
 
     const fork = agent.record.forkFrom;
     // As from a `session` event: never the conversation a copy is made of.
@@ -4166,6 +4175,7 @@ export class Engine {
         onStatus: (status) => live() && this.setStatus(agent, status),
         onCommands: (commands) => live() && this.setCommands(agent, commands),
         onCapabilities: (capabilities) => live() && this.setCapabilities(agent, capabilities),
+        onBackground: (tasks) => live() && this.setBackground(agent, tasks),
         workDir: this.options.workDir,
         options: settings.options ?? {},
       });
@@ -4183,16 +4193,65 @@ export class Engine {
     return agent.session;
   }
 
+  /**
+   * Closes the process of `agent` once it has had no turn for `idleCloseMs`, or,
+   * while it has work running in the background, once that is over or
+   * `backgroundIdleMaxMs` passed since the turn ended.
+   */
+  private armIdle(agent: AgentState): void {
+    this.clearIdle(agent);
+    const since = this.clock.now();
+    const check = () => {
+      agent.idleTimer = undefined;
+      if (this.stopped) return;
+      const left = this.options.backgroundIdleMaxMs - (this.clock.now() - since);
+      if (agent.session?.alive && agent.record.status?.background?.length && left > 0) {
+        agent.idleTimer = this.clock.setTimeout(check, Math.min(this.options.idleCloseMs, left));
+        return;
+      }
+      this.closeSession(agent);
+    };
+    agent.idleTimer = this.clock.setTimeout(check, this.options.idleCloseMs);
+  }
+
+  private clearIdle(agent: AgentState): void {
+    if (agent.idleTimer === undefined) return;
+    this.clock.clearTimeout(agent.idleTimer);
+    agent.idleTimer = undefined;
+  }
+
+  /** What the session says its agent left running in the background, checked: it comes from the CLI. */
+  private setBackground(agent: AgentState, tasks: unknown): void {
+    const valid = (Array.isArray(tasks) ? tasks : []).flatMap((task): BackgroundTask[] => {
+      const { id, kind, description } = (task ?? {}) as Partial<BackgroundTask>;
+      if (typeof id !== 'string' || !id) return [];
+      return [
+        {
+          id: id.slice(0, 100),
+          kind: kind === 'command' || kind === 'subagent' ? kind : 'other',
+          ...(typeof description === 'string' && description ? { description: description.slice(0, 200) } : {}),
+        },
+      ];
+    });
+    const list = valid.slice(0, MAX_BACKGROUND);
+    this.setStatus(agent, { background: list.length ? list : undefined });
+  }
+
   private closeSession(agent: AgentState): void {
-    this.clearTimer(agent.idleTimer);
+    this.clearIdle(agent);
     const session = agent.session;
     agent.session = undefined;
     // What the closed session calls back on from now on is refused, the bridge included.
     const context = agent.context;
     if (context) this.secrets.delete(context.secret);
     agent.context = undefined;
+    // What runs in the background goes with the process (its whole tree is killed).
+    const background = agent.record.status?.background !== undefined;
+    if (background) agent.record = { ...agent.record, status: { ...agent.record.status, background: undefined } };
     // What the session said of its mode no longer bounds the children: their records say what they run with now.
-    if (context && !this.stopped && this.agents.get(agent.spec.name) === agent) this.commit(...this.familyChanges(agent));
+    if (!this.stopped && this.agents.get(agent.spec.name) === agent && (context || background)) {
+      this.commit(...(background ? [{ type: 'agent' as const, record: agent.record }] : []), ...this.familyChanges(agent));
+    }
     if (session) this.closeOnce(session);
   }
 

@@ -479,6 +479,9 @@ export class CodexAdapter implements AgentAdapter {
     streaming: true, // item/agentMessage/delta, item/reasoning/*Delta
     usage: true, // thread/tokenUsage/updated
     steer: true, // turn/steer
+    // 0.175.0 has no notification of what runs in the background, only an experimental list to poll
+    // (thread/backgroundTerminals/list): not declared.
+    background: false,
     // localImage in turn/start and turn/steer; no input for other files
     attachments: { images: true, files: [], steer: true },
   } satisfies Required<AdapterCapabilities>;

@@ -42,6 +42,7 @@ export type {
   AgentCommand,
   AgentRecord,
   AgentStatus,
+  BackgroundTask,
   CommandsRecord,
   ConversationRecord,
   ConversationRef,

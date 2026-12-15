@@ -183,6 +183,7 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     streaming: true,
     usage: true,
     steer: true,
+    background: true,
     attachments: { images: true, files: ['application/pdf'], steer: true },
   });
   expect(adapters.codex!().capabilities).toEqual({
@@ -201,6 +202,7 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     streaming: true,
     usage: true,
     steer: true,
+    background: false,
     attachments: { images: true, files: [], steer: true },
   });
   for (const kind of ['claude', 'codex']) {

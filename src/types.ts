@@ -204,10 +204,25 @@ export interface SessionInput {
    * fields given change; may be called at any time while the session is open.
    */
   onCapabilities?: (capabilities: Partial<AdapterCapabilities>) => void;
+  /**
+   * Tells the host the work the agent left running in the background (commands,
+   * subagents), the whole list each time; empty when none is left. May be
+   * called at any time while the session is open. Offered when
+   * `capabilities.background` is declared.
+   */
+  onBackground?: (tasks: BackgroundTask[]) => void;
   /** Directory where the adapter may write scratch files. */
   workDir: string;
   /** Adapter-specific options straight from the agent spec. */
   options: Record<string, unknown>;
+}
+
+/** Work an agent left running in the background, as its CLI reports it. */
+export interface BackgroundTask {
+  /** The CLI's id for it. */
+  id: string;
+  kind: 'command' | 'subagent' | 'other';
+  description?: string;
 }
 
 /**
@@ -337,6 +352,8 @@ export interface AdapterCapabilities {
   usage?: boolean;
   /** Takes a message into the turn that is running (`steer`). */
   steer?: boolean;
+  /** Reports the work the agent leaves running in the background (`onBackground`). */
+  background?: boolean;
   /**
    * What it takes in the message itself (`TurnAttachment`); any other attachment
    * reaches the agent as its path in the text.
@@ -545,6 +562,12 @@ export interface AgentStatus {
   /** Tokens of the conversation that the next request carries, and the model's window. */
   context?: { usedTokens: number; maxTokens?: number };
   limits?: UsageWindow[];
+  /**
+   * Work it left running in the background, while its process is open: the
+   * engine does not close an idle process that has some (up to a limit).
+   * Absent or empty when none.
+   */
+  background?: BackgroundTask[];
 }
 
 /** An agent as the engine knows it. Keyed by `name`. */
