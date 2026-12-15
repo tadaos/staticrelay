@@ -3912,6 +3912,11 @@ export class Engine {
     const waiting = held;
     held = undefined;
     for (const { run } of waiting) run();
+    // The first write of the session failed: the engine is stopping, and the session runs nothing.
+    if (this.stopped) {
+      this.closeSession(agent);
+      throw this.failed ?? new Error(this.stoppedReason());
+    }
     return agent.session;
   }
 

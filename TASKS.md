@@ -1494,6 +1494,8 @@ Verificado de novo com agentes reais depois desta revisão: nada (as correções
 7. **Ambiguidade pela gramática.** Só conta como leitura de um nome nativo o servidor declarado cuja ferramenta restante é um nome válido sem `__`: com `docs` e `docs_`, `mcp__docs____read` é `docs_` + `_read`.
 8. **`notice.code`** é trocado como o texto.
 
+*Efeito numa regra da tarefa 15.* "Nenhuma sessão abre depois de uma falha" (segunda revisão da 15, item 10) dependia da gravação do modo inicial antes de `open()`. Como ela agora vem logo depois, uma falha nela fecha a sessão que acabou de abrir e o turno não roda nela (rejeita com o `StateFailure`); o teste de `test/state.test.ts` mudou para isso (abre uma vez, fecha uma vez, nenhum `runTurn`).
+
 *Onde um valor do adaptador entra em decisão ou volta a ele* (relido): a chave de aprovação e a decisão devolvida (originais); as respostas a perguntas (traduzidas de volta); `status.mode` e `status.interaction` (usados por `sessionServes` e pelos filhos, nunca trocados); as capacidades (não são texto publicado e não são trocadas); o catálogo, cujas marcas `modelKnown`/`effortKnown` vêm do original (o motor guarda em memória o catálogo original e o publicado; `modelsOf` dá o publicado); o id de conversa e os ids de `steer` (não trocados); o resultado do turno, cujo texto só é trocado numa falha e só vai ao registro e a quem perguntou. A lista de comandos não decide nada no motor (quem roda um comando é o adaptador).
 
 Verificado de novo com agentes reais: nada.
