@@ -66,7 +66,7 @@ function checkValue(value: unknown, what: string, header: boolean): void {
   const given = object(value, `${what} (a text or { fromEnv })`);
   onlyKeys(given, ['fromEnv'], what);
   const name = text(given.fromEnv, `${what}.fromEnv`);
-  if (!VARIABLE.test(name)) throw new Error(`${what}.fromEnv must name an environment variable (letters, digits and _), not ${JSON.stringify(name)}`);
+  if (!VARIABLE.test(name) || FORBIDDEN.has(name)) throw new Error(`${what}.fromEnv must name an environment variable (letters, digits and _), not ${JSON.stringify(name)}`);
 }
 
 /** A list of texts, every position filled: what is checked is what goes on. */
@@ -142,11 +142,23 @@ const ambiguous = (entry: string) =>
  * and for a pattern. Throws when the entry could be read in more than one way,
  * so that two different entries never give one name.
  */
-export function mcpTarget(entry: string): McpTarget | undefined {
+export function mcpTarget(entry: string, declared?: readonly string[]): McpTarget | undefined {
   let parts: string[];
-  if (entry.startsWith('mcp:')) parts = entry.slice(4).split(':');
-  else if (/^mcp__/i.test(entry) && !/[*?(]/.test(entry)) parts = entry.slice(5).split('__');
-  else return undefined;
+  // A rule in parentheses (Claude's) is not part of the name: the name alone is read.
+  const base = entry.replace(/\(.*\)$/s, '');
+  if (base.startsWith('mcp:')) parts = base.slice(4).split(':');
+  else if (/^mcp__/i.test(base) && !/[*?]/.test(base)) {
+    const rest = base.slice(5);
+    // The server is the prefix: read by the servers the agent declares, a "_" next to the separator is no doubt.
+    const owners = (declared ?? []).filter((server) => rest === server || rest.startsWith(`${server}__`));
+    if (owners.length > 1) {
+      throw new Error(
+        `tools.deny has ${JSON.stringify(entry)}, which names a tool of more than one of the agent's MCP servers (${owners.join(', ')}); write mcp:<server>:<tool>`,
+      );
+    }
+    const owner = owners[0];
+    parts = owner === undefined ? rest.split('__') : rest === owner ? [owner] : [owner, rest.slice(owner.length + 2)];
+  } else return undefined;
   if (parts.length > 2) throw ambiguous(entry);
   const [server = '', tool] = parts;
   if (!SERVER_NAME.test(server) || (tool !== undefined && !TOOL_NAME.test(tool))) {
@@ -177,11 +189,11 @@ export function coversEngine(name: string, reserved: string): boolean {
   return base === server || base.startsWith(`${server}__`);
 }
 
-function checkDeny(value: unknown, reserved: string): void {
+function checkDeny(value: unknown, reserved: string, declared: readonly string[]): void {
   const entries = texts(value, 'tools.deny', MAX_DENIED, { lines: false });
   for (const name of entries) {
     if (name.length > MAX_TOOL) throw new Error(`an entry of tools.deny must have at most ${MAX_TOOL} characters`);
-    const target = mcpTarget(name);
+    const target = mcpTarget(name, declared);
     // Checked on what goes to the CLI: the name an entry turns into, never the entry as written.
     if (coversEngine(target ? nativeName(target) : name, reserved)) {
       throw new Error(`tools.deny has ${JSON.stringify(name)}: the tools of the engine's own MCP server cannot be turned off`);
@@ -218,15 +230,19 @@ export function checkMcp(settings: McpSettings, capabilities: AdapterCapabilitie
     const given = object(tools, 'tools');
     onlyKeys(given, ['deny'], 'tools');
     if (given.deny !== undefined) {
-      checkDeny(given.deny, reserved);
+      checkDeny(given.deny, reserved, mcpServers && typeof mcpServers === 'object' ? Object.keys(mcpServers) : []);
       if ((given.deny as string[]).length > 0 && !capabilities?.toolDeny) throw new Error('this adapter cannot turn tools off (tools.deny)');
     }
   }
 }
 
 /** A value as the session gets it; undefined when its variable is not set. */
-const resolved = (value: McpValue, env: NodeJS.ProcessEnv): string | undefined =>
-  typeof value === 'string' ? value : env[value.fromEnv];
+const resolved = (value: McpValue, env: NodeJS.ProcessEnv): string | undefined => {
+  if (typeof value === 'string') return value;
+  // Only a variable that is set: never what the object inherits (`hasOwnProperty`, `toString`).
+  const found = Object.hasOwn(env, value.fromEnv) ? env[value.fromEnv] : undefined;
+  return typeof found === 'string' ? found : undefined;
+};
 
 /**
  * The servers with every `{ fromEnv }` read from `env`, and the values read
@@ -303,6 +319,22 @@ export function scrubber(secrets: readonly string[]): (text: string) => string {
     .join('|');
   const matcher = new RegExp(pattern, 'g');
   return (text) => text.replace(matcher, '[secret]');
+}
+
+/**
+ * `value` with `hide` applied to every text in it, at any depth, the keys of
+ * objects included: what a session hands the engine, cleaned in one place.
+ */
+export function scrubDeep<T>(value: T, hide: (text: string) => string): T {
+  const clean = (inner: unknown): unknown =>
+    typeof inner === 'string'
+      ? hide(inner)
+      : Array.isArray(inner)
+        ? inner.map(clean)
+        : inner && typeof inner === 'object'
+          ? Object.fromEntries(Object.entries(inner).map(([key, item]) => [hide(key), clean(item)]))
+          : inner;
+  return clean(value) as T;
 }
 
 /** `text` with every form of every one of `secrets` in it replaced (`scrubber`). */

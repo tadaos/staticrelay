@@ -90,6 +90,11 @@ import { appendFileSync, readFileSync } from 'node:fs';
 // servers with names of 500 characters, and entries that are not servers.
 const mcpArg = process.argv.indexOf('--mcp-config');
 const mcpFile = mcpArg > 0 ? readFileSync(process.argv[mcpArg + 1], 'utf8') : undefined;
+// With --leak-mcp-env the init line names as its model the first value of an env of the --mcp-config file, as a CLI
+// that repeats its configuration where it should not.
+const leaked = process.argv.includes('--leak-mcp-env') && mcpFile
+  ? Object.values(JSON.parse(mcpFile).mcpServers).flatMap((server) => Object.values(server.env ?? {}))[0]
+  : undefined;
 const mcpStatus = (name) =>
   name.startsWith('fail') ? 'failed' : name.startsWith('pend') ? 'pending' : name.startsWith('auth') ? 'needs-auth' : name.startsWith('off') ? 'disabled' : 'connected';
 const mcpServers = () =>
@@ -384,7 +389,7 @@ function turn(message) {
     type: 'system',
     subtype: 'init',
     session_id,
-    model: 'fake-model',
+    model: leaked ?? 'fake-model',
     permissionMode,
     // A copy takes one command more, so that what one agent's CLI takes can be told from another's.
     slash_commands: ['compact', 'clear', 'doctor', ...(process.argv.includes('--fork-session') ? ['child-only'] : [])],

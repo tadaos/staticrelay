@@ -1193,3 +1193,137 @@ describe('what the review of task 21 found', () => {
     expect(engine.snapshot().turns).toEqual([]);
   });
 });
+
+describe('what the second review of task 21 found', () => {
+  const VALUE = 'second-review "value" \\ x9';
+
+  test('1. claude: a value the CLI names as its model is not stored', async () => {
+    setEnv('STRELAY_TEST_LEAK', VALUE);
+    const engine = engineFor();
+    await engine.start();
+    engine.addAgent({
+      name: 'a',
+      adapter: claude('--leak-mcp-env'),
+      mcpServers: { word: { type: 'stdio', command: 'node', env: { TOKEN: { fromEnv: 'STRELAY_TEST_LEAK' } } } },
+    });
+    await engine.ask(USER, 'a', 'pid');
+    expect(record(engine).status!.model).toBe('[secret]');
+    expect(JSON.stringify(engine.snapshot())).not.toContain('second-review');
+  });
+
+  test('1. every text a session gives through its callbacks is stored without the values read for it', async () => {
+    setEnv('STRELAY_TEST_LEAK', VALUE);
+    const json = JSON.stringify(VALUE).slice(1, -1);
+    const engine = engineFor({ approvals: true });
+    engine.on((event) => {
+      if (event.type === 'request' && event.record.status === 'pending') {
+        if (event.record.kind === 'approval') engine.resolveApproval(event.record.id, { type: 'accept' });
+        else engine.answerQuestion(event.record.id, { q: ['ok'] });
+      }
+    });
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      capabilities: { ...FULL, approvals: true, questions: true },
+      open(input) {
+        return {
+          alive: true,
+          async runTurn(_prompt, onEvent) {
+            input.onStatus!({ model: VALUE, effort: `e ${json}`, permissionMode: encodeURIComponent(VALUE), limits: [{ name: VALUE, usedPercent: 1 }] });
+            input.onCommands!([{ name: 'cmd', description: `runs with ${VALUE}`, argumentHint: json }]);
+            input.onModels!([{ id: 'm', name: 'm', description: `knows ${VALUE}` } as never]);
+            await input.requestApproval!(`tool ${VALUE}`, { token: VALUE, nested: [{ deep: json }] });
+            await input.requestUserInput!([{ id: 'q', question: `asks ${VALUE}?`, options: [{ label: VALUE }] }]);
+            onEvent({ type: 'notice', level: 'info', text: `notice ${VALUE}` });
+            return { text: 'ok', isError: false };
+          },
+          interrupt() {},
+          close() {},
+        };
+      },
+    };
+    engine.addAgent({ name: 'a', adapter, mcpServers: { word: { type: 'stdio', command: 'c', env: { K: { fromEnv: 'STRELAY_TEST_LEAK' } } } } });
+    expect(await engine.ask(USER, 'a', 'one')).toBe('ok');
+    await engine.idle();
+    const all = JSON.stringify(engine.snapshot());
+    for (const form of [VALUE, JSON.stringify(VALUE).slice(1, -1), encodeURIComponent(VALUE)]) expect(all).not.toContain(form);
+    expect(record(engine).status).toMatchObject({ model: '[secret]', effort: 'e [secret]', permissionMode: '[secret]' });
+    expect(engine.snapshot().commands[0]!.commands[0]).toEqual({ name: 'cmd', description: 'runs with [secret]', argumentHint: '[secret]' });
+  });
+
+  test('2 and 3. an open that throws leaves nothing of it: status, commands, capabilities', async () => {
+    const engine = engineFor();
+    let n = 0;
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      capabilities: { ...FULL, modes: ['approval-required', 'full-access'] },
+      open(input) {
+        n++;
+        if (n === 1) input.onStatus!({ mode: 'approval-required' });
+        if (n === 2) {
+          input.onCommands!([{ name: 'from-the-failed-session' }]);
+          input.onCapabilities!({ toolDeny: false });
+          throw new Error('could not start');
+        }
+        return {
+          alive: true,
+          async runTurn() {
+            return { text: 'ok', isError: false };
+          },
+          interrupt() {},
+          close() {},
+        };
+      },
+    };
+    engine.addAgent({ name: 'a', adapter, mode: 'full-access', tools: { deny: ['Bash'] } });
+    await engine.ask(USER, 'a', 'one');
+    expect(record(engine).status!.mode).toBe('approval-required');
+    const before = JSON.stringify(record(engine).status);
+    engine.resetSession('a');
+    await expect(engine.ask(USER, 'a', 'two')).rejects.toThrow('could not start');
+    await engine.idle();
+    expect(JSON.stringify(record(engine).status)).toBe(before);
+    expect(engine.snapshot().commands).toEqual([]);
+    expect(record(engine).capabilities?.toolDeny).toBe(true);
+    // The next turn tries to open again.
+    expect(await engine.ask(USER, 'a', 'three')).toBe('ok');
+    expect(n).toBe(3);
+  });
+
+  test('4. a native name goes by the servers the agent declares', async () => {
+    const engine = engineFor();
+    await engine.start();
+    engine.addAgent({ name: 'a', adapter: codex(), mcpServers: { docs_: WORD }, tools: { deny: ['mcp__docs___read', 'mcp:docs_:write'] } });
+    const config = (JSON.parse(await engine.ask(USER, 'a', 'thread')) as { config: Record<string, unknown> }).config;
+    expect(config['mcp_servers.docs_.disabled_tools']).toEqual(['read', 'write']);
+    // With both declared, the native form could mean either: refused, the other form named.
+    expect(() =>
+      engine.addAgent({ name: 'b', adapter: codex(), mcpServers: { docs: WORD, docs_: WORD }, tools: { deny: ['mcp__docs___read'] } }),
+    ).toThrow(/mcp__docs___read.*more than one.*mcp:<server>:<tool>/);
+    engine.addAgent({ name: 'b', adapter: codex(), mcpServers: { docs: WORD, docs_: WORD }, tools: { deny: ['mcp:docs:_read', 'mcp__docs__x'] } });
+    const second = (JSON.parse(await engine.ask(USER, 'b', 'thread')) as { config: Record<string, unknown> }).config;
+    expect(second['mcp_servers.docs.disabled_tools']).toEqual(['_read', 'x']);
+    expect(second).not.toHaveProperty(['mcp_servers.docs_.disabled_tools']);
+  });
+
+  test('5. fromEnv never reads what process.env inherits', async () => {
+    const engine = engineFor();
+    for (const name of ['__proto__', 'constructor', 'prototype']) {
+      expect(
+        () => engine.addAgent({ name: 'a', adapter: recorder().adapter, mcpServers: { s: { type: 'stdio', command: 'c', env: { K: { fromEnv: name } } } } }),
+        name,
+      ).toThrow(/fromEnv/);
+    }
+    // Inherited names that pass the form are not set: the turn fails as for a missing variable.
+    const { adapter, opens } = recorder();
+    engine.addAgent({ name: 'a', adapter, mcpServers: { s: { type: 'stdio', command: 'c', env: { K: { fromEnv: 'hasOwnProperty' } } } } });
+    await expect(engine.ask(USER, 'a', 'one')).rejects.toMatchObject({ kind: 'permission', message: expect.stringContaining('hasOwnProperty') });
+    expect(opens).toHaveLength(0);
+  });
+
+  test('6. claude: a rule in parentheses does not hide the separators of the name', () => {
+    const engine = engineFor();
+    expect(() => engine.addAgent({ name: 'a', adapter: claude(), tools: { deny: ['mcp__docs__read__more(example)'] } })).toThrow(/ambiguous/);
+    expect(() => engine.addAgent({ name: 'a', adapter: claude(), tools: { deny: ['mcp__docs__read__more'] } })).toThrow(/ambiguous/);
+    engine.addAgent({ name: 'a', adapter: claude(), tools: { deny: ['mcp__docs__read(example)', 'Bash(git push:*)'] } });
+  });
+});

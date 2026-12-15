@@ -28,7 +28,7 @@ import {
 } from '../types.ts';
 import { cleanModels } from '../models.ts';
 import { openJsonl, probeJsonl } from './process.ts';
-import { coversEngine } from '../mcp.ts';
+import { coversEngine, mcpTarget } from '../mcp.ts';
 
 /**
  * Options accepted in the agent spec (`options`):
@@ -423,6 +423,8 @@ export class ClaudeAdapter implements AgentAdapter {
           `tools.deny has ${JSON.stringify(entry)}; Claude takes a tool's name, maybe with a rule in parentheses, and no wildcard`,
         );
       }
+      // The separators of a native name, its rule in parentheses aside (throws when ambiguous).
+      mcpTarget(entry, Object.keys(spec.mcpServers ?? {}));
       // On what goes to the CLI, not on the entry as written.
       if (spec.mcpName !== undefined && coversEngine(deniedName(entry), spec.mcpName)) {
         throw new Error(`tools.deny has ${JSON.stringify(entry)}: the tools of the engine's own MCP server cannot be turned off`);

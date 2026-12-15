@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { startBridge, type Bridge, type BridgeCaller, type DelegateRequest } from './bridge.ts';
 import { cleanModels, knownFlags } from './models.ts';
 import { Store, type InternalChange, type Migration } from './store.ts';
-import { EnvironmentProblem, checkMcp, cleanStates, resolveMcp, scrub, type McpSettings } from './mcp.ts';
+import { EnvironmentProblem, checkMcp, scrubDeep, scrubber, cleanStates, resolveMcp, scrub, type McpSettings } from './mcp.ts';
 import {
   AgentFailure,
   IMAGE_TYPES,
@@ -3784,6 +3784,8 @@ export class Engine {
         });
       }
     }
+    // What the agent says of itself before anything of this session is written: what stays if it does not open.
+    const before = agent.record.status;
     const modes = this.modesFor(agent);
     // What an earlier session said of its modes does not hold for this one; the adapter may say better.
     this.setStatus(agent, {
@@ -3796,8 +3798,6 @@ export class Engine {
     if (settled) this.commit(settled);
     // A write that failed stops the engine: nothing opens after it.
     if (this.stopped) throw this.failed ?? new Error(this.stoppedReason());
-    // What the agent says of itself before this session says anything: what stays if it does not open.
-    const before = agent.record.status;
     // Every session starts with nothing accepted, also one that resumes the same conversation.
     const context: SessionContext = {
       agent,
@@ -3810,6 +3810,15 @@ export class Engine {
     agent.context = context;
     this.secrets.set(context.secret, context);
     const live = () => this.live(context);
+    // Every text the session hands over goes without the values read for it, whatever the field: one place for all.
+    const hide = scrubber(context.secrets);
+    const clean = <T>(value: T): T => (context.secrets.length ? scrubDeep(value, hide) : value);
+    // While open() runs, what the session says waits: one that does not open leaves nothing of itself.
+    let held: Array<() => void> | undefined = [];
+    const told = (step: () => void) => {
+      if (held) held.push(step);
+      else step();
+    };
     let opened: AgentSession;
     try {
       opened = spec.adapter.open({
@@ -3825,13 +3834,15 @@ export class Engine {
         ...(settings.userMcp !== undefined ? { userMcp: settings.userMcp } : {}),
         ...(settings.tools?.deny?.length ? { tools: { deny: [...settings.tools.deny] } } : {}),
         requestApproval: this.options.approvals
-          ? (tool, input, options) => this.askApproval(context, tool, input, options)
+          ? (tool, input, options) => this.askApproval(context, clean(tool), clean(input), options)
           : undefined,
-        requestUserInput: this.options.approvals ? (questions, options) => this.askUser(context, questions, options) : undefined,
-        onStatus: (status) => live() && this.setStatus(agent, this.cleanStatus(context, status)),
-        onCommands: (commands) => live() && this.setCommands(agent, commands),
-        onModels: (models) => live() && this.setModels(agent.record.adapter, cleanModels(models)),
-        onCapabilities: (capabilities) => live() && this.setCapabilities(agent, capabilities),
+        requestUserInput: this.options.approvals
+          ? (questions, options) => this.askUser(context, clean(questions), options)
+          : undefined,
+        onStatus: (status) => told(() => live() && this.setStatus(agent, this.cleanStatus(context, clean(status)))),
+        onCommands: (commands) => told(() => live() && this.setCommands(agent, clean(commands))),
+        onModels: (models) => told(() => live() && this.setModels(agent.record.adapter, cleanModels(clean(models)))),
+        onCapabilities: (capabilities) => told(() => live() && this.setCapabilities(agent, capabilities)),
         workDir: this.options.workDir,
         options: settings.options ?? {},
       });
@@ -3841,6 +3852,7 @@ export class Engine {
       // that goes in the write of the turn's failure, whose text never has a value read for the session.
       this.secrets.delete(context.secret);
       agent.context = undefined;
+      held = undefined;
       const changed = JSON.stringify(agent.record.status) !== JSON.stringify(before);
       if (changed) agent.record = { ...agent.record, status: before };
       const message = error instanceof Error ? error.message : String(error);
@@ -3852,6 +3864,10 @@ export class Engine {
     agent.session = opened;
     this.track(spec.name, opened);
     context.session = agent.session;
+    // Open: what it said while opening counts now, in the order it said it.
+    const waiting = held;
+    held = undefined;
+    for (const step of waiting) step();
     return agent.session;
   }
 

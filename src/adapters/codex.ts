@@ -27,7 +27,7 @@ import { existsSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { MODEL_LIMIT, cleanModels } from '../models.ts';
 import { openJsonl, probeJsonl } from './process.ts';
-import { mcpTarget, scrubber, type McpTarget } from '../mcp.ts';
+import { mcpTarget, scrubDeep, scrubber, type McpTarget } from '../mcp.ts';
 
 /**
  * Options accepted in the agent spec (`options`):
@@ -265,7 +265,7 @@ function serverKeys(
   const keys: Record<string, unknown> = {};
   // Both forms of an entry (`mcp:<server>:<tool>`, `mcp__<server>__<tool>`) say the same.
   const deny = denied.flatMap((entry): McpTarget[] => {
-    const target = mcpTarget(entry);
+    const target = mcpTarget(entry, Object.keys(servers));
     return target ? [target] : [];
   });
   for (const [name, server] of Object.entries(servers)) {
@@ -480,15 +480,7 @@ const debugger_ = (hidden: string[]) => {
   // Every form a value may take in each text of the message (as it is, inside a JSON string, in a URL),
   // replaced before the message is written out as JSON, which would escape those forms once more.
   const hide = scrubber(hidden);
-  const clean = (value: unknown): unknown =>
-    typeof value === 'string'
-      ? hide(value)
-      : Array.isArray(value)
-        ? value.map(clean)
-        : value && typeof value === 'object'
-          ? Object.fromEntries(Object.entries(value).map(([key, inner]) => [hide(key), clean(inner)]))
-          : value;
-  return (line: unknown) => console.error('[codex]', JSON.stringify(clean(line)));
+  return (line: unknown) => console.error('[codex]', JSON.stringify(scrubDeep(line, hide)));
 };
 
 function toolUse(item: Item): AdapterEvent | undefined {
@@ -648,7 +640,7 @@ export class CodexAdapter implements AgentAdapter {
   }): void {
     // Codex turns off only tools of servers it is given here: a key for a server it does not have breaks its config.
     for (const entry of spec.tools?.deny ?? []) {
-      const server = mcpTarget(entry)?.server;
+      const server = mcpTarget(entry, Object.keys(spec.mcpServers ?? {}))?.server;
       if (server === undefined) {
         throw new Error(`tools.deny has ${JSON.stringify(entry)}: Codex can only turn off tools of MCP servers (mcp:<server>:<tool> or mcp__<server>__<tool>)`);
       }
