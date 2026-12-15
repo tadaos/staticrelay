@@ -186,6 +186,8 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     background: true,
     models: true,
     attachments: { images: true, files: ['application/pdf'], steer: true },
+    mcp: { stdio: true, http: true, userMcp: true },
+    toolDeny: true,
   });
   expect(adapters.codex!().capabilities).toEqual({
     interrupt: true,
@@ -206,6 +208,8 @@ test('each adapter declares what its CLI does, and the agent record carries it',
     background: false,
     models: true,
     attachments: { images: true, files: [], steer: true },
+    mcp: { stdio: true, http: true, userMcp: false },
+    toolDeny: true,
   });
   for (const kind of ['claude', 'codex']) {
     const { engine } = await setup(kind);
@@ -299,6 +303,8 @@ test('claude: the commands and the status the CLI reports are published', async 
     permissionMode: 'default',
     limits: [{ name: '5h', usedPercent: 25, resetsAt: 2000000000000 }],
     context: { usedTokens: 1000, maxTokens: 200000 },
+    // The servers of the init line: the engine's own.
+    mcp: [{ name: 'relay', status: 'ready' }],
   });
   expect(engine.snapshot().commands).toEqual([
     { agent: 'a', commands: [{ name: 'compact', description: 'Frees context' }, { name: 'clear' }] },

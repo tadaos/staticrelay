@@ -16,7 +16,9 @@ import {
   type AgentAdapter,
   type ApprovalDecision,
   type InteractionMode,
+  type McpServer,
   type RunMode,
+  type ToolRules,
   type UserAnswers,
   type UserQuestion,
 } from './types.ts';
@@ -38,6 +40,9 @@ interface Config {
     mode?: RunMode;
     interaction?: InteractionMode;
     autoCompact?: number;
+    mcpServers?: Record<string, McpServer>;
+    userMcp?: boolean;
+    tools?: ToolRules;
     options?: Record<string, unknown>;
   }>;
 }
@@ -243,7 +248,7 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
       console.error(`  agente ${agent.name} ignorado: adaptador desconhecido "${agent.adapter}"`);
       continue;
     }
-    const { name, role, model, peers, mode, interaction, autoCompact, options } = agent;
+    const { name, role, model, peers, mode, interaction, autoCompact, mcpServers, userMcp, tools, options } = agent;
     try {
       engine.addAgent({
         name,
@@ -253,6 +258,9 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
         mode,
         interaction,
         autoCompact,
+        mcpServers,
+        userMcp,
+        tools,
         options,
         adapter: make(),
         cwd: resolve(baseDir, agent.cwd ?? '.'),
