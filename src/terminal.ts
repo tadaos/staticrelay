@@ -1,4 +1,5 @@
 /** How `strelay run` reads the person's answers on the terminal, a hidden one included. */
+import { StringDecoder } from 'node:string_decoder';
 
 /** What the reader needs of its input: process.stdin, or a stand-in for tests. */
 export interface TerminalInput {
@@ -22,6 +23,8 @@ export interface TerminalReader {
    * terminal back in its normal mode. Not a terminal: the next line, as it came.
    */
   hiddenLine(): Promise<string | undefined>;
+  /** Ends a hidden read under way, as if refused: the terminal goes back to its normal mode. False if none was. */
+  cancelHidden(): boolean;
   close(): void;
 }
 
@@ -46,8 +49,10 @@ export function terminalReader(input: TerminalInput, onInterrupt: () => void = (
     } else lines.push(line);
   };
 
+  // A character of several bytes may come split between two chunks.
+  const decoder = new StringDecoder('utf8');
   const onData = (chunk: Buffer | string) => {
-    for (const char of String(chunk)) {
+    for (const char of typeof chunk === 'string' ? chunk : decoder.write(chunk)) {
       const skip = afterReturn && char === '\n';
       afterReturn = false;
       if (skip) continue;
@@ -105,12 +110,21 @@ export function terminalReader(input: TerminalInput, onInterrupt: () => void = (
           typed,
           done: (line, interrupted) => {
             hidden = undefined;
-            input.setRawMode!(false);
-            resolve(line);
-            if (interrupted) onInterrupt();
+            // Settled whatever putting the terminal back does.
+            try {
+              input.setRawMode!(false);
+            } finally {
+              resolve(line);
+              if (interrupted) onInterrupt();
+            }
           },
         };
       });
+    },
+    cancelHidden: () => {
+      if (!hidden) return false;
+      hidden.done(undefined);
+      return true;
     },
     close: () => {
       input.removeListener('data', onData);

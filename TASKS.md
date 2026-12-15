@@ -1369,6 +1369,16 @@ Verificado de novo com o Claude `haiku` depois da revisão, com `secretRequests`
 5. **Enumeração de propriedades.** `keysOf` faz a lista de chaves de cada objeto uma vez por conferência (num `WeakMap`) e cobra um passo por chave a cada vez que ela é percorrida (`equal`, `check`, `notJson`).
 6. **Caminho com teto.** O erro de esquema corta o caminho no meio para caber nos 300 caracteres, mantendo a palavra-chave e o motivo inteiros.
 
+*Correções da segunda revisão da parte B (2026-12-15),* sobre `671cb6f` (aprovada com ressalvas). Testes em `test/secrets-review2.test.ts`.
+- N1. O mesmo defeito do item 1 da parte A, pelo `request_secret`: corrigido em `sameTurn`. O teste atrasa o corpo do POST de verdade pela ponte HTTP para `request_secret`, `submit_output` e `delegate`; as mensagens dos testes antigos que recusam entre turnos foram acertadas.
+- N2. Não filtra: com `secretRequests` desligado nenhum pedido novo é criado, mas o histórico de uma execução com a opção ligada continua na fotografia, nos eventos e em `recovered`. README e "Pendências do staticCore" dizem isso.
+- N3. `whoami` e `icacls` com prazo de 10 s; estourou, nada é gravado e o pedido é recusado.
+- N4. README: motores que compartilham a pasta de trabalho devem usar o mesmo `turnTimeoutMs`.
+- N5. A leitura do terminal decodifica com `StringDecoder`: um caractere de vários bytes partido entre blocos chega inteiro.
+- N6. `setRawMode(false)` que lança não deixa a leitura oculta sem resolver (`try/finally`). E um pedido que expira enquanto o valor é digitado encerra a leitura na hora (`cancelHidden`), devolve o terminal e avisa numa linha. A ligação no `strelay run` (o ouvinte que chama `cancelHidden`) não tem teste próprio: o teste cobre `cancelHidden` no leitor.
+- N7. (a) Com a opção desligada, as instruções do agente não citam `request_secret` (a ferramenta continua registrada, recusando). (b) A CLI mostra o `reason` numa linha só.
+- S1 (por conferir, não corrigido). No Windows, o sandbox do Codex pode rodar comandos como outro usuário (o de sandbox) e, com a pasta de segredos só do usuário corrente, não conseguir ler o arquivo. A verificação real da primeira rodada (Codex 0.175.0, `auto-accept-edits`) leu o arquivo antes da restrição de acesso; depois dela, o Codex real não foi conferido.
+
 *Merge com a tarefa 16* (catálogo de modelos, `main` local em 1ee4a85, versão 0.11.0). Conflitos em `engine.ts` (imports, o fim do `stop()`, `callerFor` e as instruções do agente), README, TASKS, `test/bridge.test.ts` (a lista de ferramentas da ponte) e `test/codex.test.ts` (o prazo do teste de pedidos no formato antigo: ficou o de 30 s desta tarefa, contra os 20 s da 16), todos de acréscimos dos dois lados. O `stop()` espera os processos e as sondas de modelos da 16 juntos e só então apaga os arquivos de segredo. Esta tarefa passa a 0.12.0.
 
 ---
@@ -1910,6 +1920,7 @@ O staticCore não é alterado durante este trabalho. Ele importa os tipos do con
 - **Tarefa 19 (0.12.0).** Lido em `src/renderer/engine/client.ts` e `model.ts` do staticCore, e em `src/renderer/cards/AgentCard.tsx`, que mostra os pedidos (sem alterar nada lá):
   - `package.json`: subir `staticrelay` para `#v0.12.0` e empacotar de novo. Nada muda enquanto o `strelay serve` sobe sem `--secret-requests` (e sem `"secretRequests": true` no config): nenhum pedido de segredo é criado, e o `auth` diz `secretRequests: false`.
   - Para ligar os pedidos de segredo: primeiro tratar o tipo novo nos dois pontos abaixo, e só então subir o servidor com `--secret-requests`.
+  - Mesmo com a opção desligada, um estado gravado por uma execução que a tinha ligada traz pedidos `kind: "secret"` já resolvidos ou expirados na fotografia e nos eventos: os dois pontos abaixo precisam tolerá-los assim que o pacote subir, antes de ligar a opção.
   - `model.ts` (~140, `requestSummary`): o ramo que não é `approval` lê `request.questions`, que não existe na variante nova `kind: "secret"` de `RequestRecord` (`TS2339`); em tempo de execução o resumo do aviso sairia com `undefined`. Tratar `secret` (`Pede o segredo "${label}": ${reason}`). `pendingRequests` e `agentPhase` (~133) já contam o pedido como espera.
   - `AgentCard.tsx` (~131-139): todo pedido pendente que não é `approval` vira `<Question>`, que chama `request.questions.every(...)`: com um pedido de segredo o card quebra ao renderizar (o mesmo vale para a linha do pedido resolvido, que lê `request.questions[0]`). Tratar `secret` à parte: um campo de senha que manda `request.secret { requestId, value }` (sem guardar o valor no estado do card nem em log) e um "recusar" com `request.answer { requestId, answers: null }`; resolvido, mostrar `provided` ("entregue" ou "recusado").
   - `model.ts` (~126, `FAILURES`): acrescentar `output: 'sem saída estruturada'`; hoje a classe nova cairia sem rótulo.

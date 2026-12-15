@@ -17,7 +17,7 @@ export async function relayAction(url, action) {
   try {
     await client.connect(new StreamableHTTPClientTransport(new URL(url)));
     if (action === 'secret') {
-      const result = await client.callTool({ name: 'request_secret', arguments: { label: 'token', reason: 'to check it' } });
+      const result = await client.callTool({ name: 'request_secret', arguments: { label: 'token', reason: 'to check\nit' } });
       const text = result.content[0].text;
       if (result.isError) return `refused: ${text}`;
       const path = /in the file (\S+)\. Use it/.exec(text)[1];

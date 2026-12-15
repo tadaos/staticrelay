@@ -112,12 +112,16 @@ function terminalHost(engine: Engine): { close(): void } {
 
   // A request may expire (turn ended, cancelled) while it waits for its turn at the terminal.
   const open = new Set<number>();
+  /** The secret request whose value is being typed, if any. */
+  let reading: number | undefined;
   let queue = Promise.resolve();
   engine.on((event) => {
     if (event.type !== 'request') return;
     const request = event.record;
     if (request.status !== 'pending') {
       open.delete(request.id);
+      // Expired while its value was being typed: the hidden read ends now, not at the next Enter.
+      if (request.id === reading && reader.cancelHidden()) console.log('  o pedido expirou antes da resposta');
       return;
     }
     open.add(request.id);
@@ -138,10 +142,15 @@ function terminalHost(engine: Engine): { close(): void } {
     } else if (request.kind === 'secret') {
       queue = queue.then(async () => {
         if (!open.has(request.id)) return;
+        // The agent's reason may have line breaks: shown on one line.
+        const reason = request.reason.replace(/\s+/g, ' ');
         process.stdout.write(
-          `\n  [${request.agent}] pede o segredo "${request.label}": ${request.reason}\n  digite o valor (nao aparece; vazio = recusar) > `,
+          `\n  [${request.agent}] pede o segredo "${request.label}": ${reason}\n  digite o valor (nao aparece; vazio = recusar) > `,
         );
+        reading = request.id;
         const value = await hiddenLine();
+        reading = undefined;
+        if (!open.has(request.id)) return;
         try {
           if (value) engine.provideSecret(request.id, value);
           else engine.answerQuestion(request.id, undefined);

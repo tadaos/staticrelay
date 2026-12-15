@@ -419,14 +419,23 @@ const SECRET_GRACE_MS = 5 * 60_000;
  */
 function restrictToUser(dir: string): void {
   const system32 = join(process.env.SystemRoot && /^[A-Za-z]:\\[^"]*$/.test(process.env.SystemRoot) ? process.env.SystemRoot : 'C:\\Windows', 'System32');
-  const line = execFileSync(join(system32, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8', windowsHide: true });
+  // A tool that hangs counts as one that failed: nothing is written then.
+  const line = execFileSync(join(system32, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: RESTRICT_TIMEOUT_MS,
+  });
   const sid = /"(S-1-[\d-]+)"/.exec(line)?.[1];
   if (!sid) throw new Error('the SID of the current user is unknown');
   execFileSync(join(system32, 'icacls.exe'), [dir, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`], {
     stdio: 'ignore',
     windowsHide: true,
+    timeout: RESTRICT_TIMEOUT_MS,
   });
 }
+
+/** How long `whoami` and `icacls` may take. */
+const RESTRICT_TIMEOUT_MS = 10_000;
 
 /** Whether a process with this id is running. */
 function pidRunning(pid: number): boolean {
@@ -4291,7 +4300,10 @@ export class Engine {
       '- list_models(): the models your own CLI offers, as last known (the id to give as model, the efforts each takes, the default). Check it before you give a helper a model with delegate.',
       '- task_status(taskId): the state of a task you delegated, and its result once it ended.',
       '- task_cancel(taskId): stops a task you delegated (and what it delegated in turn); returns how it ended.',
-      '- request_secret(label, reason): asks the user for a value only they have (a token, a password); you get the path of a file that holds it, to read only inside a command, never to print.',
+      // Announced only when the host takes them: the tool is there either way, refusing.
+      this.secretRequests
+        ? '- request_secret(label, reason): asks the user for a value only they have (a token, a password); you get the path of a file that holds it, to read only inside a command, never to print.'
+        : '',
       '- submit_output(json): hands the structured result a message or a task asks for; only when it says so.',
       'Every turn you receive starts with a header line "[relay from=<sender> kind=<ask|send|task|task_result>]".',
       'A line "[relay attachments]" right after it lists files the user attached, with their paths on disk.',

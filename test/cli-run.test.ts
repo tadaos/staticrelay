@@ -54,6 +54,7 @@ test('strelay run asks for the secret on the terminal; the value is in no log, s
   const { code, stdout, stderr, dir } = await run(['secret'], `${value}\n`);
   expect(stderr).toBe('');
   expect(code).toBe(0);
+  // The agent's reason has a line break: shown on one line (review of task 19, N7b).
   expect(stdout).toContain('pede o segredo "token": to check it');
   expect(stdout).toMatch(/=== resposta de a ===\nlength 42 file /);
   expect(stdout).toContain('segredo "token" entregue em arquivo');
