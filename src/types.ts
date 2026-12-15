@@ -676,6 +676,14 @@ export interface TurnRecord {
    * the same `sessionId` to conversations of one agent.
    */
   conversation?: number;
+  /**
+   * The conversation (its record's `id`) the turn's message went to, when the
+   * turn then moved to another one (a `/clear` in it): `conversation` is the
+   * one it ended in.
+   */
+  startedIn?: number;
+  /** The message reached the CLI (the engine handed it over). Absent: it did not, or the turn is of an older version. */
+  delivered?: true;
   status: 'running' | 'completed' | 'failed' | 'interrupted';
   startedAt: number;
   endedAt?: number;
@@ -720,6 +728,8 @@ export interface ItemRecord {
   ts: number;
   agent: string;
   turn: number;
+  /** The conversation (its record's `id`) the turn was in when this was written, once known. */
+  conversation?: number;
   event: ItemEvent;
 }
 

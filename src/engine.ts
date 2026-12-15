@@ -371,9 +371,6 @@ function titleOf(text: string, max: number): string | undefined {
 const autoTitle = (message: MessageRecord): string | undefined =>
   message.from === USER && !/^\/\S/.test(message.text) ? titleOf(message.text, AUTO_TITLE_LENGTH) : undefined;
 
-/** The fields `updateAgent` takes. */
-const UPDATE_FIELDS: readonly string[] = ['model', 'role', 'options', 'mode', 'interaction', 'adapter'];
-
 /** The record without a pending context. */
 function withoutContext(record: AgentRecord): AgentRecord {
   const { contextFrom: _contextFrom, ...rest } = record;
@@ -1519,7 +1516,10 @@ export class Engine {
     const sessionId = source.record.sessionId;
     if (!sessionId) throw new Error(`${from} has no conversation to fork`);
     const sameKind = adapter.kind === source.record.adapter;
-    const native = sameKind && source.record.capabilities?.fork === true;
+    // What the new agent's CLI does decides: the origin's record when it runs on the very same adapter (with what
+    // its sessions found), else what the adapter given declares.
+    const destination = adapter === source.spec.adapter ? source.record.capabilities : adapter.capabilities;
+    const native = sameKind && destination?.fork === true;
     // Options and model are of a kind of CLI: another kind starts from its own defaults.
     const given = <K extends 'role' | 'cwd' | 'model' | 'peers' | 'mode' | 'interaction' | 'options'>(key: K) =>
       spec[key] !== undefined ? spec[key] : !sameKind && (key === 'model' || key === 'options') ? undefined : source.spec[key];
@@ -1687,8 +1687,6 @@ export class Engine {
     },
   ): boolean {
     if (typeof changes !== 'object' || changes === null) throw new Error('updateAgent needs the changes');
-    const unknown = Object.keys(changes).find((key) => !UPDATE_FIELDS.includes(key));
-    if (unknown !== undefined) throw new Error(`unknown field ${shown(unknown)}; expected some of ${UPDATE_FIELDS.join(', ')}`);
     checkModes(changes);
     const given = changes.adapter;
     if (given !== undefined && (typeof given !== 'object' || given === null || typeof given.kind !== 'string' || typeof given.open !== 'function')) {
@@ -1709,6 +1707,7 @@ export class Engine {
     if (!agent || agent.record.busy) return false;
     if (switching) return this.switchAdapter(agent, given, changes);
     const attempts = this.attempts;
+    const previous = agent.spec.adapter;
     const spec = { ...agent.spec, ...(given ? { adapter: given } : {}) };
     if (changes.model !== undefined) spec.model = changes.model ?? undefined;
     if (changes.role !== undefined) spec.role = changes.role ?? undefined;
@@ -1738,6 +1737,8 @@ export class Engine {
         ...(changes.options !== undefined ? { effort: undefined, permissionMode: undefined } : {}),
         ...(modes ? { mode: undefined, interaction: undefined, permissionMode: undefined } : {}),
       },
+      // Another instance of the same kind: what the agent can do is what it declares, not what the old one did.
+      ...(given && given !== previous ? { capabilities: given.capabilities && { ...given.capabilities } } : {}),
     };
     agent.record = this.withKnown(agent.record);
     // Its children run with what it runs with now: their records say so.
@@ -3370,7 +3371,15 @@ export class Engine {
     };
     const conversationId = (sessionId: string | undefined) =>
       sessionId === undefined ? undefined : this.conversationOf(spec.name, agent.record.adapter, sessionId)?.id;
-    if (record.sessionId) record.conversation = conversationId(record.sessionId);
+    /** The first conversation the turn knew: its message's, kept in `startedIn` if the turn moves on. */
+    let firstConversation: number | undefined;
+    const placeIn = (conversation: number | undefined) => {
+      record.conversation = conversation;
+      firstConversation ??= conversation;
+      if (firstConversation !== undefined && firstConversation !== conversation) record.startedIn = firstConversation;
+      else delete record.startedIn;
+    };
+    if (record.sessionId) placeIn(conversationId(record.sessionId));
     /** The pending context this turn's prompt carries, once the prompt is made. */
     let carrying: ContextRef | undefined;
     /** The CLI showed it worked in this turn (an item, or an answer): the context it carried is spent. */
@@ -3414,7 +3423,18 @@ export class Engine {
         else workedEarly = true;
         worked = true;
         return [
-          { type: 'item', record: { id: this.nextItemId++, ts: Date.now(), agent: spec.name, turn, event } },
+          {
+            type: 'item',
+            record: {
+              id: this.nextItemId++,
+              ts: Date.now(),
+              agent: spec.name,
+              turn,
+              // A turn may move to another conversation midway (`/clear`): what it did before is of the first.
+              ...(record.conversation !== undefined ? { conversation: record.conversation } : {}),
+              event,
+            },
+          },
           ...workChanges(),
           ...(spend() ? [{ type: 'agent' as const, record: agent.record }] : []),
         ];
@@ -3536,7 +3556,7 @@ export class Engine {
           for (const entry of delivered) entry.sessionId ??= event.sessionId;
           if (workedEarly && workedIn === undefined) workedIn = event.sessionId;
           record.sessionId = event.sessionId;
-          record.conversation = conversationId(event.sessionId);
+          placeIn(conversationId(event.sessionId));
           // The turn says where it runs in the same write: a crash must not part them.
           this.commit({ type: 'agent', record: agent.record }, { type: 'turn', record }, ...made, ...workChanges());
           // Another conversation (`/clear`): what was accepted for the old one does not carry over.
@@ -3581,6 +3601,8 @@ export class Engine {
         this.commit({ type: 'message', record: message.record });
         if (this.stopped) throw new Error(this.stoppedReason());
       }
+      // From here the CLI has the message: a transcript shows it (stored with the turn's next write).
+      record.delivered = true;
       const command = runsCommand ? session.runCommand?.(message.record.text.trim(), onEvent) : undefined;
       current.command = command !== undefined;
       const inline = this.inline(message.record.attachments);
@@ -3655,7 +3677,7 @@ export class Engine {
         : [...this.conversationChanges(agent.record, sessionId, { forkedFrom: moved ? (fork ?? portableFrom()) : undefined }), ...workChanges()];
     if (!superseded) {
       record.sessionId = sessionId;
-      record.conversation = conversationId(sessionId);
+      placeIn(conversationId(sessionId));
     }
     // The task the turn carried out ends with it, in the same write, and wakes whoever delegated it.
     const finished = message.task && this.endTask(message.task, this.taskOutcome(spec.name, result, failure));

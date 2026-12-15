@@ -167,7 +167,7 @@ describe('the transcript', () => {
     engine.addAgent({ name: 'a', adapter: cli('alpha').adapter });
     for (let i = 1; i <= 6; i++) await engine.ask(USER, 'a', `turn ${i} ${'x'.repeat(150)}`);
     const text = engine.contextOf('a', { maxChars: 1_000 });
-    expect(text.length).toBeLessThan(1_200);
+    expect(text.length).toBeLessThanOrEqual(1_000);
     expect(text).toMatch(/^\[4 earlier turns of it left out: over the limit\]/);
     expect(text).toContain('turn 6');
     expect(text).toContain('turn 5');
@@ -183,7 +183,7 @@ describe('the transcript', () => {
     await engine.ask(USER, 'a', 'older');
     await engine.ask(USER, 'a', `${'y'.repeat(5_000)}\nEND-OF-IT`);
     const text = engine.contextOf('a', { maxChars: 1_000 });
-    expect(text.length).toBeLessThanOrEqual(1_200);
+    expect(text.length).toBeLessThanOrEqual(1_000);
     expect(text).toContain('[the start of this turn is left out: it is longer than the limit]');
     expect(text).toContain('ok END-OF-IT');
     expect(text).toMatch(/^\[1 earlier turn of it left out/);
@@ -226,26 +226,195 @@ describe('the transcript', () => {
           type: 'item',
           record: { id: ++item, ts: 0, agent: 'a', turn, event: { type: 'tool_use', id: `u${item}`, name: 'Bash', input: {}, detail: { kind: 'command', command: `step ${i}` } } },
         });
+        // What a transcript never shows: never read for it either.
+        changes.push({ type: 'item', record: { id: ++item, ts: 0, agent: 'a', turn, event: { type: 'tool_result', id: `u${item - 1}`, isError: false, text: 'output '.repeat(50) } } });
+        changes.push({ type: 'item', record: { id: ++item, ts: 0, agent: 'a', turn, event: { type: 'reasoning', text: 'thinking '.repeat(50) } } });
       }
     }
     store.put(changes);
     store.close();
     const engine = open({ dbPath });
     engine.addAgent({ name: 'a', adapter: cli('alpha').adapter });
-    const started = performance.now();
-    const text = engine.contextOf('a');
-    const ms = performance.now() - started;
-    const whole = engine.contextOf('a', { maxChars: MAX_CONTEXT_CHARS });
-    const msWhole = performance.now() - started - ms;
-    console.log(`transcript of ${turns} turns and ${item} items: ${ms.toFixed(0)} ms at 60 000 characters, ${msWhole.toFixed(0)} ms at 400 000`);
-    expect(text).toContain(`answer ${turns}`);
-    expect(text.length).toBeLessThanOrEqual(60_000);
-    expect(whole.length).toBeLessThanOrEqual(MAX_CONTEXT_CHARS);
-    expect(text).toMatch(/^\[\d+ earlier turns of it left out/);
-    // Far below what reading the whole state would take; generous for a loaded machine.
-    expect(ms).toBeLessThan(3_000);
-    // Writing the 50 000 records takes most of it.
+    const reads = () => (engine as unknown as { store: Store }).store.rowsRead;
+    const read = (maxChars: number) => {
+      const before = reads();
+      const started = performance.now();
+      const text = engine.contextOf('a', { maxChars });
+      return { text, rows: reads() - before, ms: performance.now() - started };
+    };
+    const small = read(1_000);
+    const usual = read(60_000);
+    const whole = read(MAX_CONTEXT_CHARS);
+    console.log(
+      `transcript of ${turns} turns and ${item} items: ${small.rows} rows read at 1 000 characters, ${usual.rows} at 60 000 (${usual.ms.toFixed(0)} ms), ${whole.rows} at 400 000 (${whole.ms.toFixed(0)} ms)`,
+    );
+    for (const { text } of [small, usual, whole]) expect(text).toContain(`answer ${turns}`);
+    expect(small.text.length).toBeLessThanOrEqual(1_000);
+    expect(usual.text.length).toBeLessThanOrEqual(60_000);
+    expect(whole.text.length).toBeLessThanOrEqual(MAX_CONTEXT_CHARS);
+    expect(usual.text).toMatch(/^\[\d+ earlier turns of it left out/);
+    expect(usual.text).not.toContain('output');
+    // The work follows what goes in: a turn of a message, an answer and 25 tool lines is 27 rows; the tool output
+    // and reasoning of each turn are never read. The whole state has 2 000 turns and 150 000 items.
+    const perTurnRows = 1 + 1 + perTurn;
+    const turnsIn = (text: string) => (text.match(/> a answered:/g) ?? []).length;
+    for (const { text, rows } of [small, usual, whole]) expect(rows).toBeLessThanOrEqual((turnsIn(text) + 1) * perTurnRows);
+    expect(small.rows).toBeLessThanOrEqual(2 * perTurnRows);
+  }, 120_000);
+
+  test('never goes over the limit, keeps the latest, and never cuts a character in two', async () => {
+    const engine = open();
+    engine.addAgent({ name: 'a', adapter: cli('alpha').adapter });
+    // An answer of 5 000 characters whose end is what matters.
+    await engine.ask(USER, 'a', `${'z'.repeat(5_000)} LATEST-END`);
+    let text = engine.contextOf('a', { maxChars: 1_000 });
+    expect(text.length).toBeLessThanOrEqual(1_000);
+    expect(text).toContain('LATEST-END');
+    expect(text).toContain('[the start of this entry is left out: it is longer than the limit]');
+    // Many short lines: indenting them makes the text longer than it was.
+    await engine.ask(USER, 'a', `${Array.from({ length: 500 }, () => 'abcd').join('\n')}\nLAST-LINE`);
+    text = engine.contextOf('a', { maxChars: 1_000 });
+    expect(text.length).toBeLessThanOrEqual(1_000);
+    expect(text).toContain('  ok LAST-LINE');
+    // Cut from a line: every line of it is indented whole.
+    const lines = text.split('\n');
+    expect(lines.every((line) => line === '' || /^(> |\[|  )/.test(line))).toBe(true);
+    // Characters outside the basic plane, cut wherever the limit falls.
+    for (const pad of [0, 1, 2, 3]) {
+      await engine.ask(USER, 'a', `${'x'.repeat(pad)}${'😀'.repeat(1_500)}`);
+      for (const maxChars of [1_000, 1_001, 1_002, 1_003]) {
+        text = engine.contextOf('a', { maxChars });
+        expect(text.length).toBeLessThanOrEqual(maxChars);
+        expect(text).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/);
+      }
+    }
+    // Any limit, any content: never over it.
+    for (let round = 0; round < 40; round++) {
+      const maxChars = 1_000 + round * 97;
+      const body = Array.from({ length: 30 + round * 3 }, (_, i) => `${'w'.repeat(i % 7)}\r\n${'v'.repeat(round)}\u2028`).join('');
+      await engine.ask(USER, 'a', body);
+      expect(engine.contextOf('a', { maxChars }).length).toBeLessThanOrEqual(maxChars);
+    }
   }, 60_000);
+
+  test('a message the CLI never got is not in it; one of an older version shows by what the state holds', async () => {
+    const engine = open();
+    const a = cli('alpha');
+    engine.addAgent({ name: 'a', adapter: a.adapter });
+    await engine.ask(USER, 'a', 'GOT-IT');
+    // Refused before the CLI: plan with no plan mode.
+    engine.updateAgent('a', { interaction: 'plan' });
+    await expect(engine.ask(USER, 'a', 'NEVER-SENT')).rejects.toThrow(/plan mode/);
+    engine.updateAgent('a', { interaction: null });
+    const text = engine.contextOf('a');
+    expect(text).toContain('GOT-IT');
+    expect(text).not.toContain('NEVER-SENT');
+    const turns = engine.snapshot().turns;
+    expect(turns[0]!.delivered).toBe(true);
+    expect(turns[1]!.delivered).toBeUndefined();
+
+    // Turns written before the field: a failed one with nothing to show did not reach the CLI; others did.
+    const dbPath = join(scratch(), 'state.db');
+    const store = new Store(dbPath);
+    const turn = (id: number, status: 'completed' | 'failed', text: string) => [
+      { type: 'message' as const, record: { id, ts: 0, from: USER, to: 'b', kind: 'ask' as const, text: `message ${id}`, status: 'started' as const, turn: id } },
+      { type: 'turn' as const, record: { id, agent: 'b', messageId: id, sessionId: 's', conversation: 1, status, startedAt: 0, endedAt: 0, text } },
+    ];
+    store.put([
+      { type: 'agent', record: { name: 'b', adapter: 'alpha', sessionId: 's', busy: false } },
+      { type: 'conversation', record: { id: 1, agent: 'b', adapter: 'alpha', sessionId: 's', createdAt: 0, lastUsedAt: 0, used: 1 } },
+      ...turn(1, 'completed', 'fine'),
+      ...turn(2, 'failed', 'refused'),
+      ...turn(3, 'failed', 'broke midway'),
+      { type: 'item', record: { id: 1, ts: 0, agent: 'b', turn: 3, event: { type: 'tool_use', id: 'u', name: 'Bash', input: {} } } },
+    ]);
+    store.close();
+    const old = open({ dbPath });
+    old.addAgent({ name: 'b', adapter: cli('alpha').adapter });
+    const oldText = old.contextOf('b');
+    expect(oldText).toContain('message 1');
+    expect(oldText).not.toContain('message 2');
+    expect(oldText).toContain('message 3');
+    expect(oldText).toContain('> b used Bash');
+  });
+
+  test('what a turn did before it moved to another conversation stays with the first', async () => {
+    const engine = open();
+    const mover: AgentAdapter = {
+      kind: 'alpha',
+      open: () => {
+        let session = 'conv-A';
+        return {
+          alive: true,
+          async runTurn(prompt, onEvent) {
+            onEvent({ type: 'session', sessionId: session });
+            if (prompt.endsWith('\nmove')) {
+              onEvent({ type: 'tool_use', id: 'u1', name: 'BeforeMove', input: {} });
+              session = 'conv-B';
+              onEvent({ type: 'session', sessionId: session });
+              onEvent({ type: 'tool_use', id: 'u2', name: 'AfterMove', input: {} });
+            }
+            return { sessionId: session, text: `answer in ${session}`, isError: false };
+          },
+          interrupt() {},
+          close() {},
+        };
+      },
+    };
+    engine.addAgent({ name: 'a', adapter: mover });
+    await engine.ask(USER, 'a', 'first');
+    await engine.ask(USER, 'a', 'move');
+    const moved = engine.snapshot().turns[1]!;
+    const [first, second] = engine.snapshot().conversations;
+    expect(moved).toMatchObject({ conversation: second!.id, startedIn: first!.id });
+    const inA = engine.contextOf('a', { sessionId: 'conv-A' });
+    const inB = engine.contextOf('a');
+    expect(inA).toContain('used BeforeMove');
+    expect(inA).toContain('wrote:\n  move');
+    expect(inA).not.toContain('AfterMove');
+    expect(inA).not.toContain('answer in conv-B');
+    expect(inB).toContain('used AfterMove');
+    expect(inB).toContain('answer in conv-B');
+    expect(inB).not.toContain('BeforeMove');
+    expect(inB).not.toContain('wrote:\n  move');
+  });
+
+  test('a message taken into a turn where the agent did not say goes right before the answer', async () => {
+    const engine = open();
+    let steered!: () => void;
+    const taken = new Promise<void>((res) => (steered = res));
+    const quiet: AgentAdapter = {
+      kind: 'alpha',
+      capabilities: { steer: true },
+      open: () => ({
+        alive: true,
+        async runTurn(prompt, onEvent) {
+          onEvent({ type: 'session', sessionId: 's-q' });
+          if (prompt.endsWith('\nwait')) {
+            onEvent({ type: 'tool_use', id: 'u1', name: 'EarlyTool', input: {} });
+            await taken;
+          }
+          return { sessionId: 's-q', text: 'THE-ANSWER', isError: false };
+        },
+        // Taken, with no `steered` event saying where.
+        steer: async () => {
+          steered();
+          return true;
+        },
+        interrupt() {},
+        close() {},
+      }),
+    };
+    engine.addAgent({ name: 'a', adapter: quiet });
+    const running = engine.ask(USER, 'a', 'wait');
+    await new Promise((res) => setTimeout(res, 10));
+    await engine.dispatch('a', 'STEERED-IN', { mode: 'steer' });
+    await running;
+    const text = engine.contextOf('a');
+    const order = ['wrote:\n  wait', 'used EarlyTool', 'STEERED-IN', 'THE-ANSWER'].map((part) => text.indexOf(part));
+    expect(order.every((at) => at >= 0)).toBe(true);
+    expect([...order].sort((x, y) => x - y)).toEqual(order);
+  });
 });
 
 describe('delivery', () => {
@@ -297,6 +466,44 @@ describe('delivery', () => {
     // Refusals of task 14 that still hold.
     expect(() => engine.forkAgent('d', { name: 'e' })).toThrow(/no conversation/);
     expect(() => engine.forkAgent('c', { name: 'a' })).toThrow(/already exists/);
+  });
+
+  test("what the new agent's adapter does decides a native fork; another instance brings its own capabilities", async () => {
+    const engine = open();
+    const forking = cli('alpha', { fork: true });
+    const plain = cli('alpha');
+    engine.addAgent({ name: 'a', adapter: forking.adapter });
+    await engine.ask(USER, 'a', 'remember MOTH');
+    // Same kind, but the adapter given does not fork: portable, and its first turn runs.
+    engine.forkAgent('a', { name: 'b', adapter: plain.adapter });
+    expect(record(engine, 'b').forkFrom).toBeUndefined();
+    expect(record(engine, 'b').contextFrom).toMatchObject({ agent: 'a' });
+    await engine.ask(USER, 'b', 'go');
+    expect(blockOf(plain.prompts[0]!)!.inner.join('\n')).toContain('remember MOTH');
+    expect(plain.opens[0]!.forkFrom).toBeUndefined();
+    // Another instance of the same kind for an agent: its record says what that one declares.
+    engine.updateAgent('a', { adapter: plain.adapter });
+    expect(record(engine, 'a').capabilities).toEqual({});
+    expect(record(engine, 'a').sessionId).toBe('alpha-a-1');
+    engine.forkAgent('a', { name: 'c' });
+    expect(record(engine, 'c').forkFrom).toBeUndefined();
+    expect(record(engine, 'c').contextFrom).toMatchObject({ agent: 'a' });
+  });
+
+  test('a native fork given a context before its first turn: the copy is native, the prompt has the block, forkedFrom names the copy', async () => {
+    const engine = open();
+    const forking = cli('alpha', { fork: true });
+    engine.addAgent({ name: 'a', adapter: forking.adapter });
+    await engine.ask(USER, 'a', 'origin of the copy');
+    engine.addAgent({ name: 'o', adapter: cli('beta').adapter });
+    await engine.ask(USER, 'o', 'remember PIKE');
+    engine.forkAgent('a', { name: 'b' });
+    engine.sendContext('o', 'b');
+    await engine.ask(USER, 'b', 'go');
+    expect(forking.opens.at(-1)!.forkFrom).toBe('alpha-a-1');
+    expect(blockOf(forking.prompts.at(-1)!)!.inner.join('\n')).toContain('remember PIKE');
+    const copy = engine.snapshot().conversations.find((c) => c.agent === 'b')!;
+    expect(copy.forkedFrom).toEqual({ agent: 'a', sessionId: 'alpha-a-1' });
   });
 
   test('a turn that fails before the CLI worked, or is refused, leaves the context pending', async () => {
@@ -559,7 +766,9 @@ describe('switching an agent to another adapter', () => {
     engine.addAgent({ name: 'a', adapter: alpha.adapter });
     expect(() => engine.updateAgent('a', { adapter: 'beta' as never })).toThrow(/adapter must be an adapter/);
     expect(() => engine.updateAgent('a', { adapter: null as never })).toThrow(/adapter must be an adapter/);
-    expect(() => engine.updateAgent('a', { colour: 'red' } as never)).toThrow(/unknown field "colour"/);
+    // A field it does not know is left alone, as before; the ones it knows apply.
+    expect(engine.updateAgent('a', { colour: 'red', role: 'painter' } as never)).toBe(true);
+    expect(record(engine, 'a').role).toBe('painter');
     expect(() => engine.updateAgent('a', null as never)).toThrow(/changes/);
   });
 

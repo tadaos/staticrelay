@@ -1149,10 +1149,9 @@ test('clients pass context between agents and move an agent to another adapter',
     code: 'rejected',
     message: expect.stringContaining('unknown adapter'),
   });
-  await expect(client.command({ type: 'agent.update', name: 'a', colour: 'red' } as unknown as Command)).rejects.toMatchObject({
-    code: 'rejected',
-    message: expect.stringContaining('unknown field'),
-  });
+  // A field the server does not know is left alone, as before; the ones it knows apply.
+  await client.command({ type: 'agent.update', name: 'b', colour: 'red', role: 'listener' } as unknown as Command);
+  expect(engine.agentRecord('b')?.role).toBe('listener');
 
   await client.command({ type: 'agent.update', name: 'a', adapter: 'asker', options: { y: 2 } });
   const moved = engine.agentRecord('a')!;
