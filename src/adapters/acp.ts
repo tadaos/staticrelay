@@ -1,0 +1,1256 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { delimiter, extname, isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { MODEL_LIMIT, cleanModels } from '../models.ts';
+import {
+  RUN_MODES,
+  type AdapterCapabilities,
+  type AdapterEvent,
+  type AgentAdapter,
+  type AgentCommand,
+  type AgentModel,
+  type AgentSession,
+  type FileChange,
+  type InteractionMode,
+  type ListModelsOptions,
+  type RunMode,
+  type SessionInput,
+  type ToolDetail,
+  type TurnAttachment,
+  type TurnFailure,
+  type TurnResult,
+} from '../types.ts';
+import { VERSION } from '../version.ts';
+import { openJsonl, probeJsonl, type JsonlProcess } from './process.ts';
+
+/**
+ * What an ACP CLI was checked to do, by whoever wrote the profile. Each field
+ * is a promise about the installed CLI: leave it out when it was not checked.
+ */
+export interface AcpVerified {
+  /** A new process continues a conversation (`session/resume` or `session/load`). */
+  resume?: true;
+  /** Takes images of every type of `IMAGE_TYPES` in the prompt. */
+  images?: true;
+  /** Runs the commands it lists (`available_commands_update`) when a prompt starts with `/name`. */
+  commands?: true;
+  /** The model selector of a session lists every model of the CLI, not only those of a workspace. */
+  models?: true;
+  /** Answers `session/options` without a session: a passive list of models (`listModels`). */
+  sessionOptions?: true;
+  /** The CLI's mode id for each run mode it was checked to honor; `approval-required` is required. */
+  modes?: { 'approval-required': string } & Partial<Record<RunMode, string>>;
+  /** The CLI's mode id of a mode that only plans. Needs `modes`, whose ids are the way out of it. */
+  planModeId?: string;
+}
+
+/** A CLI that speaks the Agent Client Protocol (v1) over stdio, as the host configured it. */
+export interface AcpProfile {
+  command: string;
+  args?: readonly string[];
+  /**
+   * How long the CLI may take to answer each request that prepares a turn:
+   * `initialize`, opening the session, setting its mode or model. Default 60 s.
+   */
+  timeoutMs?: number;
+  verified?: AcpVerified;
+}
+
+/**
+ * Options accepted in the agent spec (`options`):
+ * - acpMode: the CLI's own id of a mode to set before the first prompt. Only
+ *   without `mode` and `interaction`, which the profile's verified ids serve.
+ * Nothing else: the command, its arguments and its environment are the host's.
+ */
+export interface AcpAgentOptions {
+  acpMode?: string;
+}
+
+/** The only version of ACP this adapter speaks. */
+export const ACP_PROTOCOL_VERSION = 1;
+
+/** Names the native adapters already have. */
+const RESERVED = new Set(['claude', 'codex']);
+
+const NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const DEFAULT_TIMEOUT_MS = 60_000;
+/** Requests of the CLI waiting for an answer at once; more are refused. */
+const MAX_INBOUND = 16;
+/** Characters kept of an answer, and of one block of text. */
+const TEXT_LIMIT = 1_000_000;
+/** Characters kept of the output of one tool call. */
+const TOOL_TEXT_LIMIT = 20_000;
+/** Tool calls followed in one turn; more are ignored. */
+const MAX_TOOLS = 1_000;
+/** Characters of the JSON of a tool's input kept as it is; a larger one is replaced. */
+const INPUT_LIMIT = 64_000;
+const ID_LIMIT = 200;
+/** Ids of earlier turns kept to tell late output by. */
+const PAST_LIMIT = 4_096;
+const COMMAND_LIMIT = 200;
+const DESCRIPTION_LIMIT = 200;
+/** Characters of the CLI's stderr that a failure quotes. */
+const STDERR_SHOWN = 500;
+/** The environment variable that gives the stdio bridge the private URL of the relay's MCP. */
+export const MCP_URL_ENV = 'STRELAY_MCP_URL';
+
+/**
+ * The script that serves the relay's MCP over stdio to an agent that only
+ * takes stdio servers: a sibling of this module's folder, of the same kind
+ * (`.ts` from the sources, `.js` from `dist/`).
+ */
+export const MCP_STDIO_SHIM = fileURLToPath(
+  new URL(`../mcp-stdio${extname(fileURLToPath(import.meta.url))}`, import.meta.url),
+);
+
+/** Throws, naming what is wrong, when `profile` is not a profile `name` can have. */
+export function checkProfile(name: string, profile: unknown): asserts profile is AcpProfile {
+  const where = `ACP profile "${name}"`;
+  if (!NAME.test(name)) throw new Error(`${where}: a name has letters, digits, ".", "_" or "-", at most 64`);
+  if (RESERVED.has(name)) throw new Error(`${where}: "${name}" is the name of a native adapter`);
+  if (typeof profile !== 'object' || profile === null || Array.isArray(profile)) throw new Error(`${where} is not an object`);
+  const given = profile as Record<string, unknown>;
+  for (const key of Object.keys(given)) {
+    if (!['command', 'args', 'timeoutMs', 'verified'].includes(key)) throw new Error(`${where}: unknown field "${key}"`);
+  }
+  if (typeof given.command !== 'string' || !given.command.trim()) throw new Error(`${where}: "command" must be a text`);
+  if (given.args !== undefined && (!Array.isArray(given.args) || given.args.some((arg) => typeof arg !== 'string'))) {
+    throw new Error(`${where}: "args" must be a list of texts`);
+  }
+  if (given.timeoutMs !== undefined && !(typeof given.timeoutMs === 'number' && given.timeoutMs > 0)) {
+    throw new Error(`${where}: "timeoutMs" must be a positive number`);
+  }
+  if (given.verified === undefined) return;
+  const verified = given.verified as Record<string, unknown>;
+  if (typeof verified !== 'object' || verified === null || Array.isArray(verified)) throw new Error(`${where}: "verified" is not an object`);
+  for (const [key, value] of Object.entries(verified)) {
+    if (['resume', 'images', 'commands', 'models', 'sessionOptions'].includes(key)) {
+      if (value !== true) throw new Error(`${where}: verified.${key} is either true or absent`);
+    } else if (key === 'modes') {
+      const modes = value as Record<string, unknown>;
+      if (typeof modes !== 'object' || modes === null || Array.isArray(modes)) throw new Error(`${where}: verified.modes is not an object`);
+      for (const [mode, id] of Object.entries(modes)) {
+        if (!RUN_MODES.includes(mode as RunMode)) throw new Error(`${where}: verified.modes has "${mode}", which is not a run mode`);
+        if (typeof id !== 'string' || !id) throw new Error(`${where}: verified.modes.${mode} must be a mode id`);
+      }
+      if (typeof modes['approval-required'] !== 'string') {
+        throw new Error(`${where}: verified.modes needs "approval-required", the mode every other falls back to`);
+      }
+    } else if (key === 'planModeId') {
+      if (typeof value !== 'string' || !value) throw new Error(`${where}: verified.planModeId must be a mode id`);
+      if (verified.modes === undefined) throw new Error(`${where}: verified.planModeId needs verified.modes, the way out of plan`);
+    } else {
+      throw new Error(`${where}: unknown field verified.${key}`);
+    }
+  }
+}
+
+/**
+ * On Windows an npm-installed CLI is a `.cmd` shim, which only a shell can
+ * start, and a shell-started process cannot be detached from the console.
+ * npm's shims run either an executable or a script with node: do that
+ * directly. Undefined when `command` is not such a shim.
+ */
+function resolveWindowsShim(command: string): { command: string; args: string[] } | undefined {
+  if (process.platform !== 'win32' || isAbsolute(command) || /[\\/]/.test(command) || extname(command)) return undefined;
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    if (!dir) continue;
+    if (existsSync(join(dir, `${command}.exe`))) return undefined; // Found as it is, without a shell.
+    const shim = join(dir, `${command}.cmd`);
+    if (!existsSync(shim)) continue;
+    const text = readFileSync(shim, 'utf8');
+    const target = /"%dp0%\\([^"]+)"\s+%\*/.exec(text)?.[1];
+    if (!target) break;
+    const path = join(dir, target);
+    if (/\.exe$/i.test(target) && existsSync(path)) return { command: path, args: [] };
+    if (/\.c?js$/i.test(target) && existsSync(path)) {
+      const node = join(dir, 'node.exe');
+      return { command: existsSync(node) ? node : process.execPath, args: [path] };
+    }
+    break;
+  }
+  throw new Error(
+    `"${command}" is a Windows shim (.cmd) that cannot be started without a shell; set the profile's "command" to the absolute path of the executable it runs`,
+  );
+}
+
+/** A failure with what it means for the turn. */
+class Failure extends Error {
+  readonly failure: TurnFailure;
+  constructor(message: string, failure: TurnFailure) {
+    super(message);
+    this.failure = failure;
+  }
+}
+
+/** A JSON-RPC error the CLI answered with. */
+class RpcError extends Error {
+  readonly code: unknown;
+  constructor(method: string, error: Record<string, unknown>) {
+    super(`${method} failed: ${typeof error.message === 'string' ? error.message.slice(0, 500) : 'no message'}`);
+    this.code = error.code;
+  }
+}
+
+/** ACP's error codes: the agent wants a login; a resource (a session) does not exist. */
+const AUTH_REQUIRED = -32000;
+const RESOURCE_NOT_FOUND = -32002;
+const INVALID_PARAMS = -32602;
+const METHOD_NOT_FOUND = -32601;
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** A short text of the CLI's, or undefined. */
+const text = (value: unknown, limit = DESCRIPTION_LIMIT): string | undefined =>
+  typeof value === 'string' && value ? (value.length > limit ? `${value.slice(0, limit - 1)}…` : value) : undefined;
+
+/** An id the CLI gave, kept only when usable as one. */
+const id = (value: unknown): string | undefined =>
+  typeof value === 'string' && value && value.length <= ID_LIMIT ? value : undefined;
+
+const append = (to: string, more: string, limit = TEXT_LIMIT) => (to.length >= limit ? to : (to + more).slice(0, limit));
+
+/** What a CLI wrote on stderr, fit to be quoted: no control characters, no secret, short. */
+function diagnostic(stderr: string, secret: string): string {
+  return (secret ? stderr.split(secret).join('<relay-mcp>') : stderr)
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
+    .trim()
+    .slice(-STDERR_SHOWN);
+}
+
+/** One choice of a selector (`configOptions`) or of the legacy `modes`/`models`. */
+interface Choice {
+  value: string;
+  name?: string;
+  description?: string;
+}
+
+/** A `select` of the session's `configOptions`, cleaned. */
+interface Selector {
+  id: string;
+  category?: string;
+  current?: string;
+  choices: Choice[];
+}
+
+/** The session's `configOptions`, cleaned: undefined when the CLI gave none. */
+function selectors(raw: unknown): Selector[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: Selector[] = [];
+  for (const option of raw.slice(0, 64)) {
+    if (!isObject(option) || option.type !== 'select') continue;
+    const selectorId = id(option.id);
+    if (!selectorId) continue;
+    const choices: Choice[] = [];
+    const add = (list: unknown, depth: number) => {
+      if (!Array.isArray(list)) return;
+      for (const item of list) {
+        if (choices.length >= MODEL_LIMIT) return;
+        if (!isObject(item)) continue;
+        const value = id(item.value);
+        if (value) choices.push({ value, name: text(item.name), description: text(item.description) });
+        // Groups hold their choices one level down.
+        else if (depth === 0) add(item.options, 1);
+      }
+    };
+    add(option.options, 0);
+    out.push({ id: selectorId, category: text(option.category, 64), current: id(option.currentValue), choices });
+  }
+  return out;
+}
+
+/** The legacy `modes` (`availableModes`) or `models` (`availableModels`) of a session, as choices. */
+function legacy(raw: unknown, list: string, key: string, current: string): { current?: string; choices: Choice[] } | undefined {
+  if (!isObject(raw) || !Array.isArray(raw[list])) return undefined;
+  const choices = (raw[list] as unknown[]).slice(0, MODEL_LIMIT).flatMap((item): Choice[] => {
+    const value = isObject(item) ? id(item[key]) : undefined;
+    return value && isObject(item) ? [{ value, name: text(item.name), description: text(item.description) }] : [];
+  });
+  return { current: id(raw[current]), choices };
+}
+
+/** The list of models a selector gives, for the catalog. `isDefault`: its current value is the CLI's default. */
+function modelsOf(choices: { current?: string; choices: Choice[] }, isDefault: boolean): AgentModel[] {
+  return cleanModels(
+    choices.choices.map((choice) => ({
+      id: choice.value,
+      name: choice.name,
+      description: choice.description,
+      default: isDefault && choice.value === choices.current,
+    })),
+  );
+}
+
+/** The commands an `available_commands_update` lists, cleaned. */
+function commandsOf(raw: unknown): AgentCommand[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AgentCommand[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (out.length >= COMMAND_LIMIT) break;
+    if (!isObject(item)) continue;
+    const name = typeof item.name === 'string' && /^[^\s/]{1,64}$/.test(item.name) ? item.name : undefined;
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    const hint = isObject(item.input) ? text(item.input.hint) : undefined;
+    const description = text(item.description);
+    out.push({ name, ...(description ? { description } : {}), ...(hint ? { argumentHint: hint } : {}) });
+  }
+  return out;
+}
+
+/** A tool's input as it is stored: as given, unless too large. */
+function bounded(value: unknown): unknown {
+  if (value === undefined) return {};
+  try {
+    return JSON.stringify(value).length <= INPUT_LIMIT ? value : { omitted: 'input too large' };
+  } catch {
+    return { omitted: 'input not serializable' };
+  }
+}
+
+/** Fields of a tool call as its updates said them, the latest of each. */
+interface ToolFields {
+  title?: unknown;
+  kind?: unknown;
+  status?: unknown;
+  rawInput?: unknown;
+  rawOutput?: unknown;
+  content?: unknown;
+  locations?: unknown;
+  /** Not in ACP v1: OpenCode names the tool here, besides its title. */
+  name?: unknown;
+}
+
+const TOOL_FIELDS = ['title', 'kind', 'status', 'rawInput', 'rawOutput', 'content', 'locations', 'name'] as const;
+
+const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
+
+function toolName(fields: ToolFields): string {
+  return text(fields.name, ID_LIMIT) ?? text(fields.title, ID_LIMIT) ?? text(fields.kind, ID_LIMIT) ?? 'tool';
+}
+
+function paths(fields: ToolFields): string[] {
+  if (!Array.isArray(fields.locations)) return [];
+  return fields.locations.flatMap((location) => (isObject(location) && typeof location.path === 'string' ? [location.path] : [])).slice(0, 100);
+}
+
+/** What the call does in shared terms, only when its fields say it plainly. */
+function toolDetail(fields: ToolFields): ToolDetail | undefined {
+  const input = isObject(fields.rawInput) ? fields.rawInput : {};
+  if (fields.kind === 'execute') {
+    const command = Array.isArray(input.command)
+      ? input.command.every((part) => typeof part === 'string')
+        ? input.command.join(' ')
+        : undefined
+      : typeof input.command === 'string'
+        ? input.command
+        : undefined;
+    if (command) return { kind: 'command', command, ...(typeof input.cwd === 'string' ? { cwd: input.cwd } : {}) };
+    return undefined;
+  }
+  // A change of a file is said by a diff of it; without one, nothing tells whether it was added or updated.
+  const changes: FileChange[] = Array.isArray(fields.content)
+    ? fields.content.flatMap((part): FileChange[] =>
+        isObject(part) && part.type === 'diff' && typeof part.path === 'string'
+          ? [{ path: part.path, operation: part.oldText === null || part.oldText === undefined ? 'add' : 'update' }]
+          : [],
+      )
+    : [];
+  if (changes.length) return { kind: 'file_change', changes: changes.slice(0, 100) };
+  if (fields.kind === 'delete') {
+    const deleted = paths(fields).map((path): FileChange => ({ path, operation: 'delete' }));
+    if (deleted.length) return { kind: 'file_change', changes: deleted };
+  }
+  return undefined;
+}
+
+/** The text of a call's output: its text contents, and the files its diffs change. */
+function toolOutput(fields: ToolFields): string {
+  let out = '';
+  if (Array.isArray(fields.content)) {
+    for (const part of fields.content) {
+      if (!isObject(part)) continue;
+      const line =
+        part.type === 'content' && isObject(part.content) && part.content.type === 'text' && typeof part.content.text === 'string'
+          ? part.content.text
+          : part.type === 'diff' && typeof part.path === 'string'
+            ? `changed ${part.path}`
+            : undefined;
+      if (line !== undefined) out = append(out, out ? `\n${line}` : line, TOOL_TEXT_LIMIT);
+    }
+  }
+  if (!out && typeof fields.rawOutput === 'string') out = fields.rawOutput.slice(0, TOOL_TEXT_LIMIT);
+  return out;
+}
+
+/** A plan's entries as markdown. */
+function planText(entries: unknown[]): string {
+  return entries
+    .slice(0, 200)
+    .flatMap((entry) => {
+      if (!isObject(entry) || typeof entry.content !== 'string') return [];
+      const step = entry.content.slice(0, 2_000);
+      if (entry.status === 'completed') return [`- [x] ${step}`];
+      return [`- [ ] ${step}${entry.status === 'in_progress' ? ' (in progress)' : ''}`];
+    })
+    .join('\n');
+}
+
+type Outcome = { outcome: 'cancelled' } | { outcome: 'selected'; optionId: string };
+const CANCELLED: Outcome = { outcome: 'cancelled' };
+
+/** The one option of `kind` the CLI offered; none when there is none or more than one. */
+function option(options: unknown, kind: string): Outcome | undefined {
+  if (!Array.isArray(options)) return undefined;
+  const matches = options.filter((offered) => isObject(offered) && offered.kind === kind && typeof offered.optionId === 'string');
+  return matches.length === 1 ? { outcome: 'selected', optionId: (matches[0] as { optionId: string }).optionId } : undefined;
+}
+
+interface ToolCall {
+  id: string;
+  fields: ToolFields;
+  started: boolean;
+  ended: boolean;
+}
+
+interface Block {
+  kind: 'text' | 'reasoning' | 'plan';
+  /** The `messageId` its chunks came with. */
+  source?: string;
+  id: string;
+  text: string;
+}
+
+interface Turn {
+  onEvent: (event: AdapterEvent) => void;
+  finish: (result: TurnResult) => void;
+  /** `session/prompt` went out and is not answered: meanwhile the session's updates are this turn's. */
+  prompting: boolean;
+  /** The JSON-RPC id of its `session/prompt`. */
+  promptId?: number;
+  cancelling: boolean;
+  /** Withdraws the host's requests of this turn once it is cancelled or over. */
+  withdraw: AbortController;
+  /** The agent's text, joined: the answer. */
+  answer: string;
+  block?: Block;
+  /** Ids given to blocks so far: a `messageId` that comes back after a tool opens a block of its own. */
+  ids: Set<string>;
+  /** The `messageId`s its chunks came with. */
+  sources: Set<string>;
+  blocks: number;
+  tools: Map<string, ToolCall>;
+  lastPlan?: string;
+  plans: number;
+  /** The CLI left the mode it was set to: why the turn ends as a failure. */
+  violation?: string;
+}
+
+/**
+ * Drives a CLI that speaks the Agent Client Protocol v1 (JSON-RPC over stdio):
+ * one process per session, holding one session of the CLI. The profile, the
+ * host's configuration, names the command and what was checked of the CLI; its
+ * name is the adapter's `kind`.
+ */
+export class AcpAdapter implements AgentAdapter {
+  readonly kind: string;
+  readonly capabilities: AdapterCapabilities;
+  /** Present only for a profile whose CLI answers `session/options` (`verified.sessionOptions`). */
+  readonly listModels?: (options: ListModelsOptions) => Promise<AgentModel[]>;
+  private readonly profile: AcpProfile;
+  private readonly verified: AcpVerified;
+  private readonly command: string;
+  private readonly args: string[];
+
+  constructor(kind: string, profile: AcpProfile) {
+    checkProfile(kind, profile);
+    this.kind = kind;
+    this.profile = profile;
+    this.verified = profile.verified ?? {};
+    const shim = resolveWindowsShim(profile.command);
+    this.command = shim?.command ?? profile.command;
+    this.args = [...(shim?.args ?? []), ...(profile.args ?? [])];
+    const verified = this.verified;
+    const modes = verified.modes;
+    this.capabilities = {
+      interrupt: true, // session/cancel
+      approvals: true, // session/request_permission, when the agent asks
+      reasoning: true, // agent_thought_chunk
+      streaming: true, // the chunks themselves
+      ...(verified.resume ? { resume: true } : {}),
+      ...(verified.commands ? { commands: true } : {}),
+      ...(verified.models ? { models: true } : {}),
+      ...(verified.images ? { attachments: { images: true, files: [], steer: false } } : {}),
+      ...(modes ? { modes: RUN_MODES.filter((mode) => modes[mode] !== undefined) } : {}),
+      ...(verified.planModeId ? { planMode: true, planApproval: false } : {}),
+    };
+    if (verified.sessionOptions) this.listModels = (options) => this.probeModels(options);
+  }
+
+  checkSpec(spec: { mode?: RunMode; interaction?: InteractionMode; options: Record<string, unknown> }): void {
+    for (const key of Object.keys(spec.options)) {
+      if (key !== 'acpMode') {
+        throw new Error(`the "${this.kind}" adapter takes no option "${key}": only acpMode; its command and environment are the host's`);
+      }
+    }
+    const { acpMode } = spec.options as AcpAgentOptions;
+    if (acpMode !== undefined && (typeof acpMode !== 'string' || !acpMode || acpMode.length > ID_LIMIT)) {
+      throw new Error('acpMode must be a mode id of the CLI');
+    }
+    if (acpMode !== undefined && (spec.mode !== undefined || spec.interaction !== undefined)) {
+      throw new Error('acpMode goes without mode and interaction: with them the engine sets the mode');
+    }
+    if (spec.mode !== undefined && !this.verified.modes) {
+      throw new Error(
+        `the "${this.kind}" profile has no verified modes, so mode "${spec.mode}" cannot be guaranteed; use options.acpMode for a mode of the CLI`,
+      );
+    }
+  }
+
+  /** `initialize` and `session/options`, no session: nothing of an agent's, no MCP, no login. */
+  private probeModels(options: ListModelsOptions): Promise<AgentModel[]> {
+    let step: 'initialize' | 'session/options' = 'initialize';
+    return probeJsonl({
+      command: this.command,
+      args: this.args,
+      cwd: options.cwd,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs ?? this.profile.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      name: this.kind,
+      begin: (child) => child.write(rpc(1, 'initialize', initializeParams())),
+      onJson: (value, child) => {
+        if (!isObject(value) || value.method !== undefined || value.id !== (step === 'initialize' ? 1 : 2)) return undefined;
+        if (isObject(value.error) || !isObject(value.result)) {
+          const code = isObject(value.error) ? value.error.code : undefined;
+          if (step === 'session/options' && code === METHOD_NOT_FOUND) throw new Error(`${this.kind} does not answer session/options`);
+          throw new Error(`${this.kind} refused ${step}: ${String(isObject(value.error) ? value.error.message : 'no result')}`.slice(0, 500));
+        }
+        if (step === 'initialize') {
+          if (value.result.protocolVersion !== ACP_PROTOCOL_VERSION) throw new Error(versionText(this.kind, value.result.protocolVersion));
+          step = 'session/options';
+          child.write(rpc(2, 'session/options', { cwd: options.cwd }));
+          return undefined;
+        }
+        const model = selectors(value.result.configOptions)?.find((selector) => selector.category === 'model');
+        if (!model) throw new Error(`${this.kind} answered session/options without a model selector`);
+        return modelsOf(model, true);
+      },
+    });
+  }
+
+  open(input: SessionInput): AgentSession {
+    const kind = this.kind;
+    const verified = this.verified;
+    const timeoutMs = this.profile.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const options = input.options as AcpAgentOptions;
+    const secret = input.mcp.url;
+
+    let alive = true;
+    let sessionId = input.sessionId;
+    let turn: Turn | undefined;
+    let prepared: Promise<void> | undefined;
+    /** The instructions go before the first prompt of each process. */
+    let instructed = false;
+    let nextId = 1;
+    const pending = new Map<
+      number,
+      { method: string; resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }
+    >();
+    /** Requests of the CLI not answered yet, by their JSON-RPC id, and the latest ones answered. */
+    const inbound = new Set<string>();
+    const answered = new Set<string>();
+    /** What `initialize` said. */
+    let agent = { load: false, resume: false, http: false, image: false };
+    let config: Selector[] = [];
+    let legacyModes: { current?: string; choices: Choice[] } | undefined;
+    let legacyModels: { current?: string; choices: Choice[] } | undefined;
+    /**
+     * Message and tool call ids of the turns that ended in this process, the latest kept: output
+     * that names one is late, whatever turn is running when it comes.
+     */
+    const past = new Set<string>();
+    /** Commands the CLI listed last. */
+    let commands = new Set<string>();
+    /** The mode id the session was set to and must keep: with a unified mode or plan. */
+    let held: string | undefined;
+    /** The run mode in effect, which may be less than the one asked for. */
+    let mode = input.mode;
+    const planning = input.interaction === 'plan';
+    const guarded = input.mode !== undefined || input.interaction !== undefined;
+
+    const modeSelector = () => config.find((selector) => selector.category === 'mode');
+    const modelSelector = () => config.find((selector) => selector.category === 'model');
+    const currentMode = () => modeSelector()?.current ?? legacyModes?.current;
+
+    let child!: JsonlProcess;
+    const write = (message: Record<string, unknown>) => alive && child.write({ jsonrpc: '2.0', ...message });
+
+    const reportStatus = () => {
+      const model = modelSelector()?.current ?? legacyModels?.current;
+      const effort = config.find((selector) => selector.category === 'thought_level')?.current;
+      const permissionMode = currentMode();
+      input.onStatus?.({
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        ...(permissionMode ? { permissionMode } : {}),
+        // What is known only: the ids of a profile's checked modes say it.
+        ...(guarded ? { mode, interaction: planning && held === verified.planModeId ? 'plan' : 'default' } : {}),
+      });
+    };
+
+    /** The process is of no more use: everything waiting on it ends, and so does it. */
+    const shut = (reason: string, failure: TurnFailure = { kind: 'transport' }) => {
+      if (!alive) return;
+      alive = false;
+      const error = new Failure(reason, failure);
+      for (const waiter of pending.values()) waiter.reject(error);
+      pending.clear();
+      if (turn) settle(turn, { text: reason, isError: true, failure });
+      child.kill();
+    };
+
+    /** Sends a request; `limit` undefined waits as long as the process lives. */
+    const send = (
+      method: string,
+      params: unknown,
+      limit: number | undefined = timeoutMs,
+      /** Told the request's id before it goes. */
+      sending?: (requestId: number) => void,
+    ): Promise<Record<string, unknown>> => {
+      if (!alive) return Promise.reject(new Failure(`${kind} is not running`, { kind: 'transport' }));
+      const requestId = nextId++;
+      sending?.(requestId);
+      return new Promise((resolve, reject) => {
+        const timer =
+          limit === undefined
+            ? undefined
+            : setTimeout(() => shut(`${kind} did not answer ${method} within ${limit < 1000 ? `${limit} ms` : `${Math.round(limit / 1000)} s`}`), limit);
+        pending.set(requestId, {
+          method,
+          resolve: (value) => {
+            clearTimeout(timer);
+            resolve(value);
+          },
+          reject: (error) => {
+            clearTimeout(timer);
+            reject(error);
+          },
+        });
+        if (!write({ id: requestId, method, params })) shut(`could not write ${method} to ${kind}`);
+      });
+    };
+
+    const settle = (current: Turn, result: Omit<TurnResult, 'sessionId'>) => {
+      if (turn !== current) return;
+      turn = undefined;
+      for (const source of current.sources) remember(`message ${source}`);
+      for (const callId of current.tools.keys()) remember(`tool ${callId}`);
+      current.withdraw.abort();
+      current.finish({ sessionId, ...result });
+      // A CLI that left the mode it was held to does not get another prompt.
+      if (current.violation) shut(current.violation, { kind: 'permission' });
+    };
+
+    const remember = (key: string) => {
+      past.delete(key);
+      past.add(key);
+      if (past.size > PAST_LIMIT) past.delete(past.values().next().value!);
+    };
+
+    const closeBlock = (current: Turn) => {
+      const block = current.block;
+      if (!block) return;
+      current.block = undefined;
+      current.onEvent({ type: block.kind, text: block.text, id: block.id });
+    };
+
+    const startTool = (current: Turn, call: ToolCall) => {
+      if (call.started) return;
+      call.started = true;
+      closeBlock(current);
+      const detail = toolDetail(call.fields);
+      current.onEvent({
+        type: 'tool_use',
+        id: call.id,
+        name: toolName(call.fields),
+        input: bounded(call.fields.rawInput),
+        ...(detail ? { detail } : {}),
+      });
+    };
+
+    const endTool = (current: Turn, call: ToolCall) => {
+      if (call.ended) return;
+      startTool(current, call);
+      call.ended = true;
+      const status = call.fields.status;
+      const output = toolOutput(call.fields);
+      current.onEvent({
+        type: 'tool_result',
+        id: call.id,
+        isError: status !== 'completed',
+        text: output || (status === 'completed' ? '' : String(status)),
+      });
+    };
+
+    /** The call of `toolCallId`, with the fields of `update` over what was known. */
+    const toolCall = (current: Turn, update: Record<string, unknown>): ToolCall | undefined => {
+      const callId = id(update.toolCallId);
+      if (!callId || past.has(`tool ${callId}`)) return undefined;
+      let call = current.tools.get(callId);
+      if (!call) {
+        if (current.tools.size >= MAX_TOOLS) return undefined;
+        call = { id: callId, fields: {}, started: false, ended: false };
+        current.tools.set(callId, call);
+      }
+      for (const key of TOOL_FIELDS) {
+        if (update[key] !== undefined && update[key] !== null) call.fields[key] = update[key];
+      }
+      return call;
+    };
+
+    const chunk = (current: Turn, kind: Block['kind'], update: Record<string, unknown>) => {
+      const content = update.content;
+      // Text only: images and other blocks of the answer have no item of their own.
+      if (!isObject(content) || content.type !== 'text' || typeof content.text !== 'string' || !content.text) return;
+      const source = id(update.messageId);
+      if (source !== undefined && past.has(`message ${source}`)) return;
+      if (current.block && (current.block.kind !== kind || current.block.source !== source)) closeBlock(current);
+      if (!current.block) {
+        let blockId = source ?? `block-${++current.blocks}`;
+        for (let n = 2; current.ids.has(blockId); n++) blockId = `${source ?? 'block'}#${n}`;
+        current.ids.add(blockId);
+        if (source !== undefined) current.sources.add(source);
+        current.block = { kind, source, id: blockId, text: '' };
+      }
+      const block = current.block;
+      block.text = append(block.text, content.text);
+      current.onEvent({ type: 'delta', kind, id: block.id, text: content.text });
+      if (kind !== 'reasoning') current.answer = append(current.answer, content.text);
+    };
+
+    /** The CLI says it is in mode `modeId` now. */
+    const observeMode = (modeId: string | undefined) => {
+      if (modeId === undefined) return;
+      const current = turn;
+      if (held !== undefined && modeId !== held && !narrowerOrEqual(modeId) && current?.prompting && !current.violation) {
+        // It may now do what it was not to: the turn stops, and the process goes with it.
+        current.violation = `${kind} changed its mode from "${held}" to "${modeId}" during the turn; the turn was stopped`;
+        cancel(current);
+      }
+      reportStatus();
+    };
+
+    /** A mode id that allows no more than the one held: one of the checked ids at or under the run mode. */
+    const narrowerOrEqual = (modeId: string): boolean => {
+      if (planning) return modeId === verified.planModeId;
+      const modes = verified.modes;
+      if (!modes) return false;
+      // Held without a run mode only on the way out of plan, at the floor.
+      const limit = RUN_MODES.indexOf(mode ?? 'approval-required');
+      return RUN_MODES.some((candidate, index) => index <= limit && modes[candidate] === modeId);
+    };
+
+    const onUpdate = (params: unknown) => {
+      if (!isObject(params) || sessionId === undefined || params.sessionId !== sessionId || !isObject(params.update)) return;
+      const update = params.update;
+      switch (update.sessionUpdate) {
+        case 'available_commands_update':
+          if (!verified.commands) return;
+          {
+            const listed = commandsOf(update.availableCommands);
+            commands = new Set(listed.map((command) => command.name));
+            input.onCommands?.(listed);
+          }
+          return;
+        case 'current_mode_update':
+          if (legacyModes) legacyModes = { ...legacyModes, current: id(update.currentModeId) };
+          observeMode(id(update.currentModeId));
+          return;
+        case 'config_option_update': {
+          const updated = selectors(update.configOptions);
+          if (!updated) return;
+          config = updated;
+          observeMode(modeSelector()?.current);
+          return;
+        }
+        case 'usage_update': {
+          const used = update.used;
+          const size = update.size;
+          if (typeof used !== 'number' || !Number.isFinite(used) || used < 0) return;
+          input.onStatus?.({
+            context: { usedTokens: Math.round(used), ...(typeof size === 'number' && Number.isFinite(size) && size > 0 ? { maxTokens: Math.round(size) } : {}) },
+          });
+          return;
+        }
+      }
+      // What follows is the turn's: before the prompt (a replay, an echo) or after its answer, it is no one's.
+      const current = turn;
+      if (!current?.prompting) return;
+      switch (update.sessionUpdate) {
+        case 'agent_message_chunk':
+          chunk(current, planning && held === verified.planModeId ? 'plan' : 'text', update);
+          return;
+        case 'agent_thought_chunk':
+          chunk(current, 'reasoning', update);
+          return;
+        case 'tool_call':
+        case 'tool_call_update': {
+          const call = toolCall(current, update);
+          if (!call) return;
+          closeBlock(current);
+          const status = call.fields.status;
+          if (status === 'in_progress') startTool(current, call);
+          else if (typeof status === 'string' && TERMINAL.has(status)) endTool(current, call);
+          return;
+        }
+        case 'plan': {
+          if (!Array.isArray(update.entries)) return;
+          const plan = planText(update.entries);
+          if (!plan || plan === current.lastPlan) return;
+          current.lastPlan = plan;
+          closeBlock(current);
+          current.onEvent({ type: 'plan', text: plan, id: `plan-${++current.plans}` });
+          return;
+        }
+      }
+      // An echo of the prompt, and anything else, has no item.
+    };
+
+    /** Answers a permission request of the CLI: an option it offered, or `cancelled`. */
+    const permission = async (params: unknown): Promise<Outcome> => {
+      const current = turn;
+      const offered = isObject(params) ? params.options : undefined;
+      const refusal = option(offered, 'reject_once') ?? CANCELLED;
+      if (!isObject(params) || params.sessionId !== sessionId || !current?.prompting) return refusal;
+      if (current.cancelling) return CANCELLED;
+      const toolCallParams = isObject(params.toolCall) ? params.toolCall : {};
+      const call = toolCall(current, toolCallParams);
+      if (call) startTool(current, call);
+      if (!input.requestApproval) return refusal;
+      const fields = call?.fields ?? (toolCallParams as ToolFields);
+      const locations = paths(fields);
+      const asked = {
+        ...(text(fields.title, 2_000) ? { title: text(fields.title, 2_000) } : {}),
+        ...(typeof fields.kind === 'string' ? { kind: fields.kind } : {}),
+        input: bounded(fields.rawInput),
+        ...(locations.length ? { locations } : {}),
+      };
+      let decision;
+      try {
+        // Once: an option of ACP grants one call; what the host accepts for the session is not an ACP rule.
+        decision = await input.requestApproval(toolName(fields), asked, { once: true, signal: current.withdraw.signal });
+      } catch {
+        return CANCELLED;
+      }
+      // Withdrawn meanwhile (cancelled, ended, closed): no late authorization.
+      if (turn !== current || current.withdraw.signal.aborted || !alive) return CANCELLED;
+      switch (decision.type) {
+        case 'accept':
+        case 'acceptForSession':
+          return option(offered, 'allow_once') ?? CANCELLED;
+        case 'decline':
+          return option(offered, 'reject_once') ?? CANCELLED;
+        default:
+          return CANCELLED;
+      }
+    };
+
+    const onRequest = (requestId: number | string, method: string, params: unknown) => {
+      if (method !== 'session/request_permission') {
+        // Nothing of the client's side is offered: no files, no terminals, no questions.
+        write({ id: requestId, error: { code: METHOD_NOT_FOUND, message: `${method} is not offered by this client` } });
+        return;
+      }
+      const key = JSON.stringify(requestId);
+      // The same call again, waiting or answered: one answer per call.
+      if (inbound.has(key) || answered.has(key)) return;
+      if (inbound.size >= MAX_INBOUND) {
+        write({ id: requestId, result: { outcome: CANCELLED } });
+        return;
+      }
+      inbound.add(key);
+      void permission(params).then((outcome) => {
+        inbound.delete(key);
+        answered.add(key);
+        if (answered.size > PAST_LIMIT) answered.delete(answered.values().next().value!);
+        write({ id: requestId, result: { outcome } });
+      });
+    };
+
+    const onMessage = (value: unknown) => {
+      if (!alive || !isObject(value)) return;
+      const { id: messageId, method } = value;
+      if (method === undefined) {
+        // A response: only to a request of this process that is still waiting.
+        const waiter = typeof messageId === 'number' ? pending.get(messageId) : undefined;
+        if (!waiter) return;
+        pending.delete(messageId as number);
+        // What comes after the answer to a prompt, in the same burst of output too, is no longer its turn's.
+        const current = turn;
+        if (current && current.promptId === messageId) current.prompting = false;
+        if (isObject(value.error)) waiter.reject(new RpcError(waiter.method, value.error));
+        else waiter.resolve(isObject(value.result) ? value.result : {});
+        return;
+      }
+      if (typeof method !== 'string') return;
+      if (messageId !== undefined) {
+        if (typeof messageId === 'number' || typeof messageId === 'string') onRequest(messageId, method, value.params);
+        return;
+      }
+      if (method === 'session/update') onUpdate(value.params);
+    };
+
+    child = openJsonl({ command: this.command, args: this.args, cwd: input.cwd, onJson: onMessage });
+    child.closed.then(
+      ({ code, stderr }) => shut(`${kind} exited with code ${code}. ${diagnostic(stderr, secret)}`.trim()),
+      (error: Error) => shut(`${kind} could not run: ${diagnostic(error.message, secret)}`),
+    );
+
+    const mcpServers = () =>
+      agent.http
+        ? [{ type: 'http', name: input.mcp.name, url: input.mcp.url, headers: [] }]
+        : [
+            {
+              name: input.mcp.name,
+              command: process.execPath,
+              args: ['--disable-warning=ExperimentalWarning', MCP_STDIO_SHIM],
+              // The private URL goes in the environment, never in the arguments.
+              env: [{ name: MCP_URL_ENV, value: input.mcp.url }],
+            },
+          ];
+
+    /** Takes what an answer that opens or changes the session says of its modes and models. */
+    const takeSession = (result: Record<string, unknown>) => {
+      const found = selectors(result.configOptions);
+      if (found) config = found;
+      legacyModes = legacy(result.modes, 'availableModes', 'id', 'currentModeId') ?? legacyModes;
+      legacyModels = legacy(result.models, 'availableModels', 'modelId', 'currentModelId') ?? legacyModels;
+    };
+
+    /** Sets the session's mode to `modeId`, and makes sure it took. */
+    const setMode = async (modeId: string) => {
+      const selector = modeSelector();
+      if (selector) {
+        if (selector.current === modeId) return;
+        takeSession(await send('session/set_config_option', { sessionId, configId: selector.id, value: modeId }));
+        if (modeSelector()?.current !== modeId) {
+          throw new Failure(`${kind} did not confirm mode "${modeId}"`, { kind: 'permission', sessionReusable: true });
+        }
+        return;
+      }
+      if (legacyModes) {
+        if (legacyModes.current === modeId) return;
+        await send('session/set_mode', { sessionId, modeId });
+        // ACP's answer to session/set_mode is empty: its success is the CLI's word that the mode is set.
+        legacyModes = { ...legacyModes, current: modeId };
+        return;
+      }
+      throw new Failure(`${kind} offers no modes, so mode "${modeId}" cannot be set`, { kind: 'permission', sessionReusable: true });
+    };
+
+    const offersMode = (modeId: string) =>
+      (modeSelector()?.choices ?? legacyModes?.choices ?? []).some((choice) => choice.value === modeId);
+
+    /** The mode id this session is to be in, or undefined to leave the CLI's. */
+    const wantedMode = (): string | undefined => {
+      const modes = verified.modes;
+      if (planning) {
+        const planId = verified.planModeId!;
+        if (!offersMode(planId)) {
+          input.onCapabilities?.({ planMode: false });
+          throw new Failure(`${kind} does not offer its plan mode "${planId}" in this session`, { kind: 'permission', sessionReusable: true });
+        }
+        return planId;
+      }
+      if (mode !== undefined && modes) {
+        const asked = modes[mode];
+        if (asked !== undefined && offersMode(asked)) return asked;
+        const floor = modes['approval-required'];
+        if (!offersMode(floor)) {
+          throw new Failure(`${kind} does not offer "${floor}", the mode that asks before acting`, { kind: 'permission', sessionReusable: true });
+        }
+        // What this session offers bounds what the agent asks for from now on.
+        input.onCapabilities?.({ modes: RUN_MODES.filter((candidate) => modes[candidate] !== undefined && offersMode(modes[candidate]!)) });
+        mode = 'approval-required';
+        return floor;
+      }
+      if (input.interaction === 'default' && modes) {
+        // Out of plan with no run mode asked for: the floor, whatever mode the conversation was left in.
+        mode = 'approval-required';
+        return modes['approval-required'];
+      }
+      if (options.acpMode !== undefined) {
+        if (!offersMode(options.acpMode)) {
+          throw new Failure(`${kind} does not offer mode "${options.acpMode}"`, { kind: 'permission', sessionReusable: true });
+        }
+        return options.acpMode;
+      }
+      return undefined;
+    };
+
+    const applyModel = async () => {
+      const model = input.model;
+      if (model === undefined) return;
+      const selector = modelSelector();
+      if (selector) {
+        if (!selector.choices.some((choice) => choice.value === model)) {
+          throw new Failure(`${kind} does not offer model "${model}"`, { kind: 'provider', sessionReusable: true });
+        }
+        if (selector.current === model) return;
+        takeSession(await send('session/set_config_option', { sessionId, configId: selector.id, value: model }));
+        if (modelSelector()?.current !== model) throw new Failure(`${kind} did not confirm model "${model}"`, { kind: 'provider', sessionReusable: true });
+        return;
+      }
+      if (legacyModels) {
+        if (!legacyModels.choices.some((choice) => choice.value === model)) {
+          throw new Failure(`${kind} does not offer model "${model}"`, { kind: 'provider', sessionReusable: true });
+        }
+        if (legacyModels.current === model) return;
+        await send('session/set_model', { sessionId, modelId: model });
+        legacyModels = { ...legacyModels, current: model };
+        return;
+      }
+      throw new Failure(`${kind} does not let a model be chosen`, { kind: 'provider', sessionReusable: true });
+    };
+
+    /** The session's mode is what it must be, before a prompt goes. */
+    const holdMode = async () => {
+      const wanted = wantedMode();
+      if (wanted === undefined) return;
+      await setMode(wanted);
+      if (guarded) held = wanted;
+    };
+
+    const prepare = async () => {
+      const init = await send('initialize', initializeParams());
+      if (init.protocolVersion !== ACP_PROTOCOL_VERSION) {
+        throw new Failure(versionText(kind, init.protocolVersion), { kind: 'transport' });
+      }
+      const caps = isObject(init.agentCapabilities) ? init.agentCapabilities : {};
+      const sessionCaps = isObject(caps.sessionCapabilities) ? caps.sessionCapabilities : {};
+      agent = {
+        load: caps.loadSession === true,
+        resume: isObject(sessionCaps.resume),
+        http: isObject(caps.mcpCapabilities) && caps.mcpCapabilities.http === true,
+        image: isObject(caps.promptCapabilities) && caps.promptCapabilities.image === true,
+      };
+      if (verified.resume && !agent.load && !agent.resume) input.onCapabilities?.({ resume: false });
+      if (verified.images && !agent.image) input.onCapabilities?.({ attachments: { images: false, files: [], steer: false } });
+
+      const params = { cwd: input.cwd, mcpServers: mcpServers() };
+      if (sessionId !== undefined) {
+        // `load` replays the conversation before it answers; the replay has no turn and is dropped.
+        const method = agent.resume ? 'session/resume' : agent.load ? 'session/load' : undefined;
+        if (!method) {
+          throw new Failure(`${kind} cannot continue a conversation (it has neither session/resume nor session/load); start a new one with session.reset`, {
+            kind: 'transport',
+            sessionReusable: false,
+          });
+        }
+        try {
+          takeSession(await send(method, { sessionId, ...params }));
+        } catch (error) {
+          if (error instanceof RpcError && lost(error)) {
+            throw new Failure(`${kind} no longer has conversation ${sessionId}: ${error.message}`, { kind: 'transport', sessionReusable: false });
+          }
+          throw error;
+        }
+      } else {
+        const opened = await send('session/new', params);
+        const newId = id(opened.sessionId);
+        if (!newId) throw new Failure(`${kind} answered session/new without a session id`, { kind: 'transport' });
+        sessionId = newId;
+        // Said at once: the engine keeps it, also if what follows fails.
+        turn?.onEvent({ type: 'session', sessionId: newId });
+        takeSession(opened);
+        const catalog = modelSelector() ?? legacyModels;
+        if (verified.models && catalog) input.onModels?.(modelsOf(catalog, true));
+      }
+      await applyModel();
+      await holdMode();
+      reportStatus();
+    };
+
+    /** Whether a refusal says the conversation itself is gone. */
+    const lost = (error: RpcError) =>
+      error.code === RESOURCE_NOT_FOUND || (error.code === INVALID_PARAMS && /not found|unknown session|no such session/i.test(error.message));
+
+    const blocksFor = async (prompt: string, attachments: TurnAttachment[] | undefined, command: boolean) => {
+      const blocks: Array<Record<string, unknown>> = [];
+      // ACP has no field for a system prompt: the relay's instructions are the first text the process gets.
+      if (!command && !instructed && input.instructions) {
+        blocks.push({ type: 'text', text: `<relay-instructions>\n${input.instructions}\n</relay-instructions>` });
+      }
+      blocks.push({ type: 'text', text: prompt });
+      const images = (attachments ?? []).filter((attachment) => attachment.kind === 'image');
+      if (images.length && !(verified.images && agent.image)) {
+        input.onCapabilities?.({ attachments: { images: false, files: [], steer: false } });
+        throw new Failure(`${kind} does not take images in a message; send the message again: its images will go as paths`, {
+          kind: 'unknown',
+          sessionReusable: true,
+        });
+      }
+      for (const image of images) {
+        let data: string;
+        try {
+          data = (await readFile(image.path)).toString('base64');
+        } catch (error) {
+          throw new Failure(`could not read attachment ${image.name}: ${error instanceof Error ? error.message : String(error)}`, {
+            kind: 'unknown',
+            sessionReusable: true,
+          });
+        }
+        blocks.push({ type: 'image', mimeType: image.mimeType, data });
+      }
+      return blocks;
+    };
+
+    /** What the answer to `session/prompt` makes of the turn. */
+    const ended = (current: Turn, result: Record<string, unknown>): Omit<TurnResult, 'sessionId'> => {
+      closeBlock(current);
+      // Calls that never said they ended: started, with no result made up.
+      for (const call of current.tools.values()) startTool(current, call);
+      if (current.violation) return { text: current.violation, isError: true, failure: { kind: 'permission', sessionReusable: true } };
+      const answer = current.answer || (planning ? (current.lastPlan ?? '') : '');
+      const reason = result.stopReason;
+      switch (reason) {
+        case 'end_turn':
+          return { text: answer, isError: false };
+        case 'max_tokens':
+        case 'max_turn_requests': {
+          const why = reason === 'max_tokens' ? 'the model reached its token limit' : 'the turn reached its limit of model requests';
+          current.onEvent({ type: 'notice', level: 'warning', text: `The agent stopped: ${why}.` });
+          return answer ? { text: answer, isError: false } : { text: `The agent stopped: ${why}.`, isError: true, failure: { kind: 'provider' } };
+        }
+        case 'refusal':
+          return { text: answer || 'The agent refused to go on.', isError: true, failure: { kind: 'permission' } };
+        case 'cancelled':
+          return current.cancelling
+            ? { text: 'interrupted', isError: true, interrupted: true }
+            : { text: 'The agent cancelled the turn.', isError: true, failure: { kind: 'unknown' } };
+        default:
+          return { text: `${kind} ended the turn for an unknown reason (${String(reason).slice(0, 100)})`, isError: true, failure: { kind: 'unknown' } };
+      }
+    };
+
+    const failed = (current: Turn, error: unknown): Omit<TurnResult, 'sessionId'> => {
+      if (current.cancelling) return { text: 'interrupted', isError: true, interrupted: true };
+      if (error instanceof Failure) return { text: error.message, isError: true, failure: error.failure };
+      if (error instanceof RpcError && error.code === AUTH_REQUIRED) {
+        return {
+          text: `${kind} asks for a login: authenticate in a terminal with the CLI's own login command (${error.message})`,
+          isError: true,
+          failure: { kind: 'permission' },
+        };
+      }
+      return { text: error instanceof Error ? error.message : String(error), isError: true, failure: { kind: 'unknown' } };
+    };
+
+    const cancel = (current: Turn) => {
+      if (current.cancelling) return;
+      current.cancelling = true;
+      // The host's requests of the turn expire; the CLI's get `cancelled` as their answer.
+      current.withdraw.abort();
+      if (current.prompting) write({ method: 'session/cancel', params: { sessionId } });
+    };
+
+    const run = async (onEvent: (event: AdapterEvent) => void, prompt: string, attachments: TurnAttachment[] | undefined, command: boolean) => {
+      const finished = new Promise<TurnResult>((finish) => {
+        turn = {
+          onEvent,
+          finish,
+          prompting: false,
+          cancelling: false,
+          withdraw: new AbortController(),
+          answer: '',
+          ids: new Set(),
+          sources: new Set(),
+          blocks: 0,
+          tools: new Map(),
+          plans: 0,
+        };
+      });
+      const mine = turn!;
+      if (!alive) {
+        settle(mine, { text: `${kind} is not running`, isError: true, failure: { kind: 'transport' } });
+        return finished;
+      }
+      try {
+        const first = !prepared;
+        prepared ??= prepare();
+        try {
+          await prepared;
+        } catch (error) {
+          // A process that could not open its session is of no use: the next turn starts another.
+          if (turn === mine) settle(mine, failed(mine, error));
+          shut(error instanceof Error ? error.message : String(error));
+          return finished;
+        }
+        if (turn !== mine) return finished;
+        // Interrupted while it prepared: the prompt never goes.
+        if (mine.cancelling) {
+          settle(mine, { text: 'interrupted', isError: true, interrupted: true });
+          return finished;
+        }
+        // The mode may have moved between turns: set again, before anything runs.
+        if (!first) await holdMode();
+        const blocks = await blocksFor(prompt, attachments, command);
+        if (turn !== mine) return finished;
+        if (mine.cancelling) {
+          settle(mine, { text: 'interrupted', isError: true, interrupted: true });
+          return finished;
+        }
+        mine.prompting = true;
+        if (!command) instructed = true;
+        // No deadline of its own: the engine's turn timeout and interrupt grace end a prompt that never does.
+        const result = await send('session/prompt', { sessionId, prompt: blocks }, undefined, (promptId) => (mine.promptId = promptId));
+        if (turn === mine) settle(mine, ended(mine, result));
+      } catch (error) {
+        if (turn === mine) settle(mine, failed(mine, error));
+      }
+      return finished;
+    };
+
+    return {
+      get alive() {
+        return alive && child.running;
+      },
+      exited: child.exited,
+      runTurn: (prompt, onEvent, attachments) => run(onEvent, prompt, attachments, false),
+      runCommand(text, onEvent) {
+        if (!verified.commands) return undefined;
+        const name = /^\/(\S+)/.exec(text)?.[1];
+        // ACP runs a command as a prompt; only one the CLI listed is one.
+        if (!name || !commands.has(name)) return undefined;
+        return run(onEvent, text, undefined, true);
+      },
+      interrupt() {
+        if (turn) cancel(turn);
+      },
+      close() {
+        shut('the session was closed');
+      },
+    };
+  }
+}
+
+function rpc(requestId: number, method: string, params: unknown): Record<string, unknown> {
+  return { jsonrpc: '2.0', id: requestId, method, params };
+}
+
+function initializeParams(): Record<string, unknown> {
+  // No client capabilities: no files, terminals or questions are served to the agent.
+  return {
+    protocolVersion: ACP_PROTOCOL_VERSION,
+    clientCapabilities: {},
+    clientInfo: { name: 'staticrelay', title: 'staticRelay', version: VERSION },
+  };
+}
+
+function versionText(kind: string, version: unknown): string {
+  return `${kind} speaks ACP version ${String(version).slice(0, 20)}; staticRelay speaks version ${ACP_PROTOCOL_VERSION}`;
+}
