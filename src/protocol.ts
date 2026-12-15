@@ -18,11 +18,13 @@ import type {
   DeliveryMode,
   EngineEvent,
   InteractionMode,
+  McpServer,
   MessageKind,
   RunMode,
   Snapshot,
   TaskRecord,
   TextDelta,
+  ToolRules,
   UserAnswers,
 } from './types.ts';
 
@@ -47,6 +49,10 @@ export type {
   ConversationRecord,
   ConversationRef,
   InteractionMode,
+  McpServer,
+  McpServerState,
+  McpValue,
+  ToolRules,
   RunMode,
   FailureKind,
   MessageKind,
@@ -86,6 +92,15 @@ export interface AgentDefinition {
   mode?: RunMode;
   /** `plan`: it only proposes plans, when the adapter has a plan mode. */
   interaction?: InteractionMode;
+  /**
+   * MCP servers of its own (`capabilities.mcp` says which types). A `stdio`
+   * server is a command run on the server's machine: as powerful as running a program.
+   */
+  mcpServers?: Record<string, McpServer>;
+  /** False: the MCP servers the user configured in the CLI are left out (`capabilities.mcp.userMcp`). */
+  userMcp?: boolean;
+  /** Tools it does without (`capabilities.toolDeny`). */
+  tools?: ToolRules;
   options?: Record<string, unknown>;
 }
 
@@ -158,6 +173,11 @@ export type Command =
       options?: Record<string, unknown> | null;
       mode?: RunMode | null;
       interaction?: InteractionMode | null;
+      /** Replaced whole; `null` clears it. */
+      mcpServers?: Record<string, McpServer> | null;
+      userMcp?: boolean | null;
+      /** Replaced whole; `null` clears it. */
+      tools?: ToolRules | null;
     }
   /**
    * Brings back an agent the engine has a record of and is not running (removed,
