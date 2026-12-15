@@ -1377,7 +1377,18 @@ Verificado de novo com o Claude `haiku` depois da revisão, com `secretRequests`
 - N5. A leitura do terminal decodifica com `StringDecoder`: um caractere de vários bytes partido entre blocos chega inteiro.
 - N6. `setRawMode(false)` que lança não deixa a leitura oculta sem resolver (`try/finally`). E um pedido que expira enquanto o valor é digitado encerra a leitura na hora (`cancelHidden`), devolve o terminal e avisa numa linha. A ligação no `strelay run` (o ouvinte que chama `cancelHidden`) não tem teste próprio: o teste cobre `cancelHidden` no leitor.
 - N7. (a) Com a opção desligada, as instruções do agente não citam `request_secret` (a ferramenta continua registrada, recusando). (b) A CLI mostra o `reason` numa linha só.
-- S1 (por conferir, não corrigido). No Windows, o sandbox do Codex pode rodar comandos como outro usuário (o de sandbox) e, com a pasta de segredos só do usuário corrente, não conseguir ler o arquivo. A verificação real da primeira rodada (Codex 0.175.0, `auto-accept-edits`) leu o arquivo antes da restrição de acesso; depois dela, o Codex real não foi conferido.
+- S1 (limite documentado). Conferido pela coordenação com o Codex real (0.177.4, Windows): em `full-access` o agente lê o arquivo do segredo e responde o tamanho certo; em `auto-accept-edits` os comandos rodam no sandbox do Codex, como outro usuário, e recebem "Acesso negado". O valor não chega ao estado em nenhum dos dois. Liberar a leitura ao grupo do sandbox fica como decisão em aberto do dono do projeto; o README diz o limite.
+
+*Fechamento (2026-12-15),* sobre `ff7be9c`. Testes em `test/closing19.test.ts`, todos falhando em `ff7be9c`.
+1. `submit` e `dispatch` devolvem uma cópia do registro da mensagem (o esquema congelado é compartilhado); `delegate` devolve uma cópia do registro da tarefa, e `cancelTask` uma cópia profunda (a tarefa leva `output`, que o motor ainda pode gravar).
+2. O `ask` ao usuário pela ponte usa o turno capturado na chegada (`askAs` recebe `arrived`): chegou sem turno, ou o turno acabou, `askUser` resolve sem abrir pedido.
+3. `setRawMode(false)` que falha vai a `onFailure` do leitor, nunca sobe pelo fluxo de `data`; no `strelay run`, a falha encerra como um segundo Ctrl+C, com `engine.stop()`.
+4. A leitura oculta vinda de pipe é cancelável (`cancelHidden` tira a espera da próxima linha); em TTY, cancelar descarta o que estava sendo digitado e recomeça o decodificador.
+5. O erro de esquema por número não finito corta o caminho no meio e mantém o motivo; o de `submit_output` também.
+6. Limite documentado: a janela de microtarefa entre o adaptador resolver e o motor receber o resultado só é alcançável por código do host na mesma pilha; uma chamada da ponte chega por HTTP e nunca cai nela.
+7. Limite documentado: eventos, `snapshot()` e `eventsAfter()` entregam cópias mutáveis do esquema; o esquema guardado pelo motor não muda.
+8. README: `recovered` traz só os pedidos que a abertura expirou. A passagem de profundidade do valor entrou no orçamento de trabalho.
+9. Veja S1 acima.
 
 *Merge com a tarefa 16* (catálogo de modelos, `main` local em 1ee4a85, versão 0.11.0). Conflitos em `engine.ts` (imports, o fim do `stop()`, `callerFor` e as instruções do agente), README, TASKS, `test/bridge.test.ts` (a lista de ferramentas da ponte) e `test/codex.test.ts` (o prazo do teste de pedidos no formato antigo: ficou o de 30 s desta tarefa, contra os 20 s da 16), todos de acréscimos dos dois lados. O `stop()` espera os processos e as sondas de modelos da 16 juntos e só então apaga os arquivos de segredo. Esta tarefa passa a 0.12.0.
 

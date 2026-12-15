@@ -168,10 +168,13 @@ test('N6: a hidden read settles even when the terminal cannot be put back, and o
     if (!raw && modes.length === 2) throw new Error('the terminal went away');
     return input;
   };
-  const reader = terminalReader(input);
+  const failures: unknown[] = [];
+  const reader = terminalReader(input, () => {}, (error) => failures.push(error));
   const first = reader.hiddenLine();
-  expect(() => input.emit('data', 'x\r')).toThrow(/went away/);
+  // The failure goes to onFailure, not up the input's stream (closing review, item 3).
+  expect(() => input.emit('data', 'x\r')).not.toThrow();
   expect(await first).toBe('x');
+  expect(failures).toMatchObject([{ message: 'the terminal went away' }]);
 
   const second = reader.hiddenLine();
   input.emit('data', 'typed but not sent');

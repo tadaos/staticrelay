@@ -32,13 +32,20 @@ export interface TerminalReader {
  * Reads lines from `input`, without readline: a hidden line must not reach
  * anything that keeps lines, and in raw mode Ctrl+C is a character, not a signal.
  */
-export function terminalReader(input: TerminalInput, onInterrupt: () => void = () => {}): TerminalReader {
+export function terminalReader(
+  input: TerminalInput,
+  onInterrupt: () => void = () => {},
+  /** The terminal could not be put back to its normal mode: told here, never thrown into the input's stream. */
+  onFailure: (error: unknown) => void = () => {},
+): TerminalReader {
   const lines: string[] = [];
   let partial = '';
   let ended = false;
   /** The previous character ended a line with "\r": a "\n" right after it is the same end. */
   let afterReturn = false;
   let waiter: ((line: string | undefined) => void) | undefined;
+  /** The waiter of a hidden read from a pipe (a plain next line), so that it can be cancelled. */
+  let hiddenWaiter: ((line: string | undefined) => void) | undefined;
   let hidden: { typed: string; done: (line: string | undefined, interrupted?: boolean) => void } | undefined;
 
   const deliver = (line: string) => {
@@ -50,7 +57,7 @@ export function terminalReader(input: TerminalInput, onInterrupt: () => void = (
   };
 
   // A character of several bytes may come split between two chunks.
-  const decoder = new StringDecoder('utf8');
+  let decoder = new StringDecoder('utf8');
   const onData = (chunk: Buffer | string) => {
     for (const char of typeof chunk === 'string' ? chunk : decoder.write(chunk)) {
       const skip = afterReturn && char === '\n';
@@ -100,7 +107,16 @@ export function terminalReader(input: TerminalInput, onInterrupt: () => void = (
     hiddenLine: () => {
       const tty = input.isTTY === true && typeof input.setRawMode === 'function';
       // Typed ahead, it was shown already; and from a pipe nothing is shown at all.
-      if (!tty || lines.length > 0 || ended) return nextLine();
+      if (lines.length > 0 || ended) return nextLine();
+      if (!tty) {
+        return new Promise((resolve) => {
+          hiddenWaiter = (line) => {
+            hiddenWaiter = undefined;
+            resolve(line);
+          };
+          waiter = hiddenWaiter;
+        });
+      }
       return new Promise((resolve) => {
         // What was typed of the line so far is part of it.
         const typed = partial;
@@ -110,19 +126,30 @@ export function terminalReader(input: TerminalInput, onInterrupt: () => void = (
           typed,
           done: (line, interrupted) => {
             hidden = undefined;
-            // Settled whatever putting the terminal back does.
+            // Settled whatever putting the terminal back does; a failure goes to `onFailure`, not up the stream.
+            let failed: { error: unknown } | undefined;
             try {
               input.setRawMode!(false);
-            } finally {
-              resolve(line);
-              if (interrupted) onInterrupt();
+            } catch (error) {
+              failed = { error };
             }
+            resolve(line);
+            if (failed) onFailure(failed.error);
+            else if (interrupted) onInterrupt();
           },
         };
       });
     },
     cancelHidden: () => {
+      if (hiddenWaiter && waiter === hiddenWaiter) {
+        waiter = undefined;
+        hiddenWaiter(undefined);
+        return true;
+      }
       if (!hidden) return false;
+      // Nothing of what was being typed (a character half come included) carries over to the next line.
+      partial = '';
+      decoder = new StringDecoder('utf8');
       hidden.done(undefined);
       return true;
     },

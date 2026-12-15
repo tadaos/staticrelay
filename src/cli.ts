@@ -100,7 +100,16 @@ function parseAnswer(answer: string, question: UserQuestion): string[] {
 /** Answers approval requests and agent questions on the terminal, one at a time. */
 function terminalHost(engine: Engine): { close(): void } {
   // Ctrl+C typed while a secret is read (raw mode, no signal): refused, then handled as any Ctrl+C.
-  const reader = terminalReader(process.stdin, () => process.emit('SIGINT'));
+  // A terminal that cannot be put back after a hidden read: the run ends as on a second Ctrl+C, with the
+  // engine stopped (its agents' processes closed), instead of the error taking the CLI down with them open.
+  const reader = terminalReader(
+    process.stdin,
+    () => process.emit('SIGINT'),
+    (error) => {
+      console.error(`\nnao foi possivel devolver o terminal ao modo normal: ${error instanceof Error ? error.message : String(error)}`);
+      void engine.stop().then(() => process.exit(1));
+    },
+  );
   const { nextLine } = reader;
   const hiddenLine = async (): Promise<string | undefined> => {
     try {

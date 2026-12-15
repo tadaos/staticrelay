@@ -77,11 +77,13 @@ export function jsonBytes(value: unknown): number | undefined {
 }
 
 /** How deep `value` nests, stopping once past `limit`. */
-function depthOf(value: unknown, limit: number, depth = 0): number {
-  if (depth > limit || typeof value !== 'object' || value === null) return depth;
+function depthOf(value: unknown, limit: number, budget: Budget, depth = 0): number {
+  if (--budget.steps < 0 || depth > limit || typeof value !== 'object' || value === null) return depth;
   let deepest = depth;
-  for (const inner of Array.isArray(value) ? value : Object.values(value)) {
-    deepest = Math.max(deepest, depthOf(inner, limit, depth + 1));
+  const inners = Array.isArray(value) ? value : keysOf(value, budget).map((key) => (value as Record<string, unknown>)[key]);
+  for (const inner of inners) {
+    if (budget.steps < 0) return deepest;
+    deepest = Math.max(deepest, depthOf(inner, limit, budget, depth + 1));
     if (deepest > limit) return deepest;
   }
   return deepest;
@@ -106,7 +108,7 @@ export function checkSchema(schema: unknown): JsonSchema {
   if (bytes > MAX_SCHEMA_BYTES) throw new Error(`outputSchema takes ${bytes} bytes; the most is ${MAX_SCHEMA_BYTES}`);
   // As it came, before the copy: JSON would turn a number that is not finite into null unseen.
   const broken = notJson(schema, '$', { steps: Number.POSITIVE_INFINITY, keys: new WeakMap() });
-  if (broken) throw new Error(cut(`outputSchema at ${broken}`));
+  if (broken) throw new Error(`outputSchema at ${shortPath(broken.path, broken.why)}: ${broken.why}`);
   // Checked as it will be kept: a key like "__proto__" is an own key here, and refused as one.
   const copy: unknown = JSON.parse(text);
   walk(copy, '$', 0);
@@ -217,9 +219,9 @@ const typeOf = (value: unknown): TypeName | 'other' =>
  * is not finite, as `JSON.parse` gives for 1e309), if anywhere: what is stored
  * must be what was checked.
  */
-function notJson(value: unknown, path: string, budget: Budget): string | undefined {
+function notJson(value: unknown, path: string, budget: Budget): { path: string; why: string } | undefined {
   if (--budget.steps < 0) return undefined;
-  if (typeof value === 'number') return Number.isFinite(value) ? undefined : `${path}: ${String(value)} is not a finite number`;
+  if (typeof value === 'number') return Number.isFinite(value) ? undefined : { path, why: `${String(value)} is not a finite number` };
   if (typeof value !== 'object' || value === null) return undefined;
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {
@@ -241,12 +243,16 @@ function notJson(value: unknown, path: string, budget: Budget): string | undefin
  * most 300 characters; no value is repeated past a short cut.
  */
 export function validate(value: unknown, schema: JsonSchema): string[] {
-  if (depthOf(value, MAX_VALUE_DEPTH) > MAX_VALUE_DEPTH) return [`$: the value nests more than ${MAX_VALUE_DEPTH} deep`];
   const budget: Budget = { steps: MAX_STEPS, keys: new WeakMap() };
   const tooLarge = ['$: the value is too large to check against this schema'];
+  // The walk for depth is work too: within the same bound.
+  const deep = depthOf(value, MAX_VALUE_DEPTH, budget) > MAX_VALUE_DEPTH;
+  if (budget.steps < 0) return tooLarge;
+  if (deep) return [`$: the value nests more than ${MAX_VALUE_DEPTH} deep`];
   const broken = notJson(value, '$', budget);
   if (budget.steps < 0) return tooLarge;
-  if (broken) return [cut(broken)];
+  // The path is cut in the middle, never the reason.
+  if (broken) return [`${shortPath(broken.path, broken.why)}: ${broken.why}`];
   const problems: string[] = [];
   check(value, schema, '$', problems, budget);
   if (budget.steps < 0) return tooLarge;

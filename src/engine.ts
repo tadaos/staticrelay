@@ -2032,7 +2032,10 @@ export class Engine {
         if (!serving()) throw gone();
         return this.peersOf(name);
       },
-      ask: (to, text) => (serving() ? this.answer(this.askAs(name, to, text, 'queue', context)) : Promise.reject(gone())),
+      ask: (to, text) =>
+        serving()
+          ? this.answer(this.askAs(name, to, text, 'queue', context, undefined, undefined, arrived ?? null))
+          : Promise.reject(gone()),
       send: (to, text) => {
         if (!serving()) throw gone();
         this.send(name, to, text);
@@ -2275,6 +2278,8 @@ export class Engine {
     context?: SessionContext,
     attachments?: string[],
     outputSchema?: JsonSchema,
+    /** From the bridge: the turn that was running when the call came in (null: none). */
+    arrived?: CurrentTurn | null,
   ): Promise<string> {
     if (from === USER && to !== USER) {
       return new Promise<string>((resolve, reject) => {
@@ -2294,7 +2299,8 @@ export class Engine {
       // Questions go to the user for the session that asked (or, from the host, the agent's live one),
       // within the turn the ask came in: once that turn is over, they are refused, never put in another.
       const session = context ?? this.agents.get(from)?.context;
-      const asking = session?.agent.current ?? null;
+      // From the bridge, the turn of the call's arrival, "none" included; questions are refused outside it.
+      const asking = arrived !== undefined ? arrived : (session?.agent.current ?? null);
       return this.options.onUserAsk!(from, text, {
         askUser: (questions) => (session ? this.askUser(session, questions, {}, asking) : Promise.resolve(undefined)),
       });
@@ -2324,7 +2330,8 @@ export class Engine {
     const { record, delivery } = this.deliver(to, text, kind, mode, {}, attachments, options.outputSchema);
     // Nobody waits for how it went in here: a failure to write it stops the engine, which says so.
     delivery.catch(() => {});
-    return record;
+    // A copy: the record is the engine's (its schema, frozen, may be shared).
+    return { ...record };
   }
 
   /** `submit`, resolving once it is known how the message was handed over. Rejects if it cannot be delivered. */
@@ -2337,7 +2344,8 @@ export class Engine {
     const kind = options.kind === undefined ? 'ask' : options.kind;
     const mode = options.mode === undefined ? 'queue' : options.mode;
     const { message, delivery } = this.deliver(to, text, kind, mode, {}, options.attachments, options.outputSchema);
-    return this.answer(delivery.then((how) => ({ delivery: how, message: message.record })));
+    // A copy: the record is the engine's (its schema, frozen, may be shared).
+    return this.answer(delivery.then((how) => ({ delivery: how, message: { ...message.record } })));
   }
 
   private deliver(
@@ -2556,11 +2564,13 @@ export class Engine {
    */
   delegate(to: string, text: string, options: { outputSchema?: JsonSchema } = {}): TaskRecord {
     this.turns = 0;
-    return this.delegateAs(undefined, {
+    const task = this.delegateAs(undefined, {
       task: text,
       agent: to,
       ...(options.outputSchema !== undefined ? { outputSchema: options.outputSchema } : {}),
     }).record;
+    // A copy: the record is the engine's.
+    return { ...task };
   }
 
   /**
@@ -2731,7 +2741,8 @@ export class Engine {
    */
   cancelTask(id: number): Promise<TaskRecord> {
     if (this.stopped) return Promise.reject(new Error(this.stoppedReason()));
-    return this.cancelling(id, false);
+    // A deep copy: the record is the engine's, and its output an object it may still write.
+    return this.cancelling(id, false).then((record) => structuredClone(record));
   }
 
   /** `cancelTask`, as one write; `quiet` ends it waking nobody. */
