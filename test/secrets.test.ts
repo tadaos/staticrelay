@@ -266,7 +266,7 @@ test('request_secret from a session that is over is refused', async () => {
   // Between turns: no turn to hold the secret.
   const { callTool } = await import('./bridged.ts');
   const between = await callTool(opened[0]!.mcp.url, 'request_secret', { label: 'x', reason: 'y' });
-  expect(between).toMatchObject({ isError: true, text: expect.stringMatching(/no turn is running/) });
+  expect(between).toMatchObject({ isError: true, text: expect.stringMatching(/no turn is running|no turn was running/) });
   engine.resetSession('a');
   await expect(callTool(opened[0]!.mcp.url, 'request_secret', { label: 'x', reason: 'y' })).rejects.toThrow();
   expect(asked()).toEqual([]);

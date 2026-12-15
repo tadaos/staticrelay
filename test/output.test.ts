@@ -206,7 +206,7 @@ test('submit_output is refused in a turn whose message asked for no schema, and 
   expect(agent.answers[0]!.text).toMatch(/only for a turn whose message asks for structured output/);
   expect('output' in turnsEnded(events)[0]!).toBe(false);
   const between = await callTool(agent.opened[0]!.mcp.url, 'submit_output', { json: '{"answer": 1}' });
-  expect(between).toMatchObject({ isError: true, text: expect.stringMatching(/only for a turn/) });
+  expect(between).toMatchObject({ isError: true, text: expect.stringMatching(/only for a turn|no turn was running/) });
 });
 
 test('submit_output called as the turn ends, or after it, changes nothing', async () => {

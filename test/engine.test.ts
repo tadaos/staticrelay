@@ -3920,7 +3920,7 @@ describe('delegation: tasks, children and wake-ups (task 15)', () => {
     expect(seenStatus[1]!.result).toBe('b answer');
     expect(refusals).toEqual(['your turn is ending or being stopped; delegate nothing more']);
     // Between turns the session is still open, but nothing is delegated outside a turn.
-    expect(() => bridgeOf(engine, 'a').delegate({ task: 'z', agent: 'b' })).toThrow('tasks are delegated during a turn');
+    expect(() => bridgeOf(engine, 'a').delegate({ task: 'z', agent: 'b' })).toThrow(/tasks are delegated during a turn|no turn was running when this call came in/);
     expect(tasksOf(engine)).toHaveLength(1);
     await engine.stop();
   });
