@@ -6,6 +6,17 @@ import { checkMaxChars, contextBlock, DEFAULT_CONTEXT_CHARS, transcript } from '
 import { cleanModels, knownFlags } from './models.ts';
 import { Store, type InternalChange, type Migration } from './store.ts';
 import {
+  EnvironmentProblem,
+  checkMcp,
+  publishedNotice,
+  publishedQuestions,
+  publishedStatus,
+  resolveMcp,
+  scrubDeep,
+  scrubber,
+  type McpSettings,
+} from './mcp.ts';
+import {
   AgentFailure,
   IMAGE_TYPES,
   INTERACTION_MODES,
@@ -125,6 +136,18 @@ export interface EngineOptions {
   onFailure?: (failure: StateFailure) => void;
 }
 
+/**
+ * `adapter.open()` threw: the message is cleaned of the values read for the
+ * session, and `changes` go in the write that ends the turn.
+ */
+class OpenFailure extends Error {
+  readonly changes: RecordChange[];
+  constructor(message: string, changes: RecordChange[]) {
+    super(message);
+    this.changes = changes;
+  }
+}
+
 /** A turn the engine ends itself, before the agent's process hears of it. */
 class TurnRefusal extends Error {
   readonly result: TurnResult;
@@ -171,6 +194,17 @@ interface SessionContext {
   epoch: number;
   /** What the session's agent gives the bridge; revoked when the session closes. */
   secret: string;
+  /**
+   * The values read from the environment for its MCP servers (`{ fromEnv }`):
+   * whatever its CLI says goes into the state without them.
+   */
+  secrets: string[];
+  /**
+   * What makes a text of the session fit to be stored or published: every form
+   * of `secrets` replaced. Used only on the way out; the engine decides, and
+   * answers the adapter, with what the session gave.
+   */
+  hide: (text: string) => string;
   /** The session `adapter.open()` gave; unset while it opens. */
   session?: AgentSession;
 }
@@ -432,11 +466,34 @@ const turnStatus = (failure: TurnRecord['failure']): TurnRecord['status'] =>
 /** Whether run mode `a` lets the agent do less than `b`. */
 const narrower = (a: RunMode, b: RunMode) => RUN_MODES.indexOf(a) < RUN_MODES.indexOf(b);
 
-/** What decides what an agent may do: its run mode, interaction mode and adapter options. */
-interface Settings {
+/** What decides what an agent may do: its run mode, interaction mode, adapter options, MCP servers and tools. */
+interface Settings extends McpSettings {
   mode?: RunMode;
   interaction?: InteractionMode;
   options?: Record<string, unknown>;
+}
+
+/** A copy of what an adapter hands over, taken as it comes: the adapter may change its object afterwards. */
+function copied<T>(value: T): T {
+  try {
+    return structuredClone(value);
+  } catch {
+    return JSON.parse(JSON.stringify(value ?? null)) as T;
+  }
+}
+
+/** The MCP part of an agent's settings, with only the fields it has. */
+const mcpOf = (settings: McpSettings): McpSettings => ({
+  ...(settings.mcpServers !== undefined ? { mcpServers: settings.mcpServers } : {}),
+  ...(settings.userMcp !== undefined ? { userMcp: settings.userMcp } : {}),
+  ...(settings.tools !== undefined ? { tools: settings.tools } : {}),
+});
+
+/** The record without what a session said of its MCP servers: that session is over. */
+function withoutMcpStatus(record: AgentRecord): AgentRecord {
+  if (record.status?.mcp === undefined) return record;
+  const { mcp: _mcp, ...status } = record.status;
+  return { ...record, status };
 }
 
 /** Longest name of a child an agent names, and of its role. */
@@ -727,6 +784,8 @@ export class Engine {
   private nextRequestId: number;
   /** The catalog of each kind of adapter, as stored. */
   private readonly catalogs = new Map<string, ModelsRecord>();
+  /** The catalogs as they were stored, when that differs from what the CLI said (`setModels`). */
+  private readonly shownCatalogs = new Map<string, ModelsRecord>();
   /** `refreshModels` under way, by kind of adapter: a second call shares it. */
   private readonly probes = new Map<string, Promise<AgentModel[]>>();
   /** What stops each of them; `stop()` aborts them all. */
@@ -1048,9 +1107,10 @@ export class Engine {
       .map((message): MessageRecord => ({ ...message, status: 'dropped', reason: 'lost in a restart' }));
     // A held queue was dropped with the rest: nothing is left to hold.
     const allAgents = this.store.all<AgentRecord>('agent');
+    // No session outlived the engine: what one said of its MCP servers is over too.
     const agents = allAgents
-      .filter((agent) => agent.busy || agent.held)
-      .map((agent): AgentRecord => ({ ...agent, busy: false, held: undefined }));
+      .filter((agent) => agent.busy || agent.held || agent.status?.mcp !== undefined)
+      .map((agent): AgentRecord => withoutMcpStatus({ ...agent, busy: false, held: undefined }));
     // Nothing of them runs anymore, and nothing wakes whoever delegated them.
     const tasks = this.store
       .all<TaskRecord>('task')
@@ -1376,6 +1436,22 @@ export class Engine {
     if (this.agents.has(name)) throw new Error(`agent "${name}" already exists`);
   }
 
+  /**
+   * Throws, changing nothing, when what an agent is to run with does not pass:
+   * its MCP servers and tools against what the adapter declares, then the
+   * adapter's own checks.
+   */
+  private checkSettings(adapter: AgentAdapter, capabilities: AdapterCapabilities | undefined, settings: Settings): void {
+    checkMcp(settings, capabilities, RELAY);
+    adapter.checkSpec?.({
+      mode: settings.mode,
+      interaction: settings.interaction,
+      options: settings.options ?? {},
+      mcpName: RELAY,
+      ...mcpOf(settings),
+    });
+  }
+
   private add(spec: AgentSpec, forkFrom?: ConversationRef, contextFrom?: ContextRef): void {
     this.commit(...this.prepare(spec, forkFrom, undefined, contextFrom));
   }
@@ -1404,10 +1480,13 @@ export class Engine {
     }
     // Added again or restored, a child runs with its parent's settings, and its record says so from the start.
     if (parent !== undefined) {
-      const { mode, interaction, options } = this.childSettings(this.agents.get(parent)!);
-      spec = { ...spec, mode, interaction, options: options && { ...options } };
+      const { mode, interaction, options, ...mcp } = this.childSettings(this.agents.get(parent)!);
+      spec = { ...spec, mode, interaction, options: options && { ...options }, mcpServers: undefined, userMcp: undefined, tools: undefined, ...mcp };
     }
-    spec.adapter.checkSpec?.({ mode: spec.mode, interaction: spec.interaction, options: spec.options ?? {}, mcpName: RELAY });
+    const capabilities = child?.capabilities ?? spec.adapter.capabilities;
+    this.checkSettings(spec.adapter, capabilities, spec);
+    // Its own copy: what the caller does with its objects afterwards changes nothing here.
+    spec = { ...spec, ...structuredClone(mcpOf(spec)) };
     // Only a CLI of the same kind can continue it; another one starts anew.
     const known = stored?.adapter === spec.adapter.kind ? stored : undefined;
     // What it said of its modes no longer holds if it now asks for others.
@@ -1416,7 +1495,6 @@ export class Engine {
     const fork = forkFrom ?? (sessionId === undefined ? known?.forkFrom : undefined);
     // A pending context is the agent's, as its conversation is: it waits for the next turn, also after a restart.
     const context = contextFrom ?? known?.contextFrom;
-    const capabilities = child?.capabilities ?? spec.adapter.capabilities;
     const record: AgentRecord = {
       name: spec.name,
       adapter: spec.adapter.kind,
@@ -1427,6 +1505,7 @@ export class Engine {
       options: spec.options,
       ...(spec.mode ? { mode: spec.mode } : {}),
       ...(spec.interaction ? { interaction: spec.interaction } : {}),
+      ...mcpOf(spec),
       peers: spec.peers,
       sessionId,
       ...(fork ? { forkFrom: fork } : {}),
@@ -1438,7 +1517,8 @@ export class Engine {
           ? { ...known.status, mode: undefined, interaction: undefined, permissionMode: undefined }
           : known?.status,
     };
-    const checked = this.withKnown(record);
+    // The servers an earlier session reported are not this one's: none is open.
+    const checked = this.withKnown(withoutMcpStatus(record));
     const lists = this.store.all<CommandsRecord>('commands');
     // Those of an agent of another kind that had the name are not this one's.
     const commands = stored && !known ? undefined : lists.find((list) => list.agent === spec.name);
@@ -1484,7 +1564,7 @@ export class Engine {
       throw new Error(`${name} ran on a "${known.adapter}" adapter; it cannot be restored on "${adapter.kind}"`);
     }
     const { role, cwd, model, peers, mode, interaction, options } = known;
-    this.add({ name, adapter, role, cwd, model, peers, mode, interaction, options });
+    this.add({ name, adapter, role, cwd, model, peers, mode, interaction, options, ...mcpOf(known) });
   }
 
   /**
@@ -1520,8 +1600,9 @@ export class Engine {
     // its sessions found), else what the adapter given declares.
     const destination = adapter === source.spec.adapter ? source.record.capabilities : adapter.capabilities;
     const native = sameKind && destination?.fork === true;
-    // Options and model are of a kind of CLI: another kind starts from its own defaults.
-    const given = <K extends 'role' | 'cwd' | 'model' | 'peers' | 'mode' | 'interaction' | 'options'>(key: K) =>
+    // Options and model are of a kind of CLI: another kind starts from its own defaults. MCP servers and tools
+    // come along, and the new adapter checks them.
+    const given = <K extends 'role' | 'cwd' | 'model' | 'peers' | 'mode' | 'interaction' | 'options' | 'mcpServers' | 'userMcp' | 'tools'>(key: K) =>
       spec[key] !== undefined ? spec[key] : !sameKind && (key === 'model' || key === 'options') ? undefined : source.spec[key];
     const context = native ? undefined : this.contextRefOf(source);
     if (!native && !context) throw new Error(`${from} has no conversation to fork`);
@@ -1535,6 +1616,9 @@ export class Engine {
         peers: given('peers'),
         mode: given('mode'),
         interaction: given('interaction'),
+        mcpServers: given('mcpServers'),
+        userMcp: given('userMcp'),
+        tools: given('tools'),
         options: given('options'),
       },
       native ? { agent: from, sessionId } : undefined,
@@ -1586,7 +1670,7 @@ export class Engine {
     if (this.agents.get(name) !== agent) return;
     this.agents.delete(name);
     // Its turn, if any, ends abandoned and no longer writes this record.
-    agent.record = { ...agent.record, removed: true, busy: false };
+    agent.record = withoutMcpStatus({ ...agent.record, removed: true, busy: false });
     // All of its queue, the messages on their way into its turn too: the turn ends in this write, and what
     // the adapter answers for them afterwards writes nothing (they are no longer steering).
     for (const message of agent.inbox.splice(0)) {
@@ -1665,15 +1749,17 @@ export class Engine {
   /**
    * Changes how `name` runs from its next turn on, keeping its conversation:
    * only the fields given change, `null` clearing one; `options` is merged key
-   * by key, a `null` value removing the key. False if there is no such agent or
-   * it is in the middle of a turn; throws on a mode that does not exist.
+   * by key, a `null` value removing the key; `mcpServers` and `tools` are
+   * replaced whole. False if there is no such agent or it is in the middle of a
+   * turn; throws on a mode that does not exist, or on settings that do not pass.
    *
    * `adapter` of another kind moves the agent to that CLI: the next turn starts
    * a new conversation there, with the transcript of the one it leaves as a
    * pending context (`contextFrom`); that one stays in its history. The old
    * adapter's options go (only those given here hold), `model` goes back to the
-   * default unless given; modes, role and peers stay, and the new adapter
-   * checks them (`checkSpec`). Throws for a child, and for an agent with children.
+   * default unless given; modes, role, peers, MCP servers and tools stay, and
+   * the new adapter checks them (its capabilities, then `checkSpec`). Throws for
+   * a child, and for an agent with children.
    */
   updateAgent(
     name: string,
@@ -1683,6 +1769,9 @@ export class Engine {
       options?: Record<string, unknown> | null;
       mode?: RunMode | null;
       interaction?: InteractionMode | null;
+      mcpServers?: AgentSpec['mcpServers'] | null;
+      userMcp?: boolean | null;
+      tools?: AgentSpec['tools'] | null;
       adapter?: AgentAdapter;
     },
   ): boolean {
@@ -1693,9 +1782,14 @@ export class Engine {
       throw new Error('adapter must be an adapter');
     }
     const agent = this.agents.get(name);
-    if (agent?.record.parent !== undefined && (changes.mode !== undefined || changes.interaction !== undefined || changes.options !== undefined || given !== undefined)) {
+    const inherited = (['mode', 'interaction', 'options', 'mcpServers', 'userMcp', 'tools', 'adapter'] as const).filter(
+      (key) => changes[key] !== undefined,
+    );
+    if (agent?.record.parent !== undefined && inherited.length > 0) {
       const parent = agent.record.parent;
-      throw new Error(`${name} is a child of ${parent}: its adapter, modes and options are those of ${parent}; change them on ${parent}`);
+      throw new Error(
+        `${name} is a child of ${parent}: its ${given !== undefined ? 'adapter, ' : ''}modes, options, MCP servers and tools are those of ${parent}; change them on ${parent}`,
+      );
     }
     const switching = agent !== undefined && given !== undefined && given.kind !== agent.record.adapter;
     if (switching) {
@@ -1708,41 +1802,53 @@ export class Engine {
     if (switching) return this.switchAdapter(agent, given, changes);
     const attempts = this.attempts;
     const previous = agent.spec.adapter;
-    const spec = { ...agent.spec, ...(given ? { adapter: given } : {}) };
+    let spec = { ...agent.spec, ...(given ? { adapter: given } : {}) };
     if (changes.model !== undefined) spec.model = changes.model ?? undefined;
     if (changes.role !== undefined) spec.role = changes.role ?? undefined;
     if (changes.mode !== undefined) spec.mode = changes.mode ?? undefined;
     if (changes.interaction !== undefined) spec.interaction = changes.interaction ?? undefined;
+    if (changes.mcpServers !== undefined) spec.mcpServers = changes.mcpServers ?? undefined;
+    if (changes.userMcp !== undefined) spec.userMcp = changes.userMcp ?? undefined;
+    if (changes.tools !== undefined) spec.tools = changes.tools ?? undefined;
     const modes = changes.mode !== undefined || changes.interaction !== undefined;
     if (changes.options !== undefined) {
       const merged = { ...(changes.options === null ? {} : spec.options), ...changes.options };
       for (const key of Object.keys(merged)) if (merged[key] === null) delete merged[key];
       spec.options = Object.keys(merged).length ? merged : undefined;
     }
-    spec.adapter.checkSpec?.({ mode: spec.mode, interaction: spec.interaction, options: spec.options ?? {}, mcpName: RELAY });
-    agent.spec = spec;
-    // The process was started with the old settings; the next turn starts one with the new.
-    this.closeSession(agent);
-    agent.record = {
-      ...agent.record,
-      model: spec.model,
-      role: spec.role,
-      options: spec.options,
-      mode: spec.mode,
-      interaction: spec.interaction,
-      // What the agent said of itself about a setting that changed no longer holds.
-      status: agent.record.status && {
-        ...agent.record.status,
-        ...(changes.model !== undefined ? { model: undefined } : {}),
-        ...(changes.options !== undefined ? { effort: undefined, permissionMode: undefined } : {}),
-        ...(modes ? { mode: undefined, interaction: undefined, permissionMode: undefined } : {}),
-      },
-      // Another instance of the same kind: what the agent can do is what it declares, not what the old one did.
-      ...(given && given !== previous ? { capabilities: given.capabilities && { ...given.capabilities } } : {}),
-    };
-    agent.record = this.withKnown(agent.record);
-    // Its children run with what it runs with now: their records say so.
-    this.commit({ type: 'agent', record: agent.record }, ...this.familyChanges(agent));
+    // Another instance of the same kind: what the agent can do is what it declares, not what the old one did.
+    const capabilities = given && given !== previous ? given.capabilities && { ...given.capabilities } : agent.record.capabilities;
+    this.checkSettings(spec.adapter, capabilities, spec);
+    spec = { ...spec, ...structuredClone(mcpOf(spec)) };
+    // One write: the session's end (what it said of its servers) and the change.
+    this.batch(() => {
+      agent.spec = spec;
+      // What the session said of its servers goes with it, in the record written below.
+      agent.record = withoutMcpStatus(agent.record);
+      // The process was started with the old settings; the next turn starts one with the new.
+      this.closeSession(agent);
+      const { mcpServers: _servers, userMcp: _user, tools: _tools, ...rest } = agent.record;
+      agent.record = {
+        ...rest,
+        model: spec.model,
+        role: spec.role,
+        options: spec.options,
+        mode: spec.mode,
+        interaction: spec.interaction,
+        ...mcpOf(spec),
+        // What the agent said of itself about a setting that changed no longer holds.
+        status: agent.record.status && {
+          ...agent.record.status,
+          ...(changes.model !== undefined ? { model: undefined } : {}),
+          ...(changes.options !== undefined ? { effort: undefined, permissionMode: undefined } : {}),
+          ...(modes ? { mode: undefined, interaction: undefined, permissionMode: undefined } : {}),
+        },
+        capabilities,
+      };
+      agent.record = this.withKnown(agent.record);
+      // Its children run with what it runs with now: their records say so.
+      this.commit({ type: 'agent', record: agent.record }, ...this.familyChanges(agent));
+    });
     this.saved(attempts);
     return true;
   }
@@ -1751,7 +1857,16 @@ export class Engine {
   private switchAdapter(
     agent: AgentState,
     adapter: AgentAdapter,
-    changes: { model?: string | null; role?: string | null; options?: Record<string, unknown> | null; mode?: RunMode | null; interaction?: InteractionMode | null },
+    changes: {
+      model?: string | null;
+      role?: string | null;
+      options?: Record<string, unknown> | null;
+      mode?: RunMode | null;
+      interaction?: InteractionMode | null;
+      mcpServers?: AgentSpec['mcpServers'] | null;
+      userMcp?: boolean | null;
+      tools?: AgentSpec['tools'] | null;
+    },
   ): boolean {
     const attempts = this.attempts;
     const name = agent.spec.name;
@@ -1765,37 +1880,57 @@ export class Engine {
       mode: changes.mode === undefined ? agent.spec.mode : (changes.mode ?? undefined),
       interaction: changes.interaction === undefined ? agent.spec.interaction : (changes.interaction ?? undefined),
       options: Object.keys(options).length ? options : undefined,
+      // They stay: what is portable passes the new CLI's checks, what is of the old one (a native tool name) does not.
+      mcpServers: changes.mcpServers === undefined ? agent.spec.mcpServers : (changes.mcpServers ?? undefined),
+      userMcp: changes.userMcp === undefined ? agent.spec.userMcp : (changes.userMcp ?? undefined),
+      tools: changes.tools === undefined ? agent.spec.tools : (changes.tools ?? undefined),
     };
     delete spec.sessionId;
-    // The new CLI's say, with the settings the agent will have: refused, nothing changes.
-    adapter.checkSpec?.({ mode: spec.mode, interaction: spec.interaction, options: spec.options ?? {}, mcpName: RELAY });
+    // The new CLI's say, with the settings the agent will have (its capabilities, then its own checks): refused,
+    // nothing changes.
+    this.checkSettings(adapter, adapter.capabilities, spec);
+    Object.assign(spec, structuredClone(mcpOf(spec)));
+    for (const key of ['mcpServers', 'userMcp', 'tools'] as const) if (spec[key] === undefined) delete spec[key];
     // Taken before anything changes: the conversation it leaves, as it is now. Without one, a context it was
     // still to get stays.
     const context = this.contextRefOf(agent) ?? agent.record.contextFrom;
-    agent.spec = spec;
-    // The old CLI's process goes; the next session (of the new one) opens once it is gone, as for any other.
-    this.closeSession(agent);
-    const { forkFrom: _forkFrom, contextFrom: _contextFrom, sessionId: _sessionId, status: _status, ...rest } = agent.record;
-    agent.record = this.withKnown({
-      ...rest,
-      adapter: adapter.kind,
-      capabilities: adapter.capabilities && { ...adapter.capabilities },
-      model: spec.model,
-      role: spec.role,
-      options: spec.options,
-      mode: spec.mode,
-      interaction: spec.interaction,
-      ...(context ? { contextFrom: context } : {}),
+    // One write: the old session's end and the change.
+    this.batch(() => {
+      agent.spec = spec;
+      // The old CLI's process goes; the next session (of the new one) opens once it is gone, as for any other.
+      this.closeSession(agent);
+      const {
+        forkFrom: _forkFrom,
+        contextFrom: _contextFrom,
+        sessionId: _sessionId,
+        status: _status,
+        mcpServers: _servers,
+        userMcp: _user,
+        tools: _tools,
+        ...rest
+      } = agent.record;
+      agent.record = this.withKnown({
+        ...rest,
+        adapter: adapter.kind,
+        capabilities: adapter.capabilities && { ...adapter.capabilities },
+        model: spec.model,
+        role: spec.role,
+        options: spec.options,
+        mode: spec.mode,
+        interaction: spec.interaction,
+        ...mcpOf(spec),
+        ...(context ? { contextFrom: context } : {}),
+      });
+      if (agent.record.mode === undefined) delete agent.record.mode;
+      if (agent.record.interaction === undefined) delete agent.record.interaction;
+      // The old CLI's commands are not the new one's: those of another agent of the new kind until it lists its own.
+      const borrowed = this.store
+        .all<CommandsRecord>('commands')
+        .find((list) => list.agent !== name && [...this.agents.values()].some((a) => a.spec.name === list.agent && a.record.adapter === adapter.kind));
+      const commands = borrowed?.commands ?? [];
+      agent.commands = JSON.stringify(commands);
+      this.commit({ type: 'agent', record: agent.record }, { type: 'commands', record: { agent: name, commands } });
     });
-    if (agent.record.mode === undefined) delete agent.record.mode;
-    if (agent.record.interaction === undefined) delete agent.record.interaction;
-    // The old CLI's commands are not the new one's: those of another agent of the new kind until it lists its own.
-    const borrowed = this.store
-      .all<CommandsRecord>('commands')
-      .find((list) => list.agent !== name && [...this.agents.values()].some((a) => a.spec.name === list.agent && a.record.adapter === adapter.kind));
-    const commands = borrowed?.commands ?? [];
-    agent.commands = JSON.stringify(commands);
-    this.commit({ type: 'agent', record: agent.record }, { type: 'commands', record: { agent: name, commands } });
     this.saved(attempts);
     return true;
   }
@@ -1877,6 +2012,14 @@ export class Engine {
   }
 
   /**
+   * What a session reports, as the state keeps it: its MCP servers bounded and
+   * without the values read for it (`cleanStates`); anything else as it came.
+   */
+  private cleanStatus(context: SessionContext, status: Partial<AgentStatus>): Partial<AgentStatus> {
+    return publishedStatus(status, context.hide, Object.keys(this.settingsOf(context.agent).mcpServers ?? {}));
+  }
+
+  /**
    * The modes the session runs with: those asked for, as far as the adapter
    * offers them. A run mode it does not offer runs as `approval-required`, the
    * floor, even when it offers none (an empty list); only an adapter that
@@ -1902,7 +2045,7 @@ export class Engine {
   private settingsOf(agent: AgentState, seen = new Set<AgentState>()): Settings {
     const parent = agent.record.parent === undefined ? undefined : this.agents.get(agent.record.parent);
     if (!parent || seen.has(parent)) {
-      return { mode: agent.record.mode, interaction: agent.record.interaction, options: agent.spec.options };
+      return { mode: agent.record.mode, interaction: agent.record.interaction, options: agent.spec.options, ...mcpOf(agent.record) };
     }
     seen.add(agent);
     return this.childSettings(parent, seen);
@@ -1923,7 +2066,7 @@ export class Engine {
     const live = parent.context !== undefined && (parent.session === undefined || parent.session.alive);
     const said = live ? parent.record.status?.mode : undefined;
     if (said !== undefined && (mode === undefined || narrower(said, mode))) mode = said;
-    return { mode, interaction: above.interaction, options: above.options };
+    return { mode, interaction: above.interaction, options: above.options, ...mcpOf(above) };
   }
 
   /** Whether `agent` was created, through any number of levels, by the agent named `ancestor`. */
@@ -1954,11 +2097,19 @@ export class Engine {
   /** A child's record and spec with the settings it runs with; undefined when they already are. */
   private settle(agent: AgentState): RecordChange | undefined {
     if (agent.record.parent === undefined) return undefined;
-    const { mode, interaction, options } = this.settingsOf(agent);
+    const { mode, interaction, options, ...mcp } = this.settingsOf(agent);
     // Its effort comes from its parent's options: what the catalog says of it follows.
     const next = this.withKnown({ ...agent.record, mode, interaction, options });
-    if (JSON.stringify(next) === JSON.stringify(agent.record)) return undefined;
-    agent.spec = { ...agent.spec, mode, interaction, options };
+    // The MCP fields it has are its parent's: those the parent has not, it has not either.
+    delete next.mcpServers;
+    delete next.userMcp;
+    delete next.tools;
+    Object.assign(next, mcpOf(mcp));
+    // Compared field by field: the order of the keys is not a change.
+    const same = (record: AgentRecord) =>
+      JSON.stringify([record.mode, record.interaction, record.options, mcpOf(record), record.status]);
+    if (same(next) === same(agent.record)) return undefined;
+    agent.spec = { ...agent.spec, mode, interaction, options, mcpServers: undefined, userMcp: undefined, tools: undefined, ...mcpOf(mcp) };
     agent.record = next;
     return { type: 'agent', record: next };
   }
@@ -2061,7 +2212,25 @@ export class Engine {
             ...(declared.steer !== undefined ? { steer: declared.steer && found.steer !== false } : {}),
           }
         : declared;
-    const next = { ...agent.record.capabilities, ...capabilities, ...(modes ? { modes } : {}), ...(attachments ? { attachments } : {}) };
+    // And for MCP: a session only finds the CLI does without what was declared.
+    const offered = agent.record.capabilities?.mcp;
+    const mcp =
+      capabilities.mcp && offered
+        ? Object.fromEntries(
+            (Object.keys(offered) as Array<keyof typeof offered>).map((key) => [key, Boolean(offered[key]) && capabilities.mcp![key] !== false]),
+          )
+        : offered;
+    const toolDeny = agent.record.capabilities?.toolDeny === undefined ? undefined : agent.record.capabilities.toolDeny && capabilities.toolDeny !== false;
+    const next = {
+      ...agent.record.capabilities,
+      ...capabilities,
+      ...(modes ? { modes } : {}),
+      ...(attachments ? { attachments } : {}),
+      ...(mcp ? { mcp } : {}),
+      ...(toolDeny !== undefined ? { toolDeny } : {}),
+    };
+    if (!offered) delete next.mcp;
+    if (agent.record.capabilities?.toolDeny === undefined) delete next.toolDeny;
     if (!known) delete next.modes;
     if (!declared) delete next.attachments;
     if (JSON.stringify(next) === JSON.stringify(agent.record.capabilities ?? {})) return;
@@ -2086,14 +2255,16 @@ export class Engine {
    * Stores the catalog of `kind` when it changed, and what it now says of the
    * model and effort of each agent of that kind, in one write.
    */
-  private setModels(kind: string, models: AgentModel[]): void {
+  private setModels(kind: string, models: AgentModel[], hide?: (text: string) => string): void {
     if (this.stopped) return;
     const previous = this.catalogs.get(kind);
     if (previous && JSON.stringify(previous.models) === JSON.stringify(models)) return;
     // A copy: what the adapter (or a caller) holds can change without the engine knowing.
     const record: ModelsRecord = { adapter: kind, models: structuredClone(models), updatedAt: Date.now() };
+    // Stored and published without what a session must not show; the flags below go by what the CLI said.
+    const shown: ModelsRecord = hide ? { ...record, models: scrubDeep(record.models, hide) } : record;
     // A list, never spread into arguments: the state may hold any number of agents.
-    const changes: RecordChange[] = [{ type: 'models', record }];
+    const changes: RecordChange[] = [{ type: 'models', record: shown }];
     const live: Array<[AgentState, AgentRecord]> = [];
     // Every agent of the kind the state knows, those not in the engine (removed, or of an earlier run) included.
     for (const stored of this.store.all<AgentRecord>('agent')) {
@@ -2110,13 +2281,14 @@ export class Engine {
     // What the engine holds follows what was written, and only that.
     this.later(() => {
       this.catalogs.set(kind, record);
+      this.shownCatalogs.set(kind, shown);
       for (const [agent, checked] of live) agent.record = checked;
     });
   }
 
   /** The catalog of a kind of adapter, as stored (a copy); undefined when there is none. */
   modelsOf(kind: string): AgentModel[] | undefined {
-    const models = this.catalogs.get(kind)?.models;
+    const models = (this.shownCatalogs.get(kind) ?? this.catalogs.get(kind))?.models;
     return models && structuredClone(models);
   }
 
@@ -2989,8 +3161,9 @@ export class Engine {
       turn: state.current.turn,
       status: 'pending',
       kind: 'approval',
-      tool,
-      input,
+      // Published hidden; the key above, and what is answered, go by what the session asked.
+      tool: context.hide(tool),
+      input: scrubDeep(input, context.hide),
     };
     return new Promise((settle) => {
       this.requests.set(record.id, { record, context, epoch: options.once ? -1 : context.epoch, kind: 'approval', key, settle });
@@ -3046,6 +3219,7 @@ export class Engine {
   ): Promise<UserAnswers | undefined> {
     const current = context.agent.current;
     if (!this.live(context) || !current || current !== within || options.signal?.aborted) return Promise.resolve(undefined);
+    const shown = publishedQuestions(questions, context.hide);
     const record: RequestRecord = {
       id: this.nextRequestId++,
       ts: Date.now(),
@@ -3053,10 +3227,12 @@ export class Engine {
       turn: current.turn,
       status: 'pending',
       kind: 'question',
-      questions,
+      questions: shown.questions,
     };
     return new Promise((settle) => {
-      this.requests.set(record.id, { record, context, epoch: context.epoch, kind: 'question', settle });
+      // The answer is given to what was published: the adapter gets it for what it asked.
+      const answer = (answers: UserAnswers | undefined) => settle(shown.original(answers));
+      this.requests.set(record.id, { record, context, epoch: context.epoch, kind: 'question', settle: answer });
       this.commit({ type: 'request', record });
       options.signal?.addEventListener('abort', () => this.expireRequest(record.id), { once: true });
     });
@@ -3331,6 +3507,8 @@ export class Engine {
     );
 
     let result: TurnResult;
+    // What an open that failed leaves for the write of the turn's end.
+    let openChanges: RecordChange[] = [];
     // Only the user runs the agent's own commands; from another agent the same text is a message.
     // Not a task, even the user's: its text goes as a message.
     const runsCommand = message.record.from === USER && message.record.kind !== 'task' && isCommand(message.record.text);
@@ -3503,10 +3681,23 @@ export class Engine {
       if (settings.interaction === 'plan' && !agent.record.capabilities?.planMode) {
         throw new TurnRefusal({ text: PLANLESS, isError: true, failure: { kind: 'permission', sessionReusable: true } });
       }
-      // A child runs with its parent's modes and options: they must pass the checks of its adapter too.
+      // What a session found its CLI does not offer holds until the engine stops: the servers and tools are
+      // checked against that, before any process opens.
+      if (agent.record.parent === undefined) {
+        try {
+          checkMcp(settings, agent.record.capabilities, RELAY);
+        } catch (error) {
+          throw new TurnRefusal({
+            text: `${spec.name} cannot run with its MCP servers and tools: ${error instanceof Error ? error.message : String(error)}`,
+            isError: true,
+            failure: { kind: 'permission', sessionReusable: true },
+          });
+        }
+      }
+      // A child runs with its parent's settings: they must pass the checks of its adapter too.
       if (agent.record.parent !== undefined) {
         try {
-          spec.adapter.checkSpec?.({ mode: settings.mode, interaction: settings.interaction, options: settings.options ?? {}, mcpName: RELAY });
+          this.checkSettings(spec.adapter, agent.record.capabilities, settings);
         } catch (error) {
           throw new TurnRefusal({
             text: `${spec.name} runs with the modes and options of ${agent.record.parent}, which its adapter refuses: ${error instanceof Error ? error.message : String(error)}`,
@@ -3581,7 +3772,8 @@ export class Engine {
               handOn(event.id, open.kind, open.text);
             }
           }
-          current.note(event);
+          // What the CLI says outside the answer may quote the session's settings: never the values read for it.
+          current.note(event.type === 'notice' && current.context ? publishedNotice(event, current.context.hide) : event);
         }
       };
       const attachments = message.record.attachments;
@@ -3618,6 +3810,7 @@ export class Engine {
         await Promise.race([Promise.all([...current.steers.values()].map((steer) => steer.decided)), abandoned]);
       }
     } catch (error) {
+      if (error instanceof OpenFailure) openChanges = error.changes;
       result =
         error instanceof TurnRefusal
           ? error.result
@@ -3640,6 +3833,9 @@ export class Engine {
 
     // The first outcome decided for it stands (an interrupt asked: anything short of an answer is an interruption).
     result = Engine.outcome(current, result);
+    // A failure may quote what the CLI was started with (a refused configuration): never the values read for it.
+    // An answer is the agent's, as are its items: a server may give it the value, and the agent say it.
+    if (result.isError && current.context) result = { ...result, text: current.context.hide(result.text) };
     const failure = failureOf(result);
     if (agent.session && !agent.session.alive) this.closeSession(agent);
     if (agent.session && agent.inbox.length === 0) {
@@ -3695,7 +3891,7 @@ export class Engine {
           usage: result.usage,
         },
       },
-      ...(superseded ? [] : [{ type: 'agent' as const, record: agent.record }, ...made]),
+      ...(superseded ? [] : [...openChanges.filter((change) => change.type !== 'agent' || change.record.name !== spec.name), { type: 'agent' as const, record: agent.record }, ...made]),
       ...(finished ? finished.changes : []),
     );
     this.sessionMoved(current.context, reported);
@@ -3742,14 +3938,18 @@ export class Engine {
   resetSession(name: string): boolean {
     const agent = this.agents.get(name);
     if (!agent || agent.record.busy) return false;
-    this.closeSession(agent);
-    // The conversation stays in the history; a fork not made yet is not made.
-    agent.record = {
-      ...unforked(agent.record),
-      sessionId: undefined,
-      status: agent.record.status && { ...agent.record.status, context: undefined },
-    };
-    this.commit({ type: 'agent', record: agent.record });
+    // One write: the end of the session (what it said of its servers) and the new conversation.
+    this.batch(() => {
+      agent.record = withoutMcpStatus(agent.record);
+      this.closeSession(agent);
+      // The conversation stays in the history; a fork not made yet is not made.
+      agent.record = {
+        ...unforked(agent.record),
+        sessionId: undefined,
+        status: agent.record.status && { ...agent.record.status, context: undefined },
+      };
+      this.commit({ type: 'agent', record: agent.record });
+    });
     return true;
   }
 
@@ -3791,14 +3991,18 @@ export class Engine {
     if (agent.record.busy) throw new Error(`${name} is in the middle of a turn`);
     this.historyEntry(agent.record, sessionId, undefined);
     if (agent.record.sessionId === sessionId) return;
-    this.closeSession(agent);
-    agent.record = {
-      ...unforked(agent.record),
-      sessionId,
-      // How full the old conversation was says nothing of this one.
-      status: agent.record.status && { ...agent.record.status, context: undefined },
-    };
-    this.commit({ type: 'agent', record: agent.record });
+    // One write: the end of the session (what it said of its servers) and the switch.
+    this.batch(() => {
+      agent.record = withoutMcpStatus(agent.record);
+      this.closeSession(agent);
+      agent.record = {
+        ...unforked(agent.record),
+        sessionId,
+        // How full the old conversation was says nothing of this one.
+        status: agent.record.status && { ...agent.record.status, context: undefined },
+      };
+      this.commit({ type: 'agent', record: agent.record });
+    });
   }
 
   /**
@@ -3859,12 +4063,22 @@ export class Engine {
     const settings = this.settingsOf(agent);
     agent.sessionSettings = JSON.stringify(settings);
     if (agent.session) return agent.session;
+    // Read now, for this session only, and kept nowhere else: a value from the environment is never stored.
+    let resolved: ReturnType<typeof resolveMcp> | undefined;
+    if (settings.mcpServers && Object.keys(settings.mcpServers).length > 0) {
+      try {
+        resolved = resolveMcp(settings.mcpServers, process.env);
+      } catch (error) {
+        if (!(error instanceof EnvironmentProblem)) throw error;
+        // Names only, never a value: the refusal is stored with the turn.
+        throw new TurnRefusal({
+          text: `${spec.name} was not started: ${error.message}`,
+          isError: true,
+          failure: { kind: 'permission', sessionReusable: true },
+        });
+      }
+    }
     const modes = this.modesFor(agent);
-    // What an earlier session said of its modes does not hold for this one; the adapter may say better.
-    this.setStatus(agent, {
-      mode: modes.mode,
-      interaction: modes.interaction ?? (settings.interaction === undefined ? undefined : 'default'),
-    });
     // A child's record says the settings it opens with.
     const settled = this.settle(agent);
     if (settled) this.commit(settled);
@@ -3877,10 +4091,22 @@ export class Engine {
       allowed: new Set(),
       epoch: 0,
       secret: randomBytes(24).toString('hex'),
+      secrets: resolved?.secrets ?? [],
+      hide: scrubber(resolved?.secrets ?? []),
     };
     agent.context = context;
     this.secrets.set(context.secret, context);
     const live = () => this.live(context);
+    // Until open() returns, nothing of the session is written: what it says and asks waits in one queue, in
+    // order, each call copied as it comes (an adapter may change its object afterwards). One that does not
+    // open leaves nothing; what it asked is refused to it, never published.
+    let held: Array<{ run: () => void; refuse?: () => void }> | undefined = [];
+    const told = (run: () => void, refuse?: () => void) => {
+      if (held) held.push({ run, refuse });
+      else run();
+    };
+    const asked = <T>(ask: () => Promise<T>, refused: T): Promise<T> =>
+      new Promise<T>((settle) => told(() => void ask().then(settle), () => settle(refused)));
     let opened: AgentSession;
     try {
       opened = spec.adapter.open({
@@ -3892,28 +4118,70 @@ export class Engine {
         ...modes,
         instructions,
         mcp: { name: RELAY, url: this.bridge?.urlFor(context.secret) ?? '' },
+        ...(resolved ? { mcpServers: resolved.servers } : {}),
+        ...(settings.userMcp !== undefined ? { userMcp: settings.userMcp } : {}),
+        ...(settings.tools?.deny?.length ? { tools: { deny: [...settings.tools.deny] } } : {}),
+        // What the session gave is what the engine decides with and answers with; only what it stores is hidden.
         requestApproval: this.options.approvals
-          ? (tool, input, options) => this.askApproval(context, tool, input, options)
+          ? (tool, input, options) => {
+              const given = copied(input);
+              return asked(() => this.askApproval(context, tool, given, options), { type: 'decline', message: 'the session did not open' });
+            }
           : undefined,
-        requestUserInput: this.options.approvals ? (questions, options) => this.askUser(context, questions, options) : undefined,
-        onStatus: (status) => live() && this.setStatus(agent, status),
-        onCommands: (commands) => live() && this.setCommands(agent, commands),
-        onModels: (models) => live() && this.setModels(agent.record.adapter, cleanModels(models)),
-        onCapabilities: (capabilities) => live() && this.setCapabilities(agent, capabilities),
+        requestUserInput: this.options.approvals
+          ? (questions, options) => {
+              const given = copied(questions);
+              return asked(() => this.askUser(context, given, options), undefined);
+            }
+          : undefined,
+        onStatus: (status) => {
+          const given = copied(status);
+          told(() => live() && this.setStatus(agent, this.cleanStatus(context, given)));
+        },
+        onCommands: (commands) => {
+          const given = copied(commands);
+          told(() => live() && this.setCommands(agent, scrubDeep(given, context.hide)));
+        },
+        onModels: (models) => {
+          const given = copied(models);
+          told(() => live() && this.setModels(agent.record.adapter, cleanModels(given), context.hide));
+        },
+        onCapabilities: (capabilities) => {
+          const given = copied(capabilities);
+          told(() => live() && this.setCapabilities(agent, given));
+        },
         workDir: this.options.workDir,
         options: settings.options ?? {},
       });
     } catch (error) {
-      // It could not open: nothing of this session may stay usable, and what it said of its mode no longer
-      // bounds the children.
+      // It could not open: nothing of this session may stay usable or was written, and what it said of its mode
+      // no longer bounds the children. The failure's text never has a value read for the session.
       this.secrets.delete(context.secret);
       agent.context = undefined;
-      if (!this.stopped) this.commit(...this.familyChanges(agent));
-      throw error;
+      const refused = held ?? [];
+      held = undefined;
+      for (const { refuse } of refused) refuse?.();
+      const message = error instanceof Error ? error.message : String(error);
+      throw new OpenFailure(context.hide(message), this.stopped ? [] : this.familyChanges(agent));
     }
     agent.session = opened;
     this.track(spec.name, opened);
     context.session = agent.session;
+    // Open: first what the engine says of its modes (what an earlier session said does not hold for this one),
+    // then what the session said while opening, in the order it said it.
+    this.setStatus(agent, {
+      mode: modes.mode,
+      interaction: modes.interaction ?? (settings.interaction === undefined ? undefined : 'default'),
+      mcp: undefined,
+    });
+    const waiting = held;
+    held = undefined;
+    for (const { run } of waiting) run();
+    // The first write of the session failed: the engine is stopping, and the session runs nothing.
+    if (this.stopped) {
+      this.closeSession(agent);
+      throw this.failed ?? new Error(this.stoppedReason());
+    }
     return agent.session;
   }
 
@@ -3925,8 +4193,15 @@ export class Engine {
     const context = agent.context;
     if (context) this.secrets.delete(context.secret);
     agent.context = undefined;
-    // What the session said of its mode no longer bounds the children: their records say what they run with now.
-    if (context && !this.stopped && this.agents.get(agent.spec.name) === agent) this.commit(...this.familyChanges(agent));
+    const here = this.agents.get(agent.spec.name) === agent;
+    // What the session said of its MCP servers ends with it, also as the engine stops.
+    const ended = here && !this.failed && agent.record.status?.mcp !== undefined;
+    if (ended) agent.record = withoutMcpStatus(agent.record);
+    this.commit(
+      ...(ended ? [{ type: 'agent' as const, record: agent.record }] : []),
+      // What the session said of its mode no longer bounds the children: their records say what they run with now.
+      ...(context && !this.stopped && here ? this.familyChanges(agent) : []),
+    );
     if (session) this.closeOnce(session);
   }
 

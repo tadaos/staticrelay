@@ -788,6 +788,41 @@ describe('switching an agent to another adapter', () => {
     expect(record(engine, 'a').contextFrom).toBeUndefined();
   });
 
+  test("MCP servers and tools stay, checked by the new adapter: what it does not take refuses the switch", async () => {
+    const engine = open();
+    const alpha = cli('alpha', { mcp: { stdio: true }, toolDeny: true });
+    engine.addAgent({
+      name: 'a',
+      adapter: alpha.adapter,
+      mcpServers: { docs: { type: 'stdio', command: 'node', args: ['docs.mjs'] } },
+      tools: { deny: ['mcp:docs:write', 'Bash'] },
+    });
+    await engine.ask(USER, 'a', 'hi');
+    const before = JSON.stringify(record(engine, 'a'));
+    // A CLI without MCP servers of that type.
+    expect(() => engine.updateAgent('a', { adapter: cli('beta').adapter })).toThrow(/stdio server, which this adapter does not take/);
+    // One that takes them, but knows no tool by the old CLI's native name: refused, saying which.
+    const strict = cli('beta', { mcp: { stdio: true }, toolDeny: true }, {
+      checkSpec(spec) {
+        const native = spec.tools?.deny?.filter((rule) => !rule.startsWith('mcp:'));
+        if (native?.length) throw new Error(`beta has no tool named ${native.join(', ')}`);
+      },
+    });
+    expect(() => engine.updateAgent('a', { adapter: strict.adapter })).toThrow(/beta has no tool named Bash/);
+    expect(JSON.stringify(record(engine, 'a'))).toBe(before);
+    expect(alpha.log).toEqual(['open alpha']);
+    // The portable rule alone passes, given in the same call; the servers come along.
+    expect(engine.updateAgent('a', { adapter: strict.adapter, tools: { deny: ['mcp:docs:write'] } })).toBe(true);
+    expect(record(engine, 'a')).toMatchObject({
+      adapter: 'beta',
+      mcpServers: { docs: { type: 'stdio', command: 'node', args: ['docs.mjs'] } },
+      tools: { deny: ['mcp:docs:write'] },
+      contextFrom: { agent: 'a' },
+    });
+    await engine.ask(USER, 'a', 'go');
+    expect(Object.keys(strict.opens[0]!.mcpServers ?? {})).toEqual(['docs']);
+  });
+
   test('the new CLI opens only once the old process is gone', async () => {
     const engine = open({ interruptGraceMs: 1_000 });
     let gone!: () => void;

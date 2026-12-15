@@ -1298,10 +1298,14 @@ describe('tasks across runs (task 15)', () => {
       await asked;
     });
 
-    test('10. no session opens after the write just before it failed', async () => {
+    // Revised with task 21: nothing of a session is written before it opens, so the first write of its status
+    // comes right after open(); one that fails closes the session, and no turn runs in it.
+    test('10. a session whose first write fails is closed and runs nothing', async () => {
       const dbPath = join(tempDir(), 'state.db');
       const engine = open({ dbPath, onFailure: () => {} });
       let opened = 0;
+      let closed = 0;
+      let ran = 0;
       engine.addAgent({
         name: 'a',
         mode: 'auto-accept-edits',
@@ -1310,14 +1314,19 @@ describe('tasks across runs (task 15)', () => {
           capabilities: { modes: ['approval-required', 'auto-accept-edits'] },
           open: () => {
             opened++;
-            return { alive: true, runTurn: async () => ({ text: 'ok', isError: false }), interrupt() {}, close() {} };
+            return {
+              alive: true,
+              runTurn: async () => (ran++, { text: 'ok', isError: false }),
+              interrupt() {},
+              close: () => void closed++,
+            };
           },
         },
       });
       failWrites(dbPath, `NEW.type = 'agent' AND json_extract(NEW.data, '$.status.mode') IS NOT NULL`);
       await expect(engine.ask(USER, 'a', 'go')).rejects.toBeInstanceOf(StateFailure);
       await engine.stop();
-      expect(opened).toBe(0);
+      expect([opened, closed, ran]).toEqual([1, 1, 0]);
     });
   });
 
