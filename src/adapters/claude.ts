@@ -7,7 +7,9 @@ import {
   type AdapterEvent,
   type AgentAdapter,
   type AgentCommand,
+  type AgentModel,
   type AgentSession,
+  type ListModelsOptions,
   type FileChange,
   type InteractionMode,
   type RunMode,
@@ -21,7 +23,8 @@ import {
   type UsageWindow,
   type UserQuestion,
 } from '../types.ts';
-import { openJsonl } from './process.ts';
+import { cleanModels } from '../models.ts';
+import { openJsonl, probeJsonl } from './process.ts';
 
 /**
  * Options accepted in the agent spec (`options`):
@@ -139,6 +142,33 @@ const RUN_MODE_OF: Record<string, RunMode> = Object.fromEntries(
   Object.entries(PERMISSION_MODES).map(([mode, permission]) => [permission, mode as RunMode]),
 );
 const DESCRIPTION_LIMIT = 200;
+/** How long the CLI may take to answer `initialize` when started only to list its models. */
+const PROBE_TIMEOUT_MS = 30_000;
+
+/**
+ * The models of the answer to `initialize` (Claude Code 2.1.346): `value` is
+ * what `--model` takes, `resolvedModel` the full id it stands for. The entry
+ * `default` is the CLI's choice when none is given. Undefined when the answer
+ * has no list.
+ */
+function listedModels(info: Record<string, unknown>): AgentModel[] | undefined {
+  if (!Array.isArray(info.models)) return undefined;
+  return cleanModels(
+    info.models.map((raw: unknown) => {
+      if (typeof raw !== 'object' || raw === null) return undefined;
+      const model = raw as Record<string, unknown>;
+      return {
+        id: model.value,
+        aliases: [model.resolvedModel],
+        name: model.displayName,
+        description: model.description,
+        // Without `supportsEffort` the CLI says the model takes no effort at all.
+        efforts: model.supportsEffort === true ? model.supportedEffortLevels : [],
+        default: model.value === 'default',
+      };
+    }),
+  );
+}
 
 function blockText(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -302,6 +332,7 @@ export class ClaudeAdapter implements AgentAdapter {
     streaming: true, // --include-partial-messages
     usage: true, // usage of the result line
     steer: true, // a user message written during the turn; only on CLIs that report its lifecycle
+    models: true, // `models` of the answer to `initialize`
     // image blocks (gif, jpeg, png, webp) and document blocks (PDF) in base64, also in a steered message
     attachments: { images: true, files: ['application/pdf'], steer: true },
   } satisfies Required<AdapterCapabilities>;
@@ -354,6 +385,45 @@ export class ClaudeAdapter implements AgentAdapter {
         throw new Error(`extraArgs has ${name}, which changes permissions: with ${by} the engine decides them`);
       }
     }
+  }
+
+  /**
+   * `initialize` and nothing more: no prompt, so no turn and no session file; no
+   * MCP server of the user's (`--strict-mcp-config`); none of an agent's options.
+   * The constructor's arguments go as a session would use them: they are the
+   * host's, who chose what they load.
+   */
+  listModels(options: ListModelsOptions): Promise<AgentModel[]> {
+    const request_id = 'models-1';
+    return probeJsonl({
+      command: this.command,
+      args: [
+        ...this.baseArgs,
+        '-p',
+        '--input-format', 'stream-json',
+        '--output-format', 'stream-json',
+        '--verbose',
+        '--strict-mcp-config',
+      ],
+      cwd: options.cwd,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs ?? PROBE_TIMEOUT_MS,
+      name: 'claude',
+      begin: (child) => {
+        child.write({ type: 'control_request', request_id, request: { subtype: 'initialize' } });
+      },
+      onJson: (value) => {
+        const line = value as { type?: string; response?: { request_id?: string; subtype?: string; error?: unknown; response?: unknown } };
+        if (line?.type !== 'control_response' || line.response?.request_id !== request_id) return undefined;
+        if (line.response.subtype !== 'success') {
+          throw new Error(`claude refused initialize: ${String(line.response.error ?? line.response.subtype)}`.slice(0, 500));
+        }
+        const info = line.response.response;
+        const models = typeof info === 'object' && info !== null ? listedModels(info as Record<string, unknown>) : undefined;
+        if (!models) throw new Error('claude answered initialize without a list of models');
+        return models;
+      },
+    });
   }
 
   open(input: SessionInput): AgentSession {
@@ -1017,6 +1087,10 @@ export class ClaudeAdapter implements AgentAdapter {
         ];
       });
       publishCommands();
+      const models = listedModels(info);
+      if (models) input.onModels?.(models);
+      // A CLI that lists no models: this agent's tells none.
+      else input.onCapabilities?.({ models: false });
       if (typeof info.current_permission_mode === 'string') reportMode(info.current_permission_mode);
     });
     if (options.effort) input.onStatus?.({ effort: options.effort });

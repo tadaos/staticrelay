@@ -11,7 +11,7 @@ Cada agente roda como um processo sem terminal, dirigido pelo protocolo do próp
 - **Nada se perde numa queda:** o estado fica em SQLite, e as conversas continuam depois de um reinício.
 - **Qualquer interface se liga:** o servidor manda uma fotografia do estado e depois os eventos, com retomada por cursor.
 
-Versão 0.11.0. Testado só no Windows 11; os caminhos para Linux e macOS existem no código, mas nunca rodaram.
+Versão 0.12.0. Testado só no Windows 11; os caminhos para Linux e macOS existem no código, mas nunca rodaram.
 
 ## Requisitos
 
@@ -67,6 +67,12 @@ npx strelay serve [config.json] [--dir <pasta>] [--port <n>] [--token-stdin] [--
 
 Sobe o motor e fica de pé, escutando só em 127.0.0.1. Os agentes do config (opcional) são criados na subida; os clientes podem criar outros. O protocolo está em [Servidor](#servidor).
 
+```
+npx strelay models <claude|codex>
+```
+
+Sobe o CLI só para ler os modelos que ele oferece e o encerra, sem turno e sem gastar tokens, e mostra a lista: o id a pôr em `model` (`*` marca o padrão do CLI), o nome, os esforços que o modelo aceita e os outros nomes que o CLI aceita para ele. Nada é gravado. Veja [Modelos](#modelos).
+
 ### 3. Biblioteca: dentro de um programa Node
 
 ```ts
@@ -96,7 +102,7 @@ O `node:sqlite` ainda emite um aviso de recurso experimental. A CLI o silencia; 
 ## Conceitos
 
 - **Turno:** uma mensagem entra, uma resposta final sai. Cada agente roda um turno por vez; o que chega no meio espera na fila, a menos que o usuário a mande para dentro do turno em andamento (veja [Fila e mensagem no meio do turno](#fila-e-mensagem-no-meio-do-turno)).
-- **`ask` e `send`:** as formas de um agente falar com outro. O motor as entrega como ferramentas MCP (`ask`, `send`, `list_agents`, e as de tarefa abaixo) por um servidor local; quem chama é identificado pela URL, não pelo que o modelo diz. O mesmo servidor dá `request_secret` (veja [Segredos](#segredos)) e `submit_output` (veja [Saída estruturada](#saída-estruturada)).
+- **`ask` e `send`:** as formas de um agente falar com outro. O motor as entrega como ferramentas MCP (`ask`, `send`, `list_agents`, as de tarefa abaixo, e `list_models`, que lista os [modelos](#modelos) do CLI do próprio agente) por um servidor local; quem chama é identificado pela URL, não pelo que o modelo diz. O mesmo servidor dá `request_secret` (veja [Segredos](#segredos)) e `submit_output` (veja [Saída estruturada](#saída-estruturada)).
 - **Tarefa:** um trabalho que um agente (ou o usuário) entrega a outro sem ficar esperando: `delegate` volta na hora, e o resultado chega depois a quem delegou, numa mensagem do motor. Sem destino, `delegate` cria um **agente filho** para a tarefa. Veja [Tarefas e agentes filhos](#tarefas-e-agentes-filhos).
 - **Usuário:** o pseudoagente `user`. Um `send` para ele vira uma mensagem entregue; um `ask` para ele só funciona se o host responder (`onUserAsk`, ou um pedido de pergunta no modo servidor).
 - **Pares:** `peers` limita com quem um agente pode falar. Sem `peers`, ele alcança todos.
@@ -459,12 +465,36 @@ O `ask` rejeita com um `AgentFailure` que carrega os mesmos campos, e o texto di
 | `mode`, `interaction` | Os [modos](#modos) que estão valendo, quando o agente tem `mode` ou `interaction`. |
 | `context` | `usedTokens` e `maxTokens`: quanto da janela de contexto a conversa ocupa. |
 | `limits` | Uma entrada por franquia (`5h`, `7d`): `usedPercent` e `resetsAt`. |
+| `modelKnown`, `effortKnown` | O que o [catálogo de modelos](#modelos) do CLI diz do `model` e do `options.effort` do agente. Postos pelo motor, não pelo agente. |
 
 O custo de cada turno continua em `costUsd` no registro do turno (só o Claude informa). O turno traz também `sessionId`, a conversa em que rodou, e `conversation`, o `id` do registro dessa conversa (veja [Conversas](#conversas)). **É por `conversation` que se agrupam turnos e custo por conversa:** dois tipos de CLI podem dar o mesmo `sessionId` a conversas do mesmo agente. Os dois são gravados assim que se sabe (desde o começo, num turno que retoma uma conversa; no momento em que o CLI diz o id, numa conversa nova), então um turno cortado por uma queda continua dizendo em que conversa rodava.
 
 A lista de comandos chega quando o processo do agente abre, isto é, no primeiro turno, e fica guardada no estado. Um agente novo começa com a lista de outro agente do mesmo CLI, se houver.
 
 **Trocar modelo e opções.** `engine.updateAgent(nome, { model, role, options, mode, interaction })` muda como o agente roda a partir do próximo turno e mantém a conversa. Só muda o que for passado; `null` limpa o campo; `options` é mesclado chave a chave. O processo do agente é reaberto com a configuração nova. No meio de um turno a troca é recusada.
+
+## Modelos
+
+O catálogo de modelos é do CLI instalado, não do agente: um registro `models` por tipo de adaptador (`{ adapter, models, updatedAt }`), com a lista de `AgentModel`:
+
+| Campo | Conteúdo |
+|---|---|
+| `id` | O que se põe em `model`. |
+| `aliases` | Outros nomes que o CLI aceita para o mesmo modelo (no Claude, `opus` também é `claude-opus-5-5`). |
+| `name`, `description` | Para mostrar; cortados em 200 caracteres. |
+| `efforts` | Os valores que `options.effort` aceita com esse modelo, quando o CLI diz; lista vazia quando ele diz que o modelo não aceita nenhum. |
+| `default` | O modelo que o CLI usa quando o agente não pede nenhum. |
+
+**De onde vem.** A sessão de um agente informa o catálogo quando o CLI o anuncia (o Claude, na resposta ao `initialize`; o Codex, por `model/list`), então ele chega no primeiro turno de um agente. Para tê-lo sem agente, `engine.refreshModels(adaptador)` (no servidor, `models.refresh { adapter }`; na CLI, `strelay models`) sobe o CLI só para isso e o encerra: no Claude, o `initialize` sem prompt e sem servidores MCP (`--strict-mcp-config`); no Codex, `initialize` e `model/list`, sem thread. Nenhum turno roda e nenhuma conversa é criada. A sonda não usa nada de nenhum agente (`extraArgs`, `config`, modos, modelo, esforço). Os argumentos do construtor do adaptador vão como estão, como numa sessão: são de quem monta o adaptador no programa, e quem põe ali uma opção que carrega servidores ou configurações escolheu isso também para a sonda (o `strelay` monta os adaptadores sem argumentos extras). Tem prazo de 30 s e mata o processo em todo caminho; o `stop()` a interrompe e espera o processo sair, e Ctrl+C em `strelay models` também (o comando sai com 130; um segundo Ctrl+C espera a mesma parada, não encerra antes). O motor nunca sonda sozinho. Duas chamadas ao mesmo tempo para o mesmo tipo de adaptador compartilham a mesma sonda. O registro é regravado só quando a lista muda. A lista é limitada a 200 modelos diferentes (os repetidos e os que a limpeza descarta não contam); os ocultos do Codex ficam de fora. O que o motor devolve (`refreshModels`, `modelsOf`) é uma cópia. Uma sessão cujo CLI não lista modelos (o Codex que recusa `model/list` como método desconhecido, pelo texto ou pelo código `-32601`; o Claude sem `models` no `initialize`) tira a capacidade `models` do registro do agente; como as outras correções de capacidade, isso vale até o motor parar.
+
+**Conferência.** Um `model` que não está no catálogo, ou um esforço que o catálogo diz que o modelo não aceita, não é recusado (o catálogo pode estar velho, e o CLI é quem decide). O motor só marca no `status` do agente:
+
+- `modelKnown`: o `model` está no catálogo, pelo `id` ou por um dos `aliases` (um `id` exato vem antes de um apelido de outro modelo); sem `model`, vale `true` (o padrão do CLI). Ausente sem catálogo.
+- `effortKnown`: o modelo (o padrão, sem `model`) aceita o `options.effort`. Ausente sem esforço, sem o modelo no catálogo, ou quando o catálogo não diz que esforços o modelo aceita.
+
+Os dois são recalculados quando o agente é criado ou atualizado e quando o catálogo do seu tipo muda; nesse caso, em todos os registros de agente desse tipo que o estado guarda, inclusive os que não estão no motor e os removidos, na mesma gravação do catálogo. Um agente novo de um adaptador que já tem catálogo os recebe na hora, sem esperar o primeiro turno.
+
+**Para os agentes.** A ferramenta `list_models` da ponte devolve o catálogo do tipo de adaptador de quem chama, como está no estado; não dispara sonda e não aceita argumentos.
 
 ## Conversas
 
@@ -494,7 +524,7 @@ Cada conversa de um agente tem um registro `conversation`: `{ id, agent, adapter
 
 ## Estado e eventos
 
-Tudo o que o motor sabe são registros de oito tipos:
+Tudo o que o motor sabe são registros de nove tipos:
 
 | Tipo | O que é | Estados |
 |---|---|---|
@@ -506,6 +536,7 @@ Tudo o que o motor sabe são registros de oito tipos:
 | `commands` | Os comandos que um agente aceita. | trocado quando a lista muda |
 | `conversation` | Uma conversa de um agente (veja [Conversas](#conversas)). | `forgotten` |
 | `task` | Uma tarefa entregue a um agente (veja [Tarefas](#tarefas-e-agentes-filhos)). | `running` → `completed`, `failed`, `interrupted` ou `cancelled`; `delivered` |
+| `models` | Os modelos que o CLI de um tipo de adaptador oferece (veja [Modelos](#modelos)). | trocado quando a lista muda |
 
 - **Evento:** cada mudança gera `{ seq, ts, type, record }` com o registro inteiro depois da mudança, gravado na mesma transação. Aplicar o mesmo evento duas vezes não causa dano.
 - **Ordem:** `seq` cresce de um em um no motor inteiro, inclusive entre reinícios, e os ouvintes (`engine.on`) recebem nessa ordem.
@@ -606,6 +637,7 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 | `session.rename { agent, sessionId, title, adapter? }` | Dá título a uma conversa. |
 | `agent.restore { name }` | Traz de volta um agente removido, como era. |
 | `agent.fork { from, agent }` | Cria um agente com uma cópia da conversa de outro. Veja [Conversas](#conversas). |
+| `models.refresh { adapter }` | Sobe o CLI do adaptador que o servidor conhece por esse nome só para ler os modelos, grava o catálogo e responde `{ models }`. Adaptador desconhecido, sem `listModels`, ou CLI que falha: `rejected`. Veja [Modelos](#modelos). |
 
 **Erros:** `unauthorized`, `incompatible` (o cliente fala outra versão do protocolo; o texto traz as duas), `bad_request`, `rejected` (o motor recusou: agente desconhecido, nome em uso, limite de turnos) e `already_settled` (o pedido já foi respondido, por este ou por outro cliente, ou expirou; ou a mensagem não está mais na fila, ou está entrando num turno).
 
@@ -643,6 +675,7 @@ Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comu
 | `streaming` | Manda o texto e o raciocínio em pedaços. | sim | sim |
 | `usage` | Informa os tokens de cada turno. | sim | sim |
 | `steer` | Recebe uma mensagem no turno em andamento. | sim (CLI com `msg_lifecycle_v1`) | sim |
+| `models` | Informa os modelos do CLI, pela sessão (`onModels`) e sem ela (`listModels`). | sim (`initialize`) | sim (`model/list`) |
 | `attachments` | O que recebe na própria mensagem: `images` (os quatro tipos), `files` (tipos MIME de arquivos) e `steer` (também numa mensagem no meio do turno). O resto vai como caminho. Veja [Anexos](#anexos). | imagens, `application/pdf`, steer | imagens, steer |
 
 **Claude Code.** Um processo `claude -p` com entrada e saída em `stream-json`. Cada turno é uma mensagem escrita no stdin; a interrupção e os pedidos de permissão (`--permission-prompt-tool stdio`) passam pelo mesmo canal. Um processo novo continua a conversa com `--resume`. O adaptador sobe o CLI com `--include-partial-messages` (os pedaços de texto) e `--settings {"showThinkingSummaries":true}`, sem o qual o raciocínio chega vazio; um `--settings` seu em `extraArgs` vem depois e pode desfazer isso. Um bloco que uma interrupção cortou no meio (a CLI o manda marcado como `aborted`) não vira item; os pedaços dele ficam sem item, como os de qualquer bloco que o turno não terminou.
@@ -675,7 +708,8 @@ Implemente `AgentAdapter` (em `src/types.ts`):
 - Um mesmo objeto adaptador pode servir vários agentes (`agent.fork` sem `adapter` usa o da origem, e uma biblioteca pode passar o mesmo a vários `addAgent`). O que ele guarda entre processos é por agente (`input.agent`) ou por conversa, nunca do adaptador inteiro: o Claude guarda por agente o que a linha `init` disse dos comandos; o Codex, por thread, os totais de tokens.
 - `close()` encerra o processo. `alive` vira `false` quando ele morre, e o motor abre outra sessão. `exited` (opcional) resolve quando o processo saiu, por qualquer caminho: o motor não abre outra sessão do mesmo agente antes disso (passado o prazo de graça, chama `close()` de novo para matar a árvore e espera mais um pouco; sem saída, o turno falha). `openJsonl` dá esse sinal em `exited`. Um adaptador sem `exited` não tem o que esperar: o motor abre a sessão seguinte na hora, como antes, e a garantia de um processo por agente não vale para ele.
 - `runCommand(texto, onEvent)` é opcional: roda um comando do próprio CLI no lugar de um turno, ou devolve `undefined` se o CLI não tem esse comando.
-- `input.onStatus(parcial)` e `input.onCommands(lista)` informam ao motor o status e os comandos do agente, a qualquer momento enquanto a sessão está aberta.
+- `input.onStatus(parcial)` e `input.onCommands(lista)` informam ao motor o status e os comandos do agente, a qualquer momento enquanto a sessão está aberta. `input.onModels(lista)` informa os modelos do CLI (o catálogo é do tipo de adaptador, não do agente).
+- `listModels({ cwd, signal?, timeoutMs? })` é opcional (capacidade `models`): sobe o CLI só para ler os modelos e o encerra, sem turno, sem gastar tokens e sem nada do usuário que comece com uma sessão (servidores MCP, hooks, login); sem as opções de nenhum agente. Os argumentos do construtor do adaptador valem para a sonda como para a sessão: não filtre a linha de comando de quem monta o adaptador. Resolve ou rejeita só depois de o processo sair, em todo caminho; `signal` o mata. `probeJsonl` (`src/adapters/process.ts`) faz isso.
 - Para aprovações e perguntas, chame `input.requestApproval(ferramenta, entrada)` e `input.requestUserInput(perguntas)` quando o CLI pedir, e traduza a resposta para o protocolo dele. Os dois só existem quando o host responde pedidos.
 
 `openJsonl` (`src/adapters/process.ts`) cuida do processo, do stdin e das linhas JSON. Na biblioteca, basta passar o adaptador em `addAgent`. Para a CLI e o servidor, registre o nome em `adapters`, em `src/cli.ts`.
@@ -708,6 +742,7 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 | `on(ouvinte)` | Recebe os eventos, em ordem, depois da operação que os causou; devolve a função que cancela. |
 | `onDelta(ouvinte)` | Recebe os pedaços de texto; devolve a função que cancela. |
 | `snapshot()` / `eventsAfter(seq)` / `pruneEvents(n)` | Estado, eventos perdidos e poda do log. |
+| `refreshModels(adaptador)` / `modelsOf(tipo)` | Sobe o CLI só para ler os modelos e grava o catálogo; o catálogo guardado de um tipo de adaptador. Veja [Modelos](#modelos). |
 | `idle()` | Resolve quando não há turno rodando nem mensagem que possa começar; a fila de um agente retido (`held`) não conta. |
 | `sessions()` / `peersOf(nome)` / `hasAgent(nome)` | Consultas. |
 | `recovered` | O que a abertura do estado fechou de uma execução anterior. |
@@ -729,11 +764,12 @@ O Node 24 roda os `.ts` da fonte sem build; o `dist/` existe só para o pacote, 
 |---|---|
 | `src/engine.ts` | O núcleo: filas, turnos, pedidos, recuperação. |
 | `src/store.ts` | Registros e log de eventos em SQLite. |
-| `src/bridge.ts` | Servidor MCP local com `ask`, `send`, `list_agents`, `delegate`, `task_status`, `task_cancel`, `request_secret` e `submit_output`. |
+| `src/bridge.ts` | Servidor MCP local com `ask`, `send`, `list_agents`, `delegate`, `task_status`, `task_cancel`, `list_models`, `request_secret` e `submit_output`. |
+| `src/models.ts` | Limpeza do catálogo de modelos e a conferência de `modelKnown` e `effortKnown`. |
 | `src/schema.ts` | O validador de JSON Schema da saída estruturada. |
 | `src/adapters/` | Claude, Codex e o utilitário de processo. |
 | `src/server.ts`, `src/protocol.ts` | Servidor WebSocket e o seu contrato. |
-| `src/cli.ts` | `strelay run` e `strelay serve`. |
+| `src/cli.ts` | `strelay run`, `strelay serve` e `strelay models`. |
 | `test/` | Testes e as CLIs falsas (`test/fixtures`). |
 | `TASKS.md` | Histórico das tarefas e notas técnicas de cada uma. |
 | `AGENTS.md` | Guia para agentes de código que trabalham neste repositório. |
@@ -741,6 +777,7 @@ O Node 24 roda os `.ts` da fonte sem build; o `dist/` existe só para o pacote, 
 ## Limitações conhecidas
 
 - Testado só no Windows 11.
+- Windows: um CLI que sai sozinho pode deixar processos filhos dele para trás. O motor só mata a árvore enquanto a raiz vive; depois que ela saiu, não há mais árvore para alcançar pelo PID.
 - O servidor é local: escuta em 127.0.0.1 e a segurança é um token. Não foi pensado para rede.
 - Um servidor atende uma pasta de estado. Projetos diferentes sobem cada um o seu, com seu próprio `--dir`.
 - Só há adaptadores para Claude Code e Codex.

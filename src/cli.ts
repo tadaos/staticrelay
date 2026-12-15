@@ -8,6 +8,7 @@ import { ClaudeAdapter } from './adapters/claude.ts';
 import { CodexAdapter } from './adapters/codex.ts';
 import { Engine } from './engine.ts';
 import { PROTOCOL_VERSION, type ConnectionFile } from './protocol.ts';
+import { modelsCommand } from './cli-models.ts';
 import { createRenderer, short } from './render.ts';
 import { terminalReader } from './terminal.ts';
 import { startServer } from './server.ts';
@@ -72,7 +73,12 @@ Ctrl+C interrompe os turnos em andamento; Ctrl+C de novo encerra.
                  um segredo e recusado na hora
   --token-stdin  le o token de acesso da primeira linha do stdin e encerra
                  quando o stdin fechar; sem isso, gera um token e o grava com
-                 a porta em <pasta>/.relay/server.json`;
+                 a porta em <pasta>/.relay/server.json
+
+     strelay models <claude|codex>
+
+  Sobe o CLI do adaptador so para ler os modelos que ele oferece e o encerra:
+  nenhum turno roda e nenhum token e gasto. Mostra a lista; nada e gravado.`;
 
 const DECISIONS = '[s] sim  [t] sempre nesta sessao  [n] nao (pode dar o motivo: "n use outro arquivo")  [c] cancelar o turno';
 
@@ -281,8 +287,9 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
   // Whoever started us reads the port here.
   console.log(JSON.stringify({ listening: server.port }));
 
-  process.once('SIGINT', finish);
-  process.once('SIGTERM', finish);
+  // Not once: a second signal during the shutdown waits for it instead of ending the process.
+  process.on('SIGINT', finish);
+  process.on('SIGTERM', finish);
   // Started by another program: when it goes away, so do we.
   if (flags['token-stdin']) input.once('close', finish);
   await finished;
@@ -309,6 +316,9 @@ async function main(): Promise<number> {
   });
   const [command, configArg, ...rest] = positionals;
   if (command === 'serve') return serve(configArg, values);
+  if (command === 'models') {
+    return modelsCommand(configArg, adapters, { log: console.log, error: console.error, signals: process, usage: USAGE });
+  }
   const prompt = rest.join(' ');
   if (command !== 'run' || !configArg || !prompt) {
     console.error(USAGE);

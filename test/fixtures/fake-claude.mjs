@@ -74,6 +74,12 @@
 // any other is answered with "ran <prompt>".
 // It lists its commands in the answer to `initialize` and in the init line,
 // reports a quota before each answer and its context on request.
+// The answer to `initialize` lists models too: three, or with --models=alt another one, with
+// --models=many 5000 of them with long texts, with --models=junk a text instead of a list, with
+// --models=none no list. --mute-initialize never answers it, --refuse-initialize refuses it,
+// --exit-on-initialize exits without answering, --garbage-initialize answers only with lines that
+// are not the answer (text, and JSON of another request). --stdin-log=<file> appends to <file> the
+// command line, as it starts, and every line that comes in.
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { appendFileSync, readFileSync } from 'node:fs';
@@ -190,8 +196,41 @@ const logInput = (message) => {
   appendFileSync(inputLog, `${JSON.stringify({ uuid: message.uuid, during: current !== undefined, blocks })}\n`);
 };
 
+const stdinLog = process.argv.find((arg) => arg.startsWith('--stdin-log='))?.slice(12);
+if (stdinLog) appendFileSync(stdinLog, `${JSON.stringify({ argv: process.argv.slice(2), pid: process.pid })}\n`);
+const modelsArg = process.argv.find((arg) => arg.startsWith('--models='))?.slice(9);
+const models =
+  modelsArg === 'none'
+    ? undefined
+    : modelsArg === 'junk'
+      ? 'junk'
+      : modelsArg === 'many'
+        ? Array.from({ length: 5000 }, (_, i) => ({ value: `m-${i}`, displayName: 'x'.repeat(10000), description: 'y'.repeat(10000) }))
+        : modelsArg === 'alt'
+          ? [{ value: 'fake-sonnet', resolvedModel: 'fake-sonnet-1', displayName: 'Fake Sonnet', supportsEffort: true, supportedEffortLevels: ['medium'] }]
+          : [
+              { value: 'default', resolvedModel: 'fake-opus-1', displayName: 'Default (recommended)', description: 'Fake Opus', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
+              { value: 'fake-opus', resolvedModel: 'fake-opus-1', displayName: 'Fake Opus', supportsEffort: true, supportedEffortLevels: ['low', 'high'] },
+              { value: 'fake-haiku', resolvedModel: 'fake-haiku-1', displayName: 'Fake Haiku', description: 'Fast' },
+            ];
+
 createInterface({ input: process.stdin }).on('line', (line) => {
+  if (stdinLog) appendFileSync(stdinLog, `${line}\n`);
   const message = JSON.parse(line);
+  if (message.type === 'control_request' && message.request.subtype === 'initialize') {
+    if (process.argv.includes('--mute-initialize')) return;
+    if (process.argv.includes('--exit-on-initialize')) process.exit(4);
+    if (process.argv.includes('--refuse-initialize')) {
+      send({ type: 'control_response', response: { subtype: 'error', request_id: message.request_id, error: 'not now' } });
+      return;
+    }
+    if (process.argv.includes('--garbage-initialize')) {
+      process.stdout.write('not json at all\n{"half": \n');
+      send({ type: 'control_response', response: { subtype: 'success', request_id: 'someone-else', response: { models: [] } } });
+      send({ type: 'control_response' });
+      return;
+    }
+  }
   if (inputLog && message.type === 'user') logInput(message);
   if (message.type === 'control_response') {
     const responseLog = process.argv.find((arg) => arg.startsWith('--response-log='))?.slice(15);
@@ -231,6 +270,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
               { name: 'doctor', description: 'Checks the installation' },
             ],
             ...(process.argv.includes('--no-initial-mode') ? {} : { current_permission_mode: permissionMode }),
+            ...(models === undefined ? {} : { models }),
           }
         : { totalTokens: 1000 * turns, maxTokens: 200000 };
     const answer = () => {

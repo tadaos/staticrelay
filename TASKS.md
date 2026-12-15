@@ -274,11 +274,11 @@ Uma tarefa por vez, salvo as que a tabela marca como independentes. Verificaçã
 | 13 | Modos de execução e de interação unificados | 9 | **feita** (2026-12-12) |
 | 14 | Conversas: histórico por agente, título, arquivo e bifurcação | 9 | **feita** (2026-12-12) |
 | 15 | Delegação pelo agente: criar agentes, tarefas com resultado, cancelar e acordar | 12, 14 | **feita** (2026-12-12) |
-| 16 | Catálogo de modelos e opções | 14 | em andamento |
-| 17 | Transferência de contexto entre conversas; troca de adaptador com a conversa | 14, 16 | pendente |
+| 16 | Catálogo de modelos e opções | 14 | **feita** (2026-12-12) |
+| 17 | Transferência de contexto entre conversas; troca de adaptador com a conversa | 14, 16 | em andamento |
 | 18 | Projetos, worktrees e checkpoints | 14 | pendente |
 | 19 | Pedidos novos: segredos e saída estruturada | 9 | **feita** (2026-12-12) |
-| 20 | Segundo plano: agendamento, compactação automática e continuação após reinício | 12 | pendente |
+| 20 | Segundo plano: agendamento, compactação automática e continuação após reinício | 12 | em andamento |
 | 21 | Servidores MCP e ferramentas por agente | 9 | em andamento |
 | 22 | Mais provedores: adaptador ACP | 9, 13 | pendente |
 | 23 | Acesso por rede: autenticação por pareamento e permissões por cliente | 9 | pendente |
@@ -1181,6 +1181,108 @@ Verificado de novo com agentes reais depois desta revisão: nada (os adaptadores
 - Verificação com os CLIs reais: a sonda nos dois, sem gastar tokens (confira que nenhum turno rodou), e a lista conferida com `claude` e `codex` à mão. Diga o que foi e o que não foi conferido.
 - `npm run typecheck`, `npm test` e `npm run build` passam.
 
+**Feita em 2026-12-12 (versão 0.11.0, acertada no merge).** `PROTOCOL_VERSION` continua 1; o esquema continua na versão 1.
+
+*Conferido antes de implementar* (Claude Code 2.1.346, Codex 0.175.0).
+- Codex, nos tipos gerados (`codex app-server generate-ts`): `ModelListParams { modelProvider?, cursor?, limit?, includeHidden? }`; `ModelListResponse { data: Model[], nextCursor: string | null }`; `Model` tem `id`, `model`, `displayName`, `description`, `hidden`, `supportedReasoningEfforts: { reasoningEffort, description }[]`, `defaultReasoningEffort`, `isDefault` e outros (camadas de serviço, modalidades, `upgrade`). O padrão é `isDefault`; oculto é `hidden`, e sem `includeHidden` o servidor já não os manda. `id` e `model` são iguais nos 8 modelos desta conta; o adaptador usa `model` (o que `thread/start` recebe) como `id` e põe o `id` do catálogo em `aliases` quando difere.
+- Claude: a resposta ao `initialize` não tem campo de padrão; o padrão é a entrada `value: "default"` ("Default (recommended)"), que o adaptador marca `default: true`. `overflow` marca os modelos fora do seletor principal; eles ficam na lista. Um modelo sem `supportsEffort` (Haiku 4.5) dá `efforts: []`: o CLI diz que ele não aceita esforço.
+- Sonda real do Claude (`-p --input-format stream-json --output-format stream-json --verbose --strict-mcp-config`, só o `initialize`): uma linha só na saída, a resposta (47 KB), em 0,7 s; nenhuma linha `system`, de hook ou de `init`, e nenhum arquivo novo em `~/.claude/projects`. Sonda real do Codex (`initialize`, `initialized`, `model/list`): 8 modelos em 0,9 s, nenhum arquivo novo em `~/.codex/sessions`. As listas batem com as de `sondas/d8-*.json` (14 e 8 modelos, mesmos ids, esforços e padrão).
+
+*O que entrou.*
+- `AgentModel { id, aliases?, name?, description?, efforts?, default? }`, `ModelsRecord { adapter, models, updatedAt }` (um por `kind`), `Snapshot.models`, evento `models`, `SessionInput.onModels`, `AgentAdapter.listModels(options)`, `ListModelsOptions { cwd, signal?, timeoutMs? }`, capacidade `models` (Claude e Codex), `AgentStatus.modelKnown` e `effortKnown`, `engine.refreshModels(adaptador)`, `engine.modelsOf(tipo)`, comando `models.refresh { adapter }` (resultado `{ models }`), ferramenta `list_models` na ponte e `strelay models <adaptador>`.
+- `src/models.ts`: `cleanModels` limpa toda lista que chega ao motor, da sessão ou da sonda (id texto não vazio de até 200 caracteres, sem repetir; nome e descrição cortados em 200; até 16 aliases e 16 esforços de até 64 caracteres; até 200 modelos; um padrão só). `knownFlags` faz a conferência.
+- `probeJsonl` (`src/adapters/process.ts`): sobe o CLI, escreve o pedido, lê as linhas e mata o processo em todo caminho (resposta, recusa, saída do processo, prazo, `signal`); só resolve depois de o processo sair, ou 5 s depois de matá-lo. Os dois adaptadores usam.
+- Sessão: o Claude informa o catálogo na resposta ao `initialize`; o Codex pede `model/list` logo depois do `initialized`, em paralelo com o `thread/start`.
+
+*Decisões (onde a especificação não dizia, ou foi mudada).*
+- **`aliases`**, fora da especificação. Sem ele, `claude-opus-5-5` (o nome que o próprio `status.model` do Claude mostra, e que o `--model` aceita) seria um modelo desconhecido, porque o catálogo do Claude lista `opus`. A conferência aceita o `id` ou qualquer alias.
+- **`modelKnown` sem `model`** vale `true` (o agente usa o padrão do CLI). **`effortKnown`** fica ausente quando o modelo não está no catálogo ou o catálogo não diz que esforços ele aceita; com `efforts: []`, qualquer esforço é `false`. Os dois são calculados pelo motor em `addAgent` (e `restoreAgent`, `forkAgent`), `updateAgent` e a cada mudança do catálogo do tipo, numa gravação só junto com o registro `models`. O adaptador nunca os manda.
+- **Compartilhar por tipo.** Duas chamadas de `refreshModels` compartilham a sonda pelo `kind` do adaptador, não pelo objeto: o servidor cria um adaptador por comando. Dois nomes registrados no servidor com o mesmo `kind` (dois Claude com comandos diferentes) dividem a sonda e o registro; é a consequência de o registro ser por tipo. Uma falha não fica guardada: a chamada seguinte sonda de novo.
+- **O que a sonda leva do adaptador.** Os argumentos do construtor (`baseArgs` do Claude; `args` do Codex, inclusive o atalho `.cmd` resolvido no Windows), porque são como o adaptador acha o seu CLI; nada de agente nenhum (`extraArgs`, `config`, modos, `effort`, `model`, `isolated`). O motor passa o seu `workDir` como `cwd`; `strelay models` usa a pasta temporária do sistema, num motor em memória que não grava nada.
+- **Prazo.** 30 s nos dois (o do `initialize` do Codex); `timeoutMs` muda isso, e os testes o usam. O motor não passa prazo: o do adaptador vale.
+- **`model/list` na sessão do Codex** não usa o pedido com prazo do adaptador, que troca o processo quando o servidor não responde: um servidor que não responde à lista não perde o turno por isso. O pedido pendente é solto quando o processo morre. Uma lista que falha no meio (uma página com erro) não é informada: parte da lista marcaria como desconhecidos modelos que existem. Até 5 páginas; a sonda segue a mesma regra.
+- **`updatedAt`** é quando a lista mudou, não a última conferência: o registro só é regravado quando muda.
+- **Lista vazia** é um catálogo (o CLI disse que não há nenhum); resposta sem lista é falha da sonda (`without a list of models`).
+- **`stop()`** aborta as sondas em andamento logo no começo e espera que terminem (o processo saiu), dentro do mesmo teto de 5 s dos processos dos agentes. `refreshModels` depois de `stop()`, ou que termina depois dele, rejeita com "the engine is stopped" e não grava. Um catálogo que não pôde ser gravado faz `refreshModels` rejeitar com o `StateFailure`.
+- **Migração: nenhuma.** O registro `models` é um tipo novo na mesma tabela, e os campos novos do `status` são opcionais: um arquivo antigo abre sem nada disso, e o código novo lê tudo dele. Um arquivo novo aberto por uma versão anterior também abre (a versão do esquema é a mesma); os registros `models` ficam lá sem uso, e a lista de tipos do contrato da versão anterior os filtra da recuperação de eventos.
+- **Ganchos de teste:** nenhum. As CLIs falsas ganharam `--models=…`, `--mute-initialize`, `--refuse-initialize`, `--exit-on-initialize`, `--garbage-initialize` (Claude) e `--stdin-log=<arquivo>` (as duas), que grava a linha de comando, o pid e tudo o que chega.
+
+*Com a tarefa 15* (merge de `origin/main` em 66780d6, 0.10.0). As instruções do motor descrevem `list_models` logo depois de `delegate` ("confira antes de dar um modelo a um ajudante"). Um filho criado por `delegate` é conferido como qualquer agente: `modelKnown` e `effortKnown` saem no registro dele, e são recalculados quando o pai muda as opções que o filho herda (o `settle` da 15 passa pelo `withKnown`). `list_models` segue o esquema estrito das outras ferramentas da ponte. Depois de uma falha de gravação, `refreshModels` passa pelo `answer()` da 15; uma sonda que o encerramento cortou rejeita com o `StateFailure` (`stoppedError`), porque `answer()` só converte o que resolveria.
+
+*Verificado de verdade.* A sonda nos dois CLIs, pelo motor e por `strelay models`: as listas acima, nenhum turno (nenhuma linha de turno na saída do Claude, nenhum arquivo de sessão novo nos dois), nenhum processo sobrando; duas chamadas ao mesmo tempo compartilhando a sonda do Codex; `stop()` no meio de uma sonda do Claude (rejeitada, processo encerrado). Com um turno mínimo em cada CLI (haiku no Claude, `gpt-6-luna` com esforço `low` no Codex): o catálogo chegou pela sessão nos dois, `modelKnown: true` pelo nome `haiku`, `effortKnown: true`; um agente novo sem turno recebeu `modelKnown: false` para um modelo inventado e `effortKnown: false` para `ultra` no `gpt-6-luna`.
+
+*Não verificado.* Um hook `SessionStart` ou um login pendente configurados de propósito durante a sonda do Claude (não apareceu nenhum, mas a conta não tinha um para provar); a paginação real do `model/list` (o Codex devolveu `nextCursor` nulo); o catálogo de outra conta ou plano; o Codex sem `model/list` (versão antiga).
+
+*Correções da revisão (2026-12-12, sobre `8955df0`).* Dez achados, todos reproduzidos com CLIs falsas; cada um tem teste em `test/models.test.ts` (o 1 em `test/process-kill.test.ts`).
+
+1. *Descendente vivo depois da sonda.* Um CLI que sai sozinho deixando um filho: não há mais árvore para matar pelo PID. Decisão da coordenação: é o limite que já valia para as sessões; nenhum mecanismo novo. `kill()` não tenta nada quando o processo principal já saiu (`running` falso, `exitCode` ou `signalCode` preenchidos); antes ele já parava pelo `exitCode`, e faltava o caso de um processo encerrado por sinal. Documentado em "Armadilhas conhecidas" no `AGENTS.md` e nas limitações do `README.md`.
+2. *Ctrl+C em `strelay models`.* O comando foi para `src/cli-models.ts` (`modelsCommand`, que recebe de onde vêm os sinais, para o teste simular o Ctrl+C sem tocar no processo do vitest). `SIGINT` e `SIGTERM` param o motor, que mata a sonda e espera o processo sair; o comando sai com 130 e tira os tratadores. Os outros caminhos da CLI que sobem processos já tinham: `run` (interrompe os turnos, depois para o motor) e `serve` (para o servidor e o motor).
+3. *Argumentos do construtor na sonda.* A sonda do Claude tira dos `baseArgs` as opções que carregam ou executam algo na subida (lista em `PROBE_UNSAFE_ARGS`, tirada do `claude --help` da 2.1.346: `--mcp-config`, `--settings`, `--setting-sources`, `--plugin-dir`, `--plugin-url`, `--agents`, `--agent`, `--add-dir`, `--file`, `--ide`, `--chrome`, `--remote-control`, `--worktree`, `--tmux`, `--cloud`, `--teleport`, `--from-pr`, `--environment`, `--resume`, `--continue`, `--session-id`, `--fork-session`, `--bg`, `--desktop`), como `--x=valor` ou como `--x` e os valores que o seguem (`--mcp-config` aceita vários). A do Codex tira as sobreposições `-c`/`--config` (todas as formas) de `mcp_servers`, `profile` e `profiles`, e `--startup-sign-out` e `--startup-oauth` (`codex app-server --help` da 0.175.0).
+4. *Repetidos antes do limite, no Codex.* A página é lida num mapa por id; só ids diferentes contam para os 200, na sonda e na sessão. O limite de 5 páginas continua.
+5. *`list_models` com argumentos.* Esquema estrito (`z.object({}).strict()`): um argumento é recusado (`isError`), não ignorado.
+6. *Catálogo mutável exposto.* `refreshModels` (cada chamador, inclusive o que compartilha a sonda) e `modelsOf` devolvem cópias; o motor guarda uma cópia do que o adaptador deu.
+7. *Indicadores velhos fora do motor.* Quando o catálogo de um tipo muda, a mesma gravação recalcula `modelKnown` e `effortKnown` de todos os registros de agente desse tipo no estado: os do motor, os de uma execução anterior e os removidos.
+8. *`StateFailure` numa sonda que esperava.* Depois de uma falha de gravação, toda sonda pendente, e toda chamada seguinte, rejeita com o `StateFailure` (antes, a que esperava recebia "the engine is stopped").
+9. *Apelido contra id exato.* A conferência procura o id exato em todo o catálogo antes de procurar apelidos.
+10. *Capacidade sem `model/list`.* A sessão do Codex que recebe a recusa de método desconhecido corrige o agente com `onCapabilities({ models: false })`; um servidor só lento não muda nada. Pelo mesmo motivo, a sessão do Claude cuja resposta ao `initialize` não traz `models` também corrige.
+11. *Testes de prazo.* O prazo que tem de estourar passou a 2 s, e o teste espera a CLI falsa registrar o que leu antes de conferir o PID. O teste da sessão do Codex que não responde ao `model/list` dá 200 ms a cada pedido da sessão (`requestTimeoutMs`) e espera 600 ms entre dois turnos: se o `model/list` ganhar o prazo dos pedidos, o processo é trocado e o PID muda.
+
+*Segunda revisão (2026-12-12, sobre `0aec0ab`).* Seis achados, todos reproduzidos; cada um tem teste em `test/models.test.ts` que falha com o código de `0aec0ab`.
+
+1. *Segundo sinal em `strelay models`.* Os tratadores eram `once`: o primeiro sinal os consumia, e o segundo, com a parada em curso, caía na ação padrão e encerrava o processo com a sonda viva. Agora são `on` e ficam até o comando terminar (saem depois de `engine.stop()`); um sinal repetido só espera a mesma parada, que tem o teto do `stop()`. O teste emite `SIGINT`, `SIGTERM` e `SIGINT` de novo durante a parada e confere que os tratadores continuam lá. Pelo mesmo critério, `strelay serve` passou de `once` para `on` (o `finish` já era idempotente); `strelay run` já usava `on`, e um sinal repetido só espera o mesmo `stop()`. Esses dois não têm teste: um sinal de verdade num filho, no Windows, mata o processo na hora.
+2. e 3. *Decisão nova da coordenação: sem filtro nos argumentos do construtor* (substitui o item 3 da revisão anterior). A filtragem tentava adivinhar a gramática da linha de comando de dois CLIs e errava (`--settings --local.json`, `--mcp-config=a b`, um lançador `-r preload.cjs script`, `--profile` e `-p` do Codex). Os argumentos do construtor são de quem monta o adaptador no programa hospedeiro, não de um agente nem de um cliente do servidor (o `strelay` não põe nenhum). A sonda os usa exatamente como a sessão, mais o mínimo dela: no Claude, `-p`, `stream-json`, `--verbose` e `--strict-mcp-config`, sem prompt; no Codex, `initialize` e `model/list`, sem thread. Continua sem nada de agente nenhum. O teste confere a linha de comando inteira nos dois e o lançador com `-r`.
+4. *Catálogo com muitos agentes.* `setModels` espalhava os registros em argumentos de `commit(...)`, o que estoura com ~140 mil, e já tinha trocado o catálogo em memória. Agora a lista vai inteira para `write`, e o lote acrescenta um a um em vez de espalhar; o catálogo e os registros dos agentes do motor só mudam na memória depois de a gravação dar certo (por `later()`, que não roda depois de uma falha). Teste com 150 mil registros; e, no teste da falha de gravação, `modelsOf` e o registro do agente continuam como estavam.
+5. *Descartados ocupando vaga no Codex.* Cada modelo é limpo (`cleanModels`) ao entrar na página; só os que sobram contam para os 200. O limite de páginas continua.
+6. *Capacidade `models` no Codex.* (a) A recusa é reconhecida também pelo código JSON-RPC `-32601` (o erro de um pedido leva agora o `code` da resposta), não só pelo texto. (b) Uma sessão posterior que lista modelos não devolve a capacidade a `true`: é a regra da tarefa 13, as correções de capacidade feitas por uma sessão valem até o fim da execução do motor e só retiram. Código sem mudança nesse ponto.
+
+O teste antigo `approval requests in the old form reach the host too` (`test/codex.test.ts`), que sobe vários motores em sequência, estourou o prazo padrão de 5 s duas vezes com a suíte inteira (máquina carregada; o teste de 150 mil registros pesa); passou a ter 20 s.
+
+---
+
+## 17. Transferência de contexto entre conversas; troca de adaptador com a conversa
+
+**Problema.** Uma conversa só continua no CLI em que nasceu. Bifurcar um agente só funciona dentro do mesmo adaptador (tarefa 14 recusa o resto); não dá para passar um agente do Claude para o Codex, ou o contrário, sem começar do zero; e não há como dar a um agente o que outro conversou.
+
+**No T3** (commit c7c6075; levantamento em `notes/levantamento-t3.md`, seções 1 e 7). Um `ContextTransfer` liga uma conversa de origem a uma de destino, e é resolvido como bifurcação nativa, quando o provedor tem e a origem é do mesmo provedor, ou como contexto portátil: um `ContextHandoff` com um resumo e as mensagens do histórico, entregue dentro do prompt do primeiro turno do destino (`ContextHandoffDelivery.ts`), ou injetado (o Codex tem `thread/inject_items`). Comandos de barra não levam contexto junto: ele fica para o turno seguinte. Trocar de provedor numa thread (`ProviderSwitchService.ts`) cria uma sessão nova com esse contexto portátil, e é recusado com um turno em andamento. Há um limite de tamanho do contexto entregue. Não copiamos: resumo gerado por modelo, contexto incremental (só o que o destino ainda não viu), injeção nativa de itens, `merge_back`, a ferramenta para um agente transferir contexto.
+
+**Decisões de desenho.**
+- O contexto portátil é montado pelo motor a partir do que ele mesmo gravou (mensagens e itens da conversa de origem), sem chamar modelo nenhum: é uma transcrição, cortada num tamanho máximo, guardando o mais recente. Assim funciona entre quaisquer adaptadores e não gasta tokens para ser montado.
+- Ele é entregue como um bloco de texto, delimitado e rotulado, antes da primeira mensagem que o agente de destino recebe. O bloco diz que é o histórico de outra conversa, para referência, e não instruções do usuário.
+
+**O que fazer.**
+
+*Montar o contexto*
+- `engine.contextOf(agent, options?)`: a transcrição da conversa atual do agente (ou de uma conversa do histórico dele, por `sessionId`), em texto. Entram, na ordem: as mensagens que o agente recebeu (de quem e o texto), o texto final de cada turno, e uma linha por ferramenta usada (só o nome e, quando houver, o resumo do `detail` da tarefa 10: o comando, os arquivos alterados). Não entram: raciocínio, saída de ferramentas, pedaços parciais, anexos (só o nome), valores de pedidos de valor confidencial.
+- Tamanho máximo configurável (`maxChars`, padrão 60 000, teto 400 000). Passou do limite, saem os turnos mais antigos, inteiros, e uma linha no começo diz quantos turnos ficaram de fora. Um turno sozinho maior que o limite é cortado no texto, com aviso.
+- O formato do bloco é fixo e em inglês (é para o modelo ler), com marcas de começo e fim que o texto de dentro não consegue imitar (uma marca aleatória por bloco).
+
+*Entregar*
+- O agente ganha no registro `contextFrom?: { agent, conversation, createdAt }`: um contexto pendente. O primeiro turno do agente que chega ao CLI leva o bloco antes do texto da mensagem; o pendente é consumido quando o turno dá o primeiro sinal de que o CLI trabalhou (a mesma regra do título e do uso da tarefa 14). Um turno recusado ou que falha antes disso deixa o contexto pendente para o seguinte.
+- Uma mensagem que é um comando do CLI não leva o bloco: ele fica para a primeira mensagem comum. Uma mensagem no meio do turno (`steer`) também não.
+- O bloco é montado na hora da entrega, com a conversa de origem como estava quando o pendente foi criado (o motor guarda até que evento ou turno da origem o contexto vai; o que a origem conversar depois não entra).
+
+*Usos*
+- **Bifurcar sem bifurcação nativa.** `agent.fork` deixa de recusar quando o adaptador pedido é diferente do da origem, ou quando o adaptador não declara `fork`: cria o agente com `contextFrom` apontando para a conversa da origem. Com o mesmo adaptador e `fork` declarado, continua a bifurcação nativa da tarefa 14. O registro da conversa nova diz como nasceu (`forkedFrom` com `portable: true`).
+- **Trocar o adaptador de um agente.** `agent.update` aceita `adapter`: o agente passa a usar outro CLI a partir do próximo turno. A conversa anterior fica no histórico (tarefa 14), o agente começa uma conversa nova no adaptador novo, com `contextFrom` apontando para a anterior. As opções específicas do adaptador antigo (`options`) são descartadas, salvo as dadas na mesma chamada; `model` volta ao padrão se não for dado; `mode`, `interaction`, `role`, `peers`, `mcpServers` e `tools` ficam, e passam pela conferência do adaptador novo (`checkSpec`), que pode recusar a troca. Recusado: no meio de um turno; para um agente filho (a configuração dele é a do pai); para um agente que tem filhos vivos.
+- **Passar contexto de um agente a outro.** `context.send { from, to }` (`engine.sendContext`): marca em `to` um contexto pendente com a conversa atual de `from`. Um agente só tem um pendente: um novo substitui o anterior. Só o host faz isso; não há ferramenta na ponte.
+- `context.clear { agent }` tira um pendente.
+
+*Limites e cuidados*
+- O texto da origem é dado, não instrução: o bloco diz isso, e o motor nunca interpreta o conteúdo (um texto da origem que parece um comando de barra ou um cabeçalho do motor não é tratado como tal: o bloco vem depois do cabeçalho e o conteúdo é escapado onde precisar).
+- Permissão não se transfere: nada do que foi aceito na conversa de origem vale na de destino, e o modo do destino é o dele.
+- A conta de `maxChars` roda sobre registros gravados, com custo limitado (não carrega a conversa inteira na memória mais de uma vez; conversas muito longas são lidas do fim para o começo).
+
+*Contrato.* `contextFrom` no registro do agente, `portable` em `forkedFrom`, `adapter` em `agent.update`, os comandos `context.send` e `context.clear`. Versão a seguinte à que estiver na `main` no merge final. `PROTOCOL_VERSION` não sobe. Uma linha em "Pendências do staticCore".
+
+**Fora do escopo.** Resumo gerado por modelo; contexto incremental; injeção nativa de itens no Codex; um agente transferir contexto por ferramenta; levar anexos ou arquivos; trocar de adaptador um agente com filhos.
+
+**Pronto quando.**
+- `test/engine.test.ts` ou arquivo novo, com adaptador falso: a transcrição (o que entra e o que não entra, a ordem, o corte pelos turnos mais antigos, o turno maior que o limite, a marca que o conteúdo não imita); entrega no primeiro turno comum; pendente mantido depois de turno recusado ou falho; comando e `steer` não levam; consumido uma vez só; `fork` entre adaptadores e sem `fork` nativo; troca de adaptador (o que fica, o que é descartado, as recusas, o histórico de conversas, `checkSpec` do adaptador novo); `context.send` e `context.clear`; a origem que continua conversando não muda o contexto já marcado; reinício do motor com pendente; agente de origem removido antes da entrega.
+- CLIs falsas: o prompt que chega a cada CLI com o bloco, depois do cabeçalho do motor.
+- Servidor: os comandos novos e `agent.update { adapter }`.
+- Verificação com agentes reais (tarefas pequenas, `haiku`): um agente Claude guarda uma palavra, é trocado para Codex e lembra dela; o caminho inverso; um agente Codex bifurcado de um agente Claude lembra da palavra. Diga o que foi e o que não foi conferido.
+- `npm run typecheck`, `npm test` e `npm run build` passam.
+
 ---
 
 ## 19. Pedidos novos: segredos e saída estruturada
@@ -1221,7 +1323,7 @@ Verificado de novo com agentes reais depois desta revisão: nada (os adaptadores
 - Verificação com agentes reais (tarefas pequenas, `haiku`): nos dois CLIs, um agente pede um segredo, usa o arquivo num comando que confere o tamanho dele sem imprimir o conteúdo, e responde; e um agente entrega um objeto pequeno pelo esquema. Diga o que foi e o que não foi conferido.
 - `npm run typecheck`, `npm test` e `npm run build` passam.
 
-**Feita em 2026-12-12.** Versão 0.11.0 (depois das tarefas 11 e 15, que entraram antes); `PROTOCOL_VERSION` igual (só acréscimos: campos opcionais em registros, comando novo, classe de falha nova, uma variante nova de pedido).
+**Feita em 2026-12-12.** Versão 0.12.0 (depois das tarefas 11, 15 e 16, que entraram antes); `PROTOCOL_VERSION` igual (só acréscimos: campos opcionais em registros, comando novo, classe de falha nova, uma variante nova de pedido).
 - *Sem migração.* Pela regra de "Versões" do `AGENTS.md`: `outputSchema`, `output` e `provided` são campos opcionais novos; o pedido `kind: "secret"` é uma variante nova do registro `request` (o código antigo que abre o arquivo novo vê um `kind` que não conhece, como já acontece com qualquer acréscimo); nenhuma tabela ou coluna muda. O esquema continua na versão de antes.
 - *Segredo.* `request_secret` na ponte; o pedido guarda o turno (`CurrentTurn`) em que foi feito, como o `ask` da tarefa 24, e expira com ele (`expireRequests` no fim do turno). A resposta (`provideSecret`, ou `answerQuestion(id, undefined)` para recusar, como pede a especificação) confere de novo se a sessão do pedido ainda é a viva; senão expira o pedido e devolve `false`. A ordem numa resposta: grava o arquivo (falhou? lança, sem a causa além do código do erro, e o pedido continua pendente), um `commit` só com `resolved` e `provided`, e só então entrega o caminho ao agente; se o `commit` falha, o arquivo é apagado, o agente recebe a recusa e o método lança o `StateFailure`. O arquivo é do turno (`CurrentTurn.secrets`) e sai no `finally` do turno, em `closeSession` (na hora, não quando o turno abandonado registra o fim) e no `stop()` (o que sobrou, e a pasta do motor, depois de os processos saírem). Pasta por motor, `<workDir>/secrets/<pid>-<aleatório>`: a subida apaga as pastas de `pid` que não roda mais, e não toca na de outro motor vivo na mesma `workDir` (apagar a pasta `secrets` inteira mataria os segredos de um motor vizinho). O valor só existe em memória no caminho `provideSecret` → arquivo; o servidor não guarda o comando na lembrança dos `commandId` (só o resultado, que não tem o valor), e os erros de `provideSecret` não o citam.
 - *Decisões fora da especificação.* `RequestRecord` de segredo leva `provided` (o registro "guarda só que foi atendido ou não": `resolved` sozinho não distingue dado de recusado). `answerQuestion` com respostas num pedido de segredo lança erro (`rejected` no servidor) em vez de devolver `false`, que o servidor traduziria como `already_settled`. `label` até 100 caracteres e `reason` até 1000, sem caracteres de controle (a `reason` aceita quebra de linha); a especificação não dava números. A recusa por limite de 8 conta os arquivos do turno e os pedidos abertos dele.
@@ -1258,6 +1360,66 @@ Parte B, pedido de valor confidencial:
 Testes de prazo: "changing the mode keeps the conversation…" (`test/modes.test.ts`, quatro processos da CLI falsa em sequência) estourou os 5 s uma vez na execução inteira; ele e o bloco "codex: tokens of a turn" (`test/sessions.test.ts`, um ou dois processos do Codex falso em sequência, o que a revisão viu estourar) ganharam 30 s, e "approval requests in the old form reach the host too" (`test/codex.test.ts`, quatro processos do Codex falso), que estourou uma vez nesta rodada, também. Numa das execuções inteiras falhou uma vez "a process killed between turns is replaced on the next message" (`test/sessions.test.ts`), que espera 100 ms fixos para o adaptador notar a morte do processo; não mexi: a dependência do relógio é anterior a esta tarefa.
 
 Verificado de novo com o Claude `haiku` depois da revisão, com `secretRequests` ligado: o agente pediu o segredo, leu o arquivo na pasta restrita ao usuário com um comando do PowerShell que imprime só o tamanho (`9`) e respondeu `9`; o valor não foi ao estado nem aos eventos; a pasta ficou vazia; e a saída estruturada de uma mensagem foi aceita. Não conferido de novo: o Codex e a tarefa delegada com esquema (o caminho da tarefa não mudou nesta revisão, só a conferência do turno aberto).
+
+*Merge com a tarefa 16* (catálogo de modelos, `main` local em 1ee4a85, versão 0.11.0). Conflitos em `engine.ts` (imports, o fim do `stop()`, `callerFor` e as instruções do agente), README, TASKS, `test/bridge.test.ts` (a lista de ferramentas da ponte) e `test/codex.test.ts` (o prazo do teste de pedidos no formato antigo: ficou o de 30 s desta tarefa, contra os 20 s da 16), todos de acréscimos dos dois lados. O `stop()` espera os processos e as sondas de modelos da 16 juntos e só então apaga os arquivos de segredo. Esta tarefa passa a 0.12.0.
+
+---
+
+## 20. Segundo plano: agendamento, continuação após reinício, trabalho que sobrevive ao turno e compactação automática
+
+**Problema.** O motor só faz algo quando alguém manda uma mensagem. Não há como pedir "rode isto todo dia às 9h" ou "me acorde em dez minutos"; um turno cortado por um reinício fica interrompido até alguém mandar "continue"; um agente que deixou um comando rodando em segundo plano tem o processo fechado por ociosidade aos dez minutos, e o comando morre junto; e uma conversa cresce até o CLI compactar na hora que ele quiser, no meio do trabalho.
+
+**No T3** (commit c7c6075; levantamento em `notes/levantamento-t3.md`, seções 8 e 9).
+- *Agendamento*: `ScheduledTask` com agendas `interval` (mínimo 60 s), `fixed_time` (hora e dias da semana, no fuso do servidor) e `once`; a mensagem leva uma nota dizendo que veio de uma tarefa agendada, não do usuário; modos `continue` (mesma conversa) e `fresh_session`; `nextRunAt` nunca conta antes de `lastRunAt` (relógio que volta não reexecuta); um horário fixo perdido ainda roda se estiver dentro de uma tolerância; um prompt agendado cujo início derruba o servidor é reenviado no máximo 3 vezes. Os agentes agendam por ferramentas (`schedule_task` e afins).
+- *Continuação após reinício* (`RestartContinuation.ts`): o servidor manda ao agente "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.", com teto de 3 em 5 minutos, e não continua um turno que esperava um pedido, nem um que o usuário mandou parar.
+- *Trabalho em segundo plano*: o adaptador informa as tarefas vivas (`pendingBackgroundTasks`), e a sessão não é fechada por ociosidade enquanto houver uma (com teto de 4 horas). A regra de `03_providers.md`: "report pending background work so idle cleanup does not kill the session".
+- *Compactação*: além do `/compact` por comando, o T3 compacta quando a thread fica ociosa antes de o cache de prompt expirar, só no Claude e acima de 100 mil tokens.
+- Não copiamos: webhooks, `gateScript`, criação de thread por execução, a compactação preparada numa cópia da sessão, a janela pelo cache de prompt, `t3_background_wait`.
+
+**A levantar nos CLIs antes de implementar** (anote aqui o que achar e em que versão).
+- Claude Code em `stream-json`: o que sai quando o agente põe um comando em segundo plano (linhas `system` com `task_started`, `task_progress`, `task_notification`; a ferramenta `Bash` com `run_in_background`); se o término de uma tarefa em segundo plano, com o turno já encerrado, faz o CLI começar trabalho sozinho (um `result` novo sem mensagem do usuário) e como o adaptador de hoje trata isso; o que acontece com a tarefa quando o processo fecha.
+- Codex: `thread/backgroundTerminals/list` e `terminate` nos tipos experimentais; o que o `app-server` informa de um comando que continua depois do turno.
+
+**O que fazer.** São quatro partes independentes; faça e confirme uma de cada vez, nesta ordem.
+
+*1. Mensagens agendadas*
+- Registro novo `schedule`: `{ id, agent, text, when, fresh?, enabled, nextRunAt?, lastRunAt?, lastStatus?: 'started' | 'skipped' | 'failed', lastError?, runs, createdBy }`. `when` é `{ type: 'once', at }` (instante), `{ type: 'interval', everyMs }` (mínimo 60 000) ou `{ type: 'daily', time: 'HH:MM', weekdays?: number[] }` (fuso da máquina).
+- Quando vence, o motor entrega `text` ao agente como uma mensagem nova (`kind` novo: `scheduled`, `from` igual a `schedule`), com uma linha no cabeçalho dizendo que veio de um agendamento, não do usuário digitando. Vai para a fila como qualquer mensagem (nunca entra no meio de um turno, nunca roda como comando, não leva anexos). Com `fresh`, a conversa do agente é reiniciada antes (`resetSession`). Se o agente não existe mais ou está removido, a execução é `skipped` e o agendamento `once` é desligado.
+- Regras de tempo: `nextRunAt` nunca é anterior a `lastRunAt`; depois de o motor ficar parado, um `once` vencido roda na subida, um `interval` roda uma vez (não uma por período perdido), um `daily` perdido roda se o horário passou há menos de uma hora, senão espera o próximo. O relógio é injetável para os testes.
+- Um agendamento cuja mensagem não consegue começar (motor falha ao gravar, agente recusado) não entra em laço: três falhas seguidas o desligam, com `lastError`.
+- O temporizador é um só, para o próximo vencimento de todos os agendamentos, no registro de temporizadores do motor; nada roda depois de `stop()`.
+- Host: `schedule.add`, `schedule.update`, `schedule.remove`, `schedule.run` (roda agora) no servidor, e os métodos do `Engine`. `Snapshot.schedules`, evento `schedule`.
+- Agentes: ferramenta nova na ponte, `schedule_message { text, inSeconds?, at? }`, que cria um `once` para o próprio agente (é o "me acorde depois"), e `list_schedules` / `cancel_schedule` só dos que ele criou. Um agente não cria agendamento recorrente nem para outro agente. Limite de agendamentos vivos por agente (16).
+- Remover um agente remove os agendamentos dele, no mesmo `commit`.
+
+*2. Continuação depois de um reinício*
+- `engine.recovered` já lista os turnos cortados. Novo: `engine.continueInterrupted(agent?)` e o comando `turn.continue { agent }`, que mandam ao agente a mensagem de continuação (o texto do T3, em inglês, como mensagem `kind: 'continuation'`, `from: 'engine'`), ligada ao turno cortado.
+- Opção do motor `autoContinue` (padrão `false`): na subida, continua sozinho cada turno cortado. Não continua: um turno que esperava um pedido (aprovação, pergunta, segredo) quando caiu; um turno que tinha uma interrupção pedida; um agente removido; uma tarefa cujo delegante não existe mais.
+- Teto: no máximo 3 continuações de um mesmo turno original em 5 minutos (uma continuação que também é cortada conta), para um turno que derruba o motor não rodar para sempre. O contador é gravado.
+
+*3. Trabalho que sobrevive ao turno*
+- O adaptador informa as tarefas em segundo plano vivas do agente: `SessionInput.onBackground?(lista)`, com `{ id, kind: 'command' | 'subagent' | 'other', description? }`. Capacidade `background`. O que o CLI informar que cabe nisso, e só isso (não invente a partir da saída de comandos).
+- `AgentStatus.background` com a lista. Enquanto ela não está vazia, o motor não fecha o processo por ociosidade, até um teto (`backgroundIdleMaxMs`, padrão 4 horas). Fechar a sessão por outro motivo (`agent.update`, `stop()`, remoção) mata as tarefas, e isso fica dito.
+- Se o CLI começa trabalho sozinho depois de uma tarefa terminar (levante), o adaptador não pode perder nem misturar isso com o turno seguinte: decida, pelo que a sonda mostrar, entre tratar como um turno iniciado pelo CLI (um turno novo, com uma mensagem `kind: 'background'` criada pelo motor para ser a origem dele) ou ignorar com um aviso. Anote a decisão.
+
+*4. Compactação automática*
+- Opção por agente `autoCompact?: number` (fração de 0,5 a 0,95 da janela de contexto; ausente quer dizer desligado). Quando um turno termina, o agente não tem nada na fila e `status.context.usedTokens / maxTokens` passou da fração, o motor enfileira um `/compact` (o comando do agente, pelo caminho que já existe), marcado como automático. Só para adaptadores que têm o comando; nunca dois seguidos; nunca com um pedido pendente; não conta para `maxTurns`.
+- O cliente vê pelo `notice` de compactação que já existe (tarefa 10).
+
+*Contrato.* Os registros e eventos novos, os tipos de mensagem novos (`scheduled`, `continuation`, `background`), os comandos, as capacidades. Versão a seguinte à que estiver na `main` no merge final. `PROTOCOL_VERSION` não sobe. Uma linha em "Pendências do staticCore".
+
+*CLI.* `strelay run --continue` (continua o que foi cortado, em vez de mandar uma mensagem nova). Os agendamentos valem no `strelay serve`, que fica de pé.
+
+**Fora do escopo.** Webhooks; script de condição antes de rodar; agendamento que cria agente; espera declarada pelo agente (`background_wait`); compactar pela expiração do cache de prompt; continuar um turno que esperava pedido.
+
+**Pronto quando.**
+- Agendamento, com adaptador falso e relógio injetado: os três tipos de `when`; motor parado e religado em cada caso; relógio que volta; `fresh`; agente removido; três falhas desligam; `schedule.run`; as ferramentas da ponte e os limites; nada depois de `stop()`; recuperação do estado.
+- Continuação: manual e automática; cada caso em que não continua; o teto de 3 em 5 minutos, inclusive atravessando reinícios (`test/state.test.ts`, com o processo filho morto).
+- Segundo plano: as CLIs falsas informam tarefas; o processo não fecha por ociosidade com tarefa viva e fecha no teto; o status; o caso do trabalho iniciado pelo CLI, conforme a decisão.
+- Compactação: enfileira acima da fração e só nas condições; nunca dois seguidos.
+- Servidor: os comandos novos.
+- Verificação com agentes reais (tarefas pequenas, `haiku`): um `once` para daqui a alguns segundos entrega a mensagem e o agente responde; um agente usa `schedule_message` para se acordar; um turno cortado matando o processo do motor é continuado na subida com `autoContinue`; no Claude, um comando em segundo plano aparece em `status.background`. Diga o que foi e o que não foi conferido.
+- `npm run typecheck`, `npm test` e `npm run build` passam.
 
 ---
 
@@ -1385,8 +1547,12 @@ O staticCore não é alterado durante este trabalho. Ele importa os tipos do con
   - `syncCommands` (~80): compara `peers` do agente com os do card e manda `agent.setPeers` quando diferem. O motor acrescenta o filho aos `peers` de um pai que tem lista (o staticCore sempre manda lista, com `user`), e o `setPeers` seguinte tiraria o filho: o pai deixaria de alcançá-lo. Comparar e mandar os pares sem os filhos do agente (os agentes com `parent` igual ao nome dele) e acrescentá-los de volta ao mandar.
   - Opcional: mostrar os filhos (um card não tem como mostrá-los hoje) e as tarefas (`Snapshot.tasks`, evento `task`): de quem, para quem, estado, resultado. As mensagens `task` e `task_result` já aparecem na conversa como mensagens comuns (`conversation()`, ~111), com o `from` de quem mandou; um `title()` de um filho cai no nome do motor, que é o que se quer.
   - Opcional: `task.start`, `task.cancel` e `turn.interrupt { tasks: true }` no card.
-- **Tarefa 19 (0.11.0).** Lido em `src/renderer/engine/client.ts` e `model.ts` do staticCore, e em `src/renderer/cards/AgentCard.tsx`, que mostra os pedidos (sem alterar nada lá):
-  - `package.json`: subir `staticrelay` para `#v0.11.0` e empacotar de novo. Nada muda enquanto o `strelay serve` sobe sem `--secret-requests` (e sem `"secretRequests": true` no config): nenhum pedido de segredo é criado, e o `auth` diz `secretRequests: false`.
+- **Tarefa 16 (0.11.0).** Lido em `src/renderer/engine/client.ts` e `model.ts` do staticCore (sem alterar nada lá). Nada quebra na compilação nem em tempo de execução: `applyEvent` (~20) ignora o tipo novo `models`, `fromSnapshot` (~9) ignora `Snapshot.models`, `models.refresh` só acrescenta variantes a `Command` e a `CommandResult`, e `modelKnown`, `effortKnown` e a capacidade `models` são opcionais.
+  - `package.json`: subir `staticrelay` para `#v0.11.0` e empacotar de novo.
+  - Opcional: o campo de modelo do card (`AgentData.model`, hoje texto livre) pode virar uma lista tirada de `Snapshot.models` e dos eventos `models`, pelo `adapter` do card (`claude` ou `codex`, que é o `kind`); para tê-la antes do primeiro turno, `models.refresh { adapter }` quando o card abre (sobe o CLI por um segundo, sem gastar tokens). O esforço (`OPTIONS`, ~35) pode oferecer os `efforts` do modelo escolhido.
+  - Opcional: `statusView` (~157) pode avisar quando `status.modelKnown === false` ("modelo fora do catálogo do CLI") ou `status.effortKnown === false`. Não são erros: o agente roda, e o CLI é quem decide.
+- **Tarefa 19 (0.12.0).** Lido em `src/renderer/engine/client.ts` e `model.ts` do staticCore, e em `src/renderer/cards/AgentCard.tsx`, que mostra os pedidos (sem alterar nada lá):
+  - `package.json`: subir `staticrelay` para `#v0.12.0` e empacotar de novo. Nada muda enquanto o `strelay serve` sobe sem `--secret-requests` (e sem `"secretRequests": true` no config): nenhum pedido de segredo é criado, e o `auth` diz `secretRequests: false`.
   - Para ligar os pedidos de segredo: primeiro tratar o tipo novo nos dois pontos abaixo, e só então subir o servidor com `--secret-requests`.
   - `model.ts` (~140, `requestSummary`): o ramo que não é `approval` lê `request.questions`, que não existe na variante nova `kind: "secret"` de `RequestRecord` (`TS2339`); em tempo de execução o resumo do aviso sairia com `undefined`. Tratar `secret` (`Pede o segredo "${label}": ${reason}`). `pendingRequests` e `agentPhase` (~133) já contam o pedido como espera.
   - `AgentCard.tsx` (~131-139): todo pedido pendente que não é `approval` vira `<Question>`, que chama `request.questions.every(...)`: com um pedido de segredo o card quebra ao renderizar (o mesmo vale para a linha do pedido resolvido, que lê `request.questions[0]`). Tratar `secret` à parte: um campo de senha que manda `request.secret { requestId, value }` (sem guardar o valor no estado do card nem em log) e um "recusar" com `request.answer { requestId, answers: null }`; resolvido, mostrar `provided` ("entregue" ou "recusado").

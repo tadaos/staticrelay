@@ -276,5 +276,5 @@ test('submit_output is declared read-only, so that a CLI in plan mode lets it th
   engine.addAgent({ name: 'a', adapter });
   await engine.ask(USER, 'a', 'go');
   expect(tools.find((tool) => tool.name === 'submit_output')?.annotations?.readOnlyHint).toBe(true);
-  expect(tools.map((tool) => tool.name).sort()).toEqual(['ask', 'delegate', 'list_agents', 'request_secret', 'send', 'submit_output', 'task_cancel', 'task_status']);
+  expect(tools.map((tool) => tool.name).sort()).toEqual(['ask', 'delegate', 'list_agents', 'list_models', 'request_secret', 'send', 'submit_output', 'task_cancel', 'task_status']);
 });
