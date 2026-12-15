@@ -417,6 +417,8 @@ function turn(message) {
     return result({ subtype: 'success', is_error: false, result: 'two' });
   }
   if (action === 'args') return answer(JSON.stringify(process.argv.slice(2)));
+  // The whole text of the turn, as the engine framed it.
+  if (action === 'prompt') return answer(prompt);
   if (action === 'mode') return answer(permissionMode);
   if (action === 'plan') {
     if (!process.argv.includes('--permission-prompt-tool')) return answer('denied: nobody to ask');

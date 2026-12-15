@@ -46,6 +46,7 @@ export type {
   ModelsRecord,
   ConversationRecord,
   ConversationRef,
+  ContextRef,
   InteractionMode,
   RunMode,
   FailureKind,
@@ -158,6 +159,15 @@ export type Command =
       options?: Record<string, unknown> | null;
       mode?: RunMode | null;
       interaction?: InteractionMode | null;
+      /**
+       * Name of an adapter the server knows: the agent runs on that CLI from its
+       * next turn on, in a new conversation that gets the transcript of the one
+       * it leaves (`contextFrom`), which stays in its history. `options` of the
+       * old adapter are dropped (but those given here), `model` goes back to the
+       * default unless given; modes, role and peers stay, checked by the new
+       * adapter. Refused for a child and for an agent with children.
+       */
+      adapter?: string;
     }
   /**
    * Brings back an agent the engine has a record of and is not running (removed,
@@ -167,11 +177,11 @@ export type Command =
   | { type: 'agent.restore'; name: string }
   /**
    * Creates the agent `agent` describes (what it leaves out comes from `from`,
-   * the adapter included) with a conversation that starts as a copy of the
-   * current one of `from`. The copy is made on its first turn. Refused when
-   * `from` has no conversation or is in the middle of a turn, its adapter does
-   * not declare `fork`, the adapter asked for is of another kind, or the name is
-   * in use or belongs to an agent the engine knows.
+   * the adapter included) with the current conversation of `from`: a copy the
+   * CLI makes on its first turn when the adapter is of the same kind and
+   * declares `fork`; else a new conversation that gets its transcript
+   * (`contextFrom`). Refused when `from` has no conversation or is in the middle
+   * of a turn, or the name is in use or belongs to an agent the engine knows.
    */
   | { type: 'agent.fork'; from: string; agent: Partial<Omit<AgentDefinition, 'name'>> & { name: string } }
   /**
@@ -192,6 +202,14 @@ export type Command =
   | { type: 'session.forget'; agent: string; sessionId: string; adapter?: string }
   /** Gives a conversation of the agent's history a title (one line, at most 200 characters); `adapter` as in `session.forget`. */
   | { type: 'session.rename'; agent: string; sessionId: string; title: string; adapter?: string }
+  /**
+   * Gives `to` the transcript of the current conversation of `from` as a pending
+   * context (`AgentRecord.contextFrom`), to read before the first message of its
+   * next turn. Replaces one `to` had. Refused when `from` has no conversation.
+   */
+  | { type: 'context.send'; from: string; to: string }
+  /** Takes away the pending context of an agent, if it has one. */
+  | { type: 'context.clear'; agent: string }
   /**
    * Starts the CLI of the adapter the server knows by the name `adapter` only to
    * read the models it offers (no turn, no tokens), stores them as the catalog

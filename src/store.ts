@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import type { EngineEvent, RecordChange } from './types.ts';
+import type { EngineEvent, ItemRecord, MessageRecord, RecordChange, TurnRecord } from './types.ts';
 
 /** The record types of the contract; the snapshot and the catch-up hand out these only. */
 const RECORD_TYPES = ['agent', 'message', 'turn', 'request', 'item', 'commands', 'conversation', 'task', 'models'] as const satisfies readonly RecordChange['type'][];
@@ -135,6 +135,13 @@ export class Store {
           );
           CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         `);
+        // Not a change of format: what is stored stays as it was, and an engine that does not know them
+        // ignores them. They let a transcript be read from its end, a turn at a time (\`turnsOf\`, \`ofTurn\`).
+        this.db.exec(`
+          CREATE INDEX IF NOT EXISTS turn_by_conversation ON records (json_extract(data, '$.conversation')) WHERE type = 'turn';
+          CREATE INDEX IF NOT EXISTS item_by_turn ON records (json_extract(data, '$.turn')) WHERE type = 'item';
+          CREATE INDEX IF NOT EXISTS message_by_turn ON records (json_extract(data, '$.turn')) WHERE type = 'message';
+        `);
         let reshaped = false;
         for (let version = found ?? current; version < current; version++) {
           reshaped = migrations[version - 1](this.db)?.recordsReshaped === true || reshaped;
@@ -224,6 +231,47 @@ export class Store {
     if (!this.open) return undefined;
     const row = this.db.prepare('SELECT data FROM records WHERE type = ? AND id = ?').get(type, id);
     return row ? (JSON.parse(row.data as string) as T) : undefined;
+  }
+
+  /**
+   * The turns that ran in conversation `conversation` (a `ConversationRecord` id),
+   * up to turn `upTo`, the latest first, read one by one as they are taken.
+   */
+  *turnsOf(conversation: number, upTo: number): Generator<TurnRecord> {
+    if (!this.open) return;
+    const rows = this.db
+      .prepare(
+        "SELECT data FROM records WHERE type = 'turn' AND json_extract(data, '$.conversation') = ? AND CAST(id AS INTEGER) <= ? ORDER BY rowid DESC",
+      )
+      .iterate(conversation, upTo);
+    for (const row of rows) yield JSON.parse(row.data as string) as TurnRecord;
+  }
+
+  /** How many turns `turnsOf` gives. */
+  countTurns(conversation: number, upTo: number): number {
+    if (!this.open) return 0;
+    const row = this.db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM records WHERE type = 'turn' AND json_extract(data, '$.conversation') = ? AND CAST(id AS INTEGER) <= ?",
+      )
+      .get(conversation, upTo);
+    return Number(row?.n ?? 0);
+  }
+
+  /** The items (the latest first) or messages (oldest first) of turn `turn`, read one by one. */
+  *ofTurn<T extends 'item' | 'message'>(
+    type: T,
+    turn: number,
+  ): Generator<T extends 'item' ? ItemRecord : MessageRecord> {
+    if (!this.open) return;
+    // The text of the query names the type, as the index does: the index serves it only so.
+    const sql =
+      type === 'item'
+        ? "SELECT data FROM records WHERE type = 'item' AND json_extract(data, '$.turn') = ? ORDER BY rowid DESC"
+        : "SELECT data FROM records WHERE type = 'message' AND json_extract(data, '$.turn') = ? ORDER BY rowid";
+    for (const row of this.db.prepare(sql).iterate(turn)) {
+      yield JSON.parse(row.data as string) as T extends 'item' ? ItemRecord : MessageRecord;
+    }
   }
 
   /** Highest numeric id in use for a type; 0 when there is none. */

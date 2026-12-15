@@ -681,6 +681,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         send({ method: 'error', params: { error: { message: 'Reconnecting... 1/5', codexErrorInfo: 'serverOverloaded', additionalDetails: 'Selected model is at capacity.' }, willRetry: true, threadId, turnId } });
         say(turnId, 'ok');
         complete(turnId);
+      } else if (action === 'prompt') {
+        // The whole text of the turn, as the engine framed it.
+        say(turnId, message.params.input[0].text);
+        complete(turnId);
       } else if (action === 'pid') {
         say(turnId, String(process.pid));
         complete(turnId);

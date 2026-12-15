@@ -572,6 +572,13 @@ export interface AgentRecord {
    * its conversation's id (or by `session.reset` or `session.switch`).
    */
   forkFrom?: ConversationRef;
+  /**
+   * A pending context: the transcript of that conversation goes, as a block of
+   * text, before the first message of the next turn that reaches the agent's CLI
+   * (not a command of the CLI). Cleared once that turn shows the CLI worked, or
+   * by `context.clear`; a new one replaces it.
+   */
+  contextFrom?: ContextRef;
   /** A turn is running. */
   busy: boolean;
   /** What the agent last reported about itself. */
@@ -738,6 +745,20 @@ export interface ConversationRef {
 }
 
 /**
+ * A conversation whose transcript an agent is to get (`AgentRecord.contextFrom`),
+ * as it was when this was set: its turns up to `upTo`, none it ran afterwards.
+ */
+export interface ContextRef {
+  /** The agent whose conversation it is. */
+  agent: string;
+  /** `id` of its `ConversationRecord`. */
+  conversation: number;
+  createdAt: number;
+  /** The last turn (`TurnRecord.id`) of that conversation it takes in. */
+  upTo: number;
+}
+
+/**
  * One conversation of an agent, in the history it can go back to. Clients key
  * it by `id`; there is one per agent, kind of adapter and `sessionId` (two CLIs
  * may give the same id to conversations that have nothing in common). Agents are known by name: an
@@ -760,8 +781,12 @@ export interface ConversationRecord {
    * history goes by it, not by the clock.
    */
   used: number;
-  /** The conversation it began as a copy of. */
-  forkedFrom?: ConversationRef;
+  /**
+   * The conversation it began as a copy of. With `portable`, it began with the
+   * transcript of that one (a pending context, `AgentRecord.contextFrom`), not as
+   * a copy made by the CLI; `adapter` is then the kind of CLI that one is of.
+   */
+  forkedFrom?: ConversationRef & { portable?: true; adapter?: string };
   /** Taken out of the history (`session.forget`); the CLI may still have it. */
   forgotten?: boolean;
 }
