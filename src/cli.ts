@@ -4,16 +4,14 @@ import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from '
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-import { ClaudeAdapter } from './adapters/claude.ts';
-import { CodexAdapter } from './adapters/codex.ts';
 import { Engine } from './engine.ts';
 import { PROTOCOL_VERSION, type ConnectionFile } from './protocol.ts';
 import { modelsCommand } from './cli-models.ts';
+import { adapterRegistry } from './profiles.ts';
 import { createRenderer, short } from './render.ts';
 import { startServer } from './server.ts';
 import {
   USER,
-  type AgentAdapter,
   type ApprovalDecision,
   type InteractionMode,
   type RunMode,
@@ -26,6 +24,8 @@ interface Config {
   turnTimeoutMs?: number;
   maxDepth?: number;
   maxChildren?: number;
+  /** ACP profiles by name (`AcpProfile`): each name is an adapter the agents may use. */
+  acpAdapters?: Record<string, unknown>;
   agents: Array<{
     name: string;
     adapter: string;
@@ -38,11 +38,6 @@ interface Config {
     options?: Record<string, unknown>;
   }>;
 }
-
-const adapters: Record<string, () => AgentAdapter> = {
-  claude: () => new ClaudeAdapter(),
-  codex: () => new CodexAdapter(),
-};
 
 const USAGE = `uso: strelay run <config.json> [--to <agente>] [--resume] "<mensagem>"
 
@@ -66,10 +61,11 @@ Ctrl+C interrompe os turnos em andamento; Ctrl+C de novo encerra.
                  quando o stdin fechar; sem isso, gera um token e o grava com
                  a porta em <pasta>/.relay/server.json
 
-     strelay models <claude|codex>
+     strelay models <adaptador> [--config <config.json>]
 
   Sobe o CLI do adaptador so para ler os modelos que ele oferece e o encerra:
-  nenhum turno roda e nenhum token e gasto. Mostra a lista; nada e gravado.`;
+  nenhum turno roda e nenhum token e gasto. Mostra a lista; nada e gravado.
+  Os adaptadores sao claude, codex e os perfis ACP de acpAdapters no config.`;
 
 const DECISIONS = '[s] sim  [t] sempre nesta sessao  [n] nao (pode dar o motivo: "n use outro arquivo")  [c] cancelar o turno';
 
@@ -175,7 +171,8 @@ interface ServeFlags {
 
 async function serve(configArg: string | undefined, flags: ServeFlags): Promise<number> {
   const configPath = configArg ? resolve(configArg) : undefined;
-  const config = configPath ? (JSON.parse(readFileSync(configPath, 'utf8')) as Config) : { agents: [] };
+  const config: Config = configPath ? (JSON.parse(readFileSync(configPath, 'utf8')) as Config) : { agents: [] };
+  const adapters = adapterRegistry(config.acpAdapters);
   const baseDir = resolve(flags.dir ?? (configPath ? dirname(configPath) : '.'));
   const workDir = join(baseDir, '.relay');
   const dbPath = join(workDir, 'state.db');
@@ -294,6 +291,7 @@ async function main(): Promise<number> {
     options: {
       to: { type: 'string' },
       resume: { type: 'boolean' },
+      config: { type: 'string' },
       dir: { type: 'string' },
       port: { type: 'string' },
       'token-stdin': { type: 'boolean' },
@@ -302,7 +300,13 @@ async function main(): Promise<number> {
   const [command, configArg, ...rest] = positionals;
   if (command === 'serve') return serve(configArg, values);
   if (command === 'models') {
-    return modelsCommand(configArg, adapters, { log: console.log, error: console.error, signals: process, usage: USAGE });
+    const config = values.config ? (JSON.parse(readFileSync(resolve(values.config), 'utf8')) as Partial<Config>) : {};
+    return modelsCommand(configArg, adapterRegistry(config.acpAdapters), {
+      log: console.log,
+      error: console.error,
+      signals: process,
+      usage: USAGE,
+    });
   }
   const prompt = rest.join(' ');
   if (command !== 'run' || !configArg || !prompt) {
@@ -312,6 +316,7 @@ async function main(): Promise<number> {
 
   const configPath = resolve(configArg);
   const config = JSON.parse(readFileSync(configPath, 'utf8')) as Config;
+  const adapters = adapterRegistry(config.acpAdapters);
   const workDir = join(dirname(configPath), '.relay');
   const dbPath = join(workDir, 'state.db');
   const logPath = join(workDir, 'runs', `${new Date().toISOString().replace(/[:.]/g, '-')}.jsonl`);
@@ -331,7 +336,7 @@ async function main(): Promise<number> {
   }
   const approver = terminalHost(engine);
   for (const agent of config.agents) {
-    const make = adapters[agent.adapter];
+    const make = Object.hasOwn(adapters, agent.adapter) ? adapters[agent.adapter] : undefined;
     if (!make) throw new Error(`adaptador desconhecido "${agent.adapter}" (agente ${agent.name})`);
     engine.addAgent({
       ...agent,
