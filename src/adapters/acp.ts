@@ -1070,6 +1070,8 @@ export class AcpAdapter implements AgentAdapter {
         const catalog = modelSelector() ?? legacyModels;
         if (verified.models && catalog) input.onModels?.(modelsOf(catalog, true));
       }
+      // What the CLI says it is in, before anything is changed: known also if a change fails.
+      reportStatus();
       await applyModel();
       await holdMode();
       reportStatus();
