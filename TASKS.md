@@ -1453,6 +1453,153 @@ O teste antigo `approval requests in the old form reach the host too` (`test/cod
 
 ---
 
+## 18. Projetos, worktrees e checkpoints
+
+**Problema.** Hoje um agente tem uma `cwd`. Falta cadastrar vários projetos num servidor, preparar um checkout separado a partir de um commit, mover um agente para esse checkout e consultar ou recuperar os arquivos de um turno. A tarefa 14 já guarda a conversa do CLI e seus turnos. O vínculo com a pasta de trabalho entra nesta tarefa.
+
+**No T3** (clone `c7c6075c`, levantamento, seção 2).
+
+- O projeto tem id, título, `workspaceRoot`, scripts e, opcionalmente, pastas rastreadas. `ProjectService.create` normaliza a raiz e `planProjectCommand` verifica conflito com outro projeto ativo. `ProjectSetupScriptRunner.runForThread` resolve o script do projeto e o inicia no worktree, com acompanhamento de saída e conclusão quando pedido. `packages/contracts/src/orchestrationProject.ts`, `apps/server/src/project/ProjectService.ts`, `apps/server/src/orchestration-v2/ProjectCommands.ts`, `apps/server/src/project/ProjectSetupScriptRunner.ts`.
+- `ThreadLaunchService.prepareRun` e `prepareInBackground` preparam a raiz, um worktree existente ou um worktree novo. Há preparação de base remota quando solicitada, branch nova, submódulos e setup. O lançamento tenta limpar o que criou em caso de falha e confere se o checkout passou a ser compartilhado antes de removê-lo. `GitVcsDriverCore.createWorktree` e `removeWorktree` executam Git. A exclusão da thread deixa o checkout para a rotina separada de armazenamento. `StorageCleanup.sweep` avalia worktrees elegíveis e limpa refs de checkpoints. `apps/server/src/orchestration-v2/ThreadLaunchService.ts`, `apps/server/src/vcs/GitVcsDriverCore.ts`, `apps/server/src/storageCleanup.ts`.
+- O movimento local passa por `ThreadWorkspaceService.moveWorkspace` e `thread.workspace.move`, que confere o vínculo esperado. O `WorktreeMcpService.handoff` prepara um worktree a partir da base, confere novamente a thread e troca o vínculo. A troca desanexa a sessão ativa e pode enfileirar um prompt de continuação no mesmo comando. Esse handoff é local. O handoff entre máquinas tem código próprio. `apps/server/src/project/ThreadWorkspaceService.ts`, `apps/server/src/mcp/WorktreeMcpService.ts`, `apps/server/src/peer/handoff/ThreadHandoff.ts`.
+- `CheckpointService.captureBaseline` e `CheckpointCaptureService.execute` montam a base e a captura de fim da run, associadas a um escopo. O driver usa um índice Git separado e guarda commits de captura em refs internas por escopo e ordinal. O efeito final pode concluir depois do provedor. `CheckpointDiffQuery.getTurnDiff` resolve a faixa de commits e pede patch ou numstat a `diffCheckpoints`. `CheckpointRollbackService.execute` coordena a volta da conversa com a restauração dos arquivos. `CheckpointService.restore` guarda uma captura prévia, tenta repô-la em caso de falha e conserva a cópia se a reposição também falhar. `docs/internals/01_architecture.md`, `apps/server/src/orchestration-v2/CheckpointCaptureService.ts`, `apps/server/src/orchestration-v2/CheckpointService.ts`, `apps/server/src/vcs/GitVcsDriver.ts`, `apps/server/src/checkpointing/CheckpointDiffQuery.ts`, `apps/server/src/orchestration-v2/CheckpointRollbackService.ts`.
+
+**O que fazer.** Três partes. Os nomes abaixo são os propostos para a biblioteca e o servidor.
+
+### 1. Projetos e pasta do agente
+
+```ts
+interface SetupCommand {
+  command: string;
+  args?: string[];
+}
+
+interface ProjectRecord {
+  id: string;
+  title: string;
+  root: string;
+  setup?: SetupCommand;
+  removed?: true;
+}
+
+interface AgentWorkspace {
+  projectId: string;
+  worktreeId?: string;
+}
+```
+
+- `project.add { root, title?, setup? }` (`engine.addProject(input)`), `project.update { id, title?, setup? }` (`updateProject(id, patch)`, `setup: null` limpa) e `project.remove { id }` (`removeProject(id)`) devolvem `{ project }`. A raiz já deve existir e corresponder a uma pasta. O servidor resolve caminhos relativos contra `baseDir` e a biblioteca contra a pasta corrente. Valide e guarde o caminho absoluto canônico. Recuse outra raiz ativa equivalente, incluindo alias por junção ou symlink. Título padrão é o nome da pasta. Raiz e id ficam fixos após o cadastro. Pastas sem Git servem como diretório de agentes.
+- `AgentSpec`, `AgentDefinition` e `AgentRecord` ganham `workspace?: AgentWorkspace`. Em `agent.add` o vínculo explícito é só com uma raiz cadastrada, e é incompatível com `cwd` explícita. Em `agent.restore` e na recriação do `serve`, use o vínculo gravado. Recriar um nome conhecido com `agent.add` conserva seu vínculo se o pedido o omitir. O servidor e a CLI só aplicam o valor padrão de `cwd` a agentes avulsos. Uma `cwd` explicitamente diferente da pasta vinculada é recusada, com indicação de `agent.moveWorkspace`. `AgentRecord.cwd` continua sendo a pasta efetiva. Ao validar uma sessão, resolva a pasta pelo vínculo antes de usar a definição persistida de `cwd`. `SessionInput.cwd` continua sendo a entrada do adaptador.
+- `agent.moveWorkspace { name, expected, target }` (`moveAgentWorkspace(name, expected, target)`) devolve `{ agent }`. `expected` e `target` usam `AgentWorkspace | { cwd: string }`, com `{ cwd }` para o estado avulso. Compare também a pasta esperada de um agente avulso. O motor confere o vínculo esperado, inclusive no fim da operação. Aplique a um agente sem turno, mensagens na fila ou tarefa filha ativa. Permita a um agente removido ou conhecido só pelo estado liberar seu vínculo sem restaurá-lo. Reserve o agente antes da espera, recuse novos envios e mudanças de sessão concorrentes e feche o processo antigo. Só troque a pasta quando a saída estiver confirmada, se houve processo. A diferença de vínculo sem diferença de pasta dispensa fechar a sessão. O commit guarda juntos a pasta efetiva, o vínculo e a transição da conversa. A próxima mensagem abre a sessão na pasta nova.
+- Numa troca de pasta efetiva, o próximo turno começa uma conversa nova. Use as regras de `session.reset` para preservar histórico e limpar contexto e bifurcação pendente. Uma mudança só de vínculo, com a mesma pasta canônica, conserva a conversa. Grave `ConversationRecord.cwd?: string` quando o CLI informar uma conversa para um agente vinculado. Antes do primeiro movimento, associe a conversa corrente à sua pasta efetiva se a associação ainda não existir. Conversas com pasta registrada só podem ser retomadas ou bifurcadas nessa pasta. Se a pasta de uma conversa antiga for desconhecida, mantenha a regra anterior para agentes avulsos e exija uma pasta registrada para retomá-la por um agente vinculado. Um `agent.fork` originado num worktree gerenciado é recusado neste recorte. Na raiz, a cópia herda o vínculo ao projeto quando o pedido deixa a pasta e o vínculo em aberto. A tarefa 17 pode usar seu mecanismo de contexto portátil quando o handoff puder levar a conversa.
+- Projeto removido recebe `removed: true`. Recuse a remoção enquanto um agente, removido inclusive, mantiver seu vínculo ou enquanto houver worktree desse projeto ainda pendente, existente ou em limpeza. A remoção preserva a pasta, o registro e o histórico. O cliente lê a lista no snapshot. A raiz cadastrada que sumiu gera recusa ao abrir a sessão ou fazer uma operação nela. Ao voltar, o agente pode tentar de novo.
+
+### 2. Worktree gerenciado por agente
+
+```ts
+interface WorktreeRecord {
+  id: string;
+  projectId: string;
+  path: string;
+  baseRef: string;
+  baseCommit: string;
+  gitCommonDir: string;
+  branch: string;
+  runSetup?: true;
+  status: 'creating' | 'ready' | 'removing' | 'removed' | 'failed';
+  error?: string;
+  restore?: {
+    id: string;
+    status: 'applying' | 'completed' | 'failed' | 'interrupted';
+    target: { turnId: number; point: 'before' | 'after' };
+    backup?: { ref: string; commit: string };
+    recoveredBy?: 'restoreBackup' | 'acceptCurrent';
+    error?: string;
+  };
+}
+```
+
+- `worktree.create { id, projectId, baseRef?, branch?, runSetup? }` (`createWorktree(input)`) devolve `{ worktree }` quando termina. `id` é um UUID escolhido pelo cliente e pode ser consultado no snapshot após reinício. Repetir o id exige o mesmo pedido e lê o registro existente, inclusive o resultado de uma operação anterior. Use `HEAD` da raiz se a base faltar. Derive a branch padrão do id para que a repetição do pedido compare os mesmos parâmetros. Aceite ref ou commit resolvível localmente, inclusive ref de rastreamento já presente, e fixe o OID antes de criar. Recuse ref vazia ou começando por hífen e valide a branch com `git check-ref-format`. Gere um nome de branch curto quando faltar. Recuse qualquer branch que já exista. A raiz do projeto precisa coincidir com a raiz do checkout Git e ter um commit. Crie em pasta separada e curta sob a área gerenciada do motor, com nome opaco, escopo por `stateId` e caminho escolhido pelo motor. Os arquivos sujos do checkout de origem ficam nele.
+- Base, branch, caminho e intenção `creating` ficam gravados antes de chamar `git worktree add`. Por padrão a preparação se limita ao checkout. Com `runSetup: true`, execute o comando cadastrado no worktree e espere sua saída. O comando é do host, em argv, com prazo e saída limitada. Configure `command: 'node'` com os argumentos do script, ou indique um interpretador e seus argumentos quando o script precisar de um. Se a execução foi pedida, exija um setup cadastrado antes de criar. A execução tem os privilégios do processo do relay e só fica disponível pela API da biblioteca ou pelo cliente autenticado. Guarde no registro um motivo curto de falha, sem saída bruta do script. Um setup que falhou preserva o worktree para inspeção. O registro fica `failed` e pode ser limpo pelo comando explícito. Para repetir a criação, use novo id e branch disponível.
+- Depois de `ready`, `agent.moveWorkspace` aceita `{ projectId, worktreeId }`. Um worktree gerenciado tem no máximo um agente vinculado no arquivo de estado. Recuse selecionar a pasta dele ou uma subpasta por `cwd` avulsa ou outro cadastro, inclusive por aliases. Confira no Git que o caminho ainda está registrado no repositório esperado antes de abrir a sessão ou escrever. Se o checkout sumiu ou foi reassociado externamente, o turno falha com motivo e o cliente pode mover o agente. A criação implícita de filho por `delegate` em um agente com worktree é recusada. A delegação para um agente já existente continua disponível.
+- `worktree.remove { id }` (`removeWorktree(id)`) devolve `{ worktree }`. Só para worktree gerenciado, sem vínculo (um agente removido pode ser movido primeiro). Antes de mexer no disco, espere a saída confirmada de qualquer sessão do motor que tenha usado a pasta e a conclusão de setup, captura ou restauração. Use `git worktree remove` sem `--force`. A branch continua disponível. Worktree sujo, travado ou com metadados divergentes devolve motivo. Se o checkout original e seu registro continuam íntegros, restaure o estado anterior à tentativa. Se o resultado ficou incerto, marque `failed` e preserve a pasta para inspeção. Se o checkout registrado já sumiu, conclua como removido somente quando a entrada e a pasta esperadas estiverem comprovadamente ausentes. Recuse os resíduos ambíguos. Repetir para `removed` devolve o mesmo registro. Remover agente, projeto ou parar o motor preserva os checkouts. A remoção do agente fecha a sessão pelo caminho normal e mantém o vínculo para `agent.restore`.
+- Git roda como processo, sem biblioteca nova, com argv explícito, cwd conferida, sem prompt, prazo e limite de saída. Desconsidere `GIT_DIR`, `GIT_WORK_TREE` e `GIT_INDEX_FILE` herdados ao selecionar checkout e índice. Preserve o `GIT_INDEX_FILE` definido pela própria captura. Use execução rastreada para Git e setup e o encerramento de árvore no Windows. Serialize criação e remoção entre worktrees do mesmo repositório e as operações que dependem do conteúdo de um checkout. A abertura da sessão espera as operações do host sobre a pasta. Para mover, limpar ou restaurar arquivos, uma sessão sem confirmação de saída conta como ainda em uso. Após cada espera, confira de novo motor, identidade do agente, vínculo e operação corrente. O mesmo arquivo de estado tem um `Engine` ativo por vez.
+
+### 3. Captura, diff e volta dos arquivos
+
+```ts
+type SnapshotPoint =
+  | { status: 'pending' }
+  | { status: 'ready'; ref: string; commit: string; at: number }
+  | { status: 'unavailable'; reason: string };
+
+interface CheckpointRecord {
+  id: number; // TurnRecord.id
+  agent: string;
+  worktreeId: string;
+  before: SnapshotPoint;
+  after: SnapshotPoint;
+}
+
+interface CheckpointDiff {
+  patch: string;
+  truncated: boolean;
+}
+```
+
+- Em cada turno de agente vinculado a worktree gerenciado, grave o `CheckpointRecord` com a intenção no início. Capture `before` depois de concluir as operações anteriores e antes de abrir ou reutilizar a sessão para entregar a mensagem. Capture `after` após o fim do trabalho do CLI e das confirmações de `steer`. Vale para `runTurn` e `runCommand`, para turnos bem-sucedidos e para falha ou interrupção com término confirmado. Um turno recusado antes da entrega não tem `after`. Um turno abandonado sem confirmação de término fica com `after: unavailable`, sem fotografar enquanto o processo ainda pode estar escrevendo. Registre cada motivo. Use o id do turno como chave. A pasta e o id do worktree são os da entrada do turno, inclusive se o CLI trocar de conversa no meio.
+- Capture o estado visível dos arquivos rastreados e os não rastreados que o Git inclui. Use índice temporário independente, inicializado a partir do índice do checkout, com `git add -A`, `write-tree`, `commit-tree` (identidade própria do relay) e `update-ref` (criação condicional da ref). Cada turno usa refs próprias sob `refs/staticrelay/checkpoints/<stateId>/<worktreeId>/<turnId>/{before,after}`. Guarde só os metadados no SQLite. O índice real, o `HEAD` e a branch do usuário ficam intactos. A pasta temporária do índice fica fora do checkout e é descartada após a saída do Git. Arquivos ignorados e fora do índice ficam de fora. Conteúdo de arquivos segue a representação do Git, com suas regras de atributos e normalização. Se houver conflito de índice ou formato fora do recorte (sparse checkout, gitlinks ou repositórios aninhados), marque a captura como indisponível.
+- `TurnRecord` conserva os estados existentes. O resultado do adaptador e seu tempo são decididos antes da captura final. Enquanto captura, o motor segura a fila desse agente e impede `steer`, move e restore. O contador de trabalho mantém `idle()` pendente. Finalize o ponto `after` no mesmo `commit` que entrega o estado terminal do turno, com `endedAt` do fim do trabalho do CLI. Erro ou prazo de captura vira `unavailable` no checkpoint; não troca um sucesso do agente por falha. Uma falha da base pode deixar o ponto final consultável para restore, sem diff do turno. Adote prazo próprio por captura, inclusive antes de enviar a mensagem, sem descontá-lo do prazo do provedor.
+- `checkpoint.diff { turnId }` (`diffCheckpoint(turnId)`) devolve `{ diff: CheckpointDiff }`. Compare os OIDs de `before` e `after` no repositório da criação, depois de validar as refs. Use `git diff` com cores, diffs externos e textconv desligados. Verifique o teto em bytes antes de enviar o quadro, marcando `truncated`. Proponho 1 MiB por patch. Ref que sumiu ou foi trocada e ponto indisponível dão recusa explícita. Com dois pontos iguais, o patch é vazio. Consulta pode ser repetida sem cache por `commandId`, como `attachment.read`. A leitura continua disponível depois da remoção do worktree, enquanto o repositório e as refs existirem.
+- `checkpoint.restore { turnId, point, id, expectedRestoreId }` (`restoreCheckpoint(input)`, `point: 'before' | 'after'`) devolve `{ worktree }`. Só no próprio worktree gerenciado, ainda `ready`, sem turno, fila ou captura ativa. O servidor usa `id` da tentativa (UUID) e o último `expectedRestoreId: string | null` para recusar um pedido antigo após outro restore. Fecha a sessão ociosa e espera a saída antes de tocar o checkout. Valide caminho, associação Git e ref esperada. Valide também os caminhos afetados, incluindo colisão com ignorados, diferenças só de caixa e travessia de links ou junções. Recuse antes de escrever quando não der para preservar esses caminhos.
+- Grave a intenção `applying`; capture o estado atual em ref própria de segurança e grave sua ref e OID junto da intenção antes da primeira escrita. Restaure a diferença de arquivos entre o estado atual e o alvo usando índice temporário (por exemplo `git restore --source=<oid> --worktree` sobre os caminhos afetados, com o índice temporário representando o estado de partida). Inclua exclusão de arquivos visíveis ausentes no alvo. Preserve o índice real, `HEAD` e a branch, inclusive se já havia staged changes. A conversa, turnos, itens e checkpoints continuam como antes. A resposta indica conclusão só após conferir o resultado. Em falha durante a escrita, tente repor a captura de segurança enquanto a pasta e a reserva ainda forem válidas. Se a reposição não puder ser confirmada, mantenha a ref e o estado `interrupted` e bloqueie novos turnos nesse worktree até intervenção do host.
+- `checkpoint.recover { worktreeId, restoreId, action }` (`recoverCheckpointRestore(input)`) resolve uma restauração `interrupted`. `action: 'restoreBackup' | 'acceptCurrent'`. A primeira respeita as mesmas verificações de Git, caminhos, exclusividade e saída de processos e só libera após confirmação da reposição. A segunda registra a aceitação explícita do estado atual, sem escrever nos arquivos. Ambas devolvem `{ worktree }` e preservam a ref de segurança. Registre a escolha em `restore.recoveredBy` antes de liberar a pasta. O cliente pode ler o estado e apresentar o motivo antes da escolha. Se a pasta estiver indisponível, o agente ainda pode ser desvinculado explicitamente. Enquanto houver restauração incompleta, a pasta também fica indisponível para vínculo a outro agente. No primeiro recorte, conserve as refs de turnos e de segurança e documente o crescimento de objetos. Indique quais refs pertencem ao relay para manutenção explícita no Git.
+
+*Estado, falhas e encerramento.*
+
+- `Snapshot.projects?`, `worktrees?` e `checkpoints?` são listas novas. O servidor novo sempre envia as listas, inclusive vazias. Cada mudança pública tem evento `project`, `worktree` ou `checkpoint` com o registro inteiro, inclusive tombstones. Acrescente os tipos ao `Store` e aos exports de protocolo. Toda intenção e todo resultado passam por `commit`, em transações curtas, com entrega posterior na ordem de `seq`. O conteúdo do checkout fica nos objetos Git e sai pelo resultado da consulta de diff. Valide forma no servidor (`bad_request`) e regra no motor (`rejected`). Use os quadros autenticados existentes. Falha de Git ou setup pertence à operação. Falha de gravação continua fatal no caminho de `StateFailure` e `stop()`, inclusive se o Git já fez a operação. A ref de segurança e a intenção gravada permitem inspecionar esse caso depois.
+- `stop()` bloqueia trabalho novo, abandona turnos, cancela e recolhe processos Git e setup, fecha sessões e espera no orçamento de encerramento existente. Termine os registros que puder antes de fechar o estado. Não reaplique checkout ou restore de forma assíncrona depois de resolver. Se uma escrita em disco ficou sem conclusão confirmada, preserve a intenção e os artefatos. Remover um agente durante uma captura invalida a continuação dele e fecha o processo. A captura pendente desse turno vira indisponível e o vínculo persistido fica preservado. Um agente recriado com o mesmo nome só opera depois de liberar a reserva e confirmar a saída do anterior.
+- Na reabertura, antes de despachar agentes vinculados, valide operações que ficaram em `creating` ou `removing`. Checkout ou setup interrompidos ficam `failed` com os dados já gravados e podem ser inspecionados ou limpos. Ausência comprovada após remoção conclui como `removed`. Uma `restore.applying` vira `interrupted` e a pasta fica bloqueada como acima. Ponto de captura `pending` fica indisponível, preservando o outro ponto se confirmado. Não capture o disco de agora como se fosse o estado do turno antigo. Faça a reconciliação no caminho existente de recuperação e subida, sem reexecutar setup, iniciar provedor, adotar pastas só pelo nome ou apagar artefatos de operação incerta. O segundo reinício produz o mesmo estado, sem eventos duplicados.
+- Projetos, worktrees e checkpoints usam a tabela genérica de registros. Os campos acrescidos são opcionais e arquivos antigos abrem com listas vazias. Sem migração ou aumento de `SCHEMA_VERSION`. Sem capacidade nova dos adaptadores. `PROTOCOL_VERSION` fica no valor da main. Suba o número do meio da versão do pacote, descreva comandos, limites, semântica de volta dos arquivos e o requisito de Git no README e acrescente uma linha em “Pendências do staticCore”. O cliente atual aplica os eventos conhecidos e avança o cursor para os demais. Nenhuma adaptação é exigida para os cards que continuam usando `cwd` avulsa. Integração visual fica para o cliente. Confira a recriação de agentes em `strelay serve` e `strelay run --resume`, sem introduzir novos comandos de terminal nesta parte.
+
+**Decisões de desenho.**
+
+1. **Cadastro local com raiz fixa.** A variante com clones, raízes móveis e vários repositórios exigiria identificar os checkouts de novo a cada movimento. Uma raiz existente resolve o cadastro e deixa inequívoco o repositório de um worktree.
+2. **Criação explícita e vínculo separado.** Um `agent.add` que também prepara Git e executa setup teria de manter a criação síncrona existente enquanto administra operações externas. Dois comandos permitem acompanhar e limpar a preparação e só trocar a pasta depois de ela estar pronta.
+3. **Worktree com um agente, e base local por OID.** Checkouts compartilhados, inclusive a raiz, dificultam atribuir mudanças a um turno. Serializar turnos inteiros em pasta compartilhada também pode travar um `ask` entre pares. O recorte usa worktrees exclusivos no motor e deixa fetch e atualização de base a cargo do usuário.
+4. **Conversa nova quando a pasta realmente muda.** Reutilizar diretamente o id nativo seria uma aposta na capacidade do CLI de achar a conversa em outro diretório. A pasta faz parte da retomada no Claude. Mantêm-se os registros e a retomada ao voltar à pasta de uma conversa conhecida.
+5. **Refs Git e dois pontos de captura.** Um commit na branch alteraria o histórico do usuário. A mesma captura usada como fim de um turno e início do próximo atribuiria ao agente edições feitas no intervalo. Os dois pontos usam refs próprias e índice temporário. O custo é duas capturas por turno vinculado.
+6. **Restore explícito de arquivos.** A reversão de conversa do T3 requer operações diferentes dos provedores e pode comprometer o contexto se só uma metade da recuperação funcionar. O primeiro recorte recupera os arquivos do próprio checkout e mantém o histórico legível, com ponto de segurança para falha parcial.
+7. **Limpeza explícita e sem força.** Apagar em `removeAgent`, em `stop()` ou usar `--force` pode eliminar trabalho que nunca entrou num commit e surpreender quem restaura o agente. A operação do host conserva a branch e recusa um checkout sujo. Um intent gravado permite decidir o próximo passo depois de uma queda sem adivinhar qual fase rodou.
+
+**Windows.** Use pasta gerenciada curta, ids opacos e argv separado, com Git for Windows e `core.longpaths` por invocação quando necessário, sem mudar a configuração global. Caminho longo ainda pode falhar no Node, no interpretador de setup ou no CLI. Teste espaço, acentos, diferença só de caixa, junções e caminhos de drive distintos. Compare caminhos canônicos e faça a conferência imediatamente antes de qualquer escrita ou remoção. Aguarde a saída real dos processos conhecidos. Git pode recusar arquivos abertos mesmo depois disso, inclusive por editor, antivírus ou descendente que sobreviveu ao CLI. Devolva a causa, guarde o checkout e permita nova tentativa. A captura delimita o que o motor observa em disco. Uma edição externa simultânea pode aparecer entre os dois pontos do turno.
+
+**Fora do escopo.** Clone ou cadastro remoto, troca de raiz cadastrada, vários repositórios no mesmo projeto, fetch automático, submódulos e sparse checkout, adoção de worktree criado fora do relay, isolamento de filhos por worktree, handoff iniciado pelo agente ou entre máquinas, continuação automática ao mover, checkpoints no checkout raiz ou avulso, rollback da conversa do provedor, restauração do staging, coleta automática de refs e interface no staticCore.
+
+**Pronto quando.**
+
+- `test/engine.test.ts` e testes Git com repositórios temporários: múltiplos projetos, raiz sem Git, caminho canônico duplicado, atualização e remoção com vínculo, compatibilidade da `cwd` avulsa, move com vínculo esperado desatualizado, fila, processo antigo que demora ou não sai, disputa pelo mesmo checkout, rejeição de aliases, histórico e troca real de pasta. Um adaptador falso confirma a `cwd` recebida e os ids passados para retomada e fork.
+- Worktrees: base por SHA e ref local, base inválida ou que parece opção, branch em uso, raiz sem commit, arquivos sujos na origem, sucesso e falha de setup com script pequeno do Node, timeout e cancelamento, mesma solicitação duas vezes, remoção limpa, remoção recusada com arquivos sujos ou sessão anterior viva, branch preservada, agente removido e restaurado. Testar erro de arquivo travado no Windows com uma falha simulada e, quando reproduzível, um handle aberto no repositório temporário.
+- Checkpoints: alterações preexistentes, edições entre turnos, inclusões, exclusões, binário, ignorados, mudança por comando e turno interrompido após escrever. Confirme patch vazio e truncado, ref ausente ou trocada, ordem de commits e ausência de alteração no `HEAD`, no índice real ou nas outras branches. Restore nos dois pontos, preservação de staging e ignorados, colisão arquivo/pasta, caminho com diferença só de caixa, tentativa simultânea, falha parcial e reposição. O teste de recuperação cobre escolha de repor backup ou aceitar o estado. Capture sem rodar CLIs reais.
+- `test/state.test.ts`: arquivo antigo, reapertura preservando vínculos e históricos, queda entre intenção e resultado de cada escrita no disco (Git, setup, captura e restore), falha de gravação com efeito já iniciado, recuperação repetida, `stop()` durante setup ou captura, sem processos próprios, eventos ou escritas depois do encerramento confirmado. Mate apenas os processos da fixture, e chame `engine.stop()` no término regular.
+- `test/server.test.ts`: comandos e payloads novos, leitura de snapshot e retomada por `seq` com os registros completos, erro de validação e de domínio, reenvio com o mesmo `commandId` em paralelo e histórico depois de reinício. Confira `typecheck`, `test` e `build`. Nenhum teste com agente real.
+
+**Partes entregáveis, um commit por parte.**
+
+1. Cadastro de projetos, vínculo à raiz, movimento entre diretórios, regras de conversa e recriação. Contrato, testes e README da parte.
+2. Criação de worktrees, setup, movimento para worktree, limpeza e recuperação de operações Git. Contrato, testes e README da parte.
+3. Captura, leitura de diff e restauração dos arquivos, com teste da falha parcial e da recuperação. Atualização final de README, TASKS, nota ao staticCore e versão do pacote.
+
+**Decisões do coordenador sobre o que o rascunho deixou em aberto.**
+
+1. Diffs e checkpoints só em worktrees gerenciados. A raiz do projeto e a `cwd` avulsa ficam de fora nesta tarefa.
+2. Mover um agente para outra pasta começa uma conversa nova. Levar o contexto junto fica para depois da tarefa 17, que traz o contexto portátil.
+3. O setup é pedido a cada criação (`runSetup: true`); cadastrar um comando de setup não o faz rodar sozinho.
+4. Sem poda de refs nesta tarefa; o README diz onde elas ficam e como apagá-las. Com o estado em memória (sem arquivo), `worktree.create` é recusado: os checkouts durariam mais que o catálogo.
+5. Um agente num worktree não cria filhos por `delegate` nesta tarefa; delegar a um agente que já existe continua valendo.
+
+O rascunho desta spec foi levantado por um GPT-6.2-Sol sobre o clone do T3 (`c7c6075`) e revisto pelo coordenador.
+
 ## Pendências do staticCore
 
 O staticCore não é alterado durante este trabalho. Ele importa os tipos do contrato do próprio pacote (`staticrelay/protocol`, dependência de desenvolvimento por tag do git; hoje `v0.2.0`), e o mesmo pacote é o motor que o build dele empacota (veja "Clientes" no `AGENTS.md`). Subir a tag lá traz os tipos novos e o motor novo juntos, e uma mudança de contrato aparece como erro de tipo. Cada mudança de contrato acrescenta aqui o que ele precisa mudar.
