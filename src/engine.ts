@@ -44,6 +44,7 @@ import {
   type RequestRecord,
   type ScheduleRecord,
   type ScheduleWhen,
+  type ScheduleWhenInput,
   type Snapshot,
   type TaskRecord,
   type AdapterEvent,
@@ -561,9 +562,9 @@ function checkWhen(value: unknown): ScheduleWhen {
   switch (when.type) {
     case 'once': {
       only('type', 'at');
-      const at = when.at;
+      const at = typeof when.at === 'string' ? parseInstant(when.at, 'when.at') : when.at;
       if (typeof at !== 'number' || !Number.isSafeInteger(at) || at < 0 || at > MAX_DATE) {
-        throw new Error('when.at must be an instant: whole milliseconds since 1970 (Date.getTime())');
+        throw new Error('when.at must be an instant: whole milliseconds since 1970 (Date.getTime()), or ISO 8601 with its time zone');
       }
       return { type: 'once', at };
     }
@@ -605,16 +606,72 @@ function checkScheduleText(value: unknown): string {
   return text;
 }
 
-/** The first time of a daily schedule after the instant `after`, in the machine's time zone. */
-function nextDaily(when: Extract<ScheduleWhen, { type: 'daily' }>, after: number): number {
+/**
+ * An instant in ISO 8601 with a date, a time and its time zone (`Z` or `±hh:mm`),
+ * nothing looser: `Date.parse` alone takes other forms, read in whatever zone.
+ */
+const ISO_INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(?:Z|[+-](\d{2}):(\d{2}))$/;
+
+/** @internal The instant `text` names, checked as `ISO_INSTANT`; throws naming `field` otherwise. */
+export function parseInstant(text: string, field: string): number {
+  const match = text.length <= 40 ? ISO_INSTANT.exec(text) : null;
+  const refuse = () =>
+    new Error(`${field} must be an instant in ISO 8601 with its time zone, such as 2030-01-31T09:00:00Z or 2030-01-31T09:00:00-03:00`);
+  if (!match) throw refuse();
+  const [, y, mo, d, h, mi, sec = '0', oh = '0', om = '0'] = match;
+  // Each field within its range, the day included (no 31st of February passes).
+  const day = new Date(Date.UTC(Number(y), Number(mo) - 1, Number(d)));
+  if (day.getUTCMonth() !== Number(mo) - 1 || day.getUTCDate() !== Number(d)) throw refuse();
+  if (Number(h) > 23 || Number(mi) > 59 || Number(sec) > 59 || Number(oh) > 23 || Number(om) > 59) throw refuse();
+  const at = Date.parse(text);
+  if (!Number.isFinite(at)) throw refuse();
+  return at;
+}
+
+/**
+ * The instant of `hours:minutes` on the local day of `day`. A time the clock
+ * skips that day (a change to summer time) is the first instant after the gap;
+ * a time it goes through twice (back to winter time), the first of them.
+ */
+function wallTime(day: Date, hours: number, minutes: number): number {
+  const at = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hours, minutes);
+  if (at.getHours() === hours && at.getMinutes() === minutes) return at.getTime();
+  // Skipped: walk back to where the gap ends, the first minute whose previous one reads before the time asked.
+  const asked = hours * 60 + minutes;
+  let t = at.getTime();
+  for (let i = 0; i < 24 * 60; i++) {
+    const before = new Date(t - 60_000);
+    if (before.getDate() !== at.getDate() || before.getHours() * 60 + before.getMinutes() < asked) break;
+    t -= 60_000;
+  }
+  return t;
+}
+
+/** Whether a daily schedule runs on the day of `at`. */
+const onItsDay = (when: Extract<ScheduleWhen, { type: 'daily' }>, at: number) =>
+  !when.weekdays || when.weekdays.includes(new Date(at).getDay());
+
+/** @internal The first time of a daily schedule after the instant `after`, in the machine's time zone. */
+export function nextDaily(when: Extract<ScheduleWhen, { type: 'daily' }>, after: number): number {
   const [hours, minutes] = when.time.split(':').map(Number) as [number, number];
   const base = new Date(after);
-  // Eight days cover any set of weekdays, a day without the time (a change of clock) included.
+  // Eight days cover any set of weekdays. Noon names the day: no change of clock happens then.
   for (let day = 0; day <= 8; day++) {
-    const at = new Date(base.getFullYear(), base.getMonth(), base.getDate() + day, hours, minutes).getTime();
-    if (at > after && (!when.weekdays || when.weekdays.includes(new Date(at).getDay()))) return at;
+    const at = wallTime(new Date(base.getFullYear(), base.getMonth(), base.getDate() + day, 12), hours, minutes);
+    if (at > after && onItsDay(when, at)) return at;
   }
   throw new Error(`no time of ${when.time} after ${new Date(after).toISOString()}`);
+}
+
+/** @internal The latest time of a daily schedule at or before the instant `now`. */
+export function lastDaily(when: Extract<ScheduleWhen, { type: 'daily' }>, now: number): number {
+  const [hours, minutes] = when.time.split(':').map(Number) as [number, number];
+  const base = new Date(now);
+  for (let day = 0; day <= 8; day++) {
+    const at = wallTime(new Date(base.getFullYear(), base.getMonth(), base.getDate() - day, 12), hours, minutes);
+    if (at <= now && onItsDay(when, at)) return at;
+  }
+  throw new Error(`no time of ${when.time} before ${new Date(now).toISOString()}`);
 }
 
 /** A schedule's `when`, as the agent reads it in the note of its message. */
@@ -828,6 +885,13 @@ export class Engine {
     return this.failed ? `the engine stopped: ${this.failed.message}` : 'the engine is stopped';
   }
   private bridge?: Bridge;
+  /** The bridge being opened by `start()`, or open. */
+  private bridging?: Promise<Bridge>;
+  /**
+   * The first agent object added under each name since the engine opened: the
+   * one a task of an earlier run, delegated under that name, belongs to (see `continuable`).
+   */
+  private readonly firstOfName = new Map<string, AgentState>();
   /** Turns since the user's last message, against `maxTurns`. */
   private turns = 0;
   private running = 0;
@@ -1255,24 +1319,45 @@ export class Engine {
     const changes: RecordChange[] = [];
     for (const message of dropped) {
       const schedule = message.kind === 'scheduled' && message.schedule !== undefined ? this.schedules.get(message.schedule) : undefined;
-      if (!schedule || schedule.removed) continue;
-      const failures = (schedule.failures ?? 0) + 1;
-      const off = failures >= SCHEDULE_FAILURES;
-      // A `once` was turned off by the run whose message was lost; the others stay as the user left them.
-      const enabled = !off && (schedule.enabled || schedule.when.type === 'once');
-      const due = schedule.lastRunAt ?? this.clock.now();
-      changes.push(
-        this.putSchedule({
-          ...schedule,
-          enabled,
-          nextRunAt: enabled ? (schedule.nextRunAt === undefined ? due : Math.min(schedule.nextRunAt, due)) : undefined,
-          failures,
-          lastStatus: 'failed',
-          lastError: `its message was lost in a restart before it started${off ? `; ${SCHEDULE_FAILURES} failures in a row turned it off` : ''}`,
-        }),
-      );
+      // Only one still on, or a `once` its own run turned off: one set off on purpose stays off.
+      if (!schedule || schedule.removed || (!schedule.enabled && schedule.offBy !== 'done')) continue;
+      const lost = 'its message was lost in a restart before it started';
+      changes.push(this.putSchedule(this.failedRun(schedule, lost, schedule.lastRunAt ?? this.clock.now(), true)));
     }
     return changes;
+  }
+
+  /**
+   * `schedule` after a run that failed at `due`: one more failure in a row, and
+   * off after three. A `once` its own run turned off is on again, to run at `due`
+   * (and so at once, after a restart, or `SCHEDULE_RETRY_MS` after its run), if
+   * the limits of schedules on allow it. With `early`, one on runs by `due` too.
+   */
+  private failedRun(schedule: ScheduleRecord, error: string, due: number, early: boolean): ScheduleRecord {
+    const failures = (schedule.failures ?? 0) + 1;
+    const off = failures >= SCHEDULE_FAILURES;
+    const again = !off && !schedule.enabled && schedule.offBy === 'done';
+    const crowded = again ? this.roomFor(schedule) : undefined;
+    const enabled = !off && !crowded && (schedule.enabled || again);
+    const { nextRunAt: next, offBy: _offBy, ...rest } = schedule;
+    return {
+      ...rest,
+      enabled,
+      ...(enabled
+        ? { nextRunAt: again || next === undefined ? due : early ? Math.min(next, due) : next }
+        : { offBy: off ? 'failures' : (schedule.offBy ?? 'done') }),
+      failures,
+      lastStatus: 'failed',
+      lastError: off ? `${error}; ${SCHEDULE_FAILURES} failures in a row turned it off` : crowded ? `${error}; not run again: ${crowded}` : error,
+    };
+  }
+
+  /** What the failure of a schedule's message to reach the CLI changes: see `failedRun`. */
+  private missedRun(message: Message, text: string): RecordChange[] {
+    const schedule = message.record.schedule === undefined ? undefined : this.schedules.get(message.record.schedule);
+    if (!schedule || schedule.removed || (!schedule.enabled && schedule.offBy !== 'done')) return [];
+    const now = this.clock.now();
+    return [this.putSchedule(this.failedRun(schedule, `its message did not reach the agent: ${text}`, now + SCHEDULE_RETRY_MS, false))];
   }
 
   /**
@@ -1413,8 +1498,13 @@ export class Engine {
 
   /** Starts the local MCP bridge. Required before real agents can talk. */
   async start(): Promise<void> {
+    if (this.stopped) return;
     mkdirSync(this.options.workDir, { recursive: true });
-    this.bridge ??= await startBridge((secret) => this.callerFor(secret));
+    // Kept: a stop that begins while it opens waits for it, and closes it.
+    this.bridging ??= startBridge((secret) => this.callerFor(secret));
+    const bridge = await this.bridging;
+    if (this.stopped) return;
+    this.bridge ??= bridge;
     // The schedules run from here: whoever adds the agents of an earlier run does it before, so that one
     // that came due meanwhile finds its agent.
     if (!this.scheduling && !this.stopped) {
@@ -1473,6 +1563,12 @@ export class Engine {
       ...running.map((entry) => this.exitWithin(entry, Math.max(0, deadline - Date.now()), false)),
       this.probesGone(Math.max(0, deadline - Date.now())),
     ]);
+    try {
+      // One still opening (a `start()` under way) is closed too, once it is open.
+      if (this.bridging) this.bridge ??= await this.bridging;
+    } catch {
+      // It never opened.
+    }
     try {
       await this.bridge?.close();
     } catch {
@@ -1583,7 +1679,7 @@ export class Engine {
 
   private checkName(name: unknown): void {
     if (this.stopped) throw new Error(this.stoppedReason());
-    if (name === USER || name === SCHEDULE || name === ENGINE) throw new Error(`"${name}" is reserved`);
+    if (name === USER) throw new Error(`"${USER}" is reserved`);
     if (typeof name !== 'string' || !/^[\w-]+$/.test(name)) throw new Error(`invalid agent name ${shown(name)}`);
     if (this.agents.has(name)) throw new Error(`agent "${name}" already exists`);
   }
@@ -1656,14 +1752,16 @@ export class Engine {
     const borrowed = commands
       ? undefined
       : lists.find((list) => [...this.agents.values()].some((a) => a.spec.name === list.agent && a.record.adapter === record.adapter));
-    this.agents.set(spec.name, {
+    const state: AgentState = {
       spec,
       record: checked,
       since: this.nextTurnId,
       inbox: [],
       busy: false,
       commands: commands && JSON.stringify(commands.commands),
-    });
+    };
+    this.agents.set(spec.name, state);
+    if (!this.firstOfName.has(spec.name)) this.firstOfName.set(spec.name, state);
     return [
       { type: 'agent', record: checked },
       ...(sessionId ? this.conversationChanges(checked, sessionId, {}) : []),
@@ -2113,13 +2211,13 @@ export class Engine {
       },
       listSchedules: () => {
         if (!serving()) throw gone();
-        return [...this.schedules.values()].filter((schedule) => Engine.ownSchedule(schedule, name)).map((schedule) => ({ ...schedule }));
+        return [...this.schedules.values()].filter((schedule) => Engine.ownSchedule(schedule, name)).map((schedule) => structuredClone(schedule));
       },
       cancelSchedule: (scheduleId) => {
         if (!serving()) throw gone();
         const schedule = this.schedules.get(scheduleId);
         if (!schedule || !Engine.ownSchedule(schedule, name)) throw new Error(`schedule ${shown(scheduleId)} is not one you set`);
-        return this.dropSchedule(schedule);
+        return this.dropSchedule(schedule, 'agent');
       },
     };
   }
@@ -2416,10 +2514,17 @@ export class Engine {
     const interrupting = mode === 'interrupt' && agent.current !== undefined;
     // Stopping before anyone hears of the message: nothing may steer into the turn meanwhile.
     if (interrupting) agent.current!.interrupting = true;
-    this.enqueue(message, interrupting);
-    // Taken before the interrupt: a listener may already have changed it.
-    const record = message.record;
-    if (interrupting && agent.current) this.stopTurns(to);
+    // The message and the stop it asks for in one write; the adapter hears of the stop after it. Only then: a
+    // message that starts a turn must not hold its start back in a batch (the agent is busy here, so it starts none).
+    const record = interrupting
+      ? this.batch(() => {
+          this.enqueue(message, true);
+          // Taken before the interrupt: a listener may already have changed it.
+          const taken = message.record;
+          if (agent.current) this.stopTurns(to);
+          return taken;
+        })
+      : (this.enqueue(message), message.record);
     this.saved(attempts);
     return { record, message, delivery: Promise.resolve(record.status === 'started' ? 'started' : 'queued') };
   }
@@ -3100,7 +3205,12 @@ export class Engine {
       if (!this.live(context) || context.epoch !== pending.epoch) decision = { type: 'accept' };
     }
     if (decision.type === 'acceptForSession') context.allowed.add(pending.key);
-    this.commit({ type: 'request', record: { ...pending.record, status: 'resolved', decision } });
+    // A cancel is a stop asked: stored with the decision, so that a crash before the turn hears of it never
+    // leaves a turn to continue that the user stopped.
+    const asked = context.agent.current;
+    const stopping =
+      decision.type === 'cancel' && asked && asked.turn === pending.record.turn && !asked.settled ? asked.stopping() : undefined;
+    this.commit({ type: 'request', record: { ...pending.record, status: 'resolved', decision } }, ...(stopping ? [stopping] : []));
     pending.settle(decision);
     // After the adapter has passed the refusal on: some runtimes stop the turn
     // on it by themselves, and the interrupt is then only a fallback. Kept where
@@ -3338,7 +3448,8 @@ export class Engine {
     if (!autoCompaction(message)) this.turns++;
     // A schedule set to start anew: the conversation the turn would continue stays in the history, as with a
     // reset, and the turn starts a new one (stored with the turn's start).
-    if (message.fresh && (agent.record.sessionId !== undefined || agent.record.forkFrom !== undefined)) {
+    // Also a session open whose conversation the CLI has not named yet: it would go on in it.
+    if (message.fresh) {
       this.closeSession(agent);
       agent.record = {
         ...unforked(agent.record),
@@ -3431,6 +3542,8 @@ export class Engine {
       autoCompaction(message) || (message.record.from === USER && message.record.kind !== 'task' && isCommand(message.record.text));
     /** What `runTurn` resolved with, also when the turn was abandoned first: its cost still counts. */
     let settledWith: TurnResult | undefined;
+    /** The message reached the adapter (`runTurn` or `runCommand` was called with it). */
+    let handed = false;
     /**
      * The messages the CLI got in this turn, in the order it took them in (the one
      * that started the turn, then each `steered` event as it came in the turn's
@@ -3512,15 +3625,11 @@ export class Engine {
         return { type: 'turn', record: { ...record } };
       },
     });
-    // The message of a schedule reached a turn: the schedule's failures in a row are over.
-    const fromSchedule = message.record.schedule !== undefined ? this.schedules.get(message.record.schedule) : undefined;
-    const { failures: _failures, ...succeeded } = fromSchedule ?? {};
     // Only now that it can be stopped do the listeners hear of the turn.
     this.commit(
       { type: 'turn', record },
       { type: 'message', record: message.record },
       { type: 'agent', record: agent.record },
-      ...(fromSchedule?.failures !== undefined ? [this.putSchedule(succeeded as ScheduleRecord)] : []),
       // The results it carries reach the agent now.
       ...this.deliveredChanges(message),
     );
@@ -3669,6 +3778,14 @@ export class Engine {
       }
       current.command = command !== undefined;
       const inline = this.inline(message.record.attachments);
+      // The message of a schedule reaches the CLI: the schedule's failures in a row are over.
+      handed = true;
+      const scheduled = message.record.schedule !== undefined ? this.schedules.get(message.record.schedule) : undefined;
+      if (scheduled?.failures !== undefined) {
+        const { failures: _failures, ...succeeded } = scheduled;
+        this.commit(this.putSchedule(succeeded));
+        if (this.stopped) throw new Error(this.stoppedReason());
+      }
       const running = command ?? session.runTurn(this.frame(message), onEvent, ...(inline.length ? [inline] : []));
       running.then((settled) => (settledWith = settled), () => {});
       result = await Promise.race([running, abandoned]);
@@ -3737,6 +3854,10 @@ export class Engine {
     }
     // The task the turn carried out ends with it, in the same write, and wakes whoever delegated it.
     const finished = message.task && this.endTask(message.task, this.taskOutcome(spec.name, result, failure));
+    // A message of a schedule that never reached the CLI (the session would not open, the turn was refused)
+    // is a failure of the schedule, as one that could not be queued.
+    const missed =
+      !handed && failure && failure.kind !== 'interrupted' && !this.stopped && !superseded ? this.missedRun(message, result.text) : [];
     // Ended by the removal of its agent, in the removal's write: nothing more of it is stored.
     if (!current.settled) this.commit(
       {
@@ -3753,7 +3874,9 @@ export class Engine {
       },
       ...(superseded ? [] : [{ type: 'agent' as const, record: agent.record }, ...made]),
       ...(finished ? finished.changes : []),
+      ...missed,
     );
+    if (missed.length) this.armSchedules();
     this.sessionMoved(current.context, reported);
     finished?.after();
 
@@ -3967,7 +4090,9 @@ export class Engine {
    * What continuing the last turn of `name` takes: that turn, the first of its
    * line, and the task to carry on with it; or why it cannot be continued.
    */
-  private continuable(name: string): { agent: AgentState; turn: TurnRecord; origin: number; task?: TaskRecord } | string {
+  private continuable(
+    name: string,
+  ): { agent: AgentState; turn: TurnRecord; origin: number; task?: TaskRecord; owner?: AgentState } | string {
     const agent = this.agents.get(name);
     if (!agent) return `unknown agent ${shown(name)}`;
     if (agent.current || agent.record.busy) return `${name} is in the middle of a turn`;
@@ -3991,18 +4116,36 @@ export class Engine {
     if (recent >= MAX_CONTINUATIONS) {
       return `the work of turn ${origin} of ${name} was already continued ${recent} times in ${CONTINUATION_WINDOW_MS / 60_000} minutes; it may be what stops the engine`;
     }
+    // Only in the conversation, and the kind of CLI, the turn was cut in: anywhere else it has nothing to go on with.
+    const cutIn = turn.conversation === undefined ? undefined : this.conversations.get(turn.conversation);
+    if (!turn.sessionId || !cutIn) return `the last turn of ${name} was cut short before its CLI named its conversation`;
+    if (cutIn.adapter !== agent.record.adapter) {
+      return `the last turn of ${name} was cut short in a "${cutIn.adapter}" CLI; ${name} now runs on "${agent.record.adapter}"`;
+    }
+    if (agent.record.sessionId !== turn.sessionId) {
+      return `the last turn of ${name} was cut short in another conversation (${shown(turn.sessionId)}) than the one it is in now`;
+    }
     const first = origin === turn.id ? turn : this.store.get<TurnRecord>('turn', String(origin));
     const task = first && this.store.all<TaskRecord>('task').find((one) => one.messageId === first.messageId);
-    if (task && task.from !== USER && !this.agents.has(task.from)) {
-      return `the last turn of ${name} carried out a task of ${task.from}, which is not in the engine`;
+    // The delegator is the one that came back under its name, as long as it is still that one (removed, or
+    // replaced by another of the name, it is gone).
+    const owner = task && task.from !== USER ? this.firstOfName.get(task.from) : undefined;
+    if (task && task.from !== USER && (!owner || this.agents.get(task.from) !== owner)) {
+      return `the last turn of ${name} carried out a task of ${task.from}, which is not in the engine (or is another agent of the name)`;
     }
     // Only a task the restart ended goes on; one that ended otherwise (cancelled, say) stays as it is.
     const revived = task?.status === 'interrupted' && task.failure?.kind === 'interrupted' ? task : undefined;
-    return { agent, turn, origin, task: revived };
+    return { agent, turn, origin, task: revived, owner };
   }
 
   /** Queues the continuation `plan` describes, with the task it carries on, in one write. */
-  private sendContinuation(plan: { agent: AgentState; turn: TurnRecord; origin: number; task?: TaskRecord }): MessageRecord {
+  private sendContinuation(plan: {
+    agent: AgentState;
+    turn: TurnRecord;
+    origin: number;
+    task?: TaskRecord;
+    owner?: AgentState;
+  }): MessageRecord {
     const { agent, turn, origin } = plan;
     const message: Message = {
       record: {
@@ -4017,8 +4160,7 @@ export class Engine {
       // Running again, as the turn that carries it out; its end wakes its delegator, as before the restart.
       const { result: _result, failure: _failure, endedAt: _ended, wake: _wake, ...rest } = plan.task;
       const record: TaskRecord = { ...rest, status: 'running', delivered: false };
-      const owner = record.from === USER ? undefined : this.agents.get(record.from);
-      const task: TaskState = { record, owner, message };
+      const task: TaskState = { record, owner: plan.owner, message };
       message.task = task;
       this.tasks.set(record.id, task);
       changes.push({ type: 'task', record });
@@ -4034,7 +4176,7 @@ export class Engine {
    * anew before each run; `enabled: false` sets it off. Schedules run from
    * `start()` on. Throws, saying why, when it cannot be set.
    */
-  addSchedule(input: { agent: string; text: string; when: ScheduleWhen; fresh?: boolean; enabled?: boolean }): ScheduleRecord {
+  addSchedule(input: { agent: string; text: string; when: ScheduleWhenInput; fresh?: boolean; enabled?: boolean }): ScheduleRecord {
     if (this.stopped) throw new Error(this.stoppedReason());
     if (typeof input !== 'object' || input === null) throw new Error('a schedule needs an agent, a text and a when');
     const agent = checkText(input.agent, 'agent');
@@ -4043,7 +4185,8 @@ export class Engine {
     const when = checkWhen(input.when);
     const fresh = Engine.flag(input.fresh, 'fresh');
     const enabled = Engine.flag(input.enabled, 'enabled') ?? true;
-    if (enabled) this.checkRoom();
+    const crowded = enabled ? this.roomFor({ createdBy: USER }) : undefined;
+    if (crowded) throw new Error(crowded);
     const now = this.clock.now();
     const record: ScheduleRecord = {
       id: this.nextScheduleId++,
@@ -4052,6 +4195,7 @@ export class Engine {
       when,
       ...(fresh ? { fresh } : {}),
       enabled,
+      ...(enabled ? {} : { offBy: 'user' as const }),
       runs: 0,
       createdBy: USER,
       createdAt: now,
@@ -4065,7 +4209,10 @@ export class Engine {
    * counts its next run from now; setting it on also forgets its failures.
    * Throws for one the engine does not have (or took out), or a field that is wrong.
    */
-  updateSchedule(id: number, changes: { text?: string; when?: ScheduleWhen; fresh?: boolean; enabled?: boolean }): ScheduleRecord {
+  updateSchedule(
+    id: number,
+    changes: { text?: string; when?: ScheduleWhenInput; fresh?: boolean; enabled?: boolean },
+  ): ScheduleRecord {
     if (this.stopped) throw new Error(this.stoppedReason());
     const schedule = this.liveSchedule(id);
     if (typeof changes !== 'object' || changes === null) throw new Error('schedule.update needs the fields to change');
@@ -4074,26 +4221,30 @@ export class Engine {
     const fresh = Engine.flag(changes.fresh, 'fresh') ?? schedule.fresh;
     const enabled = Engine.flag(changes.enabled, 'enabled') ?? schedule.enabled;
     const switchedOn = enabled && !schedule.enabled;
-    if (switchedOn) this.checkRoom();
-    const { fresh: _fresh, nextRunAt: _next, ...rest } = schedule;
+    const crowded = switchedOn ? this.roomFor(schedule) : undefined;
+    if (crowded) throw new Error(crowded);
+    const { fresh: _fresh, nextRunAt: _next, offBy: _offBy, failures: _failures, ...rest } = schedule;
     const next: ScheduleRecord = {
       ...rest,
       text,
       when,
       ...(fresh ? { fresh } : {}),
       enabled,
-      ...(switchedOn ? { failures: undefined } : {}),
+      // Set off by the host, also one already off (a `once` that ran): a restart never runs it again.
+      ...(enabled ? {} : { offBy: changes.enabled === false ? ('user' as const) : schedule.offBy }),
+      ...(!switchedOn && schedule.failures !== undefined ? { failures: schedule.failures } : {}),
     };
     if (enabled) {
       next.nextRunAt = switchedOn || changes.when !== undefined ? this.nextDue(next, this.clock.now()) : schedule.nextRunAt;
     }
-    return this.storeSchedule(next);
+    // Set off: what it queued and has not started goes with it.
+    return this.storeSchedule(next, changes.enabled === false ? this.withdrawRuns(next.id, 'its schedule was set off') : []);
   }
 
   /** Takes a schedule out: it never runs again. Throws for one the engine does not have (or took out). */
   removeSchedule(id: number): ScheduleRecord {
     if (this.stopped) throw new Error(this.stoppedReason());
-    return this.dropSchedule(this.liveSchedule(id));
+    return this.dropSchedule(this.liveSchedule(id), 'user');
   }
 
   /**
@@ -4108,7 +4259,7 @@ export class Engine {
     const record = this.runOne(schedule, this.clock.now(), true);
     this.armSchedules();
     this.saved(attempts);
-    return { ...record };
+    return structuredClone(record);
   }
 
   /** What an agent asks with `schedule_message`: a `once` for itself, which it alone sees and takes back. */
@@ -4128,16 +4279,13 @@ export class Engine {
       }
       at = now + seconds * 1000;
     } else {
-      at = typeof request.at === 'string' && request.at.length <= 64 ? Date.parse(request.at) : Number.NaN;
-      if (!Number.isFinite(at)) throw new Error('at must be an instant in ISO 8601, such as 2030-01-31T09:00:00Z');
+      if (typeof request.at !== 'string') throw new Error('at must be an instant in ISO 8601, such as 2030-01-31T09:00:00Z');
+      at = parseInstant(request.at, 'at');
       if (at <= now) throw new Error(`at is not in the future (it is ${new Date(now).toISOString()} now)`);
       if (at - now > MAX_AGENT_AHEAD_MS) throw new Error(`at must be at most ${MAX_AGENT_AHEAD_MS / 86_400_000} days ahead`);
     }
-    const mine = [...this.schedules.values()].filter((schedule) => Engine.ownSchedule(schedule, name) && schedule.enabled).length;
-    if (mine >= MAX_AGENT_SCHEDULES) {
-      throw new Error(`you already have ${mine} scheduled messages, the most allowed; cancel one (list_schedules) first`);
-    }
-    this.checkRoom();
+    const crowded = this.roomFor({ createdBy: name });
+    if (crowded) throw new Error(crowded);
     return this.storeSchedule({
       id: this.nextScheduleId++,
       agent: name,
@@ -4163,11 +4311,41 @@ export class Engine {
     return value;
   }
 
-  /** Throws when no more schedules may be on. */
-  private checkRoom(): void {
+  /**
+   * Why one more schedule (or `schedule`, set on again) may not be on, if it may
+   * not: the limit of all of them, and of an agent's own.
+   */
+  private roomFor(schedule: { id?: number; createdBy: string }): string | undefined {
     let on = 0;
-    for (const schedule of this.schedules.values()) if (schedule.enabled && !schedule.removed) on++;
-    if (on >= MAX_SCHEDULES) throw new Error(`there are already ${on} schedules on, the most allowed`);
+    let own = 0;
+    for (const other of this.schedules.values()) {
+      if (!other.enabled || other.removed || other.id === schedule.id) continue;
+      on++;
+      if (schedule.createdBy !== USER && other.createdBy === schedule.createdBy) own++;
+    }
+    if (on >= MAX_SCHEDULES) return `there are already ${on} schedules on, the most allowed`;
+    if (own >= MAX_AGENT_SCHEDULES) {
+      return `you already have ${own} scheduled messages, the most allowed; cancel one (list_schedules) first`;
+    }
+    return undefined;
+  }
+
+  /**
+   * Takes out of their agent's queue the messages of schedule `id` that have not
+   * started (a message of a schedule never goes into a running turn), and gives
+   * what stores that.
+   */
+  private withdrawRuns(id: number, reason: string): RecordChange[] {
+    const changes: RecordChange[] = [];
+    for (const agent of this.agents.values()) {
+      for (const message of [...agent.inbox]) {
+        if (message.record.kind !== 'scheduled' || message.record.schedule !== id || message.steering) continue;
+        agent.inbox.splice(agent.inbox.indexOf(message), 1);
+        message.record = { ...message.record, status: 'cancelled', reason };
+        changes.push({ type: 'message', record: message.record });
+      }
+    }
+    return changes;
   }
 
   /** The schedule `id`, if the engine has it and it was not taken out. */
@@ -4177,18 +4355,23 @@ export class Engine {
     return schedule;
   }
 
-  /** Stores a schedule as it is now, in a write of its own, and sets the timer for it. */
-  private storeSchedule(record: ScheduleRecord): ScheduleRecord {
+  /**
+   * Stores a schedule as it is now, with `also`, in a write of its own, and sets
+   * the timer for it. Gives a copy: the record the engine keeps is not the caller's to change.
+   */
+  private storeSchedule(record: ScheduleRecord, also: RecordChange[] = []): ScheduleRecord {
     const attempts = this.attempts;
-    this.commit(this.putSchedule(record));
+    this.commit(this.putSchedule(record), ...also);
     this.saved(attempts);
     this.armSchedules();
-    return { ...record };
+    return structuredClone(record);
   }
 
-  private dropSchedule(schedule: ScheduleRecord): ScheduleRecord {
+  /** Takes a schedule out, with the messages it queued that have not started. */
+  private dropSchedule(schedule: ScheduleRecord, by: 'user' | 'agent'): ScheduleRecord {
     const { nextRunAt: _next, ...rest } = schedule;
-    return this.storeSchedule({ ...rest, enabled: false, removed: true });
+    const removed: ScheduleRecord = { ...rest, enabled: false, offBy: by, removed: true };
+    return this.storeSchedule(removed, this.withdrawRuns(schedule.id, 'its schedule was removed'));
   }
 
   /** Takes the record as it is now, for a `commit`. */
@@ -4203,7 +4386,7 @@ export class Engine {
       .filter((schedule) => schedule.agent === name && !schedule.removed)
       .map((schedule) => {
         const { nextRunAt: _next, ...rest } = schedule;
-        return this.putSchedule({ ...rest, enabled: false, removed: true });
+        return this.putSchedule({ ...rest, enabled: false, offBy: schedule.offBy ?? 'user', removed: true });
       });
   }
 
@@ -4230,9 +4413,12 @@ export class Engine {
     const changes: RecordChange[] = [];
     let status: NonNullable<ScheduleRecord['lastStatus']>;
     let error: string | undefined;
-    if (!manual && schedule.when.type === 'daily' && due !== undefined && now - due >= DAILY_GRACE_MS) {
+    // The time a daily one is late from is its latest at or before now, not the one it waited for: after a long
+    // stop, today's run counts, not yesterday's.
+    const latest = !manual && schedule.when.type === 'daily' && due !== undefined ? lastDaily(schedule.when, now) : undefined;
+    if (latest !== undefined && now - latest >= DAILY_GRACE_MS) {
       status = 'skipped';
-      error = `missed: it was due at ${new Date(due).toISOString()}, more than an hour before the engine could run it`;
+      error = `missed: it was due at ${new Date(latest).toISOString()}, more than an hour before the engine could run it`;
     } else if (!agent) {
       status = 'skipped';
       error = `${schedule.agent} is not in the engine`;
@@ -4253,8 +4439,9 @@ export class Engine {
     // Forgotten only once the message starts a turn (see `runTurn`): one lost in a restart counts.
     const failures = status === 'failed' ? (schedule.failures ?? 0) + 1 : schedule.failures;
     const off = failures !== undefined && failures >= SCHEDULE_FAILURES;
+    const { offBy: _offBy, ...kept } = rest;
     const next: ScheduleRecord = {
-      ...rest,
+      ...kept,
       lastRunAt: Math.max(now, schedule.lastRunAt ?? now),
       lastStatus: status,
       lastError: off ? `${error}; ${SCHEDULE_FAILURES} failures in a row turned it off` : error,
@@ -4263,6 +4450,8 @@ export class Engine {
     };
     // A `once` runs once; one that could not queue its message tries again a little later.
     next.enabled = schedule.enabled && !off && (schedule.when.type !== 'once' || status === 'failed');
+    // Why it is off: a run that ended it, or as it already was (a manual run of one set off).
+    if (!next.enabled) next.offBy = off ? 'failures' : schedule.enabled ? 'done' : (schedule.offBy ?? 'user');
     if (next.enabled) {
       next.nextRunAt = schedule.when.type === 'once' ? next.lastRunAt! + SCHEDULE_RETRY_MS : this.nextDue(next, next.lastRunAt!);
     }

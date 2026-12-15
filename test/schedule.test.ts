@@ -719,3 +719,227 @@ test(
   },
   20_000,
 );
+
+describe('schedules: what the review of task 20 found', () => {
+  test('4. a message that never reaches the CLI counts as a failure; three turn the schedule off', async () => {
+    const time = fakeClock(T0);
+    const engine = await engineWith(time);
+    let opens = 0;
+    let failing = true;
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      open() {
+        opens++;
+        if (failing) throw new Error('the CLI is not installed');
+        // Gone after its turn: each run opens a session again.
+        const session = { alive: true, runTurn: async () => ((session.alive = false), { text: 'ok', isError: false }), interrupt() {}, close() {} };
+        return session;
+      },
+    };
+    engine.addAgent({ name: 'a', adapter });
+    await engine.start();
+    engine.addSchedule({ agent: 'a', text: 'tick', when: { type: 'interval', everyMs: 10 * MIN } });
+    time.advance(10 * MIN);
+    await engine.idle();
+    expect(engine.snapshot().schedules[0]).toMatchObject({ enabled: true, failures: 1, lastStatus: 'failed' });
+    expect(engine.snapshot().schedules[0]!.lastError).toMatch(/did not reach the agent: the CLI is not installed/);
+    // It works again: the next run that reaches the CLI forgets the failures.
+    failing = false;
+    time.advance(10 * MIN);
+    await engine.idle();
+    expect(engine.snapshot().schedules[0]!.failures).toBeUndefined();
+    failing = true;
+    for (let i = 0; i < 3; i++) {
+      time.advance(10 * MIN);
+      await engine.idle();
+    }
+    expect(engine.snapshot().schedules[0]).toMatchObject({ enabled: false, offBy: 'failures', failures: 3, runs: 5 });
+    time.advance(60 * MIN);
+    await engine.idle();
+    expect(opens).toBe(5);
+  });
+
+  test('4. a once whose message never reaches the CLI tries again a minute later', async () => {
+    const time = fakeClock(T0);
+    const engine = await engineWith(time);
+    let opens = 0;
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      open() {
+        if (++opens === 1) throw new Error('not yet');
+        return { alive: true, runTurn: async () => ({ text: 'ok', isError: false }), interrupt() {}, close() {} };
+      },
+    };
+    engine.addAgent({ name: 'a', adapter });
+    await engine.start();
+    engine.addSchedule({ agent: 'a', text: 'once', when: { type: 'once', at: T0 + MIN } });
+    time.advance(MIN);
+    await engine.idle();
+    expect(engine.snapshot().schedules[0]).toMatchObject({ enabled: true, failures: 1, nextRunAt: T0 + 2 * MIN });
+    time.advance(MIN);
+    await engine.idle();
+    expect(engine.snapshot().schedules[0]).toMatchObject({ enabled: false, offBy: 'done', runs: 2 });
+    expect(engine.snapshot().schedules[0]!.failures).toBeUndefined();
+  });
+
+  test('5. fresh starts anew also when the open session never named its conversation', async () => {
+    const time = fakeClock(T0);
+    const engine = await engineWith(time);
+    const opens: SessionInput[] = [];
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      open(input) {
+        opens.push(input);
+        return { alive: true, runTurn: async () => ({ text: 'ok', isError: false }), interrupt() {}, close() {} };
+      },
+    };
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'first');
+    expect(engine.agentRecord('a')!.sessionId).toBeUndefined();
+    await engine.start();
+    engine.addSchedule({ agent: 'a', text: 'report', when: { type: 'once', at: T0 + MIN }, fresh: true });
+    time.advance(MIN);
+    await engine.idle();
+    expect(opens).toHaveLength(2);
+  });
+
+  test('6. a daily missed by a long stop runs if today’s time passed less than an hour ago', async () => {
+    const time = fakeClock(T0); // Monday 08:00.
+    const engine = await engineWith(time);
+    const { adapter, prompts } = agentAdapter();
+    engine.addAgent({ name: 'a', adapter });
+    engine.addSchedule({ agent: 'a', text: 'nine', when: { type: 'daily', time: '09:00' } });
+    // Nothing runs on Monday; the engine starts on Tuesday at 09:20.
+    time.set(new Date(2030, 0, 8, 9, 20).getTime());
+    await engine.start();
+    time.advance(0);
+    await engine.idle();
+    expect(prompts).toHaveLength(1);
+    expect(engine.snapshot().schedules[0]).toMatchObject({ lastStatus: 'started', nextRunAt: new Date(2030, 0, 9, 9, 0).getTime() });
+  });
+
+  test('7. removing or setting off a schedule takes its queued messages out, in the same write', async () => {
+    const time = fakeClock(T0);
+    const engine = await engineWith(time);
+    const { adapter, prompts } = agentAdapter();
+    engine.addAgent({ name: 'a', adapter });
+    await engine.start();
+    void engine.ask(USER, 'a', 'hang').catch(() => {});
+    const removed = engine.addSchedule({ agent: 'a', text: 'removed', when: { type: 'once', at: T0 + MIN } });
+    const off = engine.addSchedule({ agent: 'a', text: 'off', when: { type: 'interval', everyMs: MIN } });
+    time.advance(MIN);
+    expect(scheduled(engine.snapshot().messages.map((record) => ({ type: 'message', record, seq: 0, ts: 0 }) as EngineEvent))).toHaveLength(2);
+    const { Store } = await import('../src/store.ts');
+    const { vi } = await import('vitest');
+    const put = vi.spyOn(Store.prototype, 'put');
+    try {
+      engine.removeSchedule(removed.id);
+      engine.updateSchedule(off.id, { enabled: false });
+      expect(put).toHaveBeenCalledTimes(2);
+      for (const [changes] of put.mock.calls) expect(changes.map((change) => change.type).sort()).toEqual(['message', 'schedule']);
+    } finally {
+      put.mockRestore();
+    }
+    const messages = engine.snapshot().messages.filter((message) => message.kind === 'scheduled');
+    expect(messages.map((message) => [message.text, message.status])).toEqual([
+      ['removed', 'cancelled'],
+      ['off', 'cancelled'],
+    ]);
+    expect(engine.snapshot().schedules.map((schedule) => schedule.offBy)).toEqual(['user', 'user']);
+    engine.interrupt('a');
+    await engine.idle();
+    expect(prompts).toHaveLength(1);
+  });
+
+  test('7. a restart never sets on again a once the host set off, nor more than the limits', async () => {
+    const dbPath = join(scratch(), 'state.db');
+    const time = fakeClock(T0);
+    const crashed = await engineWith(time, { dbPath });
+    const { adapter, opens } = agentAdapter();
+    crashed.addAgent({ name: 'a', adapter });
+    await crashed.start();
+    void crashed.ask(USER, 'a', 'hang').catch(() => {});
+    await new Promise((res) => setTimeout(res, 20));
+    const offByHost = crashed.addSchedule({ agent: 'a', text: 'off', when: { type: 'once', at: T0 + MIN } });
+    const client = await bridgeAt(opens[0]!.mcp.url);
+    // The agent's own: 16 that run (and are off then), and one more that runs too: 17 queued.
+    for (let i = 0; i < MAX_AGENT_SCHEDULES; i++) {
+      expect((await client.callTool({ name: 'schedule_message', arguments: { text: `n${i}`, inSeconds: 60 } })).isError).toBe(false);
+    }
+    time.advance(MIN);
+    expect((await client.callTool({ name: 'schedule_message', arguments: { text: 'n16', inSeconds: 60 } })).isError).toBe(false);
+    time.advance(MIN);
+    // The once of the host ran too (queued); the host sets it off after its run.
+    crashed.updateSchedule(offByHost.id, { enabled: false });
+    expect(crashed.snapshot().messages.filter((message) => message.kind === 'scheduled' && message.status === 'queued')).toHaveLength(17);
+    const later = new Engine({ dbPath, workDir: scratch(), clock: time.clock });
+    closers.push(() => later.stop());
+    const schedules = later.snapshot().schedules;
+    expect(schedules[0]).toMatchObject({ enabled: false, offBy: 'user' });
+    const own = schedules.filter((schedule) => schedule.createdBy === 'a');
+    expect(own.filter((schedule) => schedule.enabled)).toHaveLength(MAX_AGENT_SCHEDULES);
+    expect(own.at(-1)).toMatchObject({ enabled: false, offBy: 'done' });
+    expect(own.at(-1)!.lastError).toMatch(/not run again: you already have 16/);
+  });
+
+  test('8. a record a method gives is a copy: changing it changes nothing stored', async () => {
+    const time = fakeClock(T0);
+    const engine = await engineWith(time);
+    engine.addAgent({ name: 'a', adapter: agentAdapter().adapter });
+    const given = engine.addSchedule({ agent: 'a', text: 'x', when: { type: 'interval', everyMs: MIN } });
+    (given.when as { everyMs: number }).everyMs = 5;
+    const ran = engine.runSchedule(given.id);
+    (ran.when as { everyMs: number }).everyMs = 7;
+    expect(engine.snapshot().schedules[0]!.when).toEqual({ type: 'interval', everyMs: MIN });
+    expect(engine.updateSchedule(given.id, { text: 'y' }).when).toEqual({ type: 'interval', everyMs: MIN });
+  });
+
+  test('9. an agent may be called schedule, and its messages are told apart by their kind', async () => {
+    const time = fakeClock(T0);
+    const engine = await engineWith(time);
+    const { adapter, prompts } = agentAdapter();
+    engine.addAgent({ name: 'schedule', adapter });
+    await engine.start();
+    engine.addSchedule({ agent: 'schedule', text: 'due', when: { type: 'once', at: T0 + MIN } });
+    time.advance(MIN);
+    await engine.idle();
+    expect(prompts[0]).toMatch(/^\[relay from=schedule kind=scheduled\]\n\[relay schedule\] /);
+  });
+
+  test('10. at is ISO 8601 with date, time and time zone, nothing looser', async () => {
+    const time = fakeClock(Date.UTC(2030, 0, 1));
+    const engine = await engineWith(time);
+    const { adapter, opens } = agentAdapter();
+    engine.addAgent({ name: 'a', adapter });
+    await engine.start();
+    await engine.ask(USER, 'a', 'hi');
+    const client = await bridgeAt(opens[0]!.mcp.url);
+    for (const at of ['Jan 31 2030 09:00:00 GMT', '2030-01-31T09:00:00', '2030-01-31', '2030-02-30T09:00:00Z', '2030-01-31T24:00:00Z', '2030-01-31 09:00:00Z']) {
+      const result = await client.callTool({ name: 'schedule_message', arguments: { text: 'x', at } });
+      expect([at, result.isError]).toEqual([at, true]);
+    }
+    const set = JSON.parse(said(await client.callTool({ name: 'schedule_message', arguments: { text: 'x', at: '2030-01-20T09:00:00-03:00' } })));
+    expect(set.at).toBe('2030-01-20T12:00:00.000Z');
+    expect(engine.addSchedule({ agent: 'a', text: 'x', when: { type: 'once', at: '2030-01-02T00:00:00Z' } }).when).toEqual({
+      type: 'once',
+      at: Date.UTC(2030, 0, 2),
+    });
+    expect(() => engine.addSchedule({ agent: 'a', text: 'x', when: { type: 'once', at: 'Jan 2 2030' } })).toThrow(/ISO 8601/);
+  });
+
+  test('11. summer time: a time the clock skips runs at the end of the gap; one it repeats, once', async () => {
+    const script = fileURLToPath(new URL('./fixtures/dst.ts', import.meta.url));
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    child.stdout.on('data', (chunk: Buffer) => (out += String(chunk)));
+    await new Promise((res) => child.on('exit', res));
+    expect(JSON.parse(out)).toEqual({
+      // America/New_York, 2030: the clock goes from 02:00 to 03:00 on March 10, and from 02:00 back to 01:00 on November 3.
+      skipped: '2030-03-10T07:00:00.000Z',
+      skippedLast: '2030-03-10T07:00:00.000Z',
+      repeated: '2030-11-03T05:30:00.000Z',
+      afterRepeated: '2030-11-04T06:30:00.000Z',
+      repeatedLast: '2030-11-03T05:30:00.000Z',
+    });
+  });
+});

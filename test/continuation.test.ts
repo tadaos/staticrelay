@@ -289,7 +289,6 @@ describe('continuation: what else holds', () => {
     const engine = open(join(scratch(), 'state.db'));
     engine.addAgent({ name: 'a', adapter: agentAdapter().adapter });
     await expect(engine.dispatch('a', 'x', { kind: 'continuation' as never })).rejects.toThrow(/"ask" or "send"/);
-    expect(() => engine.addAgent({ name: ENGINE, adapter: agentAdapter().adapter })).toThrow(/reserved/);
   });
 
   test('an interrupt asked is stored with the turn', async () => {
@@ -380,3 +379,105 @@ test(
   },
   60_000,
 );
+
+describe('continuation: what the review of task 20 found', () => {
+  test('1. a cancel of an approval is stored as a stop with the decision: a crash right after leaves nothing to continue', async () => {
+    const dbPath = join(scratch(), 'state.db');
+    const first = open(dbPath);
+    first.addAgent({ name: 'a', adapter: agentAdapter().adapter });
+    void first.ask(USER, 'a', 'approve').catch(() => {});
+    await vi.waitFor(() => expect(first.snapshot().requests).toHaveLength(1));
+    first.resolveApproval(first.snapshot().requests[0]!.id, { type: 'cancel' });
+    // Opened before the engine hands the stop to the adapter (its setImmediate): as a crash then.
+    const later = open(dbPath);
+    expect(later.recovered.turns).toMatchObject([{ cut: 'running', interrupting: true }]);
+    later.addAgent({ name: 'a', adapter: agentAdapter().adapter });
+    expect(() => later.continueInterrupted('a')).toThrow(/asked to stop/);
+  });
+
+  test('1. a message that interrupts is stored with the stop it asks for, in one write', async () => {
+    const { Store } = await import('../src/store.ts');
+    const engine = open(join(scratch(), 'state.db'));
+    engine.addAgent({ name: 'a', adapter: agentAdapter().adapter });
+    void engine.ask(USER, 'a', 'hang').catch(() => {});
+    await vi.waitFor(() => expect(engine.snapshot().turns).toHaveLength(1));
+    const put = vi.spyOn(Store.prototype, 'put');
+    try {
+      engine.submit('a', 'next', 'send', 'interrupt');
+      expect(put).toHaveBeenCalledTimes(1);
+      const [changes] = put.mock.calls[0]!;
+      expect(changes.map((change) => change.type).sort()).toEqual(['message', 'turn']);
+    } finally {
+      put.mockRestore();
+    }
+  });
+
+  test('2. only in the conversation and the kind of CLI the turn was cut in', async () => {
+    const dbPath = join(scratch(), 'state.db');
+    await cutShort(dbPath, async (engine) => {
+      engine.addAgent({ name: 'a', adapter: agentAdapter().adapter });
+      engine.addAgent({ name: 'b', adapter: agentAdapter().adapter });
+      void engine.ask(USER, 'a', 'hang').catch(() => {});
+      void engine.ask(USER, 'b', 'hang').catch(() => {});
+      await vi.waitFor(() => expect(engine.snapshot().turns).toHaveLength(2));
+    });
+    const engine = open(dbPath);
+    engine.addAgent({ name: 'a', adapter: agentAdapter().adapter });
+    expect(engine.resetSession('a')).toBe(true);
+    expect(() => engine.continueInterrupted('a')).toThrow(/another conversation/);
+    // Back in it, it may.
+    engine.switchSession('a', 's-a');
+    expect(engine.continueInterrupted('a')).toHaveLength(1);
+    const other: ReturnType<typeof agentAdapter>['adapter'] = { ...agentAdapter().adapter, kind: 'other' };
+    engine.addAgent({ name: 'b', adapter: other });
+    expect(() => engine.continueInterrupted('b')).toThrow(/"fake" CLI; b now runs on "other"/);
+  });
+
+  test('3. the result of a task goes only to the delegator that came back, not to another agent of its name', async () => {
+    const dbPath = join(scratch(), 'state.db');
+    await cutShort(dbPath, async (engine) => {
+      engine.addAgent({ name: 'boss', adapter: agentAdapter().adapter });
+      engine.addAgent({ name: 'other', adapter: agentAdapter().adapter });
+      const boss = (engine as unknown as { agents: Map<string, unknown> }).agents.get('boss');
+      void engine.ask(USER, 'boss', 'hang').catch(() => {});
+      await vi.waitFor(() => expect(engine.snapshot().turns).toHaveLength(1));
+      (engine as unknown as { delegateAs(owner: unknown, request: unknown): unknown }).delegateAs(boss, { task: 'hang', agent: 'other' });
+      await vi.waitFor(() => expect(engine.snapshot().turns).toHaveLength(2));
+    });
+    const engine = open(dbPath);
+    engine.addAgent({ name: 'boss', adapter: agentAdapter().adapter });
+    engine.addAgent({ name: 'other', adapter: agentAdapter().adapter });
+    engine.removeAgent('boss');
+    const successor = agentAdapter();
+    engine.addAgent({ name: 'boss', adapter: successor.adapter });
+    expect(() => engine.continueInterrupted('other')).toThrow(/task of boss, which is not in the engine \(or is another agent of the name\)/);
+    expect(engine.continueInterrupted().map((message) => message.to)).toEqual(['boss']);
+    await engine.idle();
+    expect(engine.snapshot().messages.filter((message) => message.kind === 'task_result')).toEqual([]);
+    expect(engine.snapshot().tasks[0]).toMatchObject({ status: 'interrupted' });
+  });
+
+  test('9. an agent may be called engine', async () => {
+    const engine = open(join(scratch(), 'state.db'));
+    const { adapter, prompts } = agentAdapter();
+    engine.addAgent({ name: 'engine', adapter });
+    expect(await engine.ask(USER, 'engine', 'hi')).toBe('done: hi');
+    expect(prompts).toEqual(['[relay from=user kind=ask]\nhi']);
+  });
+
+  test('12. a stop that begins while start() opens the bridge closes it before it resolves', async () => {
+    const engine = new Engine({ workDir: scratch() });
+    const starting = engine.start();
+    await engine.stop();
+    await starting;
+    const bridging = (engine as unknown as { bridging?: Promise<{ urlFor(secret: string): string; close(): Promise<void> }> }).bridging;
+    expect(bridging).toBeDefined();
+    const bridge = await bridging!;
+    const reached = await fetch(bridge.urlFor('x'), { method: 'POST' }).then(
+      () => true,
+      () => false,
+    );
+    if (reached) await bridge.close();
+    expect(reached).toBe(false);
+  });
+});

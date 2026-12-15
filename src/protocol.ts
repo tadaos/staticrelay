@@ -21,7 +21,7 @@ import type {
   MessageKind,
   RunMode,
   ScheduleRecord,
-  ScheduleWhen,
+  ScheduleWhenInput,
   Snapshot,
   TaskRecord,
   TextDelta,
@@ -65,6 +65,7 @@ export type {
   Snapshot,
   ScheduleRecord,
   ScheduleWhen,
+  ScheduleWhenInput,
   TaskRecord,
   TurnRecord,
   UserAnswers,
@@ -205,12 +206,12 @@ export type Command =
    * as a message of kind `scheduled`. `fresh`: its conversation starts anew
    * before each run. `enabled: false` sets it off. The answer gives the schedule.
    */
-  | { type: 'schedule.add'; agent: string; text: string; when: ScheduleWhen; fresh?: boolean; enabled?: boolean }
+  | { type: 'schedule.add'; agent: string; text: string; when: ScheduleWhenInput; fresh?: boolean; enabled?: boolean }
   /**
    * Changes a schedule: only the fields given. A new `when`, or setting it on,
    * counts the next run from now.
    */
-  | { type: 'schedule.update'; scheduleId: number; text?: string; when?: ScheduleWhen; fresh?: boolean; enabled?: boolean }
+  | { type: 'schedule.update'; scheduleId: number; text?: string; when?: ScheduleWhenInput; fresh?: boolean; enabled?: boolean }
   /** Takes a schedule out (`removed`): it never runs again. */
   | { type: 'schedule.remove'; scheduleId: number }
   /** Runs a schedule now, as if it came due; its next run counts from now (a `once` is then off). */

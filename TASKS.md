@@ -1419,6 +1419,23 @@ O teste antigo `approval requests in the old form reach the host too` (`test/cod
 
 *Merge da `main` (tarefa 16, 0.11.0).* Conflitos só de acréscimo dos dois lados (capacidade `models` ao lado de `background`, registro `models` ao lado de `schedule`, `list_models` ao lado das ferramentas de agendamento, `modelKnown`/`effortKnown` ao lado de `background` no status); resolvidos mantendo os dois. Depois do merge, `typecheck` e `build` passam; a suíte (578 testes) rodou três vezes, com 1, 16 e 1 falhas, todas de tempo-limite e em testes diferentes a cada vez (`models`, `modes`, `state`, `sessions`), com a máquina carregada por processos de outras sessões; cada arquivo que falhou passou rodado sozinho, e `models` e `modes` juntos passaram 84/84 na mesma branch.
 
+*Correções da revisão (2026-12-15),* sobre `b20a279`. Duas revisões; cada achado foi reproduzido com adaptadores e CLIs falsas e tem teste (blocos "what the review of task 20 found" em `test/schedule.test.ts`, `test/continuation.test.ts`, `test/background.test.ts` e `test/autocompact.test.ts`). Os testes das partes 1 e 2 foram rodados sobre o `src` de `b20a279` num worktree destacado: os 16 falham lá.
+
+Partes 1 e 2:
+1. **Parada gravada com a causa.** A recusa `cancel` de uma aprovação grava o `interrupting` do turno na mesma transação da decisão (antes, só quando o `setImmediate` chegava ao turno); a mensagem em modo `interrupt` grava a fila e o pedido de parar num lote só. A chamada ao adaptador continua adiada. No caminho, um defeito meu: o lote envolvia também a mensagem sem interrupção, e o início do turno dela ficava dentro do lote (gravado depois de o adaptador já ter o prompt); só a mensagem com interrupção vai no lote (o agente está ocupado, nada começa ali).
+2. **Continuação só na mesma conversa e no mesmo tipo de CLI.** O turno cortado tem de ter a conversa gravada (`conversation`), e o agente tem de estar nela, com o mesmo tipo de adaptador; senão a recusa diz qual das duas. Um turno cortado antes de o CLI dizer a conversa não é continuado.
+3. **Delegante pela identidade.** O motor guarda o primeiro objeto de agente de cada nome desde a abertura (`firstOfName`): é ele o delegante de uma tarefa de uma execução anterior. Removido (e recriado ou não), a tarefa não é continuada; a recusa diz isso.
+4. **Falha antes da entrega conta.** O turno marca quando a mensagem chega ao adaptador (`handed`); só aí as falhas seguidas zeram. Um turno de mensagem de agendamento que termina sem ter chegado (sessão que não abre, turno recusado), sem ser interrupção nem parada, conta uma falha no mesmo `commit` do fim do turno; três desligam (`offBy: "failures"`). Um `once` nessa situação religa para dali a um minuto, se os limites deixam.
+5. **`fresh` sempre reinicia**, também com a sessão aberta sem conversa conhecida.
+6. **`daily` atrasado** é medido pelo horário mais recente (`lastDaily`), não pelo que ele esperava: parado desde ontem, volta às 9h20 e roda o das 9h.
+7. **Desligar tira da fila.** `offBy` (`user`, `agent`, `failures`, `done`) diz por que está desligado. `schedule.remove`, `cancel_schedule` e `schedule.update { enabled: false }` (também num `once` que já rodou) cancelam, na mesma gravação, as mensagens dele que esperam. A recuperação só religa o que está ligado ou o `once` que a própria execução desligou (`done`), e respeita os limites (16 por agente, 1 000): o excedente fica desligado com o motivo. `schedule.update` religando também respeita.
+8. **Cópias.** Os registros de agendamento saem com `structuredClone` (métodos e ferramentas).
+9. **Nenhum nome reservado além de `user`.** `schedule` e `engine` são só rótulos de `from`; as mensagens são identificadas pelo `kind` e pelos campos `schedule`, `continues` e `auto`.
+10. **`at` estrito.** `parseInstant`: data, hora e fuso explícito (`Z` ou `±hh:mm`), campos nas faixas (sem 30 de fevereiro), antes de `Date.parse`. Vale para `schedule_message` e para `schedule.add`/`update`, que passaram a aceitar `at` também como texto (`ScheduleWhenInput`; o registro guarda o número).
+11. **Horário de verão** (`wallTime`): um horário que o relógio pula roda no primeiro instante depois do salto; um que se repete, só na primeira vez. Teste num processo filho com `TZ=America/New_York` (2030).
+12. **`start()` e `stop()` sobrepostos.** `start()` guarda a abertura da ponte (`bridging`); `stop()` a espera e fecha antes de resolver. `start()` depois de `stop()` não faz nada.
+
+
 
 
 ---

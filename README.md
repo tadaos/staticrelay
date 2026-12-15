@@ -356,50 +356,54 @@ Um agente pode deixar um comando (ou um subagente) rodando depois que o turno ac
 
 ## Agendamentos
 
-Uma mensagem que o motor entrega sozinho a um agente quando chega a hora. O registro `schedule { id, agent, text, when, fresh?, enabled, nextRunAt?, lastRunAt?, lastStatus?, lastError?, runs, failures?, createdBy, createdAt, removed? }` guarda o agendamento e como foi a última execução; a fotografia o traz em `schedules`, e cada mudança vem como evento `schedule`.
+Uma mensagem que o motor entrega sozinho a um agente quando chega a hora. O registro `schedule { id, agent, text, when, fresh?, enabled, nextRunAt?, lastRunAt?, lastStatus?, lastError?, runs, failures?, offBy?, createdBy, createdAt, removed? }` guarda o agendamento e como foi a última execução; a fotografia o traz em `schedules`, e cada mudança vem como evento `schedule`.
 
 **Quando** (`when`):
 
 | `type` | Campos | Vence |
 |---|---|---|
-| `once` | `at`: instante (ms desde 1970) | Uma vez, em `at`; depois fica desligado. Um `at` no passado roda logo. |
+| `once` | `at`: instante (ms desde 1970); ao criar ou mudar, também um texto ISO 8601 com data, hora e fuso (`2030-01-31T09:00:00Z`, `2030-01-31T09:00:00-03:00`) | Uma vez, em `at`; depois fica desligado. Um `at` no passado roda logo. |
 | `interval` | `everyMs`: de 60 000 a um ano | A cada `everyMs`, contado da última execução (ou de quando foi criado ou religado). |
-| `daily` | `time`: `"HH:MM"`; `weekdays?`: dias da semana, de 0 (domingo) a 6 | Todo dia (ou só nos dias dados) naquele horário, no fuso da máquina. |
+| `daily` | `time`: `"HH:MM"`; `weekdays?`: dias da semana, de 0 (domingo) a 6 | Todo dia (ou só nos dias dados) naquele horário, no fuso da máquina. No dia em que o relógio adianta (horário de verão), um horário que não existe roda no primeiro instante depois do salto; no dia em que ele atrasa, um horário que se repete roda só na primeira vez. |
 
-**A mensagem.** Quando vence, o motor põe na fila do agente uma mensagem de `kind: "scheduled"`, `from: "schedule"` e `schedule` igual ao id do agendamento, com o texto. Ela espera a vez como qualquer outra: nunca entra no meio de um turno, nunca roda como comando do CLI (mesmo que comece com `/`), não leva anexos e não dá título à conversa. O agente recebe, logo depois do cabeçalho, uma linha `[relay schedule]` dizendo que a mensagem veio de um agendamento (qual, quando, de quem) e não de alguém digitando agora. Com `fresh`, a conversa do agente é reiniciada logo antes do turno dessa mensagem, como num `session.reset` (a antiga fica no histórico). Ninguém espera a resposta. Uma fila retida (`held`) não é solta por ela.
+**A mensagem.** Quando vence, o motor põe na fila do agente uma mensagem de `kind: "scheduled"`, `from: "schedule"` e `schedule` igual ao id do agendamento, com o texto. É o `kind` (e o campo `schedule`) que a identifica: `from: "schedule"` é só um rótulo, e um agente pode se chamar `schedule`. Ela espera a vez como qualquer outra: nunca entra no meio de um turno, nunca roda como comando do CLI (mesmo que comece com `/`), não leva anexos e não dá título à conversa. O agente recebe, logo depois do cabeçalho, uma linha `[relay schedule]` dizendo que a mensagem veio de um agendamento (qual, quando, de quem) e não de alguém digitando agora. Com `fresh`, a conversa do agente é reiniciada logo antes do turno dessa mensagem, como num `session.reset` (a antiga fica no histórico). Ninguém espera a resposta. Uma fila retida (`held`) não é solta por ela.
 
 **Turnos.** A mensagem de um agendamento do usuário conta como mensagem do usuário: recomeça a contagem de `maxTurns`. A de um agendamento que o próprio agente fez conta junto com os turnos desde a última mensagem do usuário.
 
-**Como foi** (`lastStatus`): `started` (a mensagem entrou na fila; `runs` sobe), `skipped` (o agente não está no motor, ou um `daily` perdeu o horário: veja abaixo) ou `failed` (a mensagem não pôde entrar na fila, hoje só pelo limite de turnos; o motivo em `lastError`). Um `once` desliga depois de `started` ou `skipped`; um que falhou tenta de novo um minuto depois. Três falhas seguidas (`failures`) desligam qualquer agendamento, com o motivo em `lastError`. A contagem volta a zero quando uma mensagem do agendamento começa um turno.
+**Como foi** (`lastStatus`): `started` (a mensagem entrou na fila; `runs` sobe), `skipped` (o agente não está no motor, ou um `daily` perdeu o horário: veja abaixo) ou `failed` (a mensagem não pôde entrar na fila, pelo limite de turnos, ou entrou e não chegou ao CLI do agente: a sessão não abriu, o turno foi recusado antes; o motivo em `lastError`). Um `once` desliga depois de `started` ou `skipped`; um que falhou tenta de novo um minuto depois, se os limites de agendamentos ligados deixam. Três falhas seguidas (`failures`) desligam qualquer agendamento, com o motivo em `lastError`. A contagem volta a zero quando uma mensagem do agendamento chega ao CLI. Uma interrupção pedida não conta como falha.
+
+**Desligado** (`enabled: false`): `offBy` diz por quê: `user` (o host desligou ou tirou), `agent` (o agente que o fez cancelou), `failures` (três falhas) ou `done` (um `once` que rodou). Desligar ou tirar um agendamento cancela, na mesma gravação, as mensagens dele que ainda esperam na fila.
 
 **Tempo.**
 - `nextRunAt` nunca é anterior a `lastRunAt`: um relógio que volta não faz nada rodar duas vezes.
-- Depois de o motor ficar parado: um `once` vencido roda na subida; um `interval` roda uma vez (não uma por período perdido) e conta o seguinte dali; um `daily` que passou do horário há menos de uma hora roda, senão fica `skipped` e espera o próximo.
+- Depois de o motor ficar parado: um `once` vencido roda na subida; um `interval` roda uma vez (não uma por período perdido) e conta o seguinte dali; um `daily` roda se o horário mais recente dele (o de hoje, se já passou) passou há menos de uma hora, senão fica `skipped` e espera o próximo.
 - Um temporizador só, para o próximo vencimento de todos, que olha de novo pelo menos a cada hora. Os agendamentos rodam a partir de `engine.start()` (assim quem recria os agentes de uma execução anterior faz isso antes, e o agendamento vencido os encontra) até o `stop()`; nada roda depois.
-- Se o motor cai com a mensagem de um agendamento ainda na fila, a subida seguinte a roda de novo (um `once` religa), contando uma falha: um agendamento cuja mensagem nunca consegue começar não entra em laço.
+- Se o motor cai com a mensagem de um agendamento ainda na fila, a subida seguinte a roda de novo (um `once` que a própria execução desligou religa), contando uma falha: um agendamento cuja mensagem nunca consegue começar não entra em laço. Um agendamento desligado de propósito (`offBy` `user` ou `agent`) nunca religa, e o religamento respeita os limites (16 por agente, 1 000 no total): o que passaria fica desligado, com o motivo em `lastError`.
 
 **Do host.**
 
 | Método / comando | O que faz |
 |---|---|
 | `addSchedule({ agent, text, when, fresh?, enabled? })` / `schedule.add` | Cria; devolve o registro. O agente tem de estar no motor. |
-| `updateSchedule(id, { text?, when?, fresh?, enabled? })` / `schedule.update { scheduleId, ... }` | Muda só o que for dado. Um `when` novo, ou religar, conta o próximo vencimento a partir de agora; religar zera as falhas. |
-| `removeSchedule(id)` / `schedule.remove { scheduleId }` | Tira (`removed: true`): não roda mais. O registro fica. |
+| `updateSchedule(id, { text?, when?, fresh?, enabled? })` / `schedule.update { scheduleId, ... }` | Muda só o que for dado. Um `when` novo, ou religar, conta o próximo vencimento a partir de agora; religar zera as falhas e respeita os limites. `enabled: false` desliga (`offBy: "user"`), também um `once` que já rodou, e cancela as mensagens dele na fila. |
+| `removeSchedule(id)` / `schedule.remove { scheduleId }` | Tira (`removed: true`): não roda mais, e as mensagens dele na fila são canceladas. O registro fica. |
 | `runSchedule(id)` / `schedule.run { scheduleId }` | Roda agora, ligado ou não, como se tivesse vencido: o próximo vencimento conta dali (um `once` desliga). Devolve o registro com `lastStatus`. |
 
-As respostas dos comandos trazem `{ schedule }`. Recusas (`rejected`): agente desconhecido, `when` de tipo desconhecido ou com campo a mais, `at` que não é um instante inteiro, `everyMs` fora da faixa, `time` fora de `"HH:MM"`, `weekdays` vazio, repetido ou fora de 0 a 6, texto vazio ou com mais de 16 384 caracteres, `fresh` ou `enabled` que não é booleano (`null` inclusive), mais de 1 000 agendamentos ligados.
+As respostas dos comandos trazem `{ schedule }`. Recusas (`rejected`): agente desconhecido, `when` de tipo desconhecido ou com campo a mais, `at` que não é um instante inteiro nem um texto ISO 8601 com data, hora e fuso, `everyMs` fora da faixa, `time` fora de `"HH:MM"`, `weekdays` vazio, repetido ou fora de 0 a 6, texto vazio ou com mais de 16 384 caracteres, `fresh` ou `enabled` que não é booleano (`null` inclusive), mais de 1 000 agendamentos ligados.
 
 **Dos agentes.** Três ferramentas da ponte, pela sessão que chamou, como as outras:
 
 | Ferramenta | O que faz |
 |---|---|
-| `schedule_message { text, inSeconds?, at? }` | Um `once` para o próprio agente, em `inSeconds` segundos (de 1 a 30 dias) ou no instante `at` (ISO 8601, no futuro, até 30 dias). Devolve `{ scheduleId, at, next }`. |
+| `schedule_message { text, inSeconds?, at? }` | Um `once` para o próprio agente, em `inSeconds` segundos (de 1 a 30 dias) ou no instante `at` (ISO 8601 com data, hora e fuso, `Z` ou `±hh:mm`, no futuro, até 30 dias; outras formas de data são recusadas). Devolve `{ scheduleId, at, next }`. |
 | `list_schedules {}` | Os que o próprio agente fez e que ainda existem. |
-| `cancel_schedule { scheduleId }` | Tira um dos que ele fez. |
+| `cancel_schedule { scheduleId }` | Tira um dos que ele fez (com as mensagens dele na fila). |
 
 Um agente não agenda para outro, não agenda recorrência, e tem no máximo 16 agendamentos ligados. Não vê nem cancela os do usuário nem os de outro agente.
 
-**Remoção.** Remover um agente (ou marcá-lo removido com `retireAgent`) tira os agendamentos dele, na mesma gravação. Um agente adicionado de novo com o nome não herda nenhum. Os nomes `user`, `schedule` e `engine` são reservados.
+**Remoção.** Remover um agente (ou marcá-lo removido com `retireAgent`) tira os agendamentos dele, na mesma gravação. Um agente adicionado de novo com o nome não herda nenhum. Só o nome `user` é reservado.
+
+Os registros que os métodos e as ferramentas devolvem são cópias: mudar um não muda o que o motor guarda.
 
 ## Continuação depois de um reinício
 
@@ -414,13 +418,16 @@ A mensagem leva `continues { turn, origin }`: o turno cortado e o primeiro turno
 - um turno que esperava a resposta a um pedido (aprovação, pergunta) quando caiu (`cut: "waiting"`): o que ele esperava não existe mais;
 - um turno que já tinha sido mandado parar (o registro do turno guarda `interrupting` desde o pedido de interrupção, ou o cancelamento da tarefa dele);
 - o turno de um agente que não está no motor;
-- o turno de uma tarefa cujo delegante não está no motor;
+- um turno cortado noutra conversa, ou noutro tipo de CLI, que não a que o agente está agora (depois de um `session.reset`, de um `session.switch`, de o agente voltar com outro adaptador), e um turno cortado antes de o CLI dizer a conversa;
+- o turno de uma tarefa cujo delegante não está no motor, ou não é mais o que voltou com aquele nome (removido e recriado: o novo não recebe o resultado);
 - um turno já continuado (a continuação dele está na fila ou rodou);
 - uma linha de turnos já continuada 3 vezes nos últimos 5 minutos, contando as continuações gravadas (vale atravessando reinícios): um turno que derruba o motor não roda para sempre.
 
 **Sozinho.** Com a opção `autoContinue` (padrão `false`; `"autoContinue": true` no config do `strelay serve`), o motor continua na subida, em `start()`, cada turno que a queda anterior cortou, pelas mesmas regras. `strelay run --continue` faz o mesmo uma vez, à mão.
 
-Uma continuação manual do usuário recomeça a contagem de `maxTurns`, como uma mensagem dele. O nome `engine` é reservado.
+Uma continuação manual do usuário recomeça a contagem de `maxTurns`, como uma mensagem dele. `from: "engine"` é só um rótulo: a mensagem é identificada pelo `kind` e por `continues`, e um agente pode se chamar `engine`.
+
+O pedido de parar um turno fica gravado (`interrupting`) na mesma gravação que o causa: a recusa `cancel` de uma aprovação, a mensagem em modo `interrupt`, a interrupção. Uma queda logo depois nunca deixa como continuável um turno que o usuário parou.
 
 ## Anexos
 

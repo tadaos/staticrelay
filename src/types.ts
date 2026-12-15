@@ -463,10 +463,16 @@ export interface AgentSpec {
  */
 export type MessageKind = 'ask' | 'send' | 'task' | 'task_result' | 'scheduled' | 'continuation';
 
-/** Who a message of a schedule comes from (`MessageRecord.from`); no agent may have this name. */
+/**
+ * What `from` says of a message of a schedule (`MessageRecord.from`). Only a
+ * label: an agent may have this name too; such a message is told by its kind.
+ */
 export const SCHEDULE = 'schedule';
 
-/** Who the engine's own messages come from (a continuation); no agent may have this name. */
+/**
+ * What `from` says of the engine's own messages (a continuation, an automatic
+ * compaction). Only a label, as `SCHEDULE`: they are told by their kind and fields.
+ */
 export const ENGINE = 'engine';
 
 /** What a message of kind `continuation` says to the agent. */
@@ -486,6 +492,12 @@ export type ScheduleWhen =
   | { type: 'daily'; time: string; weekdays?: number[] };
 
 /**
+ * A `when` as a client gives it: as `ScheduleWhen`, and a `once` may also give
+ * `at` as an instant in ISO 8601 with its time zone ("2030-01-31T09:00:00Z").
+ */
+export type ScheduleWhenInput = ScheduleWhen | { type: 'once'; at: string };
+
+/**
  * A message the engine hands to an agent by itself when it comes due, as a
  * message of kind `scheduled`.
  */
@@ -499,6 +511,12 @@ export interface ScheduleRecord {
   fresh?: boolean;
   /** Off: it never comes due (a `once` that ran is off). */
   enabled: boolean;
+  /**
+   * Why it is off: set so by the user (`user`) or by the agent that set it
+   * (`agent`), three failures in a row (`failures`), or a `once` that ran
+   * (`done`). Absent while on. A restart never turns on one that was set off on purpose.
+   */
+  offBy?: 'user' | 'agent' | 'failures' | 'done';
   /** When it comes due next; absent when off. Never before `lastRunAt`. */
   nextRunAt?: number;
   /** When it last ran (or was skipped, or failed). */
@@ -512,7 +530,10 @@ export interface ScheduleRecord {
   lastError?: string;
   /** Messages it queued so far. */
   runs: number;
-  /** Failures in a row; three turn it off. Absent when none. */
+  /**
+   * Failures in a row (its message could not be queued, or did not reach the
+   * agent's CLI); three turn it off. Absent when none.
+   */
   failures?: number;
   /** `user`, or the agent that set it (for itself). */
   createdBy: string;
