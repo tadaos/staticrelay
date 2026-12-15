@@ -2009,11 +2009,13 @@ export class Engine {
     if (!serving()) return undefined;
     const name = context!.agent.spec.name;
     const gone = () => new Error('this session of the agent is over');
-    // A call belongs to the turn that was running when it reached the bridge: if that turn is over when the
-    // tool acts, the call does nothing (it must not act in the turn that came next).
+    // A call belongs to the turn that was running when it reached the bridge (the bridge resolves the caller as
+    // the request's headers come in), "none" included: if that turn is over when the tool acts, or there was
+    // none, a tool that writes in the turn does nothing (it must not act in the turn that came next).
     const arrived = context!.agent.current;
     const sameTurn = () => {
-      if (arrived && context!.agent.current !== arrived) throw new Error('the turn this call was made in is over');
+      if (!arrived) throw new Error('no turn was running when this call came in');
+      if (context!.agent.current !== arrived) throw new Error('the turn this call was made in is over');
     };
     // Checked again when each tool acts: a call let in just before the session closed does not act for its successor.
     return {
@@ -3282,7 +3284,8 @@ export class Engine {
     if (bytes > MAX_OUTPUT_BYTES) throw new Error(`the output takes ${bytes} bytes; the most is ${MAX_OUTPUT_BYTES}`);
     let value: unknown;
     try {
-      value = JSON.parse(json);
+      // -0 is stored as 0 (JSON keeps no sign on zero): checked as what will be stored.
+      value = JSON.parse(json, (_key, inner: unknown) => (Object.is(inner, -0) ? 0 : inner));
     } catch (error) {
       // The parser's message may quote the text: cut short, as every refusal of the checker is.
       const why = Array.from(error instanceof Error ? error.message : String(error));
@@ -3791,7 +3794,15 @@ export class Engine {
       current.command = command !== undefined;
       const inline = this.inline(message.record.attachments);
       const running = command ?? session.runTurn(this.frame(message), onEvent, ...(inline.length ? [inline] : []));
-      running.then((settled) => (settledWith = settled), () => {});
+      running.then(
+        (settled) => {
+          settledWith = settled;
+          // At once, as the adapter's result comes, not once the race below resumes: from here on the turn
+          // takes no output, secret or task more.
+          current.ending = true;
+        },
+        () => {},
+      );
       result = await Promise.race([running, abandoned]);
       current.ending = true;
       // The adapter answers every text it was handed; take the answers in before closing the turn.

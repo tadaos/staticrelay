@@ -104,15 +104,36 @@ export function checkSchema(schema: unknown): JsonSchema {
   if (text === undefined) throw new Error('outputSchema must be JSON');
   const bytes = Buffer.byteLength(text, 'utf8');
   if (bytes > MAX_SCHEMA_BYTES) throw new Error(`outputSchema takes ${bytes} bytes; the most is ${MAX_SCHEMA_BYTES}`);
+  // As it came, before the copy: JSON would turn a number that is not finite into null unseen.
+  const broken = notJson(schema, '$', { steps: Number.POSITIVE_INFINITY, keys: new WeakMap() });
+  if (broken) throw new Error(cut(`outputSchema at ${broken}`));
   // Checked as it will be kept: a key like "__proto__" is an own key here, and refused as one.
   const copy: unknown = JSON.parse(text);
   walk(copy, '$', 0);
-  return copy as JsonSchema;
+  // Frozen all the way down: what the engine hands out (a record, an event) cannot change the copy that counts.
+  return deepFreeze(copy) as JsonSchema;
+}
+
+function deepFreeze(value: unknown): unknown {
+  if (typeof value === 'object' && value !== null) {
+    for (const inner of Object.values(value)) deepFreeze(inner);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+/** `path` cut in the middle so that `outputSchema at <path>: <why>` fits a problem's length; `why` stays whole. */
+function shortPath(path: string, why: string): string {
+  const room = Math.max(20, MAX_PROBLEM_LENGTH - why.length - 'outputSchema at : '.length);
+  const chars = Array.from(path);
+  if (chars.length <= room) return path;
+  const half = Math.floor((room - 1) / 2);
+  return `${chars.slice(0, half).join('')}…${chars.slice(chars.length - half).join('')}`;
 }
 
 function walk(schema: unknown, path: string, depth: number): void {
   const fail = (why: string): never => {
-    throw new Error(`outputSchema at ${path}: ${why}`);
+    throw new Error(`outputSchema at ${shortPath(path, why)}: ${why}`);
   };
   if (depth > MAX_SCHEMA_DEPTH) fail(`schemas nest more than ${MAX_SCHEMA_DEPTH} deep`);
   if (!isObject(schema)) fail('a schema must be an object');
@@ -151,7 +172,19 @@ function walk(schema: unknown, path: string, depth: number): void {
   }
 }
 
-type Budget = { steps: number };
+/** The work left, and the keys of each object as listed once: a listing is made once and charged each time it is walked. */
+type Budget = { steps: number; keys: WeakMap<object, string[]> };
+
+/** The own keys of `value`, charging one step per key walked. */
+function keysOf(value: object, budget: Budget): string[] {
+  let keys = budget.keys.get(value);
+  if (!keys) {
+    keys = Object.keys(value);
+    budget.keys.set(value, keys);
+  }
+  budget.steps -= keys.length;
+  return keys;
+}
 
 /** Deep equality of two JSON values; every node compared costs a step. */
 function equal(a: unknown, b: unknown, budget: Budget): boolean {
@@ -160,8 +193,9 @@ function equal(a: unknown, b: unknown, budget: Budget): boolean {
   if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
   if (Array.isArray(a) !== Array.isArray(b)) return false;
   if (Array.isArray(a)) return a.length === (b as unknown[]).length && a.every((inner, i) => equal(inner, (b as unknown[])[i], budget));
-  const ka = Object.keys(a);
-  const kb = Object.keys(b);
+  const ka = keysOf(a, budget);
+  const kb = keysOf(b, budget);
+  if (budget.steps < 0) return false;
   return ka.length === kb.length && ka.every((key) => Object.hasOwn(b, key) && equal((a as never)[key], (b as never)[key], budget));
 }
 
@@ -194,8 +228,8 @@ function notJson(value: unknown, path: string, budget: Budget): string | undefin
     }
     return undefined;
   }
-  for (const [key, inner] of Object.entries(value)) {
-    const found = notJson(inner, pathOf(path, key), budget);
+  for (const key of keysOf(value, budget)) {
+    const found = notJson((value as Record<string, unknown>)[key], pathOf(path, key), budget);
     if (found) return found;
   }
   return undefined;
@@ -208,7 +242,7 @@ function notJson(value: unknown, path: string, budget: Budget): string | undefin
  */
 export function validate(value: unknown, schema: JsonSchema): string[] {
   if (depthOf(value, MAX_VALUE_DEPTH) > MAX_VALUE_DEPTH) return [`$: the value nests more than ${MAX_VALUE_DEPTH} deep`];
-  const budget: Budget = { steps: MAX_STEPS };
+  const budget: Budget = { steps: MAX_STEPS, keys: new WeakMap() };
   const tooLarge = ['$: the value is too large to check against this schema'];
   const broken = notJson(value, '$', budget);
   if (budget.steps < 0) return tooLarge;
@@ -267,8 +301,9 @@ function check(value: unknown, s: JsonSchema, path: string, problems: string[], 
         if (!Object.hasOwn(value, key)) add(`missing required property ${shown(key)}`);
       }
     }
-    for (const [key, inner] of Object.entries(value)) {
+    for (const key of keysOf(value, budget)) {
       if (problems.length >= MAX_PROBLEMS || budget.steps < 0) break;
+      const inner = value[key];
       if (Object.hasOwn(properties, key)) check(inner, properties[key]!, pathOf(path, key), problems, budget);
       else if (s.additionalProperties === false) add(`property ${shown(key)} is not allowed`);
     }

@@ -1361,6 +1361,14 @@ Testes de prazo: "changing the mode keeps the conversation…" (`test/modes.test
 
 Verificado de novo com o Claude `haiku` depois da revisão, com `secretRequests` ligado: o agente pediu o segredo, leu o arquivo na pasta restrita ao usuário com um comando do PowerShell que imprime só o tamanho (`9`) e respondeu `9`; o valor não foi ao estado nem aos eventos; a pasta ficou vazia; e a saída estruturada de uma mensagem foi aceita. Não conferido de novo: o Codex e a tarefa delegada com esquema (o caminho da tarefa não mudou nesta revisão, só a conferência do turno aberto).
 
+*Correções da segunda revisão da parte A (2026-12-15),* sobre `671cb6f`. Cada teste está em `test/output-review2.test.ts`; os de 1, 2, 3a, 4, 5 e 6 falham em `671cb6f`.
+1. **Chamada que chega sem turno.** `sameTurn` recusa também quando não havia turno na chegada. A ponte resolve o chamador (`callerFor`) no início do pedido HTTP, antes de ler o corpo; o teste manda os cabeçalhos entre turnos e o corpo no turno seguinte, por HTTP cru.
+2. **Janela entre o resultado e o fechamento.** `current.ending` passa a `true` no próprio `then` que recebe o resultado do adaptador, registrado antes da corrida, e não depois do `await`. `submit_output`, `request_secret`, a resposta a um segredo e `delegate` já conferem `ending`.
+3. **Números.** (a) `checkSchema` anda o esquema como chegou, antes da cópia, e recusa números não finitos com o caminho. (b) `submit_output` lê o JSON com um *reviver* que troca `-0` por `0`; o validador atual não distingue os dois, então o teste (que passa também em `671cb6f`) fica de guarda.
+4. **Cópia congelada.** `checkSchema` devolve a cópia com `Object.freeze` em profundidade; registros, eventos e retornos levam essa mesma referência, e a fotografia vem do SQLite.
+5. **Enumeração de propriedades.** `keysOf` faz a lista de chaves de cada objeto uma vez por conferência (num `WeakMap`) e cobra um passo por chave a cada vez que ela é percorrida (`equal`, `check`, `notJson`).
+6. **Caminho com teto.** O erro de esquema corta o caminho no meio para caber nos 300 caracteres, mantendo a palavra-chave e o motivo inteiros.
+
 *Merge com a tarefa 16* (catálogo de modelos, `main` local em 1ee4a85, versão 0.11.0). Conflitos em `engine.ts` (imports, o fim do `stop()`, `callerFor` e as instruções do agente), README, TASKS, `test/bridge.test.ts` (a lista de ferramentas da ponte) e `test/codex.test.ts` (o prazo do teste de pedidos no formato antigo: ficou o de 30 s desta tarefa, contra os 20 s da 16), todos de acréscimos dos dois lados. O `stop()` espera os processos e as sondas de modelos da 16 juntos e só então apaga os arquivos de segredo. Esta tarefa passa a 0.12.0.
 
 ---
