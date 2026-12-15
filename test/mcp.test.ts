@@ -23,6 +23,8 @@ import {
   type EngineEvent,
   type McpServer,
   type SessionInput,
+  type UserAnswers,
+  type UserQuestion,
 } from '../src/types.ts';
 import { turnsEnded } from './helpers.ts';
 
@@ -1325,5 +1327,213 @@ describe('what the second review of task 21 found', () => {
     expect(() => engine.addAgent({ name: 'a', adapter: claude(), tools: { deny: ['mcp__docs__read__more(example)'] } })).toThrow(/ambiguous/);
     expect(() => engine.addAgent({ name: 'a', adapter: claude(), tools: { deny: ['mcp__docs__read__more'] } })).toThrow(/ambiguous/);
     engine.addAgent({ name: 'a', adapter: claude(), tools: { deny: ['mcp__docs__read(example)', 'Bash(git push:*)'] } });
+  });
+});
+
+describe('what the check of the second review found (hiding on the way out)', () => {
+  /** An adapter whose one turn runs `script` with the session's input. */
+  function scripted(script: (input: SessionInput) => Promise<string>, capabilities: AdapterCapabilities = { ...FULL, approvals: true, questions: true }) {
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      capabilities,
+      open(input) {
+        return {
+          alive: true,
+          async runTurn() {
+            return { text: await script(input), isError: false };
+          },
+          interrupt() {},
+          close() {},
+        };
+      },
+    };
+    return adapter;
+  }
+  const env = (names: string[]) => Object.fromEntries(names.map((name) => [name, { fromEnv: name }]));
+
+  test('1. two requests that differ only in their hidden values are two requests', async () => {
+    setEnv('STRELAY_TEST_A', 'alpha-value-1');
+    setEnv('STRELAY_TEST_B', 'bravo-value-2');
+    const engine = engineFor({ approvals: true });
+    const asked: number[] = [];
+    engine.on((event) => {
+      if (event.type === 'request' && event.record.status === 'pending' && event.record.kind === 'approval') {
+        asked.push(event.record.id);
+        engine.resolveApproval(event.record.id, { type: 'acceptForSession' });
+      }
+    });
+    const adapter = scripted(async (input) => {
+      const first = await input.requestApproval!('Read', { path: 'alpha-value-1' });
+      const second = await input.requestApproval!('Read', { path: 'bravo-value-2' });
+      const again = await input.requestApproval!('Read', { path: 'alpha-value-1' });
+      return [first.type, second.type, again.type].join(' ');
+    });
+    engine.addAgent({ name: 'a', adapter, mcpServers: { s: { type: 'stdio', command: 'c', env: env(['STRELAY_TEST_A', 'STRELAY_TEST_B']) } } });
+    expect(await engine.ask(USER, 'a', 'one')).toBe('acceptForSession acceptForSession accept');
+    expect(asked).toHaveLength(2);
+    expect(JSON.stringify(engine.snapshot())).not.toMatch(/alpha-value|bravo-value/);
+  });
+
+  test('2. the adapter gets the answers for the ids and options it asked, though they were published hidden', async () => {
+    setEnv('STRELAY_TEST_A', 'alpha-value-1');
+    setEnv('STRELAY_TEST_B', 'bravo-value-2');
+    const engine = engineFor({ approvals: true });
+    let published: UserQuestion[] = [];
+    engine.on((event) => {
+      if (event.type === 'request' && event.record.status === 'pending' && event.record.kind === 'question') {
+        published = event.record.questions;
+        engine.answerQuestion(event.record.id, {
+          [published[0]!.id]: [published[0]!.options[1]!.label],
+          [published[1]!.id]: [published[1]!.options[0]!.label, 'free text'],
+        });
+      }
+    });
+    let answers: UserAnswers | undefined;
+    const adapter = scripted(async (input) => {
+      answers = await input.requestUserInput!([
+        { id: 'pick alpha-value-1', question: 'which?', options: [{ label: 'alpha-value-1' }, { label: 'bravo-value-2' }] },
+        { id: 'pick bravo-value-2', question: 'and?', options: [{ label: 'x alpha-value-1' }] },
+      ]);
+      return 'ok';
+    });
+    engine.addAgent({ name: 'a', adapter, mcpServers: { s: { type: 'stdio', command: 'c', env: env(['STRELAY_TEST_A', 'STRELAY_TEST_B']) } } });
+    await engine.ask(USER, 'a', 'one');
+    // Published: hidden, and told apart where hiding made two the same.
+    expect(published.map((question) => question.id)).toEqual(['pick [secret]#1', 'pick [secret]#2']);
+    expect(published[0]!.options.map((option) => option.label)).toEqual(['[secret]#1', '[secret]#2']);
+    expect(answers).toEqual({ 'pick alpha-value-1': ['bravo-value-2'], 'pick bravo-value-2': ['x alpha-value-1', 'free text'] });
+  });
+
+  test('3. an open that throws writes nothing: no status, no request', async () => {
+    const engine = engineFor({ approvals: true });
+    let n = 0;
+    let refused: unknown;
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      capabilities: { ...FULL, approvals: true, modes: ['approval-required', 'full-access'] },
+      open(input) {
+        n++;
+        if (n === 1) input.onStatus!({ mode: 'approval-required' });
+        if (n === 2) {
+          void input.requestApproval!('Bash', { command: 'x' }).then((decision) => (refused = decision));
+          throw new Error('could not start');
+        }
+        return {
+          alive: true,
+          async runTurn() {
+            return { text: 'ok', isError: false };
+          },
+          interrupt() {},
+          close() {},
+        };
+      },
+    };
+    engine.addAgent({ name: 'a', adapter, mode: 'full-access' });
+    await engine.ask(USER, 'a', 'one');
+    engine.resetSession('a');
+    const events: EngineEvent[] = [];
+    engine.on((event) => events.push(event));
+    await expect(engine.ask(USER, 'a', 'two')).rejects.toThrow('could not start');
+    await engine.idle();
+    expect(events.filter((event) => event.type === 'request')).toEqual([]);
+    expect(events.filter((event) => event.type === 'agent').map((event) => event.type === 'agent' && event.record.status?.mode)).not.toContain('full-access');
+    expect(refused).toEqual({ type: 'decline', message: 'the session did not open' });
+  });
+
+  test('4. what a session says while it opens is copied as it comes, in one order', async () => {
+    const engine = engineFor();
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      capabilities: FULL,
+      open(input) {
+        const status: Partial<AgentStatus> = { model: 'first' };
+        input.onStatus!(status);
+        input.onCommands!([{ name: 'between' }]);
+        status.model = 'second';
+        input.onStatus!(status);
+        status.model = 'changed after';
+        return {
+          alive: true,
+          async runTurn() {
+            return { text: 'ok', isError: false };
+          },
+          interrupt() {},
+          close() {},
+        };
+      },
+    };
+    const models: Array<string | undefined> = [];
+    engine.on((event) => {
+      if (event.type === 'agent') models.push(event.record.status?.model);
+      if (event.type === 'commands') models.push('commands');
+    });
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'one');
+    // Each value as it was said, once each, in order (later records of the agent repeat the last).
+    const said = models.filter((model) => model === 'first' || model === 'second' || model === 'commands');
+    expect(said.filter((model, at) => model !== said[at - 1])).toEqual(['first', 'commands', 'second']);
+    expect(record(engine).status!.model).toBe('second');
+  });
+
+  test('5. states and declared names are what the CLI said; free text is hidden once', async () => {
+    setEnv('STRELAY_TEST_READY', 'ready');
+    setEnv('STRELAY_TEST_WORD', 'secret');
+    const engine = engineFor();
+    let report!: (status: Partial<AgentStatus>) => void;
+    const adapter = scripted(async (input) => {
+      report = input.onStatus!;
+      return 'ok';
+    }, FULL);
+    engine.addAgent({
+      name: 'a',
+      adapter,
+      mcpServers: { ready: { type: 'stdio', command: 'c', env: env(['STRELAY_TEST_READY', 'STRELAY_TEST_WORD']) } },
+    });
+    await engine.ask(USER, 'a', 'one');
+    report({ mcp: [{ name: 'ready', status: 'ready' }, { name: 'other', status: 'failed', error: 'the secret was ready' }] });
+    expect(record(engine).status!.mcp).toEqual([
+      { name: 'ready', status: 'ready' },
+      { name: 'other', status: 'failed', error: 'the [secret] was [secret]' },
+    ]);
+  });
+
+  test('6. codex takes no rule in parentheses', () => {
+    const engine = engineFor();
+    expect(() => engine.addAgent({ name: 'a', adapter: codex(), mcpServers: { docs: WORD }, tools: { deny: ['mcp__docs__read(example)'] } })).toThrow(
+      /no rule in parentheses/,
+    );
+  });
+
+  test('7. only readings the grammar allows make a native name ambiguous', async () => {
+    const engine = engineFor();
+    await engine.start();
+    engine.addAgent({ name: 'a', adapter: codex(), mcpServers: { docs: WORD, docs_: WORD }, tools: { deny: ['mcp__docs____read'] } });
+    const config = (JSON.parse(await engine.ask(USER, 'a', 'thread')) as { config: Record<string, unknown> }).config;
+    expect(config['mcp_servers.docs_.disabled_tools']).toEqual(['_read']);
+    expect(config).not.toHaveProperty(['mcp_servers.docs.disabled_tools']);
+  });
+
+  test('8. the code of a notice is hidden too', async () => {
+    setEnv('STRELAY_TEST_CODE', 'code-value-77');
+    const engine = engineFor();
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      capabilities: FULL,
+      open() {
+        return {
+          alive: true,
+          async runTurn(_prompt, onEvent) {
+            onEvent({ type: 'notice', level: 'info', code: 'x-code-value-77', text: 'code-value-77' });
+            return { text: 'ok', isError: false };
+          },
+          interrupt() {},
+          close() {},
+        };
+      },
+    };
+    engine.addAgent({ name: 'a', adapter, mcpServers: { s: { type: 'stdio', command: 'c', env: env(['STRELAY_TEST_CODE']) } } });
+    await engine.ask(USER, 'a', 'one');
+    const notice = engine.snapshot().items.find((item) => item.event.type === 'notice')!.event;
+    expect(notice).toEqual({ type: 'notice', level: 'info', code: 'x-[secret]', text: '[secret]' });
   });
 });

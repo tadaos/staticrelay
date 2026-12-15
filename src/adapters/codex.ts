@@ -640,6 +640,10 @@ export class CodexAdapter implements AgentAdapter {
   }): void {
     // Codex turns off only tools of servers it is given here: a key for a server it does not have breaks its config.
     for (const entry of spec.tools?.deny ?? []) {
+      // A rule in parentheses is Claude's: Codex turns off a tool whole.
+      if (entry.includes('(')) {
+        throw new Error(`tools.deny has ${JSON.stringify(entry)}: Codex takes no rule in parentheses; name the tool (mcp:<server>:<tool>)`);
+      }
       const server = mcpTarget(entry, Object.keys(spec.mcpServers ?? {}))?.server;
       if (server === undefined) {
         throw new Error(`tools.deny has ${JSON.stringify(entry)}: Codex can only turn off tools of MCP servers (mcp:<server>:<tool> or mcp__<server>__<tool>)`);

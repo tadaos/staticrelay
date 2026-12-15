@@ -1,4 +1,15 @@
-import type { AdapterCapabilities, McpServer, McpServerState, McpValue, ResolvedMcpServer, ToolRules } from './types.ts';
+import type {
+  AdapterCapabilities,
+  AdapterEvent,
+  AgentStatus,
+  McpServer,
+  McpServerState,
+  McpValue,
+  ResolvedMcpServer,
+  ToolRules,
+  UserAnswers,
+  UserQuestion,
+} from './types.ts';
 
 /** What an agent says of MCP: its own servers, whether the user's count, and the tools it does without. */
 export interface McpSettings {
@@ -150,7 +161,13 @@ export function mcpTarget(entry: string, declared?: readonly string[]): McpTarge
   else if (/^mcp__/i.test(base) && !/[*?]/.test(base)) {
     const rest = base.slice(5);
     // The server is the prefix: read by the servers the agent declares, a "_" next to the separator is no doubt.
-    const owners = (declared ?? []).filter((server) => rest === server || rest.startsWith(`${server}__`));
+    // Only readings the grammar allows count: the tool, if any, is a name without "__".
+    const owners = (declared ?? []).filter((server) => {
+      if (rest === server) return true;
+      if (!rest.startsWith(`${server}__`)) return false;
+      const tool = rest.slice(server.length + 2);
+      return TOOL_NAME.test(tool) && !tool.includes('__');
+    });
     if (owners.length > 1) {
       throw new Error(
         `tools.deny has ${JSON.stringify(entry)}, which names a tool of more than one of the agent's MCP servers (${owners.join(', ')}); write mcp:<server>:<tool>`,
@@ -354,11 +371,17 @@ function cut(value: string, max: number): string {
 
 /**
  * The servers a CLI reported, as the status keeps them: what the CLI says is
- * not trusted, so the list, the names and the errors are bounded, anything
- * that is not a server state is left out, and the values read for the session
- * never pass. Undefined for anything that is not a list.
+ * not trusted, so the list, the names and the errors are bounded and anything
+ * that is not a server state is left out. The state and the type are checked
+ * on what the CLI said and kept as they are; the name of a server the agent
+ * declared is the agent's and kept too; any other text is free text: `hide`
+ * runs on it once, before it is cut. Undefined for anything that is not a list.
  */
-export function cleanStates(value: unknown, secrets: readonly string[]): McpServerState[] | undefined {
+export function cleanStates(
+  value: unknown,
+  hide: (text: string) => string,
+  declared: readonly string[] = [],
+): McpServerState[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const out: McpServerState[] = [];
   for (const entry of value) {
@@ -367,10 +390,81 @@ export function cleanStates(value: unknown, secrets: readonly string[]): McpServ
     const { name, status, error } = entry as Record<string, unknown>;
     if (typeof name !== 'string' || !name || typeof status !== 'string' || !STATES.has(status)) continue;
     out.push({
-      name: cut(scrub(name, secrets), MAX_STATE_NAME),
+      name: declared.includes(name) ? name : cut(hide(name), MAX_STATE_NAME),
       status: status as McpServerState['status'],
-      ...(typeof error === 'string' && error ? { error: cut(scrub(error, secrets), MAX_ERROR) } : {}),
+      ...(typeof error === 'string' && error ? { error: cut(hide(error), MAX_ERROR) } : {}),
     });
   }
   return out;
+}
+
+/**
+ * A status of a session as it is stored: the modes are control fields, kept as
+ * they are (the engine checks them); the servers go through `cleanStates`; every
+ * other text, at any depth (a field added later included), through `hide`, once.
+ */
+export function publishedStatus(
+  status: Partial<AgentStatus>,
+  hide: (text: string) => string,
+  declared: readonly string[],
+): Partial<AgentStatus> {
+  const { mode, interaction, mcp, ...rest } = status;
+  const out: Partial<AgentStatus> = scrubDeep(rest, hide);
+  if ('mode' in status) out.mode = mode;
+  if ('interaction' in status) out.interaction = interaction;
+  if ('mcp' in status) {
+    const states = mcp === undefined ? undefined : cleanStates(mcp, hide, declared);
+    if (mcp === undefined || states) out.mcp = states;
+  }
+  return out;
+}
+
+/** A notice of a turn as it is stored: its text and its code are free text of the CLI. */
+export function publishedNotice<T extends Extract<AdapterEvent, { type: 'notice' }>>(event: T, hide: (text: string) => string): T {
+  return { ...event, text: hide(event.text), ...(event.code !== undefined ? { code: hide(event.code) } : {}) };
+}
+
+/**
+ * Questions as they are published, and how to turn an answer given to them back
+ * into one for the questions the session asked. Ids and option labels are
+ * matched by position; ids that come out the same once hidden are told apart by
+ * their position, so that no answer can be read two ways. A free text the user
+ * wrote stays as written.
+ */
+export function publishedQuestions(
+  questions: UserQuestion[],
+  hide: (text: string) => string,
+): { questions: UserQuestion[]; original: (answers: UserAnswers | undefined) => UserAnswers | undefined } {
+  const ids = questions.map((question) => hide(question.id));
+  const shownIds = ids.map((id, index) => (ids.indexOf(id) !== index || ids.lastIndexOf(id) !== index ? `${id}#${index + 1}` : id));
+  const shown = questions.map((question, index): UserQuestion => {
+    const labels = question.options.map((option) => hide(option.label));
+    const unique = labels.map((label, at) => (labels.indexOf(label) !== at || labels.lastIndexOf(label) !== at ? `${label}#${at + 1}` : label));
+    return {
+      ...question,
+      id: shownIds[index]!,
+      ...(question.header !== undefined ? { header: hide(question.header) } : {}),
+      question: hide(question.question),
+      options: question.options.map((option, at) => ({
+        ...option,
+        label: unique[at]!,
+        ...(option.description !== undefined ? { description: hide(option.description) } : {}),
+      })),
+    };
+  });
+  const original = (answers: UserAnswers | undefined): UserAnswers | undefined => {
+    if (answers === undefined) return undefined;
+    const out: UserAnswers = {};
+    for (const [id, chosen] of Object.entries(answers)) {
+      const index = shownIds.indexOf(id);
+      if (index < 0) continue;
+      const question = shown[index]!;
+      out[questions[index]!.id] = (Array.isArray(chosen) ? chosen : []).map((label) => {
+        const at = question.options.findIndex((option) => option.label === label);
+        return at < 0 ? label : questions[index]!.options[at]!.label;
+      });
+    }
+    return out;
+  };
+  return { questions: shown, original };
 }
