@@ -597,8 +597,19 @@ export class ClaudeAdapter implements AgentAdapter {
       queries.set(request_id, onAnswer);
       child.write({ type: 'control_request', request_id, request: { subtype } });
     };
-    const readContext = () =>
+    /** Readings of the context asked for, and turns begun: an answer older than either says nothing of now. */
+    let contextAsked = 0;
+    let turnsBegun = 0;
+    /**
+     * Asks how full the context is, after a turn. Only the answer to the latest
+     * question, and only before another turn begins, is passed on: a late one
+     * would pass for the reading of a turn it does not belong to.
+     */
+    const readContext = () => {
+      const asked = ++contextAsked;
+      const begun = turnsBegun;
       query('get_context_usage', (usage) => {
+        if (asked !== contextAsked || begun !== turnsBegun) return;
         if (typeof usage.totalTokens !== 'number') return;
         input.onStatus?.({
           context: {
@@ -607,6 +618,7 @@ export class ClaudeAdapter implements AgentAdapter {
           },
         });
       });
+    };
 
     /** Modes are reported in the shared terms only when the engine gave them. */
     const managed = input.mode !== undefined || input.interaction !== undefined;
@@ -834,24 +846,41 @@ export class ClaudeAdapter implements AgentAdapter {
             input.onBackground?.(backgroundOf(line.tasks));
             return;
           }
-          if (line.type === 'system' && line.subtype === 'task_notification' && !turn) own ??= { text: '', waiting: [] };
-          // The answer of the CLI's own turn (its origin says so), or anything of it while no turn of ours runs.
-          const ownResult = line.type === 'result' && (line.origin?.kind === 'task-notification' || (!turn && own !== undefined));
-          if (ownResult || (own && !turn)) {
-            if (line.type === 'assistant' && own) {
+          // A turn of ours is one only once its prompt is written: one reserved behind the CLI's own work has
+          // nothing in the CLI yet, and what comes meanwhile is that work's.
+          const ours = turn && !turn.held ? turn : undefined;
+          if (line.type === 'system' && line.subtype === 'task_notification' && !ours) own ??= { text: '', waiting: [] };
+          // Only the result of the CLI's own work (its origin says so) ends it, whatever else comes meanwhile.
+          if (line.type === 'result' && line.origin?.kind === 'task-notification') {
+            // Its cost is not the next turn's.
+            totalCost = line.total_cost_usd ?? totalCost;
+            const said = line.result || own?.text || '';
+            if (said) ownAnswers.push(said);
+            const waiting = own?.waiting ?? [];
+            own = undefined;
+            for (const go of waiting) go();
+            return;
+          }
+          if (own && !ours) {
+            if (line.type === 'assistant') {
               for (const block of line.message?.content ?? []) if (block.type === 'text' && block.text) own.text = block.text;
-            }
-            if (ownResult) {
-              // Its cost is not the next turn's.
-              totalCost = line.total_cost_usd ?? totalCost;
-              const said = line.result || own?.text || '';
-              if (said) ownAnswers.push(said);
-              const waiting = own?.waiting ?? [];
-              own = undefined;
-              for (const go of waiting) go();
               return;
             }
-            if (line.type === 'assistant' || line.type === 'user' || line.type === 'stream_event') return;
+            // A late result of an earlier turn ends nothing, and no turn of the engine is there to carry anything.
+            if (line.type === 'result' || line.type === 'user' || line.type === 'stream_event') return;
+            if (line.type === 'control_request' && line.request?.subtype === 'can_use_tool') {
+              if (!shut) {
+                child.write({
+                  type: 'control_response',
+                  response: {
+                    request_id: line.request_id,
+                    subtype: 'success',
+                    response: { behavior: 'deny', message: 'No turn is running: work the agent does by itself between turns cannot ask.' },
+                  },
+                });
+              }
+              return;
+            }
           }
 
           // A result says which messages it answers (Claude Code 2.1.346: every one, /clear's
@@ -859,13 +888,13 @@ export class ClaudeAdapter implements AgentAdapter {
           // earlier turn: it neither ends this turn nor changes its conversation. Its cost is
           // left in the CLI's running total, so the next result of the process counts it.
           // A result that names none (an older CLI) cannot be told apart and counts as this turn's.
-          if (line.type === 'result' && turn) {
+          if (line.type === 'result' && ours) {
             const named = line.user_message_uuids?.length
               ? line.user_message_uuids
               : line.user_message_uuid
                 ? [line.user_message_uuid]
                 : [];
-            const mine = turn;
+            const mine = ours;
             if (named.length && !named.some((uuid) => uuid === mine.uuid || mine.steers.has(uuid))) return;
           }
 
@@ -875,10 +904,10 @@ export class ClaudeAdapter implements AgentAdapter {
             (line.type === 'system' && line.subtype === 'init') || line.type === 'conversation_reset' || line.type === 'result';
           // Only a line of the turn in progress changes it: a late one between turns says nothing.
           // A copy being made never reports the conversation it copies as its own.
-          if (switches && turn && line.session_id && line.session_id !== sessionId && line.session_id !== input.forkFrom) {
+          if (switches && ours && line.session_id && line.session_id !== sessionId && line.session_id !== input.forkFrom) {
             sessionId = line.session_id;
             // Told before anything else of the line: even a turn this line ends keeps its conversation.
-            turn?.onEvent({ type: 'session', sessionId });
+            ours.onEvent({ type: 'session', sessionId });
           }
 
           if (line.type === 'rate_limit_event') {
@@ -947,7 +976,7 @@ export class ClaudeAdapter implements AgentAdapter {
           if (line.type === 'control_request') {
             const write = (response: Record<string, unknown>) =>
               child.write({ type: 'control_response', response: { request_id: line.request_id, ...response } });
-            const asking = turn;
+            const asking = ours;
             /**
              * The one way an answer goes to the CLI: only while the session is open and the turn
              * the request came in is still the one running. True when it went.
@@ -984,9 +1013,9 @@ export class ClaudeAdapter implements AgentAdapter {
             return;
           }
   
-          if (!turn) return;
+          if (!ours) return;
           // The turn this line belongs to, held for the whole line: what it emits cannot take it away midway.
-          const now = turn;
+          const now = ours;
   
           if (line.type === 'stream_event') {
             const event = line.event ?? {};
@@ -1216,6 +1245,7 @@ export class ClaudeAdapter implements AgentAdapter {
           const go = () => {
             if (turn !== mine || !mine.held) return;
             mine.held = false;
+            turnsBegun++;
             // What the CLI did by itself since the last turn: not this turn's, but not lost.
             for (const said of ownAnswers.splice(0)) {
               onEvent({ type: 'notice', level: 'warning', code: 'background_turn', text: ownTurnNotice(said) });

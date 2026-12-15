@@ -223,3 +223,121 @@ describe('background work: the idle process', () => {
     expect(engine.agentRecord('a')!.status!.background).toBeUndefined();
   });
 });
+
+describe('background work: what the review of task 20 found', () => {
+  async function setup(args: string[] = [], options: { approvals?: boolean } = {}) {
+    const engine = new Engine({ workDir: scratch(), approvals: options.approvals });
+    closers.push(() => engine.stop());
+    await engine.start();
+    engine.addAgent({ name: 'a', adapter: new ClaudeAdapter(process.execPath, [fixture('fake-claude.mjs'), ...args]) });
+    const events: EngineEvent[] = [];
+    engine.on((event) => events.push(event));
+    return { engine, events };
+  }
+
+  test('13. what the CLI does by itself never lands in the turn that waits for it, nor asks the host', async () => {
+    const log = join(scratch(), 'responses.log');
+    const { engine, events } = await setup([`--response-log=${log}`], { approvals: true });
+    await engine.ask(USER, 'a', 'bg-50-ask');
+    await new Promise((res) => setTimeout(res, 150));
+    // Held while the CLI works by itself: what that work says and asks is not this turn's.
+    const answer = await engine.ask(USER, 'a', 'pid');
+    expect(answer).toMatch(/^\d+$/);
+    const second = turnsEnded(events)[1]!;
+    const said = items(events).filter((item) => item.turn === second.id);
+    expect(said.some((item) => item.event.type === 'text' && item.event.text === 'bg working')).toBe(false);
+    expect(said.find((item) => item.event.type === 'notice')?.event).toMatchObject({ code: 'background_turn', text: expect.stringContaining('bg done') });
+    expect(engine.snapshot().requests).toEqual([]);
+    const { readFileSync } = await import('node:fs');
+    expect(JSON.parse(readFileSync(log, 'utf8').trim()).response).toMatchObject({ behavior: 'deny' });
+  });
+
+  test('13. a /clear held behind the CLI’s own work answers as itself', async () => {
+    const { engine } = await setup();
+    await engine.ask(USER, 'a', 'bg-50-slow');
+    await new Promise((res) => setTimeout(res, 150));
+    expect(await engine.ask(USER, 'a', '/clear')).toBe('Ran /clear.');
+  });
+
+  test('14. a late result while the CLI works by itself does not let the held message go early', async () => {
+    const { engine, events } = await setup();
+    await engine.ask(USER, 'a', 'bg-50-late');
+    await new Promise((res) => setTimeout(res, 150));
+    const answer = await engine.ask(USER, 'a', 'pid');
+    expect(answer).toMatch(/^\d+$/);
+    const notices = items(events).filter((item) => item.event.type === 'notice' && item.event.code === 'background_turn');
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.event).toMatchObject({ text: expect.stringContaining('It said: bg done') });
+  });
+
+  function reporting() {
+    const inputs: SessionInput[] = [];
+    const sessions: Array<{ closed: boolean }> = [];
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      capabilities: { background: true },
+      open(input) {
+        inputs.push(input);
+        const state = { closed: false };
+        sessions.push(state);
+        return {
+          get alive() {
+            return !state.closed;
+          },
+          async runTurn(prompt) {
+            if (prompt.endsWith('\nstart')) input.onBackground?.([{ id: 'x', kind: 'command' }]);
+            return { text: 'ok', isError: false };
+          },
+          interrupt() {},
+          close() {
+            state.closed = true;
+          },
+        };
+      },
+    };
+    return { adapter, inputs, sessions };
+  }
+
+  test('16. the list is cleared with the removal, with the stop, and at the next open', async () => {
+    const dbPath = join(scratch(), 'state.db');
+    const engine = new Engine({ workDir: scratch(), dbPath });
+    const { adapter } = reporting();
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter });
+    await engine.ask(USER, 'a', 'start');
+    await engine.ask(USER, 'b', 'start');
+    engine.removeAgent('a');
+    expect(engine.agentRecord('a')!.status?.background).toBeUndefined();
+    await engine.stop();
+    const reopened = new Engine({ workDir: scratch(), dbPath });
+    closers.push(() => reopened.stop());
+    expect(reopened.snapshot().agents.map((agent) => agent.status?.background)).toEqual([undefined, undefined]);
+  });
+
+  test('16. a list a crash left in the state goes at the next open', async () => {
+    const dbPath = join(scratch(), 'state.db');
+    const crashed = new Engine({ workDir: scratch(), dbPath });
+    closers.push(() => crashed.stop());
+    crashed.addAgent({ name: 'a', adapter: reporting().adapter });
+    await crashed.ask(USER, 'a', 'start');
+    const reopened = new Engine({ workDir: scratch(), dbPath });
+    closers.push(() => reopened.stop());
+    expect(reopened.snapshot().agents[0]!.status?.background).toBeUndefined();
+  });
+
+  test('17. the limit counts from the end of the turn, also below the idle time', async () => {
+    const time = fakeClock();
+    const engine = new Engine({ workDir: scratch(), clock: time.clock, idleCloseMs: 200, backgroundIdleMaxMs: 50 });
+    closers.push(() => engine.stop());
+    const { adapter, inputs, sessions } = reporting();
+    engine.addAgent({ name: 'a', adapter });
+    engine.addAgent({ name: 'b', adapter });
+    await engine.ask(USER, 'a', 'start');
+    await engine.ask(USER, 'b', 'plain');
+    // b reports its work only after the turn ended.
+    time.advance(20);
+    inputs[1]!.onBackground!([{ id: 'late', kind: 'command' }]);
+    time.advance(30);
+    expect(sessions.map((session) => session.closed)).toEqual([true, true]);
+  });
+});

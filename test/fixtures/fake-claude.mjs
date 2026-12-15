@@ -37,7 +37,10 @@
 //               answers "started"; <ms> later the command ends and the CLI takes a turn of its own
 //               (task_notification, the list empty, init, an answer "bg done" and a result with origin
 //               "task-notification" that answers no message). bg-<ms>-slow: that turn lasts 300 ms; a
-//               message of the host that comes during it is answered "MIXED".
+//               message of the host that comes during it is answered "MIXED". bg-<ms>-ask: that turn says
+//               "bg working" and asks permission to run a command (the answer goes to --response-log),
+//               then lasts 300 ms. bg-<ms>-late: in that turn a late result of the turn before comes first
+//               (naming its message, with no origin), then it lasts 300 ms.
 //   bg-many     reports 100 background tasks, with long descriptions and one without an id
 //   mode        answers with its permission mode
 //   plan        proposes a plan with ExitPlanMode and asks to carry it out; allowed, it leaves
@@ -276,7 +279,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
             ...(process.argv.includes('--no-initial-mode') ? {} : { current_permission_mode: permissionMode }),
             ...(models === undefined ? {} : { models }),
           }
-        : { totalTokens: contextTokens ?? 1000 * turns, maxTokens: 200000 };
+        : { totalTokens: contextSeq ? (contextSeq[turns - 1] ?? 0) : (contextTokens ?? 1000 * turns), maxTokens: 200000 };
     const answer = () => {
       send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } });
       if (message.request.subtype === 'initialize' && process.argv.includes('--plan-then-default')) {
@@ -285,6 +288,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       }
     };
     if (message.request.subtype === 'initialize' && process.argv.includes('--slow-initialize')) setTimeout(answer, 300);
+    else if (message.request.subtype === 'get_context_usage' && contextDelay) setTimeout(answer, contextDelay);
     else answer();
     return;
   }
@@ -349,6 +353,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
 // With --context-tokens=<n> it reports <n> tokens of context in use, whatever the turn.
 const contextArg = process.argv.find((arg) => arg.startsWith('--context-tokens='));
 const contextTokens = contextArg ? Number(contextArg.slice(17)) : undefined;
+// --context-seq=<n1>,<n2>,…: the tokens in use after each turn, in order; --context-delay=<ms>: the answer
+// to a reading of the context comes that late (with what the turn the question came after left).
+const contextSeq = process.argv.find((arg) => arg.startsWith('--context-seq='))?.slice(14).split(',').map(Number);
+const contextDelay = Number(process.argv.find((arg) => arg.startsWith('--context-delay='))?.slice(16) ?? 0);
 
 /** The CLI is in a turn of its own, begun by a background task that ended. */
 let selfTurn = false;
@@ -451,13 +459,20 @@ function turn(message) {
       send({ type: 'system', subtype: 'task_notification', task_id: 'b1', status: 'completed', session_id });
       send({ type: 'system', subtype: 'background_tasks_changed', tasks: [], session_id });
       send({ type: 'system', subtype: 'init', session_id, model: 'fake-model', permissionMode, slash_commands: ['compact', 'clear', 'doctor'], terminal_slash_commands: ['doctor'], ...(lifecycle ? { capabilities: ['msg_lifecycle_v1', 'interrupt_cancel_queued_v1'] } : {}) });
+      if (how === 'ask') {
+        assistant('msg-bg-ask', [{ type: 'text', text: 'bg working' }]);
+        send({ type: 'control_request', request_id: 'perm-bg', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'rm -rf build' }, permission_suggestions: [] } });
+      }
+      if (how === 'late') {
+        send({ type: 'result', subtype: 'success', is_error: false, result: 'late', session_id, total_cost_usd: cost, usage, ...naming(answered) });
+      }
       const finish = () => {
         cost += 0.5;
         assistant('msg-bg', [{ type: 'text', text: 'bg done' }]);
         send({ type: 'result', subtype: 'success', is_error: false, result: 'bg done', session_id, total_cost_usd: cost, usage, origin: { kind: 'task-notification', producer: 'session-task', runId: 'r1' } });
         selfTurn = false;
       };
-      if (how === 'slow') setTimeout(finish, 300);
+      if (how === 'slow' || how === 'ask' || how === 'late') setTimeout(finish, 300);
       else finish();
     }, Number(ms));
     return;

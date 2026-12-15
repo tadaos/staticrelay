@@ -111,6 +111,8 @@ export interface EngineOptions {
   migrations?: readonly Migration[];
   /** @internal Replaces `EXIT_CAP_MS`; for tests, kept out of the published types. */
   exitCapMs?: number;
+  /** @internal Replaces `CONTEXT_WAIT_MS`; for tests, kept out of the published types. */
+  contextWaitMs?: number;
   /** @internal What the schedules read the time from and wait with; for tests, kept out of the published types. */
   clock?: Clock;
   /**
@@ -319,6 +321,8 @@ interface AgentState {
   sessionSettings?: string;
   /** Closes the process after a while without a turn (on the clock of `Clock`). */
   idleTimer?: unknown;
+  /** When its last turn ended, while its process stays open without a turn. */
+  idleSince?: number;
   /** The command list last stored, as JSON, to store it again only when it changes. */
   commands?: string;
   /** The live session's context; unset while no session is open. */
@@ -326,6 +330,10 @@ interface AgentState {
   current?: CurrentTurn;
   /** Its last turn ran `/compact`: the next one is not an automatic compaction. */
   compacted?: boolean;
+  /** The adapter said how full the context is during the turn running (or that last ran). */
+  readingDuring?: boolean;
+  /** Waiting for the reading of the context its last turn left (see `awaitReading`). */
+  contextWait?: { finish(): void; drop(): void };
 }
 
 /** The process of a session, until it is seen gone. */
@@ -342,6 +350,12 @@ interface ProcessEntry {
   /** The wait under way, shared by whoever waits. */
   waiting?: Promise<boolean>;
 }
+
+/**
+ * How long, after a turn of an agent with `autoCompact`, the engine waits for
+ * the reading of the context that turn left, when the adapter gave none during it.
+ */
+const CONTEXT_WAIT_MS = 2_000;
 
 /** How long a process may take to go once it was killed. */
 const EXIT_CAP_MS = 5_000;
@@ -838,7 +852,7 @@ export class Engine {
   private readonly tasks = new Map<number, TaskState>();
   private nextTaskId: number;
   private readonly options: Required<
-    Omit<EngineOptions, 'onUserAsk' | 'dbPath' | 'migrations' | 'onFailure' | 'exitCapMs' | 'attachments' | 'clock'>
+    Omit<EngineOptions, 'onUserAsk' | 'dbPath' | 'migrations' | 'onFailure' | 'exitCapMs' | 'attachments' | 'clock' | 'contextWaitMs'>
   > &
     Pick<EngineOptions, 'onUserAsk' | 'onFailure'>;
   /** What the engine takes as attachments. */
@@ -854,6 +868,7 @@ export class Engine {
   private readonly attachmentFiles = new Map<string, AttachmentEntry>();
   private readonly store: Store;
   private readonly exitCapMs: number;
+  private readonly contextWaitMs: number;
   /** Events written but not yet handed to the listeners. */
   /**
    * Events written and pieces of text handed on, not yet given to the listeners.
@@ -966,6 +981,7 @@ export class Engine {
       onFailure: options.onFailure,
     };
     this.exitCapMs = options.exitCapMs ?? EXIT_CAP_MS;
+    this.contextWaitMs = options.contextWaitMs ?? CONTEXT_WAIT_MS;
     const limits = options.attachments ?? {};
     this.attachmentLimits = Object.freeze({
       maxImageBytes: limits.maxImageBytes ?? 10 * 1024 * 1024,
@@ -1282,9 +1298,13 @@ export class Engine {
       .map((message): MessageRecord => ({ ...message, status: 'dropped', reason: 'lost in a restart' }));
     // A held queue was dropped with the rest: nothing is left to hold.
     const allAgents = this.store.all<AgentRecord>('agent');
+    // And no process of a previous run is left: nothing of it runs in the background.
     const agents = allAgents
-      .filter((agent) => agent.busy || agent.held)
-      .map((agent): AgentRecord => ({ ...agent, busy: false, held: undefined }));
+      .filter((agent) => agent.busy || agent.held || agent.status?.background !== undefined)
+      .map((agent): AgentRecord => {
+        const { background: _background, ...status } = agent.status ?? {};
+        return { ...agent, busy: false, held: undefined, ...(agent.status ? { status } : {}) };
+      });
     // Nothing of them runs anymore, and nothing wakes whoever delegated them.
     const tasks = this.store
       .all<TaskRecord>('task')
@@ -1547,6 +1567,8 @@ export class Engine {
       this.closeSession(agent);
     }
     this.departed.clear();
+    // Nothing waits for a reading of the context anymore: no compaction starts now.
+    for (const agent of [...this.agents.values(), ...this.departed]) this.dropReadingWait(agent);
     await this.idle(); // Let the abandoned turns record their end.
     // Every task ended with its message or its turn; one that did not, ends here.
     for (const task of [...this.tasks.values()]) {
@@ -1873,8 +1895,10 @@ export class Engine {
     const name = agent.spec.name;
     if (this.agents.get(name) !== agent) return;
     this.agents.delete(name);
-    // Its turn, if any, ends abandoned and no longer writes this record.
-    agent.record = { ...agent.record, removed: true, busy: false };
+    // Its turn, if any, ends abandoned and no longer writes this record; what it ran in the background goes
+    // with its process.
+    const { background: _background, ...status } = agent.record.status ?? {};
+    agent.record = { ...agent.record, removed: true, busy: false, ...(agent.record.status ? { status } : {}) };
     // All of its queue, the messages on their way into its turn too: the turn ends in this write, and what
     // the adapter answers for them afterwards writes nothing (they are no longer steering).
     for (const message of agent.inbox.splice(0)) {
@@ -1920,6 +1944,7 @@ export class Engine {
     // Recorded now, for good: the end of its turn writes nothing more. Its schedules go with it.
     this.commit({ type: 'agent', record: agent.record }, ...this.scheduleRemovals(name));
     this.departed.add(agent);
+    this.dropReadingWait(agent);
     this.later(() => {
       this.departed.delete(agent);
       agent.current?.abandon('agent removed');
@@ -2036,8 +2061,11 @@ export class Engine {
     agent.record = { ...agent.record, status: next };
     // The mode in effect for an agent is the one its children run with.
     this.commit({ type: 'agent', record: agent.record }, ...(modeChanged ? this.familyChanges(agent) : []));
-    // A CLI may say how full the context is only after the turn ended (Claude does).
-    if (status.context) this.compactSoon(agent);
+    // A reading during a turn is that turn's; one after it, the one the engine may be waiting for (Claude's).
+    if (status.context) {
+      if (agent.current) agent.readingDuring = true;
+      else if (agent.contextWait) queueMicrotask(() => agent.contextWait?.finish());
+    }
   }
 
   /**
@@ -3446,6 +3474,9 @@ export class Engine {
     const { spec } = agent;
     // An automatic compaction is the engine's: no turn of the budget.
     if (!autoCompaction(message)) this.turns++;
+    // A new turn makes a new reading of the context: the one waited for no longer counts.
+    this.dropReadingWait(agent);
+    agent.readingDuring = false;
     // A schedule set to start anew: the conversation the turn would continue stays in the history, as with a
     // reset, and the turn starts a new one (stored with the turn's start).
     // Also a session open whose conversation the CLI has not named yet: it would go on in it.
@@ -3890,7 +3921,41 @@ export class Engine {
         answered.resolve?.(result.text);
       }
     }
-    this.compactSoon(agent);
+    if (!superseded) this.awaitReading(agent);
+  }
+
+  /**
+   * After a turn of an agent that compacts by itself, decides with the reading
+   * of the context that turn left: the one the adapter gave during the turn, or
+   * else the first it gives after it, waited for up to `CONTEXT_WAIT_MS` (then
+   * the last known). The wait counts as work for `idle()`. Nothing to decide (a
+   * message waits, the agent is held, it just compacted): no wait.
+   */
+  private awaitReading(agent: AgentState): void {
+    this.dropReadingWait(agent);
+    if (this.gone(agent) || agent.record.autoCompact === undefined || agent.compacted) return;
+    if (agent.inbox.length > 0 || agent.record.held) return;
+    if (agent.readingDuring) {
+      this.compactSoon(agent);
+      return;
+    }
+    this.running++;
+    let timer: NodeJS.Timeout | undefined;
+    const end = (decide: boolean) => {
+      if (agent.contextWait !== wait) return;
+      agent.contextWait = undefined;
+      this.clearTimer(timer);
+      if (decide) this.compactIfFull(agent);
+      this.running--;
+      this.wakeIfIdle();
+    };
+    const wait = { finish: () => end(true), drop: () => end(false) };
+    agent.contextWait = wait;
+    timer = this.setTimer(() => end(true), this.contextWaitMs);
+  }
+
+  private dropReadingWait(agent: AgentState): void {
+    agent.contextWait?.drop();
   }
 
   /**
@@ -3914,7 +3979,8 @@ export class Engine {
     if (agent.current || agent.record.busy || agent.record.held || agent.inbox.length > 0) return;
     for (const pending of this.requests.values()) if (pending.context.agent === agent) return;
     const context = agent.record.status?.context;
-    if (!context?.maxTokens || context.usedTokens / context.maxTokens < fraction) return;
+    // Past the fraction: at it exactly is not past it.
+    if (!context?.maxTokens || context.usedTokens / context.maxTokens <= fraction) return;
     if (!agent.record.capabilities?.commands) return;
     const listed = this.store.get<CommandsRecord>('commands', agent.spec.name)?.commands ?? [];
     if (!listed.some((command) => command.name === 'compact')) return;
@@ -4591,21 +4657,36 @@ export class Engine {
    */
   private armIdle(agent: AgentState): void {
     this.clearIdle(agent);
-    const since = this.clock.now();
-    const check = () => {
-      agent.idleTimer = undefined;
-      if (this.stopped) return;
-      const left = this.options.backgroundIdleMaxMs - (this.clock.now() - since);
-      if (agent.session?.alive && agent.record.status?.background?.length && left > 0) {
-        agent.idleTimer = this.clock.setTimeout(check, Math.min(this.options.idleCloseMs, left));
-        return;
-      }
+    agent.idleSince = this.clock.now();
+    this.idleCheck(agent);
+  }
+
+  /**
+   * Sets the next look at an idle process, from when its last turn ended: without
+   * work in the background, `idleCloseMs` after it; with some, every `idleCloseMs`
+   * (to see it end) and never past `backgroundIdleMaxMs` after it. Due already, it closes.
+   */
+  private idleCheck(agent: AgentState): void {
+    if (agent.idleTimer !== undefined) this.clock.clearTimeout(agent.idleTimer);
+    agent.idleTimer = undefined;
+    const since = agent.idleSince;
+    if (since === undefined || this.stopped) return;
+    const elapsed = this.clock.now() - since;
+    const working = agent.session?.alive === true && (agent.record.status?.background?.length ?? 0) > 0;
+    const { idleCloseMs, backgroundIdleMaxMs } = this.options;
+    const left = working ? Math.min(idleCloseMs, backgroundIdleMaxMs - elapsed) : idleCloseMs - elapsed;
+    if (left <= 0) {
       this.closeSession(agent);
-    };
-    agent.idleTimer = this.clock.setTimeout(check, this.options.idleCloseMs);
+      return;
+    }
+    agent.idleTimer = this.clock.setTimeout(() => {
+      agent.idleTimer = undefined;
+      this.idleCheck(agent);
+    }, left);
   }
 
   private clearIdle(agent: AgentState): void {
+    agent.idleSince = undefined;
     if (agent.idleTimer === undefined) return;
     this.clock.clearTimeout(agent.idleTimer);
     agent.idleTimer = undefined;
@@ -4626,6 +4707,8 @@ export class Engine {
     });
     const list = valid.slice(0, MAX_BACKGROUND);
     this.setStatus(agent, { background: list.length ? list : undefined });
+    // Idle: the limit counts from the end of the turn, whenever the work was reported.
+    if (agent.idleSince !== undefined && !agent.current) this.idleCheck(agent);
   }
 
   private closeSession(agent: AgentState): void {
@@ -4640,8 +4723,12 @@ export class Engine {
     const background = agent.record.status?.background !== undefined;
     if (background) agent.record = { ...agent.record, status: { ...agent.record.status, background: undefined } };
     // What the session said of its mode no longer bounds the children: their records say what they run with now.
-    if (!this.stopped && this.agents.get(agent.spec.name) === agent && (context || background)) {
-      this.commit(...(background ? [{ type: 'agent' as const, record: agent.record }] : []), ...this.familyChanges(agent));
+    // The end of its work in the background is stored also by a stop, which closes every session.
+    if (this.agents.get(agent.spec.name) === agent && (context || background) && (!this.stopped || (background && !this.silent))) {
+      this.commit(
+        ...(background ? [{ type: 'agent' as const, record: agent.record }] : []),
+        ...(this.stopped ? [] : this.familyChanges(agent)),
+      );
     }
     if (session) this.closeOnce(session);
   }

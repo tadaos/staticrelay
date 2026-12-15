@@ -187,3 +187,80 @@ describe('automatic compaction', () => {
     expect(items(events).some((item) => item.event.type === 'notice' && item.event.code === 'compaction')).toBe(true);
   });
 });
+
+describe('automatic compaction: what the review of task 20 found', () => {
+  test('15. Claude: the decision waits for the reading of the last turn, and a late one of an earlier turn is not taken', async () => {
+    const engine = new Engine({ workDir: scratch() });
+    closers.push(() => engine.stop());
+    await engine.start();
+    const fake = fileURLToPath(new URL('./fixtures/fake-claude.mjs', import.meta.url));
+    // The first turn leaves 90%, the second 1%; each reading comes 80 ms after the question.
+    engine.addAgent({
+      name: 'a',
+      adapter: new ClaudeAdapter(process.execPath, [fake, '--context-seq=180000,2000', '--context-delay=80']),
+      autoCompact: 0.7,
+    });
+    const events: EngineEvent[] = [];
+    engine.on((event) => events.push(event));
+    engine.submit('a', 'pid');
+    engine.submit('a', 'pid');
+    await vi.waitFor(() => expect(turnsEnded(events)).toHaveLength(2));
+    await engine.idle();
+    await new Promise((res) => setTimeout(res, 200));
+    await engine.idle();
+    expect(compactions(events)).toEqual([]);
+    expect(engine.agentRecord('a')!.status?.context?.usedTokens).toBe(2000);
+  });
+
+  test('15. a reading that comes after the turn is waited for by idle(): ask, idle and stop compact', async () => {
+    const engine = new Engine({ workDir: scratch(), contextWaitMs: 1_000 });
+    closers.push(() => engine.stop());
+    const ran: string[] = [];
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      capabilities: { commands: true },
+      open(input) {
+        input.onCommands?.([{ name: 'compact' }]);
+        return {
+          alive: true,
+          async runTurn(prompt) {
+            ran.push(prompt.split('\n').at(-1)!);
+            // Told after the turn ended, as Claude does.
+            setTimeout(() => input.onStatus?.({ context: { usedTokens: 900, maxTokens: 1000 } }), 30);
+            return { text: 'ok', isError: false };
+          },
+          runCommand(text) {
+            ran.push(text);
+            return Promise.resolve({ text: 'compacted', isError: false });
+          },
+          interrupt() {},
+          close() {},
+        };
+      },
+    };
+    engine.addAgent({ name: 'a', adapter, autoCompact: 0.7 });
+    await engine.ask(USER, 'a', 'work');
+    await engine.idle();
+    await engine.stop();
+    expect(ran).toEqual(['work', '/compact']);
+  });
+
+  test('15. no reading at all: the wait ends at its limit, with what is known', async () => {
+    const engine = new Engine({ workDir: scratch(), contextWaitMs: 50 });
+    closers.push(() => engine.stop());
+    const { adapter, ran } = compacting();
+    engine.addAgent({ name: 'a', adapter, autoCompact: 0.7 });
+    const started = Date.now();
+    await engine.ask(USER, 'a', '800');
+    await engine.idle();
+    expect(ran).toEqual(['800', '/compact']);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  test('18. at the fraction exactly is not past it', async () => {
+    const { engine, ran, settle } = await setup(0.7);
+    await engine.ask(USER, 'a', '700');
+    await settle();
+    expect(ran).toEqual(['700']);
+  });
+});

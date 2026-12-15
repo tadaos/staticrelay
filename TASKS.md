@@ -1435,6 +1435,17 @@ Partes 1 e 2:
 11. **Horário de verão** (`wallTime`): um horário que o relógio pula roda no primeiro instante depois do salto; um que se repete, só na primeira vez. Teste num processo filho com `TZ=America/New_York` (2030).
 12. **`start()` e `stop()` sobrepostos.** `start()` guarda a abertura da ponte (`bridging`); `stop()` a espera e fecha antes de resolver. `start()` depois de `stop()` não faz nada.
 
+Partes 3 e 4 (os testes falham no `src` de `b20a279`, menos o do prazo sem leitura, que guarda o comportamento novo):
+13. **Turno reservado não é turno.** No adaptador do Claude, um turno cujo prompt ainda não foi escrito (esperando o trabalho do CLI) não recebe nada: texto desse trabalho vai para o aviso `background_turn`, linhas de ferramenta e de fluxo são descartadas, e um pedido de aprovação desse trabalho é recusado pelo adaptador (não há turno do motor para levá-lo ao host). Um `/clear` retido responde como ele mesmo. Limite anotado no README.
+14. **Só o `result` de origem `task-notification` encerra a espera.** Um `result` sem origem durante o trabalho do CLI (um atrasado de um turno anterior) é descartado; antes ele soltava a mensagem retida cedo.
+15. **Leitura do turno certo.** O motor marca se o adaptador informou o contexto durante o turno (`readingDuring`); se sim, decide com ela; se não, espera a primeira leitura depois do fim, até `CONTEXT_WAIT_MS` (2 s; gancho `contextWaitMs` para os testes), e então decide com a última conhecida. A espera conta em `idle()` e cai com a parada, com a remoção ou com um turno novo. O adaptador do Claude passa adiante só a resposta à última leitura pedida e só se nenhum turno começou desde o pedido. Custo: um agente com `autoCompact` num adaptador que não informa contexto espera até 2 s depois de cada turno; o Codex informa durante o turno e não espera.
+16. **`status.background` limpo** na gravação da remoção, na parada (a sessão fechada pelo `stop()` grava a lista vazia) e na recuperação.
+17. **Teto desde o fim do turno.** O fechamento por ociosidade guarda quando o turno acabou (`idleSince`) e reagenda a cada mudança da lista: com trabalho, olha a cada `idleCloseMs` e nunca depois de `backgroundIdleMaxMs`, mesmo menor que `idleCloseMs` ou informado depois do fim do turno.
+18. **Passar da fração:** igual a ela não compacta.
+
+*O teste do catálogo com 150 mil agentes* (`test/models.test.ts`, "a catalog change over very many agents…", da tarefa 16) também estoura sozinho na `main` (`255c235`, no checkout principal): 180 s rodando só ele, com a máquina carregada. Não é desta branch.
+
+
 
 
 
