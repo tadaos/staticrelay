@@ -1,3 +1,7 @@
+import type { JsonSchema } from './schema.ts';
+
+export type { JsonSchema };
+
 /** Name of the pseudo-agent that represents the human / host program. */
 export const USER = 'user';
 
@@ -274,9 +278,11 @@ export interface SessionInput {
  * - transport: the agent process died, hung or could not be reached.
  * - permission: the agent is not allowed to proceed (credentials, sandbox, policy).
  * - interrupted: stopped on request.
+ * - output: the message asked for structured output (`outputSchema`) and the
+ *   turn ended without a valid one handed to `submit_output`.
  * - unknown: anything else.
  */
-export type FailureKind = 'usage_limit' | 'provider' | 'transport' | 'permission' | 'interrupted' | 'unknown';
+export type FailureKind = 'usage_limit' | 'provider' | 'transport' | 'permission' | 'interrupted' | 'output' | 'unknown';
 
 export interface TurnFailure {
   kind: FailureKind;
@@ -696,6 +702,14 @@ export interface MessageRecord {
   order?: number;
   /** Went into turn `turn` while it was running. */
   steered?: boolean;
+  /**
+   * A message of the user, or a task, that asks for structured output: the
+   * agent hands a JSON value that fits this schema to the `submit_output` tool,
+   * and the turn keeps it in `TurnRecord.output` (a task too, in
+   * `TaskRecord.output`). Such a message never goes into a running turn and is
+   * never a command.
+   */
+  outputSchema?: JsonSchema;
   /** Of a `task_result`: the tasks whose results it carries, in the order they ended. */
   tasks?: number[];
   /** What the user attached, without the content (`Engine.readAttachment`). Only messages of the user have them. */
@@ -734,6 +748,11 @@ export interface TaskRecord {
   child?: boolean;
   /** The `task_result` message that carries its result to `from`, once there is one. */
   wake?: number;
+  /**
+   * The structured output its turn handed to `submit_output`, when the task was
+   * given an `outputSchema` (in its message's `outputSchema`). Stored as it comes.
+   */
+  output?: unknown;
 }
 
 export interface TurnRecord {
@@ -761,12 +780,19 @@ export interface TurnRecord {
   costUsd?: number;
   /** Tokens the turn spent, when the agent said. */
   usage?: TokenUsage;
+  /**
+   * The value the agent handed to `submit_output` (the last valid one) when the
+   * message that started the turn had an `outputSchema`. Stored as it comes,
+   * while the turn runs.
+   */
+  output?: unknown;
 }
 
 /**
  * Something an agent waits for the host to answer.
  * - pending: waiting.
- * - resolved: answered (a question may be resolved with no `answers`).
+ * - resolved: answered (a question may be resolved with no `answers`; a secret
+ *   request says only whether the value was `provided`, never the value).
  * - expired: the turn ended, or the engine restarted, before an answer.
  */
 export type RequestRecord = {
@@ -779,6 +805,12 @@ export type RequestRecord = {
 } & (
   | { kind: 'approval'; tool: string; input: unknown; decision?: ApprovalDecision }
   | { kind: 'question'; questions: UserQuestion[]; answers?: UserAnswers }
+  /**
+   * A value only the user has (a token, a password), asked by the agent with the
+   * `request_secret` tool. The value never reaches the state: the agent gets the
+   * path of a file that holds it, removed when the turn ends.
+   */
+  | { kind: 'secret'; label: string; reason: string; provided?: boolean }
 );
 
 /**

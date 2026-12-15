@@ -13,6 +13,7 @@ const FAILURE_LABEL: Record<FailureKind, string> = {
   transport: 'transporte',
   permission: 'permissao',
   interrupted: 'interrompido',
+  output: 'sem saida estruturada',
   unknown: 'desconhecido',
 };
 
@@ -117,6 +118,9 @@ function render(event: EngineEvent): string | undefined {
       if (request.status === 'expired') return `  [${request.agent}] pedido ${request.id} expirou sem resposta`;
       if (request.kind === 'approval') {
         return `  [${request.agent}] ${DECISION_LABEL[request.decision?.type ?? 'decline']}`;
+      }
+      if (request.kind === 'secret') {
+        return `  [${request.agent}] ${request.provided ? `segredo "${request.label}" entregue em arquivo` : `segredo "${request.label}" recusado`}`;
       }
       return `  [${request.agent}] ${request.answers ? `respondido: ${short(request.answers)}` : 'pergunta sem resposta'}`;
     }
