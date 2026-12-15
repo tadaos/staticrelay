@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { startBridge, type Bridge, type BridgeCaller, type DelegateRequest } from './bridge.ts';
 import { cleanModels, knownFlags } from './models.ts';
 import { Store, type InternalChange, type Migration } from './store.ts';
-import { MissingVariable, checkMcp, cleanStates, resolveMcp, scrub, type McpSettings } from './mcp.ts';
+import { EnvironmentProblem, checkMcp, cleanStates, resolveMcp, scrub, type McpSettings } from './mcp.ts';
 import {
   AgentFailure,
   IMAGE_TYPES,
@@ -117,6 +117,18 @@ export interface EngineOptions {
    * saved (`failure`). The host should end too: nothing more can be done with it.
    */
   onFailure?: (failure: StateFailure) => void;
+}
+
+/**
+ * `adapter.open()` threw: the message is cleaned of the values read for the
+ * session, and `changes` go in the write that ends the turn.
+ */
+class OpenFailure extends Error {
+  readonly changes: RecordChange[];
+  constructor(message: string, changes: RecordChange[]) {
+    super(message);
+    this.changes = changes;
+  }
 }
 
 /** A turn the engine ends itself, before the agent's process hears of it. */
@@ -1962,7 +1974,25 @@ export class Engine {
             ...(declared.steer !== undefined ? { steer: declared.steer && found.steer !== false } : {}),
           }
         : declared;
-    const next = { ...agent.record.capabilities, ...capabilities, ...(modes ? { modes } : {}), ...(attachments ? { attachments } : {}) };
+    // And for MCP: a session only finds the CLI does without what was declared.
+    const offered = agent.record.capabilities?.mcp;
+    const mcp =
+      capabilities.mcp && offered
+        ? Object.fromEntries(
+            (Object.keys(offered) as Array<keyof typeof offered>).map((key) => [key, Boolean(offered[key]) && capabilities.mcp![key] !== false]),
+          )
+        : offered;
+    const toolDeny = agent.record.capabilities?.toolDeny === undefined ? undefined : agent.record.capabilities.toolDeny && capabilities.toolDeny !== false;
+    const next = {
+      ...agent.record.capabilities,
+      ...capabilities,
+      ...(modes ? { modes } : {}),
+      ...(attachments ? { attachments } : {}),
+      ...(mcp ? { mcp } : {}),
+      ...(toolDeny !== undefined ? { toolDeny } : {}),
+    };
+    if (!offered) delete next.mcp;
+    if (agent.record.capabilities?.toolDeny === undefined) delete next.toolDeny;
     if (!known) delete next.modes;
     if (!declared) delete next.attachments;
     if (JSON.stringify(next) === JSON.stringify(agent.record.capabilities ?? {})) return;
@@ -3232,6 +3262,8 @@ export class Engine {
     );
 
     let result: TurnResult;
+    // What an open that failed leaves for the write of the turn's end.
+    let openChanges: RecordChange[] = [];
     // Only the user runs the agent's own commands; from another agent the same text is a message.
     // Not a task, even the user's: its text goes as a message.
     const runsCommand = message.record.from === USER && message.record.kind !== 'task' && isCommand(message.record.text);
@@ -3361,6 +3393,19 @@ export class Engine {
       if (settings.interaction === 'plan' && !agent.record.capabilities?.planMode) {
         throw new TurnRefusal({ text: PLANLESS, isError: true, failure: { kind: 'permission', sessionReusable: true } });
       }
+      // What a session found its CLI does not offer holds until the engine stops: the servers and tools are
+      // checked against that, before any process opens.
+      if (agent.record.parent === undefined) {
+        try {
+          checkMcp(settings, agent.record.capabilities, RELAY);
+        } catch (error) {
+          throw new TurnRefusal({
+            text: `${spec.name} cannot run with its MCP servers and tools: ${error instanceof Error ? error.message : String(error)}`,
+            isError: true,
+            failure: { kind: 'permission', sessionReusable: true },
+          });
+        }
+      }
       // A child runs with its parent's settings: they must pass the checks of its adapter too.
       if (agent.record.parent !== undefined) {
         try {
@@ -3473,6 +3518,7 @@ export class Engine {
         await Promise.race([Promise.all([...current.steers.values()].map((steer) => steer.decided)), abandoned]);
       }
     } catch (error) {
+      if (error instanceof OpenFailure) openChanges = error.changes;
       result =
         error instanceof TurnRefusal
           ? error.result
@@ -3551,7 +3597,7 @@ export class Engine {
           usage: result.usage,
         },
       },
-      ...(superseded ? [] : [{ type: 'agent' as const, record: agent.record }, ...made]),
+      ...(superseded ? [] : [...openChanges.filter((change) => change.type !== 'agent' || change.record.name !== spec.name), { type: 'agent' as const, record: agent.record }, ...made]),
       ...(finished ? finished.changes : []),
     );
     this.sessionMoved(current.context, reported);
@@ -3598,14 +3644,18 @@ export class Engine {
   resetSession(name: string): boolean {
     const agent = this.agents.get(name);
     if (!agent || agent.record.busy) return false;
-    this.closeSession(agent);
-    // The conversation stays in the history; a fork not made yet is not made.
-    agent.record = {
-      ...unforked(agent.record),
-      sessionId: undefined,
-      status: agent.record.status && { ...agent.record.status, context: undefined },
-    };
-    this.commit({ type: 'agent', record: agent.record });
+    // One write: the end of the session (what it said of its servers) and the new conversation.
+    this.batch(() => {
+      agent.record = withoutMcpStatus(agent.record);
+      this.closeSession(agent);
+      // The conversation stays in the history; a fork not made yet is not made.
+      agent.record = {
+        ...unforked(agent.record),
+        sessionId: undefined,
+        status: agent.record.status && { ...agent.record.status, context: undefined },
+      };
+      this.commit({ type: 'agent', record: agent.record });
+    });
     return true;
   }
 
@@ -3647,14 +3697,18 @@ export class Engine {
     if (agent.record.busy) throw new Error(`${name} is in the middle of a turn`);
     this.historyEntry(agent.record, sessionId, undefined);
     if (agent.record.sessionId === sessionId) return;
-    this.closeSession(agent);
-    agent.record = {
-      ...unforked(agent.record),
-      sessionId,
-      // How full the old conversation was says nothing of this one.
-      status: agent.record.status && { ...agent.record.status, context: undefined },
-    };
-    this.commit({ type: 'agent', record: agent.record });
+    // One write: the end of the session (what it said of its servers) and the switch.
+    this.batch(() => {
+      agent.record = withoutMcpStatus(agent.record);
+      this.closeSession(agent);
+      agent.record = {
+        ...unforked(agent.record),
+        sessionId,
+        // How full the old conversation was says nothing of this one.
+        status: agent.record.status && { ...agent.record.status, context: undefined },
+      };
+      this.commit({ type: 'agent', record: agent.record });
+    });
   }
 
   /**
@@ -3721,7 +3775,7 @@ export class Engine {
       try {
         resolved = resolveMcp(settings.mcpServers, process.env);
       } catch (error) {
-        if (!(error instanceof MissingVariable)) throw error;
+        if (!(error instanceof EnvironmentProblem)) throw error;
         // Names only, never a value: the refusal is stored with the turn.
         throw new TurnRefusal({
           text: `${spec.name} was not started: ${error.message}`,
@@ -3742,6 +3796,8 @@ export class Engine {
     if (settled) this.commit(settled);
     // A write that failed stops the engine: nothing opens after it.
     if (this.stopped) throw this.failed ?? new Error(this.stoppedReason());
+    // What the agent says of itself before this session says anything: what stays if it does not open.
+    const before = agent.record.status;
     // Every session starts with nothing accepted, also one that resumes the same conversation.
     const context: SessionContext = {
       agent,
@@ -3780,12 +3836,18 @@ export class Engine {
         options: settings.options ?? {},
       });
     } catch (error) {
-      // It could not open: nothing of this session may stay usable, and what it said of its mode no longer
-      // bounds the children.
+      // It could not open: nothing of this session may stay usable, nothing it said of itself (its servers
+      // included) stays in the record, and what it said of its mode no longer bounds the children. All of
+      // that goes in the write of the turn's failure, whose text never has a value read for the session.
       this.secrets.delete(context.secret);
       agent.context = undefined;
-      if (!this.stopped) this.commit(...this.familyChanges(agent));
-      throw error;
+      const changed = JSON.stringify(agent.record.status) !== JSON.stringify(before);
+      if (changed) agent.record = { ...agent.record, status: before };
+      const message = error instanceof Error ? error.message : String(error);
+      throw new OpenFailure(scrub(message, context.secrets), [
+        ...(changed ? [{ type: 'agent' as const, record: agent.record }] : []),
+        ...(this.stopped ? [] : this.familyChanges(agent)),
+      ]);
     }
     agent.session = opened;
     this.track(spec.name, opened);

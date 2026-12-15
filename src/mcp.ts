@@ -25,6 +25,15 @@ const HEADER = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 /** A tool of an MCP server, as `mcp:<server>:<tool>` names it. */
 const TOOL_NAME = /^[A-Za-z0-9_.-]+$/;
 
+/**
+ * The tools of the engine's own server (`src/bridge.ts`), which no entry of
+ * `tools.deny` may name or cover. A test keeps the list in step with the bridge.
+ */
+export const ENGINE_TOOLS: readonly string[] = ['list_agents', 'ask', 'send', 'list_models', 'delegate', 'task_status', 'task_cancel'];
+
+/** Names that a plain object takes for something else: they never get through as keys. */
+const FORBIDDEN = new Set(['__proto__', 'constructor', 'prototype']);
+
 const kind = (value: unknown) => (value === null ? 'null' : Array.isArray(value) ? 'a list' : typeof value);
 
 function text(value: unknown, what: string, options: { empty?: boolean; lines?: boolean } = {}): string {
@@ -60,12 +69,23 @@ function checkValue(value: unknown, what: string, header: boolean): void {
   if (!VARIABLE.test(name)) throw new Error(`${what}.fromEnv must name an environment variable (letters, digits and _), not ${JSON.stringify(name)}`);
 }
 
+/** A list of texts, every position filled: what is checked is what goes on. */
+function texts(value: unknown, what: string, max: number, options: { empty?: boolean; lines?: boolean } = {}): string[] {
+  if (!Array.isArray(value)) throw new Error(`${what} must be a list of strings, not ${kind(value)}`);
+  if (value.length > max) throw new Error(`${what} must have at most ${max} entries`);
+  for (let index = 0; index < value.length; index++) {
+    if (!Object.hasOwn(value, index)) throw new Error(`${what}[${index}] is missing`);
+    text(value[index], `${what}[${index}]`, options);
+  }
+  return value as string[];
+}
+
 function checkMap(value: unknown, what: string, key: RegExp, header: boolean): void {
   const map = object(value, what);
   const keys = Object.keys(map);
   if (keys.length > MAX_ENTRIES) throw new Error(`${what} must have at most ${MAX_ENTRIES} entries`);
   for (const name of keys) {
-    if (!key.test(name) || name.length > 256) throw new Error(`${what} has an invalid name ${JSON.stringify(name)}`);
+    if (!key.test(name) || name.length > 256 || FORBIDDEN.has(name)) throw new Error(`${what} has an invalid name ${JSON.stringify(name)}`);
     checkValue(map[name], `${what}.${name}`, header);
   }
 }
@@ -74,8 +94,11 @@ function checkMap(value: unknown, what: string, key: RegExp, header: boolean): v
 const isReserved = (name: string, reserved: string) => name.toLowerCase() === reserved.toLowerCase();
 
 function checkServer(name: string, value: unknown, reserved: string): void {
-  if (!SERVER_NAME.test(name) || name.length > MAX_MCP_NAME) {
-    throw new Error(`invalid MCP server name ${JSON.stringify(name)}: letters, digits, _ and - only, up to ${MAX_MCP_NAME}`);
+  // No "__": it separates a server from its tool in the names the CLIs give MCP tools.
+  if (!SERVER_NAME.test(name) || name.length > MAX_MCP_NAME || name.includes('__') || FORBIDDEN.has(name)) {
+    throw new Error(
+      `invalid MCP server name ${JSON.stringify(name)}: letters, digits, _ and - only, up to ${MAX_MCP_NAME}, without "__" (and not __proto__, constructor or prototype)`,
+    );
   }
   if (isReserved(name, reserved)) throw new Error(`"${name}" is the name of the engine's own MCP server; choose another`);
   const what = `mcpServers.${name}`;
@@ -83,11 +106,7 @@ function checkServer(name: string, value: unknown, reserved: string): void {
   if (server.type === 'stdio') {
     onlyKeys(server, ['type', 'command', 'args', 'env'], what);
     text(server.command, `${what}.command`, { lines: false });
-    if (server.args !== undefined) {
-      if (!Array.isArray(server.args)) throw new Error(`${what}.args must be a list of strings, not ${kind(server.args)}`);
-      if (server.args.length > MAX_ENTRIES) throw new Error(`${what}.args must have at most ${MAX_ENTRIES} entries`);
-      server.args.forEach((arg, index) => text(arg, `${what}.args[${index}]`, { empty: true }));
-    }
+    if (server.args !== undefined) texts(server.args, `${what}.args`, MAX_ENTRIES, { empty: true });
     if (server.env !== undefined) checkMap(server.env, `${what}.env`, VARIABLE, false);
   } else if (server.type === 'http') {
     onlyKeys(server, ['type', 'url', 'headers'], what);
@@ -105,34 +124,70 @@ function checkServer(name: string, value: unknown, reserved: string): void {
   }
 }
 
+/** What an entry of `tools.deny` turns off of an MCP server. */
+export interface McpTarget {
+  server: string;
+  /** Absent: every tool of the server. */
+  tool?: string;
+}
+
+const ambiguous = (entry: string) =>
+  new Error(
+    `tools.deny has ${JSON.stringify(entry)}, which is ambiguous: "__" and ":" only separate a server from its tool; write mcp:<server> or mcp:<server>:<tool>`,
+  );
+
 /**
- * Whether a tool name of a CLI names a tool of the engine's own server, as both
- * CLIs name MCP tools (`mcp__<server>__<tool>`), the server itself included.
+ * The MCP server and tool an entry names, in either form (`mcp:<server>:<tool>`,
+ * or the CLIs' `mcp__<server>__<tool>`); undefined for a tool of the CLI itself
+ * and for a pattern. Throws when the entry could be read in more than one way,
+ * so that two different entries never give one name.
  */
-const namesReserved = (entry: string, reserved: string) =>
-  new RegExp(`^mcp__${reserved}(?:__|$|\\()`, 'i').test(entry);
+export function mcpTarget(entry: string): McpTarget | undefined {
+  let parts: string[];
+  if (entry.startsWith('mcp:')) parts = entry.slice(4).split(':');
+  else if (/^mcp__/i.test(entry) && !/[*?(]/.test(entry)) parts = entry.slice(5).split('__');
+  else return undefined;
+  if (parts.length > 2) throw ambiguous(entry);
+  const [server = '', tool] = parts;
+  if (!SERVER_NAME.test(server) || (tool !== undefined && !TOOL_NAME.test(tool))) {
+    throw new Error(`tools.deny has ${JSON.stringify(entry)}; write mcp:<server> or mcp:<server>:<tool>`);
+  }
+  if (server.includes('__') || tool?.includes('__')) throw ambiguous(entry);
+  return { server, ...(tool !== undefined ? { tool } : {}) };
+}
+
+/** The name the CLIs give an MCP target: `mcp__<server>` or `mcp__<server>__<tool>`. */
+export const nativeName = (target: McpTarget) => `mcp__${target.server}${target.tool !== undefined ? `__${target.tool}` : ''}`;
+
+const escaped = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Whether a name as a CLI takes it (a rule in parentheses aside, a `*` as a
+ * wildcard) is, or covers, the engine's own server or one of its tools. Case is
+ * not trusted to tell them apart.
+ */
+export function coversEngine(name: string, reserved: string): boolean {
+  const base = name.replace(/\(.*\)$/s, '').toLowerCase();
+  const server = `mcp__${reserved.toLowerCase()}`;
+  const engine = [server, ...ENGINE_TOOLS.map((tool) => `${server}__${tool}`)];
+  if (base.includes('*')) {
+    const pattern = new RegExp(`^${base.split('*').map(escaped).join('.*')}$`);
+    return engine.some((tool) => pattern.test(tool));
+  }
+  return base === server || base.startsWith(`${server}__`);
+}
 
 function checkDeny(value: unknown, reserved: string): void {
-  if (!Array.isArray(value)) throw new Error(`tools.deny must be a list of strings, not ${kind(value)}`);
-  if (value.length > MAX_DENIED) throw new Error(`tools.deny must have at most ${MAX_DENIED} entries`);
-  for (const entry of value) {
-    const name = text(entry, 'an entry of tools.deny', { lines: false });
+  const entries = texts(value, 'tools.deny', MAX_DENIED, { lines: false });
+  for (const name of entries) {
     if (name.length > MAX_TOOL) throw new Error(`an entry of tools.deny must have at most ${MAX_TOOL} characters`);
-    if (name.startsWith('mcp:')) {
-      const [server = '', tool, ...rest] = name.slice(4).split(':');
-      if (!SERVER_NAME.test(server) || rest.length > 0 || (tool !== undefined && !TOOL_NAME.test(tool))) {
-        throw new Error(`tools.deny has ${JSON.stringify(name)}; write mcp:<server> or mcp:<server>:<tool>`);
-      }
-      if (isReserved(server, reserved)) {
-        throw new Error(`tools.deny has ${JSON.stringify(name)}: the tools of the engine's own MCP server cannot be turned off`);
-      }
-    } else {
-      // A CLI's own name, never one that reads as an option of its command line.
-      if (!/^[A-Za-z]/.test(name)) throw new Error(`tools.deny has ${JSON.stringify(name)}; a tool's name starts with a letter`);
-      if (namesReserved(name, reserved)) {
-        throw new Error(`tools.deny has ${JSON.stringify(name)}: the tools of the engine's own MCP server cannot be turned off`);
-      }
+    const target = mcpTarget(name);
+    // Checked on what goes to the CLI: the name an entry turns into, never the entry as written.
+    if (coversEngine(target ? nativeName(target) : name, reserved)) {
+      throw new Error(`tools.deny has ${JSON.stringify(name)}: the tools of the engine's own MCP server cannot be turned off`);
     }
+    // A CLI's own name, never one that reads as an option of its command line.
+    if (!target && !/^[A-Za-z]/.test(name)) throw new Error(`tools.deny has ${JSON.stringify(name)}; a tool's name starts with a letter`);
   }
 }
 
@@ -175,51 +230,83 @@ const resolved = (value: McpValue, env: NodeJS.ProcessEnv): string | undefined =
 
 /**
  * The servers with every `{ fromEnv }` read from `env`, and the values read
- * (what must never reach the state). Throws naming the server and the variable
- * (never a value) when one is not set.
+ * (what must never reach the state). Throws `EnvironmentProblem`, naming the
+ * server, the field and the variable (never a value), when one is not set, or
+ * when a header would not stay on its line. Maps have no prototype: every key
+ * checked arrives as a key.
  */
 export function resolveMcp(
   servers: Record<string, McpServer>,
   env: NodeJS.ProcessEnv,
 ): { servers: Record<string, ResolvedMcpServer>; secrets: string[] } {
   const secrets: string[] = [];
-  const map = (values: Record<string, McpValue> | undefined, what: string): Record<string, string> | undefined => {
+  const map = (values: Record<string, McpValue> | undefined, what: string, header: boolean): Record<string, string> | undefined => {
     if (!values) return undefined;
-    return Object.fromEntries(
-      Object.entries(values).map(([key, value]) => {
-        const found = resolved(value, env);
-        if (found === undefined) {
-          const variable = (value as { fromEnv: string }).fromEnv;
-          throw new MissingVariable(`${what} ${key} takes its value from the environment variable ${variable}, which is not set in the engine's environment`);
-        }
-        if (typeof value !== 'string' && found !== '') secrets.push(found);
-        return [key, found];
-      }),
-    );
+    const out: Record<string, string> = Object.create(null);
+    for (const [key, value] of Object.entries(values)) {
+      const found = resolved(value, env);
+      const variable = typeof value === 'string' ? undefined : value.fromEnv;
+      if (found === undefined) {
+        throw new EnvironmentProblem(`${what} ${key} takes its value from the environment variable ${variable}, which is not set in the engine's environment`);
+      }
+      if (variable !== undefined && header && /[\r\n\0]/.test(found)) {
+        throw new EnvironmentProblem(`${what} ${key} takes its value from the environment variable ${variable}, which has a line break, not allowed in a header`);
+      }
+      if (variable !== undefined && found !== '') secrets.push(found);
+      out[key] = found;
+    }
+    return out;
   };
-  const out: Record<string, ResolvedMcpServer> = {};
+  const out: Record<string, ResolvedMcpServer> = Object.create(null);
   for (const [name, server] of Object.entries(servers)) {
     if (server.type === 'stdio') {
-      const env = map(server.env, `the MCP server "${name}": its variable`);
+      const env = map(server.env, `the MCP server "${name}": its variable`, false);
       out[name] = { type: 'stdio', command: server.command, ...(server.args ? { args: [...server.args] } : {}), ...(env ? { env } : {}) };
     } else {
-      const headers = map(server.headers, `the MCP server "${name}": its header`);
+      const headers = map(server.headers, `the MCP server "${name}": its header`, true);
       out[name] = { type: 'http', url: server.url, ...(headers ? { headers } : {}) };
     }
   }
   return { servers: out, secrets };
 }
 
-/** A variable `{ fromEnv }` names is not set. */
-export class MissingVariable extends Error {}
+/** A variable `{ fromEnv }` names is not set, or its value cannot be used where it goes. */
+export class EnvironmentProblem extends Error {}
 
-/** `text` with every one of `secrets` in it replaced. */
-export function scrub(text: string, secrets: readonly string[]): string {
-  let out = text;
-  // Longest first: a secret that contains another is replaced whole.
-  for (const secret of [...secrets].sort((a, b) => b.length - a.length)) out = out.split(secret).join('[secret]');
-  return out;
+/** Values shorter than this are replaced only as whole words: anywhere else they would wreck the text. */
+const SHORT = 4;
+
+/**
+ * The forms in which a value can come back in a text: as it is, as the content
+ * of a JSON string (what `JSON.stringify` makes of it, without the quotes) and
+ * encoded for a URL.
+ */
+export const secretForms = (value: string): string[] => [
+  ...new Set([value, JSON.stringify(value).slice(1, -1), encodeURIComponent(value)]),
+];
+
+/**
+ * What replaces, in one pass over a text, every form of every one of
+ * `secrets` (the longest first, so that no value changes the marker put for
+ * another). Empty values are left alone; short ones only go as whole words.
+ */
+export function scrubber(secrets: readonly string[]): (text: string) => string {
+  const entries = new Map<string, boolean>();
+  for (const secret of secrets) {
+    if (secret === '') continue;
+    for (const form of secretForms(secret)) entries.set(form, (entries.get(form) ?? true) && secret.length < SHORT);
+  }
+  if (entries.size === 0) return (text) => text;
+  const pattern = [...entries]
+    .sort(([a], [b]) => b.length - a.length)
+    .map(([form, short]) => (short ? `(?<![A-Za-z0-9])${escaped(form)}(?![A-Za-z0-9])` : escaped(form)))
+    .join('|');
+  const matcher = new RegExp(pattern, 'g');
+  return (text) => text.replace(matcher, '[secret]');
 }
+
+/** `text` with every form of every one of `secrets` in it replaced (`scrubber`). */
+export const scrub = (text: string, secrets: readonly string[]): string => scrubber(secrets)(text);
 
 /** Most servers a status lists, and the longest name and error it keeps of each. */
 const MAX_STATES = 64;

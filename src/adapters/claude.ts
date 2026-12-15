@@ -28,6 +28,7 @@ import {
 } from '../types.ts';
 import { cleanModels } from '../models.ts';
 import { openJsonl, probeJsonl } from './process.ts';
+import { coversEngine } from '../mcp.ts';
 
 /**
  * Options accepted in the agent spec (`options`):
@@ -406,6 +407,7 @@ export class ClaudeAdapter implements AgentAdapter {
     mode?: RunMode;
     interaction?: InteractionMode;
     options: Record<string, unknown>;
+    mcpName?: string;
     mcpServers?: Record<string, McpServer>;
     userMcp?: boolean;
     tools?: ToolRules;
@@ -420,6 +422,10 @@ export class ClaudeAdapter implements AgentAdapter {
         throw new Error(
           `tools.deny has ${JSON.stringify(entry)}; Claude takes a tool's name, maybe with a rule in parentheses, and no wildcard`,
         );
+      }
+      // On what goes to the CLI, not on the entry as written.
+      if (spec.mcpName !== undefined && coversEngine(deniedName(entry), spec.mcpName)) {
+        throw new Error(`tools.deny has ${JSON.stringify(entry)}: the tools of the engine's own MCP server cannot be turned off`);
       }
     }
     // What the agent says of its servers and tools, the command line must not say otherwise.

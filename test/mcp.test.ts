@@ -11,6 +11,7 @@ import { Engine } from '../src/engine.ts';
 import { createRenderer } from '../src/render.ts';
 import { startServer } from '../src/server.ts';
 import { Store } from '../src/store.ts';
+import { ENGINE_TOOLS } from '../src/mcp.ts';
 import { PROTOCOL_VERSION, type ServerFrame } from '../src/protocol.ts';
 import {
   USER,
@@ -727,10 +728,20 @@ describe('codex', () => {
 });
 
 describe('a value read from the environment is never written anywhere', () => {
-  const SECRET = `strelay-secret-${process.pid}-${Date.now().toString(36)}-zq`;
+  // Characters JSON escapes, and one that a URL encodes: every form it may come back in must be caught.
+  const SECRET = `strelay "secret" \\ ${process.pid}\n${Date.now().toString(36)}-zq`;
+  const HEADER = `strelay "header" \\ ${process.pid}-${Date.now().toString(36)}-hq`;
+  /** The forms a value can take in a text: as it is, inside a JSON string (once and twice), and in a URL. */
+  const forms = (value: string) => {
+    const once = JSON.stringify(value).slice(1, -1);
+    return [value, once, JSON.stringify(once).slice(1, -1), encodeURIComponent(value)];
+  };
+  const leaks = (text: string) =>
+    [SECRET, HEADER].flatMap(forms).reduce((count, form) => count + text.split(form).length - 1, 0);
 
   test("not in the state file, the events, the snapshot, the server's frames, the CLI's log or the debug output", async () => {
     setEnv('STRELAY_TEST_VALUE', SECRET);
+    setEnv('STRELAY_TEST_HEADER', HEADER);
     setEnv('STRELAY_DEBUG', '1');
     const dir = scratch();
     const dbPath = join(dir, 'state.db');
@@ -774,7 +785,7 @@ describe('a value read from the environment is never written anywhere', () => {
     const servers = (header: string): Record<string, McpServer> => ({
       word: { type: 'stdio', command: 'node', env: { TOKEN: { fromEnv: 'STRELAY_TEST_VALUE' } } },
       'fail-echo': { type: 'stdio', command: 'node', env: { TOKEN: { fromEnv: 'STRELAY_TEST_VALUE' } } },
-      web: { type: 'http', url: 'https://example.test/mcp', headers: { [header]: { fromEnv: 'STRELAY_TEST_VALUE' } } },
+      web: { type: 'http', url: 'https://example.test/mcp', headers: { [header]: { fromEnv: 'STRELAY_TEST_HEADER' } } },
     });
     const command = (body: unknown) => call('command', { commandId: `c${id}`, command: body });
     await command({ type: 'agent.add', agent: { name: 'c', adapter: 'claude', mcpServers: servers('Authorization') } });
@@ -785,7 +796,8 @@ describe('a value read from the environment is never written anywhere', () => {
     // The CLIs got it: the file of the open Claude session has it; Codex quoted it in an error, which the state has without it.
     const files = readdirSync(workDir).filter((name) => name.startsWith('mcp-c-'));
     expect(files).toHaveLength(1);
-    expect(readFileSync(join(workDir, files[0]!), 'utf8')).toContain(SECRET);
+    expect(JSON.parse(readFileSync(join(workDir, files[0]!), 'utf8')).mcpServers.word.env.TOKEN).toBe(SECRET);
+    // Codex quoted the env as JSON: the escaped form is what had to be caught.
     expect(engine.agentRecord('x')!.status!.mcp).toContainEqual({
       name: 'fail-echo',
       status: 'failed',
@@ -797,18 +809,25 @@ describe('a value read from the environment is never written anywhere', () => {
     await command({ type: 'agent.update', name: 'x', role: 'changed' });
     await command({ type: 'agent.remove', name: 'c' });
     const snapshot = JSON.stringify(engine.snapshot());
+    // Everything stored, while the database is open (its write-ahead log holds the latest) and once it is closed.
+    const onDisk = () => {
+      const stored = readdirSync(dir).filter((entry) => entry.startsWith('state.db'));
+      expect(stored.length).toBeGreaterThan(0);
+      for (const name of stored) {
+        const bytes = readFileSync(join(dir, name));
+        expect(leaks(bytes.toString('latin1')) + leaks(bytes.toString('utf8')), name).toBe(0);
+      }
+      return stored;
+    };
+    expect(onDisk()).toContain('state.db-wal');
     await engine.stop();
-    const leaks = (text: string) => text.split(SECRET).length - 1;
-    // Everything stored: the database, its write-ahead log, whatever SQLite left beside it.
-    const stored = readdirSync(dir).filter((entry) => entry.startsWith('state.db'));
-    expect(stored.length).toBeGreaterThan(0);
-    for (const name of stored) expect(leaks(readFileSync(join(dir, name)).toString('latin1')), name).toBe(0);
+    onDisk();
     expect(leaks(snapshot)).toBe(0);
     expect(leaks(JSON.stringify(events))).toBe(0);
     expect(frames.length).toBeGreaterThan(5);
     expect(leaks(frames.join('\n'))).toBe(0);
     expect(leaks(printed.join('\n'))).toBe(0);
-    expect(debug.some((line) => line.startsWith('[codex]'))).toBe(true);
+    expect(debug.some((line) => line.startsWith('[codex]') && line.includes('[secret]'))).toBe(true);
     expect(leaks(debug.join('\n'))).toBe(0);
     // No file of a session is left in the scratch folder.
     expect(readdirSync(workDir).filter((name) => name.startsWith('mcp-'))).toEqual([]);
@@ -932,7 +951,7 @@ describe('strelay serve', () => {
     expect(run.code).toBe(0);
     expect(run.stderr).toContain('agente leaves nao recriado: userMcp: false is not offered');
     expect(run.stderr).toContain("agente reserved nao recriado: \"relay\" is the name of the engine's own MCP server");
-    expect(run.stderr).toContain('agente broken nao recriado: an entry of tools.deny must be a string, not null');
+    expect(run.stderr).toContain('agente broken nao recriado: tools.deny[0] must be a string, not null');
     const after = new Store(dbPath);
     const agents = after.all<AgentRecord>('agent');
     after.close();
@@ -954,4 +973,223 @@ describe('strelay serve', () => {
     expect(run.code).not.toBe(0);
     expect(run.stderr).toContain('Codex can only turn off tools of MCP servers');
   }, 30_000);
+});
+
+describe('what the review of task 21 found', () => {
+  test('1. a short value is replaced only as a whole word, beside a longer one, in one pass', async () => {
+    setEnv('STRELAY_TEST_SHORT', 'x');
+    setEnv('STRELAY_TEST_LONG', 'xx "long" \\ value');
+    const engine = engineFor();
+    let report!: (status: Partial<AgentStatus>) => void;
+    const { adapter } = recorder(FULL, (input) => {
+      report = input.onStatus!;
+      return 'ok';
+    });
+    const env = { S: { fromEnv: 'STRELAY_TEST_SHORT' }, L: { fromEnv: 'STRELAY_TEST_LONG' } };
+    engine.addAgent({ name: 'a', adapter, mcpServers: { word: { type: 'stdio', command: 'c', env } } });
+    await engine.ask(USER, 'a', 'one');
+    const json = JSON.stringify('xx "long" \\ value').slice(1, -1);
+    report({ mcp: [{ name: 'word', status: 'failed', error: `x said xx "long" \\ value, then ${json}, then ${encodeURIComponent('xx "long" \\ value')}; box x.` }] });
+    expect(record(engine).status!.mcp![0]!.error).toBe('[secret] said [secret], then [secret], then [secret]; box [secret].');
+  });
+
+  test('2. no entry of tools.deny names, by its translation, a tool of the engine', () => {
+    const engine = engineFor();
+    for (const entry of ['mcp:relay__ask', 'mcp:RELAY__send', 'mcp__relay__l*', 'mcp__rel*', '*']) {
+      expect(() => engine.addAgent({ name: 'a', adapter: recorder().adapter, tools: { deny: [entry] } }), entry).toThrow(/engine's own MCP server|ambiguous/);
+    }
+    // Separators inside a name would let two entries give one native name.
+    for (const entry of ['mcp:a__b', 'mcp:a:b__c', 'mcp__a__b__c', 'mcp__a____b']) {
+      expect(() => engine.addAgent({ name: 'a', adapter: recorder().adapter, tools: { deny: [entry] } }), entry).toThrow(/ambiguous/);
+    }
+    expect(() => engine.addAgent({ name: 'a', adapter: recorder().adapter, mcpServers: { a__b: WORD } })).toThrow(/invalid MCP server name/);
+    engine.addAgent({ name: 'a', adapter: recorder().adapter, tools: { deny: ['mcp:docs:read_file', 'mcp__docs__read', 'mcp:relayed'] } });
+  });
+
+  test('3. an open that throws stores its error without the value, and leaves no server state', async () => {
+    setEnv('STRELAY_TEST_OPEN', 'open-value-913');
+    const engine = engineFor();
+    const events: EngineEvent[] = [];
+    engine.on((event) => events.push(event));
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      capabilities: FULL,
+      open(input) {
+        input.onStatus!({ mcp: [{ name: 'word', status: 'ready' }], model: 'from-the-failed-session' });
+        throw new Error(`could not start: K=${(input.mcpServers!.word as { env: Record<string, string> }).env.K}`);
+      },
+    };
+    engine.addAgent({ name: 'a', adapter, mcpServers: { word: { type: 'stdio', command: 'c', env: { K: { fromEnv: 'STRELAY_TEST_OPEN' } } } } });
+    await expect(engine.ask(USER, 'a', 'one')).rejects.toThrow('could not start: K=[secret]');
+    await engine.idle();
+    expect(record(engine).status?.mcp).toBeUndefined();
+    expect(record(engine).status?.model).toBeUndefined();
+    expect(JSON.stringify(events)).not.toContain('open-value-913');
+    // The failure and the cleared record in one write: next to each other, nothing between.
+    const ended = events.findIndex((event) => event.type === 'turn' && event.record.status === 'failed');
+    const last = events.filter((event) => event.type === 'agent').at(-1)!;
+    expect(last.type === 'agent' && last.record.status?.mcp).toBeUndefined();
+    expect(Math.abs(events.indexOf(last) - ended)).toBe(1);
+  });
+
+  test('4. a reset or a switch of the conversation is one write, with the server state gone', async () => {
+    const engine = engineFor();
+    const { adapter } = recorder(FULL, (input) => {
+      input.onStatus!({ mcp: [{ name: 'word', status: 'ready' }] });
+      return 'ok';
+    });
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'one');
+    const events: EngineEvent[] = [];
+    engine.on((event) => events.push(event));
+    expect(engine.resetSession('a')).toBe(true);
+    await new Promise((res) => setTimeout(res, 0));
+    const agents = events.filter((event) => event.type === 'agent');
+    expect(agents).toHaveLength(1);
+    expect(agents[0]!.type === 'agent' && agents[0]!.record.sessionId).toBeUndefined();
+    expect(agents[0]!.type === 'agent' && agents[0]!.record.status?.mcp).toBeUndefined();
+    await engine.ask(USER, 'a', 'two');
+    events.length = 0;
+    engine.switchSession('a', 's-a');
+    await new Promise((res) => setTimeout(res, 0));
+    // Already in it: nothing. Back to another one: one write.
+    expect(events).toHaveLength(0);
+  });
+
+  test('4b. a switch to another conversation is one write too', async () => {
+    const engine = engineFor();
+    let n = 0;
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      capabilities: FULL,
+      open(input) {
+        return {
+          alive: true,
+          async runTurn(_prompt, onEvent) {
+            const sessionId = `s-${++n}`;
+            onEvent({ type: 'session', sessionId });
+            input.onStatus!({ mcp: [{ name: 'word', status: 'ready' }] });
+            return { sessionId, text: 'ok', isError: false };
+          },
+          interrupt() {},
+          close() {},
+        };
+      },
+    };
+    engine.addAgent({ name: 'a', adapter });
+    await engine.ask(USER, 'a', 'one');
+    engine.resetSession('a');
+    await engine.ask(USER, 'a', 'two');
+    const events: EngineEvent[] = [];
+    engine.on((event) => events.push(event));
+    engine.switchSession('a', 's-1');
+    await new Promise((res) => setTimeout(res, 0));
+    const agents = events.filter((event) => event.type === 'agent');
+    expect(agents).toHaveLength(1);
+    expect(agents[0]!.type === 'agent' && agents[0]!.record).toMatchObject({ sessionId: 's-1' });
+    expect(agents[0]!.type === 'agent' && agents[0]!.record.status?.mcp).toBeUndefined();
+  });
+
+  test('5. what a session found its CLI does not offer holds for the next session: the turn fails and nothing opens', async () => {
+    const engine = engineFor();
+    const { adapter, opens } = recorder(FULL, (input) => {
+      input.onCapabilities!({ mcp: { stdio: false, http: true, userMcp: true } });
+      return 'ok';
+    });
+    engine.addAgent({ name: 'a', adapter, mcpServers: { word: WORD } });
+    await engine.ask(USER, 'a', 'one');
+    expect(record(engine).capabilities?.mcp).toEqual({ stdio: false, http: true, userMcp: true });
+    expect(engine.resetSession('a')).toBe(true);
+    await expect(engine.ask(USER, 'a', 'two')).rejects.toMatchObject({
+      kind: 'permission',
+      message: expect.stringContaining('stdio server, which this adapter does not take'),
+    });
+    expect(opens).toHaveLength(1);
+    // A correction only takes away.
+    expect(engine.updateAgent('a', { mcpServers: null })).toBe(true);
+    await engine.ask(USER, 'a', 'three');
+    expect(opens).toHaveLength(2);
+    expect(record(engine).capabilities?.mcp).toEqual({ stdio: false, http: true, userMcp: true });
+  });
+
+  test('6. what the check takes is what the adapter gets', async () => {
+    const engine = engineFor();
+    const adapter = recorder().adapter;
+    for (const name of ['__proto__', 'constructor', 'prototype']) {
+      const servers = JSON.parse(`{"${name}": {"type": "stdio", "command": "c"}}`) as Record<string, McpServer>;
+      expect(() => engine.addAgent({ name: 'a', adapter, mcpServers: servers }), name).toThrow(/invalid MCP server name/);
+      const env = JSON.parse(`{"${name}": "v"}`) as Record<string, string>;
+      expect(() => engine.addAgent({ name: 'a', adapter, mcpServers: { s: { type: 'stdio', command: 'c', env } } }), name).toThrow(/invalid name/);
+      const headers = JSON.parse(`{"${name}": "v"}`) as Record<string, string>;
+      expect(() => engine.addAgent({ name: 'a', adapter, mcpServers: { s: { type: 'http', url: 'http://h', headers } } }), name).toThrow(/invalid name/);
+    }
+    // eslint-disable-next-line no-sparse-arrays
+    const sparse = ['a', , 'b'] as string[];
+    expect(() => engine.addAgent({ name: 'a', adapter, mcpServers: { s: { type: 'stdio', command: 'c', args: sparse } } })).toThrow(/args\[1\] is missing/);
+    expect(() => engine.addAgent({ name: 'a', adapter, tools: { deny: sparse } })).toThrow(/tools\.deny\[1\] is missing/);
+    const { adapter: kept, opens } = recorder();
+    engine.addAgent({ name: 'a', adapter: kept, mcpServers: { s: { type: 'stdio', command: 'c', args: ['a', '', 'b'], env: { A: '' } } } });
+    await engine.ask(USER, 'a', 'one');
+    expect(opens[0]!.mcpServers).toEqual({ s: { type: 'stdio', command: 'c', args: ['a', '', 'b'], env: { A: '' } } });
+  });
+
+  test('6b. a header read from the environment that breaks its line is refused, naming no value', async () => {
+    setEnv('STRELAY_TEST_BROKEN', 'v1\r\nX-Evil: 1');
+    const engine = engineFor();
+    const { adapter, opens } = recorder();
+    engine.addAgent({ name: 'a', adapter, mcpServers: { web: { type: 'http', url: 'http://h', headers: { A: { fromEnv: 'STRELAY_TEST_BROKEN' } } } } });
+    const failure = await engine.ask(USER, 'a', 'one').catch((error: Error) => error);
+    expect(failure).toMatchObject({ kind: 'permission' });
+    expect((failure as Error).message).toContain('STRELAY_TEST_BROKEN');
+    expect((failure as Error).message).not.toContain('X-Evil');
+    expect(opens).toHaveLength(0);
+  });
+
+  test('7. codex takes the native name of a tool of its own servers', async () => {
+    const engine = engineFor();
+    await engine.start();
+    engine.addAgent({
+      name: 'a',
+      adapter: codex(),
+      mcpServers: { docs: WORD, off: WORD },
+      tools: { deny: ['mcp__docs__read', 'mcp:docs:write', 'mcp__off'] },
+    });
+    const config = (JSON.parse(await engine.ask(USER, 'a', 'thread')) as { config: Record<string, unknown> }).config;
+    expect(config['mcp_servers.docs.disabled_tools']).toEqual(['read', 'write']);
+    expect(config['mcp_servers.off.enabled']).toBe(false);
+    expect(() => engine.addAgent({ name: 'b', adapter: codex(), mcpServers: { docs: WORD }, tools: { deny: ['mcp__other__read'] } })).toThrow(
+      /only turn off tools of the agent's own MCP servers/,
+    );
+  });
+
+  test('the bridge tools the checks guard are the bridge\'s', () => {
+    const registered = [...readFileSync(fileURLToPath(new URL('../src/bridge.ts', import.meta.url)), 'utf8').matchAll(/registerTool\(\s*'([^']+)'/g)].map((m) => m[1]);
+    expect([...ENGINE_TOOLS].sort()).toEqual(registered.sort());
+  });
+
+  test('the model probe stays passive: no server of an agent, no value read, no file', async () => {
+    setEnv('STRELAY_TEST_NEVER_SET', undefined);
+    const engine = engineFor();
+    await engine.start();
+    const workDir = (engine as unknown as { options: { workDir: string } }).options.workDir;
+    const servers = { word: { type: 'stdio' as const, command: 'node', env: { K: { fromEnv: 'STRELAY_TEST_NEVER_SET' } } } };
+    const seen: unknown[] = [];
+    const spy = (adapter: ClaudeAdapter | CodexAdapter) => {
+      const list = adapter.listModels.bind(adapter);
+      adapter.listModels = (options) => {
+        seen.push(Object.keys(options).sort());
+        return list(options);
+      };
+      return adapter;
+    };
+    engine.addAgent({ name: 'c', adapter: claude(), mcpServers: servers, userMcp: false, tools: { deny: ['mcp:word'] } });
+    engine.addAgent({ name: 'x', adapter: codex(), mcpServers: servers, tools: { deny: ['mcp:word'] } });
+    expect((await engine.refreshModels(spy(claude()))).length).toBeGreaterThan(0);
+    expect((await engine.refreshModels(spy(codex()))).length).toBeGreaterThan(0);
+    expect(seen).toEqual([['cwd', 'signal'], ['cwd', 'signal']]);
+    expect(readdirSync(workDir).filter((name) => name.startsWith('mcp-'))).toEqual([]);
+    // Nothing of the agents changed, and no session opened for them.
+    expect(record(engine, 'c').status?.mcp).toBeUndefined();
+    expect(engine.snapshot().turns).toEqual([]);
+  });
 });
