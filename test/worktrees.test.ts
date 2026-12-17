@@ -58,7 +58,9 @@ describe('making a worktree', { timeout: 60_000 }, () => {
     expect(git(root, 'branch', '--show-current').trim()).toBe('main');
     expect(git(root, 'rev-parse', `refs/heads/relay/${id.slice(0, 8)}`).trim()).toBe(head);
     await tick();
-    expect(events.filter((event) => event.type === 'worktree').map((event) => (event.record as WorktreeRecord).status)).toEqual(['creating', 'ready']);
+    expect(events.filter((event) => event.type === 'worktree').map((event) => (event.record as WorktreeRecord).status)).toEqual(['creating', 'creating', 'ready']);
+    // The second, still creating, stores Git's folder for the checkout and the engine's mark in it.
+    expect(readFileSync(join(worktree.gitDir!, 'staticrelay-id'), 'utf8')).toContain(id);
     expect(engine.snapshot().worktrees).toEqual([worktree]);
     await engine.stop();
   });
@@ -80,7 +82,7 @@ describe('making a worktree', { timeout: 60_000 }, () => {
     await expect(engine.createWorktree({ id: randomUUID(), projectId: project.id, baseRef: 'nope' })).rejects.toThrow(/does not name a commit/);
     await expect(engine.createWorktree({ id: randomUUID(), projectId: project.id, baseRef: '--help' })).rejects.toThrow(/must not start with "-"/);
     await expect(engine.createWorktree({ id: randomUUID(), projectId: project.id, branch: '-b' })).rejects.toThrow(/must not start with "-"/);
-    await expect(engine.createWorktree({ id: randomUUID(), projectId: project.id, branch: 'a..b' })).rejects.toThrow(/not a valid branch name/);
+    await expect(engine.createWorktree({ id: randomUUID(), projectId: project.id, branch: 'a..b' })).rejects.toThrow(/not a valid name for a new branch/);
     await expect(engine.createWorktree({ id: randomUUID(), projectId: project.id, branch: 'feature/x' })).rejects.toThrow(/already exists/);
     await expect(engine.createWorktree({ id: 'not-a-uuid', projectId: project.id })).rejects.toThrow(/UUID/);
     // Nothing is stored for a request that did not pass.
@@ -575,7 +577,7 @@ describe('what the review of parts 1 and 2 of task 18 found', { timeout: 90_000 
     git(root, 'checkout', '-q', '-b', 'side');
     git(root, 'checkout', '-q', 'main');
     const project = engine.addProject({ root });
-    await expect(engine.createWorktree({ id: randomUUID(), projectId: project.id, branch: '@{-1}' })).rejects.toThrow(/not a valid branch name/);
+    await expect(engine.createWorktree({ id: randomUUID(), projectId: project.id, branch: '@{-1}' })).rejects.toThrow(/not a valid name for a new branch/);
     expect(engine.snapshot().worktrees).toEqual([]);
     await engine.stop();
   });
@@ -601,6 +603,171 @@ describe('what the review of parts 1 and 2 of task 18 found', { timeout: 90_000 
     for (let i = 0; i < 500 && !engine.snapshot().worktrees!.some((w) => w.id === id); i++) await tick(10);
     await expect(engine.removeWorktree(id)).rejects.toThrow(/busy with another operation/);
     expect((await making).status).toBe('ready');
+    await engine.stop();
+  });
+});
+
+describe('what the closing check of task 18 found', { timeout: 90_000 }, () => {
+  test('2. a checkout Git made again at the same path, with the same folder of Git, lacks the mark: refused, left alone', async () => {
+    const { engine } = open();
+    const root = repository(area);
+    const project = engine.addProject({ root });
+    const worktree = await engine.createWorktree({ id: randomUUID(), projectId: project.id });
+    git(root, 'worktree', 'remove', worktree.path);
+    git(root, 'worktree', 'add', '-q', '-b', 'replacement', worktree.path);
+    expect(git(worktree.path, 'rev-parse', '--path-format=absolute', '--git-dir').trim().toLowerCase()).toBe(worktree.gitDir!.replace(/\\/g, '/').toLowerCase());
+    engine.addAgent({ name: 'a', adapter: placed().adapter, workspace: { projectId: project.id } });
+    await expect(engine.moveAgentWorkspace('a', { projectId: project.id }, { projectId: project.id, worktreeId: worktree.id })).rejects.toThrow(
+      /lacks the engine's mark/,
+    );
+    await expect(engine.removeWorktree(worktree.id)).rejects.toThrow(/lacks the engine's mark.*nothing was removed/);
+    expect(existsSync(join(worktree.path, 'a.txt'))).toBe(true);
+    expect(git(root, 'branch', '--list', 'replacement')).toContain('replacement');
+    await engine.stop();
+  });
+
+  test('4. turn.continue is refused during a move; a continuation that waited while the agent left its conversation is cancelled', async () => {
+    const { engine, dir } = open({ interruptGraceMs: 60_000 });
+    const root = repository(area);
+    const { adapter } = placed();
+    engine.addAgent({ name: 'a', adapter, cwd: root });
+    await engine.ask(USER, 'a', 'one');
+    const turn = engine.snapshot().turns.at(-1)!;
+    await engine.stop();
+    // As a crash in the middle of that turn would leave it.
+    const store = new Store(join(dir, 'state.db'));
+    store.put([{ type: 'turn', record: { ...turn, status: 'running', endedAt: undefined, text: undefined } }]);
+    store.close();
+    const second = reopen(dir, { interruptGraceMs: 60_000 });
+    second.addAgent({ name: 'a', adapter, cwd: root });
+    const inner = second as unknown as {
+      reserved: Map<string, string>;
+      processes: Map<string, { session: { close(): void }; gone: boolean; exitListeners: Set<() => void> }>;
+    };
+    inner.reserved.set('a', 'moving to another folder');
+    expect(() => second.continueInterrupted('a')).toThrow(/moving to another folder/);
+    inner.reserved.delete('a');
+    // An earlier process of the name still running: the continuation waits in the queue meanwhile.
+    const earlier = { session: { close() {} }, gone: false, exitListeners: new Set<() => void>() };
+    inner.processes.set('a', earlier);
+    const [queued] = second.continueInterrupted('a');
+    second.resetSession('a');
+    earlier.gone = true;
+    for (const told of [...earlier.exitListeners]) told();
+    await second.idle();
+    const message = second.snapshot().messages.find((record) => record.id === queued!.id)!;
+    expect(message).toMatchObject({ status: 'cancelled', reason: expect.stringContaining('no longer in the conversation') });
+    expect(second.snapshot().turns.filter((record) => record.messageId === message.id)).toEqual([]);
+    await second.stop();
+  });
+
+  test('5. a descendant that keeps the output open holds neither the setup nor a call that reads output', async () => {
+    const { runHost } = await import('../src/git.ts');
+    // The child lives 4 s with the parent's output; the parent ends at once.
+    const script = "require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 4000)'], { stdio: 'inherit', detached: true }).unref(); console.log('done')";
+    const started = Date.now();
+    const read = await runHost(process.execPath, ['-e', script], { cwd: area.base, timeoutMs: 30_000, maxOutput: 1024 }).result;
+    expect(read.code).toBe(0);
+    expect(read.stdout.toString()).toContain('done');
+    expect(Date.now() - started).toBeLessThan(3_800);
+    const { engine } = open();
+    const project = engine.addProject({ root: repository(area), setup: { command: process.execPath, args: ['-e', script] } });
+    const setupStarted = Date.now();
+    expect(await engine.createWorktree({ id: randomUUID(), projectId: project.id, runSetup: true })).toMatchObject({ status: 'ready' });
+    expect(Date.now() - setupStarted).toBeLessThan(3_800);
+    await engine.stop();
+    await tick(4_200);
+  });
+
+  test('6. the identity is stored before the setup runs: a crash during it leaves a checkout the engine can remove', async () => {
+    const { engine, dir } = open();
+    const project = engine.addProject({ root: repository(area), setup: { command: process.execPath, args: ['-e', 'setTimeout(() => {}, 60000)'] } });
+    const id = randomUUID();
+    const seen: WorktreeRecord[] = [];
+    engine.on((event) => {
+      if (event.type === 'worktree') seen.push(event.record);
+    });
+    const making = engine.createWorktree({ id, projectId: project.id, runSetup: true });
+    for (let i = 0; i < 500 && !seen.some((record) => record.gitDir); i++) await tick(20);
+    expect(seen.find((record) => record.gitDir)).toMatchObject({ status: 'creating' });
+    await engine.stop();
+    await making;
+    // As after a crash: the record still creating, with its identity.
+    const store = new Store(join(dir, 'state.db'));
+    const record = store.get<WorktreeRecord>('worktree', id)!;
+    store.put([{ type: 'worktree', record: { ...record, status: 'creating', error: undefined } }]);
+    store.close();
+    const second = reopen(dir);
+    expect(second.snapshot().worktrees![0]).toMatchObject({ status: 'failed', gitDir: expect.any(String) });
+    expect((await second.removeWorktree(id)).status).toBe('removed');
+    await second.stop();
+  });
+
+  test('8. once a write failed, the methods of projects, worktrees and checkpoints answer with the StateFailure', async () => {
+    const { engine, dir } = open();
+    const project = engine.addProject({ root: repository(area) });
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(join(dir, 'state.db'));
+    db.exec(`CREATE TRIGGER fail_all BEFORE UPDATE ON records BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+    db.close();
+    const { StateFailure } = await import('../src/engine.ts');
+    const first = (() => {
+      try {
+        engine.updateProject(project.id, { title: 'x' });
+      } catch (error) {
+        return error;
+      }
+    })();
+    expect(first).toBeInstanceOf(StateFailure);
+    expect(() => engine.addProject({ root: area.folder() })).toThrow(StateFailure);
+    await expect(engine.moveAgentWorkspace('a', { cwd: '.' }, { cwd: '.' })).rejects.toBeInstanceOf(StateFailure);
+    await expect(engine.restoreCheckpoint({ turnId: 1, point: 'before', id: randomUUID(), expectedRestoreId: null })).rejects.toBeInstanceOf(StateFailure);
+    await expect(engine.createWorktree({ id: randomUUID(), projectId: project.id })).rejects.toBeInstanceOf(StateFailure);
+    await expect(engine.diffCheckpoint(1)).rejects.toBeInstanceOf(StateFailure);
+    await engine.stop();
+  });
+
+  test('9. a move of an agent that reported work in the background is one write, which clears it', async () => {
+    const { engine } = open();
+    const root = repository(area);
+    const other = area.folder('other');
+    let gone!: () => void;
+    engine.addAgent({
+      name: 'a',
+      cwd: root,
+      adapter: {
+        kind: 'fake',
+        capabilities: { background: true },
+        open: (input) => ({
+          alive: true,
+          exited: new Promise<void>((res) => (gone = res)),
+          async runTurn() {
+            input.onBackground?.([{ id: 'b1', kind: 'command' }]);
+            return { text: 'ok', isError: false };
+          },
+          interrupt() {},
+          close: () => gone(),
+        }),
+      },
+    });
+    await engine.ask(USER, 'a', 'one');
+    expect(engine.agentRecord('a')!.status?.background).toHaveLength(1);
+    const events: EngineEvent[] = [];
+    engine.on((event) => events.push(event));
+    await engine.moveAgentWorkspace('a', { cwd: root }, { cwd: other });
+    await tick();
+    const writes = events.filter((event) => event.type === 'agent');
+    expect(writes).toHaveLength(1);
+    expect(writes[0]!.record).toMatchObject({ cwd: other });
+    expect((writes[0]!.record as { status?: { background?: unknown } }).status?.background).toBeUndefined();
+    await engine.stop();
+  });
+
+  test('10. HEAD is not a name for a new branch: refused before anything is stored', async () => {
+    const { engine } = open();
+    const project = engine.addProject({ root: repository(area) });
+    await expect(engine.createWorktree({ id: randomUUID(), projectId: project.id, branch: 'HEAD' })).rejects.toThrow(/not a valid name for a new branch/);
+    expect(engine.snapshot().worktrees).toEqual([]);
     await engine.stop();
   });
 });

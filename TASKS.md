@@ -1975,6 +1975,22 @@ README: o custo das capturas e o alcance de `read` sobre os diffs entraram como 
 11. **Saída cortada.** `runHost` devolve `code: null` sempre que cortou a saída, estourou o prazo ou foi parado: nenhuma chamada lê isso como sucesso. O setup lê e descarta a saída (`collect: false`), sem limite que o interrompa.
 12. **Remoção durante a criação.** Fica a recusa; a especificação acima e o README dizem isso.
 
+*Correções da conferência de fechamento (2026-12-17),* sobre `35f7fec`. Testes nos blocos "what the closing check of task 18 found" de `test/worktrees.test.ts` e `test/checkpoints.test.ts`, mais o de parada durante a captura (item 11), que já existia; os onze falham com o `src/` de `35f7fec` e passam aqui.
+
+1. **Sem teto silencioso.** `filesUnder` olha todos os descendentes, com um orçamento de 200 000 entradas para a conferência inteira (`MAX_CHECKED_ENTRIES`); passado ele, `restoreConflict` recusa dizendo isso. Vale na restauração, na reposição automática e em `restoreBackup`, que usam a mesma função.
+2. **Marca do motor.** O Git reaproveita a pasta administrativa (`worktrees/<nome>`) de um checkout refeito no mesmo caminho. Na criação, o motor grava `staticrelay-id` (`<stateId> <id>`) nessa pasta, e `checkoutProblem` exige a marca com o mesmo valor.
+3. **Conferência antes da escrita.** `changedSinceBackup` captura de novo (sem ref) e, se a árvore mudou desde a cópia, compara pelo `diff-tree` os caminhos que a restauração vai tocar (e os que estão sob eles); algum mudou, a tentativa termina `failed` sem escrever, listando-os. O README diz que a janela entre essa conferência e a escrita não é coberta. Custo: mais uma captura por restauração.
+4. **Continuação.** `continuable` recusa durante a reserva. Ao tirar a mensagem da fila, `pump` confere de novo a conversa e o tipo de CLI do turno cortado (`staleContinuation`); não vale mais, a mensagem fica `cancelled` com o motivo e a tarefa revivida termina de novo como interrompida, quieta. O teste monta a espera da fila com um processo anterior pendente (acesso interno), porque a reserva já recusa o caminho pelo `turn.continue`.
+5. **Saída herdada.** `runHost` com `collect: false` sobe com `stdio: 'ignore'` (o setup). As chamadas que leem saída entregam o resultado na saída do processo mais 2 s para os pipes, que então são fechados; um descendente com os pipes não prende mais o resultado nem o `idle()` do `stop()`. A árvore de um processo que já saiu continua fora de alcance pelo PID no Windows (limite já conhecido, veja `AGENTS.md`).
+6. **Identidade antes do setup.** `gitDir` e a marca são gravados com o registro ainda `creating`, num `commit` próprio, antes do setup; por isso a criação passou a ter dois eventos `creating`.
+7. **Caixa entre os caminhos do ponto.** Os prefixos (pastas) dos caminhos do alvo são comparados entre si sem caixa; duas grafias são recusadas.
+8. **`StateFailure` em todo método novo.** `refuseStopped()` lança a falha de gravação, quando há uma, na preparação síncrona dos métodos de projetos, worktrees e checkpoints; os ramos síncronos de recusa desses métodos e `moveAgentWorkspace` (agora `answer(this.move(...))`) passam por ela.
+9. **Uma gravação no movimento.** A limpeza do que a sessão disse de si (servidores MCP, trabalho em segundo plano) é feita em memória ao fechar a sessão e vai na gravação de sucesso; se o movimento falha depois de fechar a sessão, ela é gravada sozinha.
+10. **`HEAD` e nomes expandidos.** Recusado antes da intenção: `HEAD`, nome começado por `-`, e o que `git check-ref-format --branch` devolve diferente do texto dado (além da forma `refs/heads/<nome>`).
+11. **Parada durante a captura.** `checkoutProblem` devolve o motivo de um Git parado, fora do prazo ou cortado antes de interpretar a saída; o ponto fica `unavailable` dizendo que o Git foi parado.
+
+Decisão aceita pela coordenação: o que o motor entrega durante a reserva entra na fila e roda na pasta nova.
+
 ## 22. Mais provedores: adaptador ACP
 
 **Problema.** Cada CLI novo pede um adaptador próprio, mesmo quando já fala Agent Client Protocol (ACP). Um agente ACP deve entrar no mesmo ciclo de mensagens, itens, aprovações, interrupção e conversas dos adaptadores atuais, por biblioteca, `strelay run` e `strelay serve`. Depende das tarefas 9 e 13.

@@ -613,3 +613,43 @@ describe('what the review of part 3 of task 18 found', { timeout: 90_000 }, () =
     await engine.stop();
   });
 });
+
+describe('what the closing check of task 18 found', { timeout: 90_000 }, () => {
+  test('1. every file under a folder the restore replaces is looked at, past 10 000; past the limit of work, it refuses', async () => {
+    const { restoreConflict } = await import('../src/paths.ts');
+    const root = area.folder('many');
+    mkdirSync(join(root, 'd'));
+    const deleted: string[] = [];
+    for (let i = 0; i < 10_000; i++) {
+      writeFileSync(join(root, 'd', `f${String(i).padStart(5, '0')}.txt`), '');
+      deleted.push(`d/f${String(i).padStart(5, '0')}.txt`);
+    }
+    writeFileSync(join(root, 'd', 'z.log'), 'ignored\n');
+    expect(restoreConflict(root, ['d'], deleted)).toMatch(/folder with files the checkpoint does not cover \(d\/z\.log/);
+    expect(restoreConflict(root, ['d'], deleted, [], 100)).toMatch(/more than 100 entries to check/);
+  });
+
+  test('3. a file edited after the backup was taken is not written over: the restore fails, writing nothing', async () => {
+    const { engine, path } = await setup();
+    await engine.ask(USER, 'a', 'write put x.txt 1');
+    const record = last(engine);
+    engine.on((event) => {
+      if (event.type === 'worktree' && event.record.restore?.status === 'applying' && event.record.restore.backup) {
+        writeFileSync(join(path, 'x.txt'), 'edited\n');
+      }
+    });
+    const id = randomUUID();
+    await expect(engine.restoreCheckpoint({ turnId: record.id, point: 'before', id, expectedRestoreId: null })).rejects.toThrow(
+      /changed after the backup was taken \(x\.txt\).*nothing was written/,
+    );
+    expect(readFileSync(join(path, 'x.txt'), 'utf8')).toBe('edited\n');
+    expect(worktreeOf(engine, record.worktreeId).restore).toMatchObject({ id, status: 'failed' });
+    await engine.stop();
+  });
+
+  test.runIf(process.platform === 'win32')('7. two spellings of a new folder among the paths of the point are refused', async () => {
+    const { restoreConflict } = await import('../src/paths.ts');
+    const root = area.folder('case');
+    expect(restoreConflict(root, ['New/a.txt', 'new/b.txt'], [])).toMatch(/new and New differ only in case|New and new differ only in case/);
+  });
+});

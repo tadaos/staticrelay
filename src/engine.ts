@@ -495,6 +495,14 @@ function titleOf(text: string, max: number): string | undefined {
 const autoTitle = (message: MessageRecord): string | undefined =>
   message.from === USER && !/^\/\S/.test(message.text) ? titleOf(message.text, AUTO_TITLE_LENGTH) : undefined;
 
+/** The record without what a session said of itself: its MCP servers and its work in the background. */
+function withoutSessionStatus(record: AgentRecord): AgentRecord {
+  const bare = withoutMcpStatus(record);
+  if (bare.status?.background === undefined) return bare;
+  const { background: _background, ...status } = bare.status;
+  return { ...bare, status };
+}
+
 /** A worktree's record without the error of an earlier failure. */
 function withoutError(record: WorktreeRecord): WorktreeRecord {
   const { error: _error, ...rest } = record;
@@ -566,6 +574,9 @@ function checkGitName(value: unknown, what: string): string {
   if (text.length > 1024 || /[\u0000-\u001f\u007f]/.test(text)) throw new Error(`${what} must be a name of at most 1024 characters, on one line`);
   return text;
 }
+
+/** The file the engine writes in Git's own folder for a checkout it made (`WorktreeRecord.gitDir`). */
+const WORKTREE_MARK = 'staticrelay-id';
 
 /** How long a capture of the files of a worktree may take, all its calls to Git together. */
 const CAPTURE_MS = 120_000;
@@ -1216,6 +1227,14 @@ export class Engine {
 
   get failure(): StateFailure | undefined {
     return this.failed;
+  }
+
+  /**
+   * Throws once the engine stopped: the `StateFailure` when a write failed (what
+   * the caller must hear first), else why it stopped.
+   */
+  private refuseStopped(): void {
+    if (this.stopped) throw this.failed ?? new Error(this.stoppedReason());
   }
 
   /** What a refusal says once the engine stopped. */
@@ -2698,7 +2717,7 @@ export class Engine {
    * Throws when another project (not removed) has the same root, by any alias.
    */
   addProject(input: { root: string; title?: string; setup?: SetupCommand }): ProjectRecord {
-    if (this.stopped) throw new Error(this.stoppedReason());
+    this.refuseStopped();
     if (typeof input !== 'object' || input === null) throw new Error('addProject needs { root, title?, setup? }');
     const extra = Object.keys(input).find((key) => !['root', 'title', 'setup'].includes(key));
     if (extra !== undefined) throw new Error(`unknown field ${shown(extra)}`);
@@ -2716,7 +2735,7 @@ export class Engine {
    * command away. Its root and id never change. Throws for one unknown or removed.
    */
   updateProject(id: string, patch: { title?: string; setup?: SetupCommand | null }): ProjectRecord {
-    if (this.stopped) throw new Error(this.stoppedReason());
+    this.refuseStopped();
     const project = this.liveProject(id);
     if (typeof patch !== 'object' || patch === null) throw new Error('updateProject needs the changes');
     const extra = Object.keys(patch).find((key) => key !== 'title' && key !== 'setup');
@@ -2735,7 +2754,7 @@ export class Engine {
    * of it is still there (or being made or removed).
    */
   removeProject(id: string): ProjectRecord {
-    if (this.stopped) throw new Error(this.stoppedReason());
+    this.refuseStopped();
     const project = this.liveProject(id);
     const bound = this.store.agentsIn('projectId', project.id);
     if (bound.length) {
@@ -2784,8 +2803,12 @@ export class Engine {
    * keeps the folder keeps the process and the conversation. Resolves with the
    * agent's record; rejects, changing nothing, saying why.
    */
-  async moveAgentWorkspace(name: string, expected: AgentWorkspace | { cwd: string }, target: AgentWorkspace | { cwd: string }): Promise<AgentRecord> {
-    if (this.stopped) throw new Error(this.stoppedReason());
+  moveAgentWorkspace(name: string, expected: AgentWorkspace | { cwd: string }, target: AgentWorkspace | { cwd: string }): Promise<AgentRecord> {
+    return this.answer(this.move(name, expected, target));
+  }
+
+  private async move(name: string, expected: AgentWorkspace | { cwd: string }, target: AgentWorkspace | { cwd: string }): Promise<AgentRecord> {
+    this.refuseStopped();
     checkText(name, 'name');
     const from = checkPlace(expected, 'expected');
     const to = checkPlace(target, 'target');
@@ -2801,11 +2824,20 @@ export class Engine {
     if (!moved && sameWorkspace(record.workspace, destination.workspace)) return { ...record };
     this.reserved.set(name, 'moving to another folder');
     this.running++;
+    // What the closed session said of itself (its MCP servers, its work in the background) goes with the move's own
+    // write; only a move that fails after closing it writes that alone.
+    let unwritten = false;
     try {
       if (moved) {
         // The process started in the old folder goes; the folder changes only once it is seen gone.
-        // One write at most: the session's end, when it has something of its own to clear.
-        if (agent) this.closeSession(agent);
+        if (agent) {
+          const cleared = withoutSessionStatus(agent.record);
+          if (JSON.stringify(cleared) !== JSON.stringify(agent.record)) {
+            agent.record = cleared;
+            unwritten = true;
+          }
+          this.closeSession(agent);
+        }
         const earlier = this.processes.get(name);
         if (earlier && !earlier.gone && !(await this.awaitGone(earlier))) {
           throw new Error(`the previous process of ${name} did not end, even killed; ${name} stays where it is`);
@@ -2816,7 +2848,7 @@ export class Engine {
         const problem = await this.worktreeProblem(destination.workspace.worktreeId);
         if (problem) throw new Error(problem);
       }
-      if (this.stopped) throw new Error(this.stoppedReason());
+      this.refuseStopped();
       if (this.agents.get(name) !== agent) throw new Error(`${name} was ${agent ? 'removed' : 'added'} meanwhile; it did not move`);
       const latest = agent?.record ?? this.agentRecord(name)!;
       // What came in while it was reserved (a schedule that came due, a task's result, a continuation) waits in its
@@ -2844,9 +2876,11 @@ export class Engine {
         if (!place.workspace) delete agent.spec.workspace;
       }
       this.commit({ type: 'agent', record: next }, ...changes);
+      unwritten = false;
       this.saved(attempts);
       return { ...next };
     } finally {
+      if (unwritten && agent && this.agents.get(name) === agent && !this.failed) this.commit({ type: 'agent', record: agent.record });
       this.reserved.delete(name);
       this.running--;
       if (agent && this.agents.get(name) === agent) this.pump(agent);
@@ -2963,12 +2997,12 @@ export class Engine {
     try {
       return this.answer(this.startWorktree(input));
     } catch (error) {
-      return Promise.reject(error);
+      return Promise.reject(this.failed ?? error);
     }
   }
 
   private startWorktree(input: { id: string; projectId: string; baseRef?: string; branch?: string; runSetup?: boolean }): Promise<WorktreeRecord> {
-    if (this.stopped) throw new Error(this.stoppedReason());
+    this.refuseStopped();
     if (this.ephemeral) {
       throw new Error('worktrees need a state file (dbPath): with the state in memory, the engine would forget checkouts that outlive it');
     }
@@ -3024,8 +3058,13 @@ export class Engine {
         const base = await this.git(root, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${baseRef}^{commit}`]);
         if (base.code !== 0) throw new Error(`${baseRef} does not name a commit of the repository of project "${project.title}"`);
         const baseCommit = base.stdout.toString('utf8').trim();
-        // The name as given, as a ref: `--branch` would expand `@{-1}` and the like into another name.
-        if ((await this.git(root, ['check-ref-format', `refs/heads/${branch}`])).code !== 0) throw new Error(`${branch} is not a valid branch name`);
+        // The name as given, as a new branch: `HEAD` is not one, and `--branch` expands `@{-1}` and the like into
+        // another name, so its answer must be the name itself.
+        const asBranch = await this.git(root, ['check-ref-format', '--branch', branch]);
+        const asRef = await this.git(root, ['check-ref-format', `refs/heads/${branch}`]);
+        if (branch === 'HEAD' || asBranch.code !== 0 || asBranch.stdout.toString('utf8').trim() !== branch || asRef.code !== 0) {
+          throw new Error(`${branch} is not a valid name for a new branch`);
+        }
         if ((await this.git(root, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0) {
           throw new Error(`branch ${branch} already exists; choose another`);
         }
@@ -3034,7 +3073,7 @@ export class Engine {
         mkdirSync(parent, { recursive: true });
         const path = join(canonicalDir(parent), id.slice(0, 8));
         if (existsSync(path)) throw new Error(`the folder for it (${path}) is in use`);
-        if (this.stopped) throw new Error(this.stoppedReason());
+        this.refuseStopped();
         if (this.worktrees.has(id)) return { ...this.worktrees.get(id)! };
         if (this.projects.get(project.id)?.removed) throw new Error(`project "${project.title}" was removed`);
         // The intent first: a crash from here on leaves a record that says what was being done, and where.
@@ -3073,6 +3112,14 @@ export class Engine {
         }
         if (said.code !== 0) return failed(hostFailure('git rev-parse', said, GIT_TIMEOUT_MS));
         record = { ...record, gitDir: canonicalOrAbsolute(said.stdout.toString('utf8').trim()) };
+        try {
+          writeFileSync(join(record.gitDir!, WORKTREE_MARK), `${this.markOf(record)}\n`);
+        } catch (error) {
+          return failed(`the engine's mark could not be written in Git's folder for the checkout (${(error as NodeJS.ErrnoException).code ?? 'error'})`);
+        }
+        // Its identity is stored before anything else runs in it: a crash during the setup leaves a checkout the
+        // engine can still tell is its own, and remove.
+        this.commit(this.putWorktree(record));
         if (runSetup) {
           // Only the command the project has as the setup begins: one taken away meanwhile does not run.
           const setup = this.projects.get(project.id)?.setup;
@@ -3108,12 +3155,12 @@ export class Engine {
     try {
       return this.answer(this.startRemoval(id));
     } catch (error) {
-      return Promise.reject(error);
+      return Promise.reject(this.failed ?? error);
     }
   }
 
   private startRemoval(given: string): Promise<WorktreeRecord> {
-    if (this.stopped) throw new Error(this.stoppedReason());
+    this.refuseStopped();
     const id = checkText(given, 'id').toLowerCase();
     const record = this.worktrees.get(id);
     if (!record) throw new Error(`unknown worktree ${shown(given)}`);
@@ -3142,7 +3189,7 @@ export class Engine {
       }
       return await this.exclusive(`repo:${keyOf(first.gitCommonDir)}`, () =>
         this.exclusive(`tree:${id}`, async () => {
-          if (this.stopped) throw new Error(this.stoppedReason());
+          this.refuseStopped();
           const before = this.worktrees.get(id)!;
           if (before.status === 'removed') return { ...before };
           const holder = this.holderOf(id);
@@ -3217,6 +3264,8 @@ export class Engine {
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
     }
+    // Stopped, out of time or cut: Git said nothing about the checkout, and that is what is told.
+    if (said.killed || said.timedOut || said.truncated || said.startError) return hostFailure('git rev-parse', said, GIT_TIMEOUT_MS);
     const [top, common, own] = said.stdout.toString('utf8').split(/\r?\n/);
     if (said.code !== 0 || !top || !common || !own) return `${at} is no longer a Git checkout`;
     if (!samePath(canonicalOrAbsolute(top), canonicalOrAbsolute(record.path)) || !samePath(canonicalOrAbsolute(common), record.gitCommonDir)) {
@@ -3232,7 +3281,20 @@ export class Engine {
     if (!samePath(canonicalOrAbsolute(own), record.gitDir) || !back || !samePath(back, canonicalOrAbsolute(record.path))) {
       return `${at} is no longer a checkout made for it: Git keeps that checkout${back ? ` at ${back}` : ' nowhere'}, and this one is another`;
     }
+    // Git gives the same folder of its own to a checkout made again at the same path: the engine's mark tells them apart.
+    let mark = '';
+    try {
+      mark = readFileSync(join(record.gitDir, WORKTREE_MARK), 'utf8').trim();
+    } catch {
+      // Read below as no mark.
+    }
+    if (mark !== this.markOf(record)) return `${at} is a checkout the engine did not make (it lacks the engine's mark): one made again there by hand, say`;
     return undefined;
+  }
+
+  /** What the engine writes in Git's own folder for a checkout it made: the state and the worktree's id. */
+  private markOf(record: WorktreeRecord): string {
+    return `${this.store.stateId} ${record.id}`;
   }
 
   /** The checkpoint of turn `id`, as stored. */
@@ -3360,12 +3422,12 @@ export class Engine {
     try {
       return this.answer(this.readDiff(turnId));
     } catch (error) {
-      return Promise.reject(error);
+      return Promise.reject(this.failed ?? error);
     }
   }
 
   private async readDiff(turnId: number): Promise<CheckpointDiff> {
-    if (this.stopped) throw new Error(this.stoppedReason());
+    this.refuseStopped();
     if (!Number.isInteger(turnId)) throw new Error('turnId must be the id of a turn');
     const record = this.checkpointOf(turnId);
     if (!record) throw new Error(`turn ${shown(turnId)} has no checkpoint`);
@@ -3437,12 +3499,12 @@ export class Engine {
     try {
       return this.answer(this.startRestore(input));
     } catch (error) {
-      return Promise.reject(error);
+      return Promise.reject(this.failed ?? error);
     }
   }
 
   private startRestore(input: { turnId: number; point: 'before' | 'after'; id: string; expectedRestoreId: string | null }): Promise<WorktreeRecord> {
-    if (this.stopped) throw new Error(this.stoppedReason());
+    this.refuseStopped();
     if (typeof input !== 'object' || input === null) throw new Error('restoreCheckpoint needs { turnId, point, id, expectedRestoreId }');
     const extra = Object.keys(input).find((key) => !['turnId', 'point', 'id', 'expectedRestoreId'].includes(key));
     if (extra !== undefined) throw new Error(`unknown field ${shown(extra)}`);
@@ -3535,7 +3597,7 @@ export class Engine {
     try {
       release = await this.holdForFiles(this.worktrees.get(worktreeId)!, holder, 'having the files of its worktree restored');
       return await this.exclusive(`tree:${worktreeId}`, async () => {
-        if (this.stopped) throw new Error(this.stoppedReason());
+        this.refuseStopped();
         const worktree = this.worktrees.get(worktreeId)!;
         this.checkRestorable(worktree, expected);
         if (this.holderOf(worktreeId) !== holder) throw new Error(`the agent of worktree ${worktreeId} changed meanwhile; nothing was written`);
@@ -3584,7 +3646,20 @@ export class Engine {
           store({ ...restore, status: 'failed', error: conflict });
           throw new Error(`${conflict}; nothing was written`);
         }
-        const failure = await this.putFiles(worktree, backup.commit, target.commit, [...changes!.written, ...changes!.deleted], targetTree);
+        // Right before writing: every file it is to change or delete must still hold what the backup holds. One
+        // edited since (by the user, by another program) would be lost with no copy of it.
+        const touched = [...changes!.written, ...changes!.deleted];
+        let changedSince: string | undefined;
+        try {
+          changedSince = await this.changedSinceBackup(worktree, backup, touched);
+        } catch (error) {
+          changedSince = `the files could not be checked again before writing: ${error instanceof Error ? error.message : String(error)}`;
+        }
+        if (changedSince) {
+          store({ ...restore, status: 'failed', error: changedSince });
+          throw new Error(`${changedSince}; nothing was written`);
+        }
+        const failure = await this.putFiles(worktree, backup.commit, target.commit, touched, targetTree);
         if (!failure) {
           store({ ...restore, status: 'completed' });
           return { ...this.worktrees.get(worktreeId)! };
@@ -3603,6 +3678,22 @@ export class Engine {
       this.running--;
       this.wakeIfIdle();
     }
+  }
+
+  /**
+   * Why the files at `paths` of `worktree` no longer hold what `backup` holds
+   * (one of them was changed, added or deleted since it was taken); undefined
+   * when none was. Captures the files again to tell.
+   */
+  private async changedSinceBackup(worktree: WorktreeRecord, backup: { tree: string; commit: string }, paths: string[]): Promise<string | undefined> {
+    const now = (await this.snapshotFiles(worktree)).tree;
+    if (now === backup.tree) return undefined;
+    const since = await this.changedPaths(worktree, backup.commit, now);
+    const touched = new Set(paths);
+    const moved = [...since.written, ...since.deleted].filter((path) => touched.has(path) || paths.some((other) => path.startsWith(`${other}/`)));
+    if (moved.length === 0) return undefined;
+    const shownPaths = moved.slice(0, 10).join(', ') + (moved.length > 10 ? ` and ${moved.length - 10} more` : '');
+    return `files changed after the backup was taken (${shownPaths}); look at them, then restore again`;
   }
 
   /** The tree of `commit` in the repository of `worktree`. */
@@ -3709,12 +3800,12 @@ export class Engine {
     try {
       return this.answer(this.startRecovery(input));
     } catch (error) {
-      return Promise.reject(error);
+      return Promise.reject(this.failed ?? error);
     }
   }
 
   private startRecovery(input: { worktreeId: string; restoreId: string; action: 'restoreBackup' | 'acceptCurrent' }): Promise<WorktreeRecord> {
-    if (this.stopped) throw new Error(this.stoppedReason());
+    this.refuseStopped();
     if (typeof input !== 'object' || input === null) throw new Error('recoverCheckpointRestore needs { worktreeId, restoreId, action }');
     const extra = Object.keys(input).find((key) => !['worktreeId', 'restoreId', 'action'].includes(key));
     if (extra !== undefined) throw new Error(`unknown field ${shown(extra)}`);
@@ -3754,7 +3845,7 @@ export class Engine {
     try {
       release = await this.holdForFiles(this.worktrees.get(worktreeId)!, holder, 'having the files of its worktree put back');
       return await this.exclusive(`tree:${worktreeId}`, async () => {
-        if (this.stopped) throw new Error(this.stoppedReason());
+        this.refuseStopped();
         const worktree = this.worktrees.get(worktreeId)!;
         const restore = worktree.restore!;
         if (restore.id !== restoreId || restore.status !== 'interrupted') throw new Error(`restore ${restoreId} is no longer interrupted`);
@@ -6013,6 +6104,14 @@ export class Engine {
       return;
     }
     const message = agent.inbox.shift()!;
+    // A continuation goes on with one conversation: if the agent left it while the message waited, it has nothing
+    // to go on with. It is cancelled, saying why, and its task ends again instead of running anew.
+    const stale = this.staleContinuation(agent, message);
+    if (stale) {
+      this.dropContinuation(message, stale);
+      this.pump(agent);
+      return;
+    }
     agent.busy = true;
     this.running++;
     void this.runTurn(agent, message, gaveUp).finally(() => {
@@ -6934,6 +7033,8 @@ export class Engine {
     const agent = this.agents.get(name);
     if (!agent) return `unknown agent ${shown(name)}`;
     if (agent.current || agent.record.busy) return `${name} is in the middle of a turn`;
+    // As a message of the user: the move or restore under way would leave it in another conversation.
+    if (this.reserved.has(name)) return `${name} is ${this.reserved.get(name)}`;
     const turn = view.lastTurn.get(name);
     if (!turn || turn.cut === undefined) return `the last turn of ${name} was not cut short by a restart`;
     if (turn.cut === 'waiting') return `the last turn of ${name} was waiting for an answer to a request when it was cut short`;
@@ -6970,6 +7071,29 @@ export class Engine {
     // Only a task the restart ended goes on; one that ended otherwise (cancelled, say) stays as it is.
     const revived = task?.status === 'interrupted' && task.failure?.kind === 'interrupted' ? task : undefined;
     return { agent, turn, origin, task: revived, owner };
+  }
+
+  /** Why continuation `message` cannot go on with its turn now; undefined when it can (or it is no continuation). */
+  private staleContinuation(agent: AgentState, message: Message): string | undefined {
+    const continues = message.record.kind === 'continuation' ? message.record.continues : undefined;
+    if (!continues) return undefined;
+    const name = agent.spec.name;
+    const turn = this.store.get<TurnRecord>('turn', String(continues.turn));
+    const cutIn = turn?.conversation === undefined ? undefined : this.conversations.get(turn.conversation);
+    if (!turn?.sessionId || !cutIn) return `the conversation turn ${continues.turn} of ${name} was cut short in is not known`;
+    if (cutIn.adapter !== agent.record.adapter) return `${name} now runs on a "${agent.record.adapter}" CLI, not the "${cutIn.adapter}" one turn ${turn.id} was cut short in`;
+    if (agent.record.sessionId !== turn.sessionId) return `${name} is no longer in the conversation turn ${turn.id} was cut short in`;
+    return undefined;
+  }
+
+  /** Cancels a continuation that has nothing to go on with, and ends its task again, waking nobody. */
+  private dropContinuation(message: Message, reason: string): void {
+    message.record = { ...message.record, status: 'cancelled', reason };
+    const task = message.task;
+    if (task) task.quiet = true;
+    const ended = task && this.endTask(task, { status: 'interrupted', result: `its turn could not be continued: ${reason}` });
+    this.commit({ type: 'message', record: message.record }, ...(ended ? ended.changes : []));
+    ended?.after();
   }
 
   /** Queues the continuation `plan` describes, with the task it carries on, in one write. */

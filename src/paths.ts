@@ -49,19 +49,26 @@ export function isFolder(path: string): boolean {
   }
 }
 
-/** The files under `dir` (relative to the checkout, with "/"), folders walked, links not followed; at most `max`. */
-function filesUnder(dir: string, relativeTo: string, max = 10_000): string[] {
+/** The most entries `restoreConflict` looks at under folders: past it, it refuses instead of guessing. */
+export const MAX_CHECKED_ENTRIES = 200_000;
+
+/**
+ * The files under `dir` (relative to the checkout, with "/"), every one, folders
+ * walked, links not followed; undefined past `budget.left` entries in all.
+ */
+function filesUnder(dir: string, relativeTo: string, budget: { left: number }): string[] | undefined {
   const found: string[] = [];
-  const walk = (at: string, rel: string) => {
+  const walk = (at: string, rel: string): boolean => {
     for (const entry of readdirSync(at, { withFileTypes: true })) {
-      if (found.length >= max) return;
+      if (--budget.left < 0) return false;
       const path = `${rel}/${entry.name}`;
-      if (entry.isDirectory()) walk(join(at, entry.name), path);
-      else found.push(path);
+      if (entry.isDirectory()) {
+        if (!walk(join(at, entry.name), path)) return false;
+      } else found.push(path);
     }
+    return true;
   };
-  walk(dir, relativeTo);
-  return found;
+  return walk(dir, relativeTo) ? found : undefined;
 }
 
 /**
@@ -75,8 +82,15 @@ function filesUnder(dir: string, relativeTo: string, max = 10_000): string[] {
  * of the path), and a file on disk at one of `added` (paths the starting
  * capture lacks): its content is in no copy, and would be lost.
  */
-export function restoreConflict(root: string, written: string[], deleted: string[], added: string[] = []): string | undefined {
+export function restoreConflict(
+  root: string,
+  written: string[],
+  deleted: string[],
+  added: string[] = [],
+  limit = MAX_CHECKED_ENTRIES,
+): string | undefined {
   const caseless = process.platform === 'win32' || process.platform === 'darwin';
+  const budget = { left: limit };
   const gone = new Set(deleted);
   for (const path of [...written, ...deleted]) {
     const parts = path.split('/');
@@ -116,6 +130,13 @@ export function restoreConflict(root: string, written: string[], deleted: string
       const other = names.get(path.toLowerCase());
       if (other !== undefined && other !== path) return `${path} and ${other} differ only in case`;
       names.set(path.toLowerCase(), path);
+      // The folders on the way of every path of the point spelled one way only: two spellings would be one folder.
+      for (let i = 1; i < parts.length; i++) {
+        const prefix = parts.slice(0, i).join('/');
+        const spelled = names.get(`${prefix.toLowerCase()}/`);
+        if (spelled !== undefined && spelled !== prefix) return `${prefix} and ${spelled} differ only in case`;
+        names.set(`${prefix.toLowerCase()}/`, prefix);
+      }
       // Every name on the way, folders included, as the disk spells it.
       for (let i = 0; i < parts.length; i++) {
         const name = parts[i]!;
@@ -131,7 +152,9 @@ export function restoreConflict(root: string, written: string[], deleted: string
       continue;
     }
     if (stat.isDirectory()) {
-      const left = filesUnder(full, path).find((file) => !gone.has(file));
+      const under = filesUnder(full, path, budget);
+      if (!under) return `there are more than ${limit} entries to check under the folders the restore replaces; it is refused rather than half checked`;
+      const left = under.find((file) => !gone.has(file));
       if (left !== undefined) return `${path} is a folder with files the checkpoint does not cover (${left}, an ignored one perhaps)`;
     }
   }

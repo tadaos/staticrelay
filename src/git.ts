@@ -40,8 +40,9 @@ export interface RunOptions {
   /** Written to stdin, which is then closed. */
   input?: string | Buffer;
   /**
-   * False: stdout is read and thrown away, and no amount of it stops the
-   * process (a setup script may write a lot). Default true.
+   * False: the process gets no stdout or stderr at all (both discarded at the
+   * spawn), so no amount of output stops it and no descendant can hold a pipe
+   * of ours open after it ends (a setup script). Default true.
    */
   collect?: boolean;
 }
@@ -72,6 +73,9 @@ export interface HostProcess {
   readonly exited: Promise<void>;
   kill(): void;
 }
+
+/** How long the output of a process that ended may still take to arrive, past its exit. */
+const PIPE_GRACE_MS = 2_000;
 
 /** Kills `pid` and everything it started. */
 function killTree(pid: number): void {
@@ -108,12 +112,13 @@ export function runHost(command: string, args: string[], options: RunOptions): H
   let timedOut = false;
   let killed = false;
   let running = true;
+  const quiet = options.collect === false;
   let child: ReturnType<typeof spawn>;
   try {
     child = spawn(command, args, {
       cwd: options.cwd,
       env: options.env ?? hostEnvironment(),
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: [options.input !== undefined ? 'pipe' : 'ignore', quiet ? 'ignore' : 'pipe', quiet ? 'ignore' : 'pipe'],
       windowsHide: true,
       shell: false,
       detached: true,
@@ -131,8 +136,8 @@ export function runHost(command: string, args: string[], options: RunOptions): H
     timedOut = true;
     stop();
   }, options.timeoutMs);
-  child.stdout!.on('data', (chunk: Buffer) => {
-    if (truncated || options.collect === false) return;
+  child.stdout?.on('data', (chunk: Buffer) => {
+    if (truncated) return;
     if (size + chunk.length > options.maxOutput) {
       chunks.push(chunk.subarray(0, options.maxOutput - size));
       size = options.maxOutput;
@@ -143,28 +148,42 @@ export function runHost(command: string, args: string[], options: RunOptions): H
     chunks.push(chunk);
     size += chunk.length;
   });
-  child.stderr!.setEncoding('utf8').on('data', (chunk: string) => {
+  child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
     stderr = (stderr + chunk).slice(-4000);
   });
-  child.stdin!.on('error', () => {});
-  child.stdin!.end(options.input ?? '');
+  if (child.stdin) {
+    child.stdin.on('error', () => {});
+    child.stdin.end(options.input ?? '');
+  }
   let startError: string | undefined;
+  let settled = false;
+  let drain: NodeJS.Timeout | undefined;
+  const settle = (code: number | null) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    clearTimeout(drain);
+    const cut = truncated || timedOut || killed || startError !== undefined;
+    finish({ code: cut ? null : code, stdout: Buffer.concat(chunks), stderr, truncated, timedOut, killed, ...(startError ? { startError } : {}) });
+  };
   child.on('error', (error: NodeJS.ErrnoException) => {
     startError = error.code ?? error.message;
     running = false;
     gone();
-    clearTimeout(timer);
-    finish({ code: null, stdout: Buffer.concat(chunks), stderr, truncated, timedOut, killed, startError });
+    settle(null);
   });
-  child.on('exit', () => {
+  child.on('exit', (code) => {
     running = false;
     gone();
+    // The result follows the process, not its pipes: a descendant that kept them open must not hold the caller.
+    // What is still in the pipes gets a short while to arrive.
+    drain = setTimeout(() => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      settle(code);
+    }, PIPE_GRACE_MS);
   });
-  child.on('close', (code) => {
-    clearTimeout(timer);
-    const cut = truncated || timedOut || killed;
-    finish({ code: cut ? null : code, stdout: Buffer.concat(chunks), stderr, truncated, timedOut, killed, ...(startError ? { startError } : {}) });
-  });
+  child.on('close', (code) => settle(code));
   return {
     result,
     exited,
