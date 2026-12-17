@@ -31,10 +31,12 @@ Uma mudança só está pronta com `typecheck` e `test` passando.
 | `src/adapters/claude.ts` | Claude Code por `stream-json` no stdin e stdout. |
 | `src/adapters/codex.ts` | Codex por `codex app-server` (JSON-RPC). |
 | `src/adapters/process.ts` | Sobe um processo que fala uma linha de JSON por vez; mata a árvore inteira. |
-| `src/server.ts` | Servidor WebSocket sobre um `Engine`. |
+| `src/server.ts` | Servidor WebSocket sobre um `Engine`: a porta local (dono) e, com `remote`, a dos aparelhos pareados, com a tabela de permissões (`COMMAND_PERMISSIONS`, `METHOD_PERMISSIONS`) e os limites. |
+| `src/clients.ts` | Credenciais e códigos de pareamento, permissões e rótulos dos aparelhos. |
 | `src/protocol.ts` | Contrato do servidor e `PROTOCOL_VERSION`. Só tipos e essa constante; clientes o importam. |
 | `src/version.ts` | `VERSION`, a versão do pacote, que o servidor anuncia no `auth`. |
-| `src/cli.ts` | `strelay run`, `strelay serve` e `strelay models`, e o registro de adaptadores por nome. |
+| `src/cli.ts` | `strelay run`, `strelay serve`, `strelay models` e `strelay clients`, e o registro de adaptadores por nome. |
+| `src/cli-clients.ts` | `strelay clients`, separado para ser testado contra um servidor do próprio teste. |
 | `src/cli-models.ts` | `strelay models`, separado para ser testado com adaptadores falsos e um Ctrl+C simulado. |
 | `test/fixtures/fake-claude.mjs`, `fake-codex.mjs` | CLIs falsas. A última linha do prompt escolhe o que o turno faz. |
 | `test/helpers.ts` | Seletores de eventos para os testes. |
@@ -83,8 +85,10 @@ Estas são as invariantes. Uma mudança que quebre uma delas precisa de um motiv
 
 **Servidor**
 
-- Escuta só em 127.0.0.1 e exige `auth` como primeiro pedido.
-- O token nunca vai em argumento de linha de comando.
+- As duas portas escutam só em 127.0.0.1 e exigem `auth` como primeiro pedido. A porta remota (opção `remote`, transporte `proxy`) é a exceção de rede: ela sai da máquina só por um túnel ou proxy que cuida do TLS. Não acrescente escuta em outra interface sem TLS.
+- Cada porta aceita só a sua credencial: a local, o token do dono; a remota, a credencial de um aparelho ou um código de pareamento. A administração (`client.*`) só existe na local.
+- Todo comando e todo método têm uma linha em `COMMAND_PERMISSIONS`/`METHOD_PERMISSIONS` (o tipo obriga). Um comando novo entra como `owner` até alguém decidir outra coisa. O que roda programa na máquina, dá segredo ou administra agentes fica com o dono. A conferência vem antes da lembrança dos `commandId`, e uma recusa não entra nela.
+- O token, o código de pareamento e a credencial de um aparelho nunca vão em argumento de linha de comando, evento, registro legível por clientes ou log. O código fica só em memória (HMAC); a credencial, só como SHA-256 no registro interno `paired_client`.
 - Mudou `src/protocol.ts` ou um registro em `src/types.ts`? É uma mudança de contrato: atualize o README, suba a versão e avise os clientes (veja "Clientes" abaixo).
 - Cliente que manda `protocol` diferente de `PROTOCOL_VERSION` é recusado com `incompatible` e desconectado. Cliente que não manda entra.
 
