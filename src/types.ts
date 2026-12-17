@@ -499,12 +499,54 @@ export interface AgentAdapter {
   listModels?(options: ListModelsOptions): Promise<AgentModel[]>;
 }
 
+/**
+ * A command the host runs to prepare a checkout (`ProjectRecord.setup`): a
+ * program and its arguments, never a line for a shell. A script goes as
+ * `{ command: 'node', args: ['scripts/setup.mjs'] }`, or with the interpreter it needs.
+ */
+export interface SetupCommand {
+  command: string;
+  args?: string[];
+}
+
+/**
+ * A folder registered on this engine, for agents to work in: its root and,
+ * when it is the root of a Git checkout, the managed worktrees made from it.
+ * Keyed by `id`.
+ */
+export interface ProjectRecord {
+  /** Made by the engine; fixed. */
+  id: string;
+  title: string;
+  /** Absolute and canonical (links and junctions resolved); fixed. */
+  root: string;
+  /** What `worktree.create { runSetup: true }` runs in a new worktree. */
+  setup?: SetupCommand;
+  /** Taken out (`project.remove`); kept for the agents and worktrees that mention it. */
+  removed?: true;
+}
+
+/**
+ * Where an agent works, as a registered place: the root of project
+ * `projectId`, or its managed worktree `worktreeId`.
+ */
+export interface AgentWorkspace {
+  projectId: string;
+  worktreeId?: string;
+}
+
 export interface AgentSpec {
   name: string;
   adapter: AgentAdapter;
   /** What this agent is for; shown to itself and to its peers. */
   role?: string;
+  /** Working directory of an agent without `workspace`. */
   cwd?: string;
+  /**
+   * Works in a registered place instead of `cwd` (the two do not go together).
+   * Absent for an agent the state knows: the place it had.
+   */
+  workspace?: AgentWorkspace;
   model?: string;
   /** Agents this one may contact. Default: everyone. */
   peers?: string[];
@@ -755,7 +797,10 @@ export interface AgentRecord {
   capabilities?: AdapterCapabilities;
   role?: string;
   model?: string;
+  /** The folder it works in: the folder of `workspace` when it has one. */
   cwd?: string;
+  /** The registered place it works in (`agent.moveWorkspace`); absent for a folder of its own. */
+  workspace?: AgentWorkspace;
   /** Adapter-specific options, as given when the agent was added. */
   options?: Record<string, unknown>;
   /** Run mode asked for; `status.mode` says the one in effect. Absent: the options decide. */
@@ -1067,6 +1112,11 @@ export interface ConversationRecord {
   forkedFrom?: ConversationRef & { portable?: true; adapter?: string };
   /** Taken out of the history (`session.forget`); the CLI may still have it. */
   forgotten?: boolean;
+  /**
+   * The folder it ran in, canonical, once known: set for a conversation of an
+   * agent with a `workspace`. Such a conversation goes on only in that folder.
+   */
+  cwd?: string;
 }
 
 /** The commands an agent takes, as it last listed them. Keyed by `agent`. */
@@ -1086,7 +1136,8 @@ export type RecordChange =
   | { type: 'conversation'; record: ConversationRecord }
   | { type: 'models'; record: ModelsRecord }
   | { type: 'task'; record: TaskRecord }
-  | { type: 'schedule'; record: ScheduleRecord };
+  | { type: 'schedule'; record: ScheduleRecord }
+  | { type: 'project'; record: ProjectRecord };
 
 /**
  * Every event carries the full record after the change, so applying one twice,
@@ -1108,6 +1159,8 @@ export interface Snapshot {
   tasks: TaskRecord[];
   schedules: ScheduleRecord[];
   models: ModelsRecord[];
+  /** Absent from an engine before 0.18.0; this one always sends it. */
+  projects?: ProjectRecord[];
 }
 
 /** What an `ask` rejects with when the other agent's turn gave no answer. */

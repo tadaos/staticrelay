@@ -1161,3 +1161,77 @@ test('clients pass context between agents and move an agent to another adapter',
   expect(moved.capabilities).toEqual(asker.capabilities);
   expect(engine.snapshot().conversations).toMatchObject([{ agent: 'a', adapter: 'talker', sessionId: 't-1' }]);
 });
+
+test('clients register projects, add agents at their roots and move agents between folders', async () => {
+  const dir = scratch();
+  const engine = new Engine({ approvals: true });
+  const server = await startServer(engine, { token: TOKEN, adapters: { silent: () => silent }, baseDir: dir });
+  closers.push(() => engine.stop(), () => server.close());
+  const client = await connect(server);
+  await client.call('subscribe', {});
+  const { mkdirSync, realpathSync } = await import('node:fs');
+  mkdirSync(join(dir, 'raiz um'));
+  mkdirSync(join(dir, 'outra'));
+  const root = realpathSync.native(join(dir, 'raiz um'));
+
+  const added = await client.command({ type: 'project.add', root: 'raiz um', setup: { command: 'node', args: ['s.mjs'] } });
+  if (added.type !== 'project.add') throw new Error('unexpected');
+  const project = added.project;
+  expect(project).toMatchObject({ root, title: 'raiz um', setup: { command: 'node', args: ['s.mjs'] } });
+  const updated = await client.command({ type: 'project.update', id: project.id, title: 'Um', setup: null });
+  expect(updated).toEqual({ type: 'project.update', project: { id: project.id, title: 'Um', root } });
+  for (const bad of [
+    { type: 'project.add' },
+    { type: 'project.add', root: 'x', extra: 1 },
+    { type: 'project.add', root: 'x', setup: { command: 'node', args: [1] } },
+    { type: 'project.add', root: 'x', setup: 'node s.mjs' },
+    { type: 'project.update', id: project.id, root: 'x' },
+    { type: 'project.remove' },
+    { type: 'agent.moveWorkspace', name: 'a', expected: { cwd: 'x' } },
+    { type: 'agent.moveWorkspace', name: 'a', expected: { cwd: 'x' }, target: { cwd: 'y', projectId: 'p' } },
+    { type: 'agent.moveWorkspace', name: 'a', expected: { cwd: '.' }, target: { projectId: 7 } },
+    { type: 'agent.add', agent: { name: 'b', adapter: 'silent', workspace: { projectId: project.id, colour: 1 } } },
+  ]) {
+    await expect(client.command(bad as unknown as Command)).rejects.toMatchObject({ code: 'bad_request' });
+  }
+  await expect(client.command({ type: 'project.add', root: 'raiz um' })).rejects.toMatchObject({
+    code: 'rejected',
+    message: expect.stringContaining('already the root'),
+  });
+  await expect(client.command({ type: 'project.add', root: 'nada' })).rejects.toMatchObject({ code: 'rejected' });
+
+  // At the root of the project: no default folder; given with a cwd of another folder, refused.
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'silent', workspace: { projectId: project.id } } });
+  expect(engine.agentRecord('a')).toMatchObject({ cwd: root, workspace: { projectId: project.id } });
+  await client.command({ type: 'agent.remove', name: 'a' });
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'silent' } });
+  expect(engine.agentRecord('a')).toMatchObject({ cwd: root, workspace: { projectId: project.id } });
+  await client.command({ type: 'agent.remove', name: 'a' });
+  await expect(client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'silent', cwd: 'outra' } })).rejects.toMatchObject({
+    code: 'rejected',
+    message: expect.stringContaining('agent.moveWorkspace'),
+  });
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'silent', cwd: 'raiz um' } });
+  // A folder of its own still defaults to the base directory.
+  await client.command({ type: 'agent.add', agent: { name: 'b', adapter: 'silent' } });
+  expect(engine.agentRecord('b')!.cwd).toBe(dir);
+
+  await expect(client.command({ type: 'project.remove', id: project.id })).rejects.toMatchObject({
+    code: 'rejected',
+    message: expect.stringContaining('(a)'),
+  });
+  await expect(
+    client.command({ type: 'agent.moveWorkspace', name: 'a', expected: { cwd: 'outra' }, target: { cwd: 'outra' } }),
+  ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('not where expected') });
+  // The same command id twice, at once: one move.
+  const move: Command = { type: 'agent.moveWorkspace', name: 'a', expected: { projectId: project.id }, target: { cwd: 'outra' } };
+  const [first, second] = await Promise.all([client.command(move, 'move-1'), client.command(move, 'move-1')]);
+  expect(first).toEqual(second);
+  expect(first).toMatchObject({ type: 'agent.moveWorkspace', agent: { name: 'a', cwd: realpathSync.native(join(dir, 'outra')) } });
+  const removed = await client.command({ type: 'project.remove', id: project.id });
+  expect(removed).toMatchObject({ project: { removed: true } });
+  // Every change came as an event with its record, and the snapshot has the list.
+  await client.waitFor((event) => event.type === 'project' && event.record.removed);
+  expect(client.events().filter((event) => event.type === 'project')).toHaveLength(3);
+  expect(engine.snapshot().projects).toEqual([{ id: project.id, title: 'Um', root, removed: true }]);
+});

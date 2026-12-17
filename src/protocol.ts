@@ -12,6 +12,8 @@
 import type {
   AdapterCapabilities,
   AgentModel,
+  AgentRecord,
+  AgentWorkspace,
   ApprovalDecision,
   Attachment,
   Delivery,
@@ -22,8 +24,10 @@ import type {
   McpServer,
   MessageKind,
   RunMode,
+  ProjectRecord,
   ScheduleRecord,
   ScheduleWhenInput,
+  SetupCommand,
   Snapshot,
   TaskRecord,
   TextDelta,
@@ -46,6 +50,7 @@ export type {
   AgentCommand,
   AgentRecord,
   AgentStatus,
+  AgentWorkspace,
   BackgroundTask,
   CommandsRecord,
   AgentModel,
@@ -75,6 +80,8 @@ export type {
   ScheduleRecord,
   ScheduleWhen,
   ScheduleWhenInput,
+  ProjectRecord,
+  SetupCommand,
   TaskRecord,
   TurnRecord,
   UserAnswers,
@@ -92,8 +99,18 @@ export interface AgentDefinition {
   /** Name of an adapter the server knows, e.g. "claude" or "codex". */
   adapter: string;
   role?: string;
-  /** Working directory; relative paths are taken from the server's base directory. */
+  /**
+   * Working directory; relative paths are taken from the server's base directory.
+   * Default: that directory, for an agent without a `workspace` (given, or one
+   * the engine knows it by). With a `workspace`, only its folder.
+   */
   cwd?: string;
+  /**
+   * Works at the root of a registered project (`project.add`) instead of `cwd`.
+   * Absent for an agent the engine knows: the place it had, a managed worktree
+   * included. A worktree is reached with `agent.moveWorkspace`.
+   */
+  workspace?: AgentWorkspace;
   model?: string;
   /** Agents it may contact; absent means everyone. */
   peers?: string[];
@@ -291,7 +308,33 @@ export type Command =
    * for an adapter the server does not know or that cannot list its models, and
    * when the CLI fails. Two at once for the same kind share one run of the CLI.
    */
-  | { type: 'models.refresh'; adapter: string };
+  | { type: 'models.refresh'; adapter: string }
+  /**
+   * Registers a folder (`root`, relative to the server's base directory; it must
+   * exist) as a project (`ProjectRecord`). Its title is the folder's name unless
+   * given. Refused when another project has the same root, by any alias.
+   */
+  | { type: 'project.add'; root: string; title?: string; setup?: SetupCommand }
+  /** Changes the title or the setup command of a project; `setup: null` takes it away. */
+  | { type: 'project.update'; id: string; title?: string; setup?: SetupCommand | null }
+  /**
+   * Takes a project out (`removed`); its folder and history stay. Refused while
+   * an agent (a removed one too) works in it or a worktree of it is there.
+   */
+  | { type: 'project.remove'; id: string }
+  /**
+   * Moves an agent (in the engine, or one it knows) from `expected`, where it
+   * must be, to `target`: a registered place or a folder (`{ cwd }`, relative to
+   * the server's base directory). Refused with a turn, a message waiting or a
+   * task it delegated running. When the folder changes, its process is closed
+   * first and its next turn starts a new conversation there.
+   */
+  | {
+      type: 'agent.moveWorkspace';
+      name: string;
+      expected: AgentWorkspace | { cwd: string };
+      target: AgentWorkspace | { cwd: string };
+    };
 
 export interface Methods {
   /**
@@ -347,6 +390,8 @@ export type CommandResult =
   /** The continuation messages queued. */
   | { type: 'turn.continue'; messageIds: number[] }
   | { type: 'models.refresh'; models: AgentModel[] }
+  | { type: 'project.add' | 'project.update' | 'project.remove'; project: ProjectRecord }
+  | { type: 'agent.moveWorkspace'; agent: AgentRecord }
   | {
       type: Exclude<
         Command['type'],
@@ -362,6 +407,10 @@ export type CommandResult =
         | 'schedule.run'
         | 'turn.continue'
         | 'models.refresh'
+        | 'project.add'
+        | 'project.update'
+        | 'project.remove'
+        | 'agent.moveWorkspace'
       >;
     };
 

@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
+import { canonicalDir, canonicalOrAbsolute, isFolder, samePath } from './paths.ts';
 import { startBridge, type Bridge, type BridgeCaller, type DelegateRequest } from './bridge.ts';
 import { checkMaxChars, contextBlock, DEFAULT_CONTEXT_CHARS, transcript } from './context.ts';
 import { checkSchema, MAX_OUTPUT_BYTES, validate, type JsonSchema } from './schema.ts';
@@ -42,6 +43,9 @@ import {
   type AgentModel,
   type ModelsRecord,
   type AgentRecord,
+  type AgentWorkspace,
+  type ProjectRecord,
+  type SetupCommand,
   type AgentSession,
   type AgentStatus,
   type BackgroundTask,
@@ -497,6 +501,66 @@ function checkText(value: unknown, what: string): string {
   if (typeof value !== 'string' || !value) throw new Error(`${what} must be a non-empty string`);
   return value;
 }
+
+/** The most a setup command may have: characters of the program and of each argument, and arguments. */
+const MAX_SETUP_TEXT = 4096;
+const MAX_SETUP_ARGS = 64;
+
+/** A setup command as given, checked and copied; throws naming what is wrong. */
+function checkSetup(value: unknown): SetupCommand {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('setup must be { command, args? }');
+  const extra = Object.keys(value).find((key) => key !== 'command' && key !== 'args');
+  if (extra !== undefined) throw new Error(`unknown field of setup ${shown(extra)}`);
+  const { command, args } = value as { command?: unknown; args?: unknown };
+  if (typeof command !== 'string' || !command.trim() || command.length > MAX_SETUP_TEXT || /[\u0000\r\n]/.test(command)) {
+    throw new Error(`setup.command must be a program, a non-empty line of at most ${MAX_SETUP_TEXT} characters`);
+  }
+  if (args === undefined) return { command };
+  if (!Array.isArray(args) || args.length > MAX_SETUP_ARGS) throw new Error(`setup.args must be a list of at most ${MAX_SETUP_ARGS} strings`);
+  for (const arg of args) {
+    if (typeof arg !== 'string' || arg.length > MAX_SETUP_TEXT || arg.includes('\u0000')) {
+      throw new Error(`each of setup.args must be a string of at most ${MAX_SETUP_TEXT} characters`);
+    }
+  }
+  return { command, args: [...(args as string[])] };
+}
+
+/** A project's title as given: one line, cut at 200 characters; throws when blank. */
+function checkTitle(value: unknown): string {
+  const title = titleOf(checkText(value, 'title'), TITLE_LENGTH);
+  if (!title) throw new Error('title must not be blank');
+  return title;
+}
+
+/** Ids the engine and clients make: a UUID, in any case of hex digits. */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** An `AgentWorkspace` as given, checked and copied. */
+function checkWorkspace(value: unknown, what = 'workspace'): AgentWorkspace {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error(`${what} must be { projectId, worktreeId? }`);
+  const extra = Object.keys(value).find((key) => key !== 'projectId' && key !== 'worktreeId');
+  if (extra !== undefined) throw new Error(`unknown field of ${what} ${shown(extra)}`);
+  const { projectId, worktreeId } = value as { projectId?: unknown; worktreeId?: unknown };
+  checkText(projectId, `${what}.projectId`);
+  if (worktreeId !== undefined) checkText(worktreeId, `${what}.worktreeId`);
+  return { projectId: projectId as string, ...(worktreeId !== undefined ? { worktreeId: worktreeId as string } : {}) };
+}
+
+/** Where an agent is, or is to go: a registered place, or a folder of its own (`{ cwd }`). */
+type Place = AgentWorkspace | { cwd: string };
+
+function checkPlace(value: unknown, what: string): Place {
+  if (typeof value === 'object' && value !== null && 'cwd' in value) {
+    const extra = Object.keys(value).find((key) => key !== 'cwd');
+    if (extra !== undefined) throw new Error(`${what} is either { cwd } or { projectId, worktreeId? }, not both`);
+    return { cwd: checkText((value as { cwd: unknown }).cwd, `${what}.cwd`) };
+  }
+  return checkWorkspace(value, what);
+}
+
+/** Whether two places are the same registered place (or both folders of their own). */
+const sameWorkspace = (a: AgentWorkspace | undefined, b: AgentWorkspace | undefined): boolean =>
+  a?.projectId === b?.projectId && a?.worktreeId === b?.worktreeId;
 
 /** The most bytes a secret may take, and the most secrets a turn may hold (given or asked). */
 const MAX_SECRET_BYTES = 64 * 1024;
@@ -1133,6 +1197,10 @@ export class Engine {
   private readonly probes = new Map<string, Promise<AgentModel[]>>();
   /** What stops each of them; `stop()` aborts them all. */
   private readonly probeStops = new Set<AbortController>();
+  /** Every project, by id: those taken out too, as records. */
+  private readonly projects = new Map<string, ProjectRecord>();
+  /** Names of the agents (in the engine or only in the state) whose move is under way: see `moveAgentWorkspace`. */
+  private readonly moves = new Set<string>();
 
   constructor(options: EngineOptions = {}) {
     this.options = {
@@ -1187,6 +1255,7 @@ export class Engine {
       this.nextUse = Math.max(this.nextUse, (record.used ?? 0) + 1);
     }
     for (const record of this.store.all<ModelsRecord>('models')) this.catalogs.set(record.adapter, record);
+    for (const record of this.store.all<ProjectRecord>('project')) this.projects.set(record.id, record);
     this.recovered = this.recover();
     this.loadAttachments();
   }
@@ -1637,15 +1706,18 @@ export class Engine {
     const now = Date.now();
     const use = how.use ? { lastUsedAt: now, used: this.nextUse++ } : {};
     const titled = (known: ConversationRecord) => (known.title === undefined && how.title ? { title: how.title } : {});
+    // A conversation of an agent of a registered place says the folder it runs in.
+    const folder = record.workspace ? record.cwd : undefined;
+    const located = (known: ConversationRecord) => (known.cwd === undefined && folder !== undefined ? { cwd: folder } : {});
     const known = this.conversationOf(record.name, record.adapter, sessionId);
     if (known && !known.forgotten) {
-      const next: ConversationRecord = { ...known, ...use, ...titled(known) };
+      const next: ConversationRecord = { ...known, ...use, ...titled(known), ...located(known) };
       return JSON.stringify(next) === JSON.stringify(known) ? [] : this.putConversations([next]);
     }
     let next: ConversationRecord;
     if (known) {
       const { forgotten: _forgotten, ...rest } = known;
-      next = { ...rest, ...use, ...titled(known) };
+      next = { ...rest, ...use, ...titled(known), ...located(known) };
     } else {
       next = {
         id: this.nextConversationId++,
@@ -1658,6 +1730,7 @@ export class Engine {
         used: 0,
         ...use,
         ...(how.forkedFrom ? { forkedFrom: how.forkedFrom } : {}),
+        ...(folder !== undefined ? { cwd: folder } : {}),
       };
     }
     const others = this.historyOf(record.name).filter((other) => other.id !== next.id);
@@ -1683,6 +1756,7 @@ export class Engine {
       models: this.store.all('models'),
       tasks: this.store.all('task'),
       schedules: this.store.all('schedule'),
+      projects: this.store.all('project'),
     };
   }
 
@@ -2034,11 +2108,16 @@ export class Engine {
     contextFrom?: ContextRef,
   ): RecordChange[] {
     this.checkName(spec.name);
+    if (this.moves.has(spec.name)) throw new Error(`${spec.name} is moving to another folder; add it once that is done`);
     checkModes(spec);
     checkAutoCompact(spec.autoCompact);
     if (spec.sessionId !== undefined) checkText(spec.sessionId, 'sessionId');
     // An agent known from a previous run continues its conversation.
     const stored = this.store.all<AgentRecord>('agent').find((agent) => agent.name === spec.name);
+    // Where it works: the place given, else the one the state knows it by, else a folder of its own.
+    const place = this.placeFor(spec, stored);
+    spec = { ...spec, cwd: place.cwd, workspace: place.workspace };
+    if (!place.workspace) delete spec.workspace;
     // An agent known by the name is that agent, of whatever adapter: a child stays the child of its parent, and
     // does not exist without it (its modes and options are its parent's).
     const parent = child?.parent ?? stored?.parent;
@@ -2058,7 +2137,18 @@ export class Engine {
     const known = stored?.adapter === spec.adapter.kind ? stored : undefined;
     // What it said of its modes no longer holds if it now asks for others.
     const modesChanged = known && (known.mode !== spec.mode || known.interaction !== spec.interaction);
-    const sessionId = spec.sessionId ?? known?.sessionId;
+    let sessionId = spec.sessionId ?? known?.sessionId;
+    // A conversation goes on only in the folder it ran in: one it cannot go on with here is left in the history.
+    if (sessionId !== undefined) {
+      const why = this.notResumable(
+        spec.name,
+        { cwd: place.cwd, workspace: place.workspace },
+        this.conversationOf(spec.name, spec.adapter.kind, sessionId),
+        known?.cwd,
+      );
+      if (why && spec.sessionId !== undefined) throw new Error(why);
+      if (why) sessionId = undefined;
+    }
     const fork = forkFrom ?? (sessionId === undefined ? known?.forkFrom : undefined);
     // A pending context is the agent's, as its conversation is: it waits for the next turn, also after a restart.
     const context = contextFrom ?? known?.contextFrom;
@@ -2069,6 +2159,7 @@ export class Engine {
       role: spec.role,
       model: spec.model,
       cwd: spec.cwd,
+      ...(place.workspace ? { workspace: { ...place.workspace } } : {}),
       options: spec.options,
       ...(spec.mode ? { mode: spec.mode } : {}),
       ...(spec.interaction ? { interaction: spec.interaction } : {}),
@@ -2132,8 +2223,293 @@ export class Engine {
     if (adapter.kind !== known.adapter) {
       throw new Error(`${name} ran on a "${known.adapter}" adapter; it cannot be restored on "${adapter.kind}"`);
     }
-    const { role, cwd, model, peers, mode, interaction, autoCompact, options } = known;
-    this.add({ name, adapter, role, cwd, model, peers, mode, interaction, autoCompact, options, ...mcpOf(known) });
+    const { role, cwd, workspace, model, peers, mode, interaction, autoCompact, options } = known;
+    // In the place it had: a registered one by what it is, not by the folder it had then.
+    const place = workspace ? { workspace } : { cwd };
+    this.add({ name, adapter, role, ...place, model, peers, mode, interaction, autoCompact, options, ...mcpOf(known) });
+  }
+
+  /**
+   * Where the agent of `spec` works: the place `spec` gives, else the registered
+   * one the state knows it by, else the folder `spec` gives (a folder of its
+   * own). A `cwd` next to a registered place must be that place's folder.
+   * Throws, saying why, when it cannot work there.
+   */
+  private placeFor(spec: AgentSpec, stored: AgentRecord | undefined): { cwd?: string; workspace?: AgentWorkspace } {
+    const given = spec.workspace === undefined ? undefined : checkWorkspace(spec.workspace);
+    if (given && spec.cwd !== undefined) throw new Error(`${spec.name}: give a cwd or a workspace, not both`);
+    if (spec.cwd !== undefined) checkText(spec.cwd, 'cwd');
+    const kept = stored?.workspace;
+    // A worktree is reached by a move, which checks it is free and ready; recreating an agent keeps its own.
+    if (given?.worktreeId !== undefined && !sameWorkspace(given, kept)) {
+      throw new Error(`${spec.name} goes to a worktree with agent.moveWorkspace, not when it is added`);
+    }
+    const workspace = given ?? kept;
+    if (!workspace) {
+      if (spec.cwd !== undefined) this.checkOwnFolder(canonicalOrAbsolute(spec.cwd), spec.name);
+      return { cwd: spec.cwd };
+    }
+    const folder = this.folderOf(workspace);
+    if (given && !sameWorkspace(given, kept) && !isFolder(folder)) {
+      throw new Error(`the root of project ${workspace.projectId} (${folder}) is missing`);
+    }
+    if (spec.cwd !== undefined && !samePath(canonicalOrAbsolute(spec.cwd), folder)) {
+      throw new Error(
+        `${spec.name} works in ${folder} (${this.describePlace(workspace)}); to have it work in ${spec.cwd}, move it with agent.moveWorkspace`,
+      );
+    }
+    return { cwd: folder, workspace };
+  }
+
+  /** The folder of a registered place, by its records; throws when the place is unknown. */
+  private folderOf(workspace: AgentWorkspace): string {
+    const project = this.projects.get(workspace.projectId);
+    if (!project) throw new Error(`unknown project ${shown(workspace.projectId)}`);
+    if (workspace.worktreeId === undefined) return project.root;
+    throw new Error(`unknown worktree ${shown(workspace.worktreeId)}`);
+  }
+
+  /** A registered place in words, for messages. */
+  private describePlace(workspace: AgentWorkspace): string {
+    const project = this.projects.get(workspace.projectId);
+    const title = project ? `project "${project.title}"` : `project ${workspace.projectId}`;
+    return workspace.worktreeId === undefined ? `the root of ${title}` : `worktree ${workspace.worktreeId} of ${title}`;
+  }
+
+  /**
+   * Throws when `folder`, a folder of an agent's own, is one the engine manages
+   * (a worktree), or under one: those are reached as registered places.
+   */
+  private checkOwnFolder(_folder: string, _name: string): void {}
+
+  /**
+   * Why agent `name`, working at `place`, cannot go on with `conversation`;
+   * undefined when it can. A conversation whose folder is known goes on only in
+   * that folder. One whose folder is not known goes on as before for an agent
+   * of a folder of its own, and for an agent of a registered place only when
+   * `previous` (the folder the agent had) is that place's folder.
+   */
+  private notResumable(
+    name: string,
+    place: { cwd?: string; workspace?: AgentWorkspace },
+    conversation: ConversationRecord | undefined,
+    previous: string | undefined,
+  ): string | undefined {
+    if (!conversation) return undefined;
+    const folder = place.workspace ? place.cwd! : canonicalOrAbsolute(place.cwd ?? '.');
+    if (conversation.cwd !== undefined) {
+      return samePath(conversation.cwd, folder)
+        ? undefined
+        : `conversation ${shown(conversation.sessionId)} of ${name} ran in ${conversation.cwd}; it goes on only there`;
+    }
+    if (!place.workspace || (previous !== undefined && samePath(canonicalOrAbsolute(previous), folder))) return undefined;
+    return `the folder conversation ${shown(conversation.sessionId)} of ${name} ran in is not known; working in ${this.describePlace(place.workspace)}, ${name} goes on only with a conversation of that folder`;
+  }
+
+  /**
+   * Registers `root`, an existing folder, as a project. Relative to the current
+   * folder; stored canonical. Its title is the folder's name unless given.
+   * Throws when another project (not removed) has the same root, by any alias.
+   */
+  addProject(input: { root: string; title?: string; setup?: SetupCommand }): ProjectRecord {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    if (typeof input !== 'object' || input === null) throw new Error('addProject needs { root, title?, setup? }');
+    const extra = Object.keys(input).find((key) => !['root', 'title', 'setup'].includes(key));
+    if (extra !== undefined) throw new Error(`unknown field ${shown(extra)}`);
+    const root = canonicalDir(checkText(input.root, 'root'), 'root');
+    const title = input.title === undefined ? (titleOf(basename(root), TITLE_LENGTH) ?? root) : checkTitle(input.title);
+    const setup = input.setup === undefined ? undefined : checkSetup(input.setup);
+    const clash = [...this.projects.values()].find((project) => !project.removed && samePath(canonicalOrAbsolute(project.root), root));
+    if (clash) throw new Error(`${root} is already the root of project ${clash.id} ("${clash.title}")`);
+    this.checkOwnFolder(root, 'a project');
+    return this.storeProject({ id: randomUUID(), title, root, ...(setup ? { setup } : {}) });
+  }
+
+  /**
+   * Changes the title or the setup command of a project; `setup: null` takes the
+   * command away. Its root and id never change. Throws for one unknown or removed.
+   */
+  updateProject(id: string, patch: { title?: string; setup?: SetupCommand | null }): ProjectRecord {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    const project = this.liveProject(id);
+    if (typeof patch !== 'object' || patch === null) throw new Error('updateProject needs the changes');
+    const extra = Object.keys(patch).find((key) => key !== 'title' && key !== 'setup');
+    if (extra !== undefined) throw new Error(`unknown field ${shown(extra)}${extra === 'root' ? ': the root of a project never changes' : ''}`);
+    const next: ProjectRecord = { ...project };
+    if (patch.title !== undefined) next.title = checkTitle(patch.title);
+    if (patch.setup === null) delete next.setup;
+    else if (patch.setup !== undefined) next.setup = checkSetup(patch.setup);
+    if (JSON.stringify(next) === JSON.stringify(project)) return { ...project };
+    return this.storeProject(next);
+  }
+
+  /**
+   * Takes a project out (`removed`): its folder, its record and the history stay.
+   * Throws while an agent (a removed one too) works in it, or while a worktree
+   * of it is still there (or being made or removed).
+   */
+  removeProject(id: string): ProjectRecord {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    const project = this.liveProject(id);
+    const bound = this.store.all<AgentRecord>('agent').filter((agent) => agent.workspace?.projectId === project.id);
+    if (bound.length) {
+      throw new Error(
+        `agents work in project "${project.title}" (${bound.map((agent) => agent.name).join(', ')}); move them elsewhere with agent.moveWorkspace first`,
+      );
+    }
+    this.checkNoWorktrees(project);
+    return this.storeProject({ ...project, removed: true });
+  }
+
+  /** Throws while a worktree of `project` is not removed. */
+  private checkNoWorktrees(_project: ProjectRecord): void {}
+
+  /** Project `id`, not removed; throws otherwise. */
+  private liveProject(id: unknown): ProjectRecord {
+    const project = typeof id === 'string' ? this.projects.get(id) : undefined;
+    if (!project) throw new Error(`unknown project ${shown(id)}`);
+    if (project.removed) throw new Error(`project ${shown(id)} ("${project.title}") was removed`);
+    return project;
+  }
+
+  private storeProject(record: ProjectRecord): ProjectRecord {
+    const attempts = this.attempts;
+    this.projects.set(record.id, record);
+    this.commit({ type: 'project', record });
+    this.saved(attempts);
+    return { ...record };
+  }
+
+  /**
+   * Moves agent `name` (in the engine, or one the state knows: removed, or of an
+   * earlier run) from `expected`, where it must be, to `target`: a registered
+   * place, or a folder of its own (`{ cwd }`, relative to the current folder).
+   * An agent in the engine must have no turn, no message waiting and no task it
+   * delegated still running. Until the move ends it takes no message and no
+   * change of session. Its process is closed, and the folder changes once it is
+   * seen gone; its next turn starts a new conversation there (the one it leaves
+   * stays in its history, with the folder it ran in). A change of place that
+   * keeps the folder keeps the process and the conversation. Resolves with the
+   * agent's record; rejects, changing nothing, saying why.
+   */
+  async moveAgentWorkspace(name: string, expected: AgentWorkspace | { cwd: string }, target: AgentWorkspace | { cwd: string }): Promise<AgentRecord> {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    checkText(name, 'name');
+    const from = checkPlace(expected, 'expected');
+    const to = checkPlace(target, 'target');
+    if (this.moves.has(name)) throw new Error(`${name} is already moving`);
+    const agent = this.agents.get(name);
+    const record = agent?.record ?? this.agentRecord(name);
+    if (!record) throw new Error(`unknown agent ${shown(name)}`);
+    if (agent) this.checkStill(agent);
+    this.checkAt(record, from);
+    const destination = this.destination(name, to);
+    const folder = this.folderNow(record);
+    const moved = !samePath(folder, destination.cwd);
+    if (!moved && sameWorkspace(record.workspace, destination.workspace)) return { ...record };
+    this.moves.add(name);
+    this.running++;
+    try {
+      if (moved) {
+        // The process started in the old folder goes; the folder changes only once it is seen gone.
+        if (agent) {
+          this.batch(() => {
+            agent.record = withoutMcpStatus(agent.record);
+            this.closeSession(agent);
+            this.commit({ type: 'agent', record: agent.record });
+          });
+        }
+        const earlier = this.processes.get(name);
+        if (earlier && !earlier.gone && !(await this.awaitGone(earlier))) {
+          throw new Error(`the previous process of ${name} did not end, even killed; ${name} stays where it is`);
+        }
+      }
+      if (this.stopped) throw new Error(this.stoppedReason());
+      if (this.agents.get(name) !== agent) throw new Error(`${name} was ${agent ? 'removed' : 'added'} meanwhile; it did not move`);
+      const latest = agent?.record ?? this.agentRecord(name)!;
+      if (agent) this.checkStill(agent);
+      this.checkAt(latest, from);
+      const place = this.destination(name, to);
+      const attempts = this.attempts;
+      let next: AgentRecord = { ...latest, cwd: place.cwd };
+      if (place.workspace) next.workspace = place.workspace;
+      else delete next.workspace;
+      const changes: RecordChange[] = [];
+      // The conversation it is in keeps the folder it ran in: it goes on only there. One that stays (the same
+      // folder, as a registered place now) is in that folder too.
+      const left = latest.sessionId ? this.conversationOf(name, latest.adapter, latest.sessionId) : undefined;
+      if (left && left.cwd === undefined && (moved || place.workspace)) changes.push(...this.putConversations([{ ...left, cwd: folder }]));
+      if (moved) {
+        // As a reset: a new conversation, no fork to make, nothing known of how full it is.
+        next = { ...unforked(next), status: next.status && { ...next.status, context: undefined } };
+        delete next.sessionId;
+      }
+      if (agent) {
+        agent.record = next;
+        agent.spec = { ...agent.spec, cwd: place.cwd, workspace: place.workspace };
+        if (!place.workspace) delete agent.spec.workspace;
+      }
+      this.commit({ type: 'agent', record: next }, ...changes);
+      this.saved(attempts);
+      return { ...next };
+    } finally {
+      this.moves.delete(name);
+      this.running--;
+      if (agent && this.agents.get(name) === agent) this.pump(agent);
+      this.wakeIfIdle();
+    }
+  }
+
+  /** Why the registered place of `agent` cannot take a session now; undefined when it can (or it has none). */
+  private placeProblem(agent: AgentState): string | undefined {
+    const workspace = agent.record.workspace;
+    if (!workspace) return undefined;
+    let folder: string;
+    try {
+      folder = this.folderOf(workspace);
+    } catch (error) {
+      return `${agent.spec.name} cannot start: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    if (!isFolder(folder)) return `${agent.spec.name} cannot start: the folder of ${this.describePlace(workspace)} (${folder}) is missing`;
+    return undefined;
+  }
+
+  /** Throws when `agent` has a turn, a message waiting, or a task it delegated running. */
+  private checkStill(agent: AgentState): void {
+    const name = agent.spec.name;
+    if (agent.current || agent.record.busy) throw new Error(`${name} is in the middle of a turn`);
+    if (agent.inbox.length > 0) throw new Error(`${name} has messages waiting; cancel them or let them run first`);
+    for (const task of this.tasks.values()) {
+      if (task.owner === agent) throw new Error(`${name} has a task it delegated still running (${task.record.id})`);
+    }
+  }
+
+  /** The folder an agent works in now, canonical when it exists. */
+  private folderNow(record: AgentRecord): string {
+    return record.workspace ? this.folderOf(record.workspace) : canonicalOrAbsolute(record.cwd ?? '.');
+  }
+
+  /** Throws when the agent of `record` is not at `place`. */
+  private checkAt(record: AgentRecord, place: Place): void {
+    const here = record.workspace ? this.describePlace(record.workspace) : `its own folder ${this.folderNow(record)}`;
+    const at =
+      'cwd' in place
+        ? !record.workspace && samePath(this.folderNow(record), canonicalOrAbsolute(place.cwd))
+        : sameWorkspace(record.workspace, place);
+    if (!at) throw new Error(`${record.name} is not where expected: it works in ${here}`);
+  }
+
+  /** Where `target` takes agent `name`: the folder, and the registered place if it is one. Throws when it cannot go there. */
+  private destination(name: string, target: Place): { cwd: string; workspace?: AgentWorkspace } {
+    if ('cwd' in target) {
+      const cwd = canonicalDir(target.cwd);
+      this.checkOwnFolder(cwd, name);
+      return { cwd };
+    }
+    const project = this.liveProject(target.projectId);
+    if (target.worktreeId !== undefined) throw new Error(`unknown worktree ${shown(target.worktreeId)}`);
+    if (!isFolder(project.root)) throw new Error(`the root of project "${project.title}" (${project.root}) is missing`);
+    return { cwd: project.root, workspace: { projectId: project.id } };
   }
 
   /**
@@ -2175,12 +2551,32 @@ export class Engine {
       spec[key] !== undefined ? spec[key] : !sameKind && (key === 'model' || key === 'options') ? undefined : source.spec[key];
     const context = native ? undefined : this.contextRefOf(source);
     if (!native && !context) throw new Error(`${from} has no conversation to fork`);
+    // Not in this cut: a worktree has one agent, and a copy would need one of its own.
+    if (source.record.workspace?.worktreeId !== undefined) {
+      throw new Error(`${from} works in a managed worktree; an agent there cannot be forked`);
+    }
+    // The place given; else the root of the origin's project (a copy of an agent there works there too); else
+    // the origin's folder.
+    const place: { cwd?: string; workspace?: AgentWorkspace } =
+      spec.workspace !== undefined || spec.cwd !== undefined
+        ? { ...(spec.workspace !== undefined ? { workspace: spec.workspace } : {}), ...(spec.cwd !== undefined ? { cwd: spec.cwd } : {}) }
+        : source.record.workspace
+          ? { workspace: { projectId: source.record.workspace.projectId } }
+          : { cwd: source.spec.cwd };
+    if (native) {
+      // A copy the CLI makes goes on in the folder the conversation ran in, as the conversation itself would.
+      const ran = this.conversationOf(from, source.record.adapter, sessionId)?.cwd;
+      const folder = place.workspace ? this.folderOf(checkWorkspace(place.workspace)) : canonicalOrAbsolute(place.cwd ?? '.');
+      if (ran !== undefined && !samePath(ran, folder)) {
+        throw new Error(`the conversation of ${from} ran in ${ran}; a copy of it made by its CLI goes on only there`);
+      }
+    }
     this.add(
       {
         name: spec.name,
         adapter,
         role: given('role'),
-        cwd: given('cwd'),
+        ...place,
         model: given('model'),
         peers: given('peers'),
         mode: given('mode'),
@@ -2379,6 +2775,7 @@ export class Engine {
       }
     }
     if (!agent || agent.record.busy) return false;
+    if (this.moves.has(name)) throw new Error(`${name} is moving to another folder`);
     if (switching) return this.switchAdapter(agent, given, changes);
     const attempts = this.attempts;
     const previous = agent.spec.adapter;
@@ -3473,6 +3870,10 @@ export class Engine {
       while (this.agentRecord(generated(n))) n++;
       name = generated(n);
     }
+    // Not in this cut: a worktree has one agent.
+    if (owner.record.workspace?.worktreeId !== undefined) {
+      throw new Error('you work in a managed worktree, where no helper can be created; delegate to an agent you can contact (list_agents), or do the work yourself');
+    }
     const model = request.model === undefined ? owner.spec.model : checkModel(request.model);
     const role =
       request.role === undefined ? `Helper of ${parent}: carries out the tasks it delegates.` : checkRole(request.role);
@@ -3480,7 +3881,8 @@ export class Engine {
       name,
       adapter: owner.spec.adapter,
       role,
-      cwd: owner.spec.cwd,
+      // At the root of its parent's project, it works there too; else in its parent's folder.
+      ...(owner.record.workspace ? { workspace: { projectId: owner.record.workspace.projectId } } : { cwd: owner.spec.cwd }),
       model,
       peers: [parent],
       // Not its own: the parent's, as they are now (`childSettings`), and so for as long as it lives.
@@ -4172,6 +4574,7 @@ export class Engine {
     if (this.turns + this.queued() >= this.options.maxTurns) {
       return `turn budget of this session (${this.options.maxTurns}) is exhausted; finish your work with what you have`;
     }
+    if (this.moves.has(to)) return `"${to}" is moving to another folder; try again once it is done`;
     if (kind === 'ask' && this.blockedOn(to, from)) {
       return `"${to}" is waiting for an answer from you (directly or through other agents), so it cannot take a question now. Put what you need to tell it in your final message, or use send`;
     }
@@ -4268,6 +4671,8 @@ export class Engine {
    */
   private pump(agent: AgentState, gaveUp?: ProcessEntry): void {
     if (agent.busy || this.stopped || agent.record.held || this.agents.get(agent.spec.name) !== agent) return;
+    // A move under way holds the queue: the move starts it again when it ends.
+    if (this.moves.has(agent.spec.name)) return;
     // Its turn to start comes once the running turn has said whether it took it.
     if (agent.inbox[0]?.steering) return;
     if (agent.inbox.length === 0) return;
@@ -4614,6 +5019,10 @@ export class Engine {
           });
         }
       }
+      // A registered place that is gone (a root taken away, a drive not mounted): no CLI starts there. When it is
+      // back, the next message tries again.
+      const missing = this.placeProblem(agent);
+      if (missing) throw new TurnRefusal({ text: missing, isError: true, failure: { kind: 'unknown', sessionReusable: true } });
       const session = this.sessionFor(agent);
       // Opening may have taken a while, or ended in a stop: the turn runs only if it still may.
       if (abandonedWith || this.gone(agent)) {
@@ -4958,6 +5367,7 @@ export class Engine {
   resetSession(name: string): boolean {
     const agent = this.agents.get(name);
     if (!agent || agent.record.busy) return false;
+    if (this.moves.has(name)) throw new Error(`${name} is moving to another folder`);
     // One write: the end of the session (what it said of its servers) and the new conversation.
     this.batch(() => {
       agent.record = withoutMcpStatus(agent.record);
@@ -5009,8 +5419,11 @@ export class Engine {
     const agent = this.agents.get(name);
     if (!agent) throw new Error(`unknown agent ${shown(name)}`);
     if (agent.record.busy) throw new Error(`${name} is in the middle of a turn`);
-    this.historyEntry(agent.record, sessionId, undefined);
+    if (this.moves.has(name)) throw new Error(`${name} is moving to another folder`);
+    const target = this.historyEntry(agent.record, sessionId, undefined);
     if (agent.record.sessionId === sessionId) return;
+    const why = this.notResumable(name, { cwd: agent.record.cwd, workspace: agent.record.workspace }, target, undefined);
+    if (why) throw new Error(why);
     // One write: the end of the session (what it said of its servers) and the switch.
     this.batch(() => {
       agent.record = withoutMcpStatus(agent.record);
@@ -5604,7 +6017,8 @@ export class Engine {
         agent: spec.name,
         sessionId: agent.record.sessionId,
         ...(!agent.record.sessionId && agent.record.forkFrom ? { forkFrom: agent.record.forkFrom.sessionId } : {}),
-        cwd: resolve(spec.cwd ?? '.'),
+        // A registered place by its records: what the agent's own definition said may be older.
+        cwd: agent.record.workspace ? this.folderOf(agent.record.workspace) : resolve(spec.cwd ?? '.'),
         model: spec.model,
         ...modes,
         instructions,

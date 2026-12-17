@@ -1890,6 +1890,19 @@ interface CheckpointDiff {
 
 O rascunho desta spec foi levantado por um GPT-6.2-Sol sobre o clone do T3 (`c7c6075`) e revisto pelo coordenador.
 
+*Parte 1 (2026-12-17): projetos, vínculo à raiz, movimento e regras de conversa.* Registro novo `project` (`ProjectRecord`), `AgentSpec`/`AgentRecord`/`AgentDefinition.workspace`, `ConversationRecord.cwd`, `Snapshot.projects`, comandos `project.add`, `project.update`, `project.remove` e `agent.moveWorkspace`. Tudo opcional, sem migração. Testes em `test/projects.test.ts` e um em `test/server.test.ts`. Decisões onde a especificação é omissa:
+
+1. **Id e raiz.** O `id` do projeto é um UUID feito pelo motor. A raiz é canônica por `realpathSync.native` (junções, links e a caixa do disco); a comparação é sem caixa no Windows. Só raízes iguais são recusadas: uma raiz dentro de outra é permitida (os worktrees gerenciados, da parte 2, ficam fora disso).
+2. **`cwd` e `workspace` no `agent.add`.** Os dois juntos são recusados, mesmo iguais. Um agente conhecido com vínculo, adicionado de novo com uma `cwd` igual à pasta do vínculo, fica vinculado (o staticCore manda sempre `cwd`); com outra pasta, recusado. Um `worktreeId` explícito só passa se é o vínculo que o estado já tem (a recriação do `serve` e o `agent.restore` mandam o vínculo gravado).
+3. **Conversa que não continua na pasta, no `agent.add`.** Com `sessionId` dado, recusa; com a conversa guardada, o agente começa uma conversa nova e a antiga fica no histórico (é uma troca real de pasta).
+4. **"Tarefa filha ativa"** foi lida como tarefa que o agente delegou e ainda corre. Os filhos não se movem com o pai.
+5. **Reserva do movimento.** Por nome (`moves`), valendo também para agente só do estado: mensagens a ele são recusadas (`refusal`), a fila não começa (`pump`), `session.reset`, `session.switch`, `agent.update`, outro movimento e um `agent.add` com o nome são recusados. A espera conta para `idle()`. O processo é fechado no começo; se ele não sai, o movimento é recusado e o agente fica onde estava (já sem processo).
+6. **"Limpar contexto"** na troca de pasta é o `status.context`, como no `session.reset`; o contexto pendente (`contextFrom`) fica, como fica num reset (tarefa 17, nota 4).
+7. **Bifurcação nativa noutra pasta.** Recusada quando a conversa de origem tem `cwd` e a pasta da cópia é outra (não cai para a portátil). Uma origem de pasta própria, sem `cwd` registrada, segue como antes.
+8. **Raiz que sumiu.** O turno é recusado antes de abrir a sessão (`unknown`, `sessionReusable: true`); mover para ela também. Um agente pode ser adicionado com um vínculo já gravado mesmo com a raiz ausente (falha no turno), mas um vínculo novo exige a raiz.
+9. **`strelay serve` e `strelay run`.** Um agente do config que o estado conhece num lugar cadastrado fica nele; o `cwd` do config é ignorado com um aviso no stderr. Sem isso, um agente movido por um cliente impediria a subida.
+10. **Filho e cópia na raiz.** Um filho de `delegate` de um agente na raiz recebe `workspace: { projectId }`, como a cópia de `agent.fork` sem pasta nem lugar.
+
 ## 22. Mais provedores: adaptador ACP
 
 **Problema.** Cada CLI novo pede um adaptador próprio, mesmo quando já fala Agent Client Protocol (ACP). Um agente ACP deve entrar no mesmo ciclo de mensagens, itens, aprovações, interrupção e conversas dos adaptadores atuais, por biblioteca, `strelay run` e `strelay serve`. Depende das tarefas 9 e 13.

@@ -14,7 +14,7 @@ import {
   type ServerFrame,
   type StreamItem,
 } from './protocol.ts';
-import type { AdapterCapabilities, AgentAdapter, EngineEvent } from './types.ts';
+import type { AdapterCapabilities, AgentAdapter, AgentWorkspace, EngineEvent } from './types.ts';
 import { VERSION } from './version.ts';
 
 export interface ServerOptions {
@@ -118,6 +118,30 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     if (extra !== undefined) throw new Refusal('bad_request', `unknown field ${shown(extra)}`);
   };
 
+  /** A registered place as a client gives it: its form only (the engine checks the rest). */
+  const checkWorkspace = (value: unknown, field: string): AgentWorkspace => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+      throw new Refusal('bad_request', `${field} must be { projectId, worktreeId? } or { cwd }`);
+    }
+    only(value, ['projectId', 'worktreeId']);
+    const { projectId, worktreeId } = value as { projectId?: unknown; worktreeId?: unknown };
+    return {
+      projectId: text(projectId, `${field}.projectId`),
+      ...(worktreeId !== undefined ? { worktreeId: text(worktreeId, `${field}.worktreeId`) } : {}),
+    };
+  };
+
+  /** A setup command as a client gives it: its form only. */
+  const checkSetupShape = (value: unknown): void => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Refusal('bad_request', 'setup must be { command, args? }');
+    only(value, ['command', 'args']);
+    const { command, args } = value as { command?: unknown; args?: unknown };
+    text(command, 'setup.command');
+    if (args !== undefined && (!Array.isArray(args) || args.some((arg) => typeof arg !== 'string'))) {
+      throw new Refusal('bad_request', 'setup.args must be a list of strings');
+    }
+  };
+
   /** An optional kind of adapter a client names. */
   const kindOf = (value: unknown): string | undefined => (value === undefined ? undefined : text(value, 'adapter'));
 
@@ -214,11 +238,62 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         if (typeof command.taskId !== 'number') throw new Refusal('bad_request', 'taskId must be a number');
         return engine.cancelTask(command.taskId).then((task) => ({ type: command.type, task }));
       case 'agent.add': {
-        const { adapter, cwd, ...spec } = command.agent;
+        if (typeof command.agent !== 'object' || command.agent === null) throw new Refusal('bad_request', 'agent.add needs an agent');
+        const { adapter, cwd, workspace, ...spec } = command.agent;
         const make = Object.hasOwn(options.adapters, adapter) ? options.adapters[adapter] : undefined;
         if (!make) throw new Refusal('rejected', `unknown adapter ${shown(adapter)}`);
-        engine.addAgent({ ...spec, adapter: make(), cwd: resolve(options.baseDir ?? '.', cwd ?? '.') });
+        if (cwd !== undefined) text(cwd, 'agent.cwd');
+        if (workspace !== undefined) checkWorkspace(workspace, 'agent.workspace');
+        // The base directory is the default of an agent of a folder of its own only: one of a registered place
+        // (given, or the one the engine knows it by) works in that place's folder.
+        const placed = workspace !== undefined || (cwd === undefined && engine.agentRecord(spec.name)?.workspace !== undefined);
+        engine.addAgent({
+          ...spec,
+          adapter: make(),
+          ...(workspace !== undefined ? { workspace } : {}),
+          ...(cwd !== undefined ? { cwd: resolve(options.baseDir ?? '.', cwd) } : placed ? {} : { cwd: resolve(options.baseDir ?? '.') }),
+        });
         return { type: command.type };
+      }
+      case 'project.add': {
+        only(command, ['type', 'root', 'title', 'setup']);
+        const root = resolve(options.baseDir ?? '.', text(command.root, 'root'));
+        if (command.title !== undefined) text(command.title, 'title');
+        if (command.setup !== undefined) checkSetupShape(command.setup);
+        const project = engine.addProject({
+          root,
+          ...(command.title !== undefined ? { title: command.title } : {}),
+          ...(command.setup !== undefined ? { setup: command.setup } : {}),
+        });
+        return { type: command.type, project };
+      }
+      case 'project.update': {
+        only(command, ['type', 'id', 'title', 'setup']);
+        const id = text(command.id, 'id');
+        if (command.title !== undefined) text(command.title, 'title');
+        if (command.setup !== undefined && command.setup !== null) checkSetupShape(command.setup);
+        const project = engine.updateProject(id, {
+          ...(command.title !== undefined ? { title: command.title } : {}),
+          ...(command.setup !== undefined ? { setup: command.setup } : {}),
+        });
+        return { type: command.type, project };
+      }
+      case 'project.remove':
+        only(command, ['type', 'id']);
+        return { type: command.type, project: engine.removeProject(text(command.id, 'id')) };
+      case 'agent.moveWorkspace': {
+        only(command, ['type', 'name', 'expected', 'target']);
+        const name = text(command.name, 'name');
+        const place = (value: unknown, field: string): AgentWorkspace | { cwd: string } => {
+          if (typeof value === 'object' && value !== null && 'cwd' in value) {
+            only(value, ['cwd']);
+            return { cwd: resolve(options.baseDir ?? '.', text((value as { cwd: unknown }).cwd, `${field}.cwd`)) };
+          }
+          return checkWorkspace(value, field);
+        };
+        const expected = place(command.expected, 'expected');
+        const target = place(command.target, 'target');
+        return engine.moveAgentWorkspace(name, expected, target).then((agent) => ({ type: command.type, agent }));
       }
       case 'agent.remove':
         if (!engine.removeAgent(command.name)) throw new Refusal('rejected', `unknown agent ${shown(command.name)}`);
@@ -290,7 +365,8 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         if (typeof command.agent !== 'object' || command.agent === null) {
           throw new Refusal('bad_request', 'agent.fork needs an agent with at least a name');
         }
-        const { adapter, cwd, ...spec } = command.agent;
+        const { adapter, cwd, workspace, ...spec } = command.agent;
+        if (workspace !== undefined) checkWorkspace(workspace, 'agent.workspace');
         // Without one, the origin's adapter: what it knows of the conversation (Codex's token totals) carries over.
         const make =
           adapter === undefined ? undefined : Object.hasOwn(options.adapters, adapter) ? options.adapters[adapter] : undefined;
@@ -300,6 +376,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
           name: text(spec.name, 'agent.name'),
           ...(make ? { adapter: make() } : {}),
           ...(cwd !== undefined ? { cwd: resolve(options.baseDir ?? '.', text(cwd, 'agent.cwd')) } : {}),
+          ...(workspace !== undefined ? { workspace } : {}),
         });
         return { type: command.type };
       }

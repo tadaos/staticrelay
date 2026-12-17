@@ -146,7 +146,7 @@ O arquivo usado por `strelay run` e `strelay serve`:
 | `name` | Nome único; letras, números, `_` e `-`. É como os outros agentes o chamam. |
 | `adapter` | `claude` ou `codex`. |
 | `role` | O que o agente faz. Ele e os seus pares leem. |
-| `cwd` | Pasta de trabalho, relativa ao config. |
+| `cwd` | Pasta de trabalho, relativa ao config. Ignorada para um agente que o estado conhece num lugar cadastrado (veja [Projetos](#projetos-e-pastas-dos-agentes)). |
 | `model` | Modelo, no nome que o CLI aceita. Padrão: o do CLI. |
 | `peers` | Com quem pode falar. Padrão: todos, mais `user`. |
 | `mode` | O que pode fazer sem perguntar: `approval-required`, `auto-accept-edits`, `auto` ou `full-access` (veja [Modos](#modos)). Padrão: as opções do adaptador decidem. |
@@ -693,9 +693,30 @@ Um motor de versão anterior abre o arquivo, mas ao recriar o agente descarta `c
 
 **Trocar o adaptador de um agente.** `agent.update { name, adapter }` (`updateAgent(nome, { adapter })`, com o objeto adaptador) passa o agente a outro CLI a partir do próximo turno. A conversa em que ele estava fica no histórico (com o tipo antigo, então `session.switch` para ela é recusado enquanto o agente estiver no outro tipo) e o agente começa uma conversa nova no CLI novo, com a anterior como contexto pendente; se ele não tinha conversa, um contexto pendente que já tinha fica. O processo do CLI antigo é fechado, e o novo só abre depois de ele sair (a mesma espera de sempre, pelo nome do agente). As opções do adaptador antigo são descartadas (valem só as dadas na mesma chamada, sem as chaves `null`), `model` volta ao padrão se não for dado, e `mode`, `interaction`, `role`, `peers`, `mcpServers`, `userMcp` e `tools` ficam (os três últimos também podem ser dados na mesma chamada). O adaptador novo confere a configuração que o agente vai ter: os servidores e as ferramentas pelas capacidades dele (`capabilities.mcp`, `toolDeny`), depois o `checkSpec`; se recusa, nada muda, e a recusa diz o motivo. `tools.deny` na forma `mcp:servidor:ferramenta` vale em qualquer CLI; um nome nativo de um CLI (`Bash` do Claude, por exemplo) só passa se o adaptador novo o aceitar. As capacidades do agente passam a ser as do adaptador novo, o `status` recomeça (só `modelKnown`/`effortKnown`, pelo catálogo do tipo novo, se houver), e a lista de comandos passa a ser a de outro agente do tipo novo, ou vazia, até o CLI novo listar os seus. Recusado no meio de um turno (`rejected`, como hoje), para um agente filho (a configuração dele é a do pai) e para um agente com filhos. Um `adapter` do mesmo tipo não troca nada além do objeto: a conversa continua.
 
+## Projetos e pastas dos agentes
+
+Um agente trabalha numa pasta. Ela pode ser **uma pasta própria** (`cwd`, como sempre foi) ou **um lugar cadastrado**: a raiz de um projeto, ou um worktree gerenciado dele. Nada muda para quem só usa `cwd`.
+
+**Projeto.** Registro `project { id, title, root, setup?, removed? }`. `root` é uma pasta que já existe, guardada na forma canônica (absoluta, com links e junções resolvidos e a caixa que o disco tem); `id` é feito pelo motor. Os dois nunca mudam. O título padrão é o nome da pasta. `setup` é o comando que prepara um worktree novo, quando pedido (veja adiante). Uma pasta sem Git serve como projeto: os agentes trabalham nela; só os worktrees exigem Git. Duas raízes ativas iguais, por qualquer caminho (uma junção, um link, outra caixa no Windows), são recusadas. Remover um projeto põe `removed: true` e não apaga nada: nem a pasta, nem o registro, nem o histórico. A remoção é recusada enquanto algum agente, removido inclusive, estiver vinculado a ele.
+
+| Comando do servidor | Método do `Engine` | O que faz |
+|---|---|---|
+| `project.add { root, title?, setup? }` | `addProject({ root, title?, setup? })` | Cadastra a pasta. O servidor resolve `root` relativo a `baseDir`; a biblioteca, à pasta corrente. Devolve `{ project }`. |
+| `project.update { id, title?, setup? }` | `updateProject(id, { title?, setup? })` | Muda o título ou o comando de setup; `setup: null` o tira. `root` é recusado. |
+| `project.remove { id }` | `removeProject(id)` | `removed: true`, se nenhum agente está nele. |
+| `agent.moveWorkspace { name, expected, target }` | `moveAgentWorkspace(nome, esperado, destino)` | Move um agente (veja abaixo). Devolve `{ agent }`. |
+
+`setup` é `{ command, args? }`: um programa e seus argumentos, nunca uma linha de shell. Um script do Node vai como `{ "command": "node", "args": ["scripts/setup.mjs"] }`; outro, com o interpretador que ele precisa.
+
+**Agente num projeto.** `agent.add { agent: { name, adapter, workspace: { projectId } } }` (`addAgent({ ..., workspace })`) põe o agente na raiz do projeto: `AgentRecord.workspace` diz o lugar e `AgentRecord.cwd` continua sendo a pasta efetiva. `workspace` e `cwd` não vão juntos. Um agente que o estado conhece mantém o lugar que tinha quando é adicionado de novo sem dizer onde (inclusive pelo `strelay serve`, ao subir, e por `agent.restore`); com uma `cwd` igual à pasta do lugar também, e com uma `cwd` de outra pasta é recusado, com a indicação de `agent.moveWorkspace`. O servidor e a CLI só aplicam a pasta padrão (`baseDir`, a pasta do config) a agentes de pasta própria; um agente do config que o estado conhece num lugar cadastrado fica nele (a CLI avisa que ignorou o `cwd` do config). A pasta da sessão sai do lugar, pelo cadastro, na hora de abrir: se a raiz sumiu (pasta apagada, disco desmontado), o turno é recusado dizendo isso, nenhum CLI sobe, e a mensagem seguinte tenta de novo. A cópia de um agente da raiz (`agent.fork` sem pasta nem lugar) fica na mesma raiz, e um filho criado por `delegate` também.
+
+**Mover.** `agent.moveWorkspace { name, expected, target }`: `expected` é onde o agente tem de estar e `target`, para onde vai; os dois são `{ projectId, worktreeId? }` ou `{ cwd }` (pasta própria, que precisa existir; o servidor a resolve relativa a `baseDir`). O motor confere `expected` no começo e de novo no fim. Um agente no motor precisa estar sem turno, sem mensagem na fila e sem tarefa delegada em andamento. Do começo ao fim do movimento ele fica reservado: mensagens a ele são recusadas, e `session.reset`, `session.switch`, `agent.update` e outro movimento também. Se a pasta muda, o processo do agente é fechado e a pasta só troca depois de confirmada a saída dele (a mesma espera da troca de conversa: prazo de graça, morte da árvore, até 5 s); se ele não sai, nada muda e o movimento é recusado. Um agente removido, ou só do estado, pode ser movido sem ser restaurado: é assim que ele libera o projeto.
+
+**Conversa e pasta.** Quando a pasta muda de verdade, o próximo turno começa uma conversa nova, como num `session.reset`: a anterior fica no histórico, uma bifurcação pendente é abandonada e a leitura do contexto (`status.context`) sai; um contexto pendente (`contextFrom`) fica. Mudar só o vínculo, com a mesma pasta (da pasta própria para o projeto cuja raiz ela é, por exemplo), mantém a conversa e o processo. O registro da conversa ganha `cwd` (a pasta em que ela rodou) quando o CLI a informa a um agente de lugar cadastrado, e a conversa de que um agente sai num movimento também. Uma conversa com `cwd` só continua nessa pasta: `session.switch` para ela de outra pasta é recusado, um `agent.add` com o nome do agente noutra pasta começa uma conversa nova, e uma bifurcação nativa dela para outra pasta é recusada (o Claude guarda as conversas por pasta). Uma conversa sem `cwd` (de antes desta versão) continua como antes num agente de pasta própria; um agente de lugar cadastrado só a retoma se a pasta que ele tinha é a do lugar.
+
 ## Estado e eventos
 
-Tudo o que o motor sabe são registros de dez tipos:
+Tudo o que o motor sabe são registros de onze tipos:
 
 | Tipo | O que é | Estados |
 |---|---|---|
@@ -709,6 +730,7 @@ Tudo o que o motor sabe são registros de dez tipos:
 | `task` | Uma tarefa entregue a um agente (veja [Tarefas](#tarefas-e-agentes-filhos)). | `running` → `completed`, `failed`, `interrupted` ou `cancelled`; `delivered` |
 | `schedule` | Uma mensagem agendada (veja [Agendamentos](#agendamentos)). | `enabled`, `lastStatus`, `removed` |
 | `models` | Os modelos que o CLI de um tipo de adaptador oferece (veja [Modelos](#modelos)). | trocado quando a lista muda |
+| `project` | Uma pasta cadastrada (veja [Projetos](#projetos-e-pastas-dos-agentes)). | `removed` |
 
 - **Evento:** cada mudança gera `{ seq, ts, type, record }` com o registro inteiro depois da mudança, gravado na mesma transação. Aplicar o mesmo evento duas vezes não causa dano.
 - **Ordem:** `seq` cresce de um em um no motor inteiro, inclusive entre reinícios, e os ouvintes (`engine.on`) recebem nessa ordem.
@@ -799,7 +821,7 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 | `task.start { to, text, outputSchema? }` | O usuário entrega uma tarefa a um agente. A resposta é `{ taskId, messageId }`; o resultado fica no registro `task`. Com `outputSchema`, a saída estruturada também (`TaskRecord.output`; veja [Saída estruturada](#saída-estruturada)). |
 | `task.cancel { taskId }` | Para uma tarefa. A resposta chega quando ela terminou: `{ task }`, como terminou. |
 | `agent.resume { name }` | Solta a fila retida de um agente. |
-| `agent.add { agent }` | Cria um agente; `agent` tem os campos do config, `mode`, `interaction`, `mcpServers`, `userMcp` e `tools` inclusive. |
+| `agent.add { agent }` | Cria um agente; `agent` tem os campos do config, `mode`, `interaction`, `mcpServers`, `userMcp` e `tools` inclusive, e `workspace` (a raiz de um projeto, no lugar de `cwd`). |
 | `agent.remove { name }` | Remove um agente; a conversa fica guardada. |
 | `agent.setPeers { name, peers }` | Muda com quem ele fala; `null` para todos. |
 | `agent.update { name, model?, role?, options?, mode?, interaction?, autoCompact?, mcpServers?, userMcp?, tools?, adapter? }` | Muda como o agente roda a partir do próximo turno; a conversa fica. Um modo que não existe, ou servidores e ferramentas que não passam, são recusados (`rejected`). Mudar só `autoCompact` não reabre o processo. Um campo desconhecido é ignorado. `adapter` (o nome de um adaptador do servidor) passa o agente a outro CLI, numa conversa nova que recebe a anterior como contexto: veja [Contexto entre conversas](#contexto-entre-conversas). |
@@ -815,6 +837,8 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 | `schedule.remove { scheduleId }` | Tira um agendamento. |
 | `schedule.run { scheduleId }` | Roda um agendamento agora. |
 | `turn.continue { agent? }` | Continua o último turno que um reinício cortou, de um agente ou de todos. A resposta é `{ messageIds }`. Veja [Continuação](#continuação-depois-de-um-reinício). |
+| `project.add { root, title?, setup? }` / `project.update { id, title?, setup? }` / `project.remove { id }` | Cadastro de projetos; a resposta é `{ project }`. Veja [Projetos](#projetos-e-pastas-dos-agentes). |
+| `agent.moveWorkspace { name, expected, target }` | Move um agente de pasta ou de lugar cadastrado; a resposta é `{ agent }`. |
 | `models.refresh { adapter }` | Sobe o CLI do adaptador que o servidor conhece por esse nome só para ler os modelos, grava o catálogo e responde `{ models }`. Adaptador desconhecido, sem `listModels`, ou CLI que falha: `rejected`. Veja [Modelos](#modelos). |
 
 **Erros:** `unauthorized`, `incompatible` (o cliente fala outra versão do protocolo; o texto traz as duas), `bad_request`, `rejected` (o motor recusou: agente desconhecido, nome em uso, limite de turnos) e `already_settled` (o pedido já foi respondido, por este ou por outro cliente, ou expirou; ou a mensagem não está mais na fila, ou está entrando num turno).
@@ -924,6 +948,7 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 | `restoreAgent(nome, adaptador)` / `forkAgent(de, spec)` | Trazem de volta um agente removido e criam um com a cópia da conversa de outro (nativa ou portátil); lançam erro com o motivo quando recusam. |
 | `sendContext(de, para)` / `clearContext(nome)` / `contextOf(nome, opções?)` | Contexto pendente e transcrição de uma conversa. Veja [Contexto entre conversas](#contexto-entre-conversas). |
 | `agentRecord(nome)` | O registro de um agente, no motor, removido ou de uma execução anterior. |
+| `addProject(...)` / `updateProject(id, ...)` / `removeProject(id)` / `moveAgentWorkspace(nome, esperado, destino)` | Projetos e a pasta dos agentes (veja [Projetos](#projetos-e-pastas-dos-agentes)); lançam erro (ou rejeitam) com o motivo quando recusam. |
 | `on(ouvinte)` | Recebe os eventos, em ordem, depois da operação que os causou; devolve a função que cancela. |
 | `onDelta(ouvinte)` | Recebe os pedaços de texto; devolve a função que cancela. |
 | `snapshot()` / `eventsAfter(seq)` / `pruneEvents(n)` | Estado, eventos perdidos e poda do log. |
