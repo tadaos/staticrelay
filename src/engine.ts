@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { startBridge, type Bridge, type BridgeCaller, type DelegateRequest } from './bridge.ts';
 import { checkSchema, MAX_OUTPUT_BYTES, validate, type JsonSchema } from './schema.ts';
 import { cleanModels, knownFlags } from './models.ts';
+import { checkLabel, checkPermissions, CLIENT_ID, MAX_PAIRED_CLIENTS } from './clients.ts';
 import { Store, type InternalChange, type Migration } from './store.ts';
 import {
   EnvironmentProblem,
@@ -29,6 +30,9 @@ import {
   type Attachment,
   type MessageAttachment,
   type TurnAttachment,
+  type ClientPermission,
+  type PairedClient,
+  type StoredPairedClient,
   type ConversationRecord,
   type ConversationRef,
   type InteractionMode,
@@ -734,7 +738,17 @@ const RETRY_REMOVAL_MS = 10 * 60_000;
 /** Takes an attachment out of the pending ones in the state. */
 const unpend = (id: string): InternalChange => ({ type: 'pending_attachment', id });
 
-const isCommand = (text: string) => /^\/\S/.test(text);
+/** A paired device as clients see it: a copy, without its digest. */
+const publicClient = (client: StoredPairedClient): PairedClient => ({
+  id: client.id,
+  ...(client.label !== undefined ? { label: client.label } : {}),
+  permissions: [...client.permissions],
+  createdAt: client.createdAt,
+  expiresAt: client.expiresAt,
+});
+
+/** A text of the user that runs a command of the agent's CLI instead of being a message. */
+export const isCommand = (text: string) => /^\/\S/.test(text);
 
 /** Pieces of text are gathered and handed on at most this often. */
 const DELTA_INTERVAL_MS = 50;
@@ -863,6 +877,12 @@ export class Engine {
   private readonly probes = new Map<string, Promise<AgentModel[]>>();
   /** What stops each of them; `stop()` aborts them all. */
   private readonly probeStops = new Set<AbortController>();
+  /** The paired devices, as stored, by id. */
+  private readonly paired = new Map<string, StoredPairedClient>();
+  /** Told the id of a paired device whose record changed or went (the server). */
+  private readonly pairedListeners = new Set<(id: string) => void>();
+  /** Told once, when a stop begins (the server). */
+  private readonly stopListeners = new Set<() => void>();
 
   constructor(options: EngineOptions = {}) {
     this.options = {
@@ -901,6 +921,9 @@ export class Engine {
       this.nextUse = Math.max(this.nextUse, (record.used ?? 0) + 1);
     }
     for (const record of this.store.all<ModelsRecord>('models')) this.catalogs.set(record.adapter, record);
+    for (const record of this.store.all<StoredPairedClient>('paired_client')) {
+      if (typeof record?.id === 'string') this.paired.set(record.id, record);
+    }
     this.recovered = this.recover();
     this.loadAttachments();
   }
@@ -1456,6 +1479,15 @@ export class Engine {
 
   private async shutDown(): Promise<void> {
     this.stopped = true;
+    for (const listener of [...this.stopListeners]) {
+      try {
+        listener();
+      } catch {
+        // Whoever listens closes its own things; the stop goes on.
+      }
+    }
+    this.stopListeners.clear();
+    this.pairedListeners.clear();
     // One cap for the whole stop, from now: no grace, no wait already under way, adds to it.
     const deadline = Date.now() + this.exitCapMs;
     for (const giveUp of [...this.haltListeners]) giveUp();
@@ -1713,6 +1745,132 @@ export class Engine {
       ...(sessionId ? this.conversationChanges(checked, sessionId, {}) : []),
       ...(borrowed ? [{ type: 'commands' as const, record: { agent: spec.name, commands: borrowed.commands } }] : []),
     ];
+  }
+
+  /**
+   * The devices paired with the server (see `startServer`'s `remote`), without
+   * what stands in for their credentials. One whose credential expired stays
+   * listed until a new pairing clears it.
+   */
+  pairedClients(): PairedClient[] {
+    return [...this.paired.values()].map(publicClient);
+  }
+
+  /** @internal The stored record of a paired device, digest included: for the server only. */
+  pairedClientRecord(id: string): StoredPairedClient | undefined {
+    return this.paired.get(id);
+  }
+
+  /**
+   * Stores a paired device. The server makes the record when a device redeems
+   * a pairing code; the credential itself is never given, only its SHA-256.
+   * Records whose credential expired by `createdAt` go in the same write. Throws
+   * with the reason when the record does not pass, the id is in use, or there
+   * are already 64 devices whose credential is valid; with the `StateFailure`
+   * when the write failed.
+   */
+  addPairedClient(record: StoredPairedClient): PairedClient {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    const { id, label, createdAt, expiresAt, tokenDigest } = record ?? {};
+    if (typeof id !== 'string' || !CLIENT_ID.test(id)) throw new Error('the id of a paired device must be 16 bytes in base64url');
+    if (this.paired.has(id)) throw new Error(`a paired device with the id ${id} already exists`);
+    if (!Number.isSafeInteger(createdAt) || !Number.isSafeInteger(expiresAt) || expiresAt <= createdAt) {
+      throw new Error('createdAt and expiresAt must be whole milliseconds, expiresAt after createdAt');
+    }
+    if (typeof tokenDigest !== 'string' || !/^[0-9a-f]{64}$/.test(tokenDigest)) {
+      throw new Error('tokenDigest must be a SHA-256 in hex');
+    }
+    const stored: StoredPairedClient = {
+      id,
+      ...(label !== undefined ? { label: checkLabel(label) } : {}),
+      permissions: checkPermissions(record.permissions),
+      createdAt,
+      expiresAt,
+      tokenDigest,
+    };
+    const expired = [...this.paired.values()].filter((client) => client.expiresAt <= createdAt);
+    if (this.paired.size - expired.length >= MAX_PAIRED_CLIENTS) {
+      throw new Error(`there are already ${MAX_PAIRED_CLIENTS} paired devices; revoke one first`);
+    }
+    this.write([], [
+      ...expired.map((client): InternalChange => ({ type: 'paired_client', id: client.id })),
+      { type: 'paired_client', id, record: stored },
+    ]);
+    if (this.failed) throw this.failed;
+    for (const client of expired) {
+      this.paired.delete(client.id);
+      this.pairedChanged(client.id);
+    }
+    this.paired.set(id, stored);
+    return publicClient(stored);
+  }
+
+  /**
+   * Replaces what a paired device may do. Its connections are closed, so that
+   * it authenticates again under the new permissions. Undefined for a device
+   * the engine does not know; throws when the permissions do not pass.
+   */
+  setPairedClientPermissions(id: string, permissions: ClientPermission[]): PairedClient | undefined {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    const known = this.paired.get(id);
+    if (!known) return undefined;
+    const stored: StoredPairedClient = { ...known, permissions: checkPermissions(permissions) };
+    this.write([], [{ type: 'paired_client', id, record: stored }]);
+    if (this.failed) throw this.failed;
+    this.paired.set(id, stored);
+    this.pairedChanged(id);
+    return publicClient(stored);
+  }
+
+  /** Takes a paired device's access away; its connections are closed. False if the engine does not know it. */
+  revokePairedClient(id: string): boolean {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    if (!this.paired.has(id)) return false;
+    this.write([], [{ type: 'paired_client', id }]);
+    if (this.failed) throw this.failed;
+    this.paired.delete(id);
+    this.pairedChanged(id);
+    return true;
+  }
+
+  /**
+   * @internal Told the id of a paired device whose record changed or went,
+   * after the write, outside the operation that did it. For the server.
+   */
+  onPairedClientChange(listener: (id: string) => void): () => void {
+    this.pairedListeners.add(listener);
+    return () => this.pairedListeners.delete(listener);
+  }
+
+  /**
+   * @internal Told once, as a stop begins (a failed write's included): whatever
+   * admits requests for the engine stops admitting them. Must not wait on the
+   * stop. Told at once, outside the call, when the engine already stopped.
+   */
+  onStop(listener: () => void): () => void {
+    if (this.stopped) {
+      queueMicrotask(listener);
+      return () => {};
+    }
+    this.stopListeners.add(listener);
+    return () => this.stopListeners.delete(listener);
+  }
+
+  private pairedChanged(id: string): void {
+    queueMicrotask(() => {
+      for (const listener of [...this.pairedListeners]) {
+        try {
+          listener(id);
+        } catch {
+          // The server's own business.
+        }
+      }
+    });
+  }
+
+  /** @internal The kind of a pending request; undefined when none with this id is pending. */
+  pendingRequestKind(id: number): RequestRecord['kind'] | undefined {
+    return this.requests.get(id)?.record.kind;
   }
 
   /**
