@@ -116,7 +116,16 @@ function shortened(entry: Entry, room: number): string | undefined {
 }
 
 function messageEntry(message: MessageRecord): Entry {
-  const kind = message.kind === 'task' ? ' (a task)' : message.kind === 'task_result' ? ' (results of delegated tasks)' : '';
+  const kind =
+    message.kind === 'task'
+      ? ' (a task)'
+      : message.kind === 'task_result'
+        ? ' (results of delegated tasks)'
+        : message.kind === 'scheduled'
+          ? ' (a scheduled message)'
+          : message.kind === 'continuation'
+            ? ' (to go on after a restart)'
+            : '';
   const attached = message.attachments?.length
     ? `\n[attached, not included: ${message.attachments.map((a) => JSON.stringify(oneLine(a.name, 120))).join(', ')}]`
     : '';

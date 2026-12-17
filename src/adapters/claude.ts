@@ -9,6 +9,7 @@ import {
   type AgentCommand,
   type AgentModel,
   type AgentSession,
+  type BackgroundTask,
   type ListModelsOptions,
   type FileChange,
   type InteractionMode,
@@ -210,6 +211,27 @@ function listedModels(info: Record<string, unknown>): AgentModel[] | undefined {
   );
 }
 
+/** Most background tasks passed on, and characters of a description: what the CLI says is not to be trusted. */
+const MAX_BACKGROUND = 32;
+const BACKGROUND_DESCRIPTION = 200;
+
+/** The tasks of a "background_tasks_changed" line, as the engine takes them. */
+function backgroundOf(raw: unknown): BackgroundTask[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((task): BackgroundTask[] => {
+    const entry = task as { task_id?: unknown; task_type?: unknown; description?: unknown };
+    if (typeof entry?.task_id !== 'string' || !entry.task_id) return [];
+    const type = String(entry.task_type ?? '');
+    const kind = type === 'local_bash' ? 'command' : /agent/.test(type) ? 'subagent' : 'other';
+    const description = typeof entry.description === 'string' ? entry.description.slice(0, BACKGROUND_DESCRIPTION) : undefined;
+    return [{ id: entry.task_id.slice(0, 100), kind, ...(description ? { description } : {}) }];
+  }).slice(0, MAX_BACKGROUND);
+}
+
+/** What the next turn says of a turn the CLI took by itself. */
+const ownTurnNotice = (said: string) =>
+  `A task in the background ended and the agent worked on it by itself between turns; the engine kept no turn of that. It said: ${said.length > 2000 ? `${said.slice(0, 2000)}…` : said}`;
+
 function blockText(content: unknown): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
@@ -372,6 +394,7 @@ export class ClaudeAdapter implements AgentAdapter {
     streaming: true, // --include-partial-messages
     usage: true, // usage of the result line
     steer: true, // a user message written during the turn; only on CLIs that report its lifecycle
+    background: true, // system lines "background_tasks_changed" (Claude Code 2.1.346)
     models: true, // `models` of the answer to `initialize`
     // image blocks (gif, jpeg, png, webp) and document blocks (PDF) in base64, also in a steered message
     attachments: { images: true, files: ['application/pdf'], steer: true },
@@ -599,6 +622,8 @@ export class ClaudeAdapter implements AgentAdapter {
       spent: { costUsd?: number; usage?: TokenUsage };
       /** Withdraws the requests made in the turn once it ended: no answer to them may count. */
       withdraw: AbortController;
+      /** Not written yet: the CLI is in a turn of its own, and the message waits for it to end. */
+      held?: boolean;
     }
     interface Steer {
       /** The engine's id for it. */
@@ -620,6 +645,16 @@ export class ClaudeAdapter implements AgentAdapter {
     let alive = true;
     /** The CLI reports the cost of the whole process; turns get the difference. */
     let totalCost = 0;
+    /**
+     * A turn the CLI began by itself, between ours: a task in the background ended and
+     * it told the model (Claude Code 2.1.346: a task_notification line, then an init line,
+     * and a result with origin "task-notification" that answers no message). Its lines are
+     * not a turn of the engine's: they are kept out of ours, and its answer goes, as a
+     * warning, at the start of the next turn. A message of ours waits for it to end.
+     */
+    let own: { text: string; waiting: Array<() => void> } | undefined;
+    /** Answers of the CLI's own turns, for the next turn of ours to say. */
+    const ownAnswers: string[] = [];
     let nextRequest = 1;
     /** Latest quota report of the CLI. */
     let rateLimit: RateLimitInfo | undefined;
@@ -644,8 +679,19 @@ export class ClaudeAdapter implements AgentAdapter {
       queries.set(request_id, onAnswer);
       child.write({ type: 'control_request', request_id, request: { subtype } });
     };
-    const readContext = () =>
+    /** Readings of the context asked for, and turns begun: an answer older than either says nothing of now. */
+    let contextAsked = 0;
+    let turnsBegun = 0;
+    /**
+     * Asks how full the context is, after a turn. Only the answer to the latest
+     * question, and only before another turn begins, is passed on: a late one
+     * would pass for the reading of a turn it does not belong to.
+     */
+    const readContext = () => {
+      const asked = ++contextAsked;
+      const begun = turnsBegun;
       query('get_context_usage', (usage) => {
+        if (asked !== contextAsked || begun !== turnsBegun) return;
         if (typeof usage.totalTokens !== 'number') return;
         input.onStatus?.({
           context: {
@@ -654,6 +700,7 @@ export class ClaudeAdapter implements AgentAdapter {
           },
         });
       });
+    };
 
     /** Modes are reported in the shared terms only when the engine gave them. */
     const managed = input.mode !== undefined || input.interaction !== undefined;
@@ -739,10 +786,10 @@ export class ClaudeAdapter implements AgentAdapter {
      * The turn ends without an answer; what its parts already spent still counts,
      * and a part that already failed or was interrupted says how it ended.
      */
-    const fail = (text: string, failure: TurnFailure) => {
+    const fail = (text: string, failure: TurnFailure, undelivered?: boolean) => {
       const first = turn?.partial?.isError ? turn.partial : undefined;
       settle({
-        ...(first ?? { sessionId, text, isError: true, failure }),
+        ...(first ?? { sessionId, text, isError: true, failure, ...(undelivered ? { undelivered } : {}) }),
         costUsd: turn?.spent.costUsd,
         usage: turn?.spent.usage,
       });
@@ -875,20 +922,63 @@ export class ClaudeAdapter implements AgentAdapter {
             state?: string;
             user_message_uuids?: string[];
             user_message_uuid?: string;
+            origin?: { kind?: string };
+            tasks?: unknown;
           };
+
+          if (line.type === 'system' && line.subtype === 'background_tasks_changed') {
+            input.onBackground?.(backgroundOf(line.tasks));
+            return;
+          }
+          // A turn of ours is one only once its prompt is written: one reserved behind the CLI's own work has
+          // nothing in the CLI yet, and what comes meanwhile is that work's.
+          const ours = turn && !turn.held ? turn : undefined;
+          if (line.type === 'system' && line.subtype === 'task_notification' && !ours) own ??= { text: '', waiting: [] };
+          // Only the result of the CLI's own work (its origin says so) ends it, whatever else comes meanwhile.
+          if (line.type === 'result' && line.origin?.kind === 'task-notification') {
+            // Its cost is not the next turn's.
+            totalCost = line.total_cost_usd ?? totalCost;
+            const said = line.result || own?.text || '';
+            if (said) ownAnswers.push(said);
+            const waiting = own?.waiting ?? [];
+            own = undefined;
+            for (const go of waiting) go();
+            return;
+          }
+          if (own && !ours) {
+            if (line.type === 'assistant') {
+              for (const block of line.message?.content ?? []) if (block.type === 'text' && block.text) own.text = block.text;
+              return;
+            }
+            // A late result of an earlier turn ends nothing, and no turn of the engine is there to carry anything.
+            if (line.type === 'result' || line.type === 'user' || line.type === 'stream_event') return;
+            if (line.type === 'control_request' && line.request?.subtype === 'can_use_tool') {
+              if (!shut) {
+                child.write({
+                  type: 'control_response',
+                  response: {
+                    request_id: line.request_id,
+                    subtype: 'success',
+                    response: { behavior: 'deny', message: 'No turn is running: work the agent does by itself between turns cannot ask.' },
+                  },
+                });
+              }
+              return;
+            }
+          }
 
           // A result says which messages it answers (Claude Code 2.1.346: every one, /clear's
           // included). One that names messages, none of them this turn's, is a late one of an
           // earlier turn: it neither ends this turn nor changes its conversation. Its cost is
           // left in the CLI's running total, so the next result of the process counts it.
           // A result that names none (an older CLI) cannot be told apart and counts as this turn's.
-          if (line.type === 'result' && turn) {
+          if (line.type === 'result' && ours) {
             const named = line.user_message_uuids?.length
               ? line.user_message_uuids
               : line.user_message_uuid
                 ? [line.user_message_uuid]
                 : [];
-            const mine = turn;
+            const mine = ours;
             if (named.length && !named.some((uuid) => uuid === mine.uuid || mine.steers.has(uuid))) return;
           }
 
@@ -898,10 +988,10 @@ export class ClaudeAdapter implements AgentAdapter {
             (line.type === 'system' && line.subtype === 'init') || line.type === 'conversation_reset' || line.type === 'result';
           // Only a line of the turn in progress changes it: a late one between turns says nothing.
           // A copy being made never reports the conversation it copies as its own.
-          if (switches && turn && line.session_id && line.session_id !== sessionId && line.session_id !== input.forkFrom) {
+          if (switches && ours && line.session_id && line.session_id !== sessionId && line.session_id !== input.forkFrom) {
             sessionId = line.session_id;
             // Told before anything else of the line: even a turn this line ends keeps its conversation.
-            turn?.onEvent({ type: 'session', sessionId });
+            ours.onEvent({ type: 'session', sessionId });
           }
 
           if (line.type === 'rate_limit_event') {
@@ -974,7 +1064,7 @@ export class ClaudeAdapter implements AgentAdapter {
           if (line.type === 'control_request') {
             const write = (response: Record<string, unknown>) =>
               child.write({ type: 'control_response', response: { request_id: line.request_id, ...response } });
-            const asking = turn;
+            const asking = ours;
             /**
              * The one way an answer goes to the CLI: only while the session is open and the turn
              * the request came in is still the one running. True when it went.
@@ -1011,9 +1101,9 @@ export class ClaudeAdapter implements AgentAdapter {
             return;
           }
   
-          if (!turn) return;
+          if (!ours) return;
           // The turn this line belongs to, held for the whole line: what it emits cannot take it away midway.
-          const now = turn;
+          const now = ours;
   
           if (line.type === 'stream_event') {
             const event = line.event ?? {};
@@ -1133,6 +1223,8 @@ export class ClaudeAdapter implements AgentAdapter {
               isError,
               failure,
               interrupted: interrupted || undefined,
+              // The CLI could not resume the conversation, at its start: the prompt never reached the model.
+              ...(line.startup_failure_reason === 'resume_target_not_found' ? { undelivered: true } : {}),
             };
             const current = now;
             if (costUsd !== undefined) current.spent.costUsd = (current.spent.costUsd ?? 0) + costUsd;
@@ -1189,7 +1281,9 @@ export class ClaudeAdapter implements AgentAdapter {
       // A CLI too old to fork: neither this copy nor any other can be made with it.
       const cannotFork = input.forkFrom !== undefined && /unknown option.*fork-session/i.test(detail);
       if (cannotFork) input.onCapabilities?.({ fork: false });
-      fail(detail, { kind: 'transport', sessionReusable: !cannotFork && !/No conversation found/i.test(detail) });
+      // A conversation (or copy) the CLI refused at its start: no prompt reached the model.
+      const refused = cannotFork || /No conversation found/i.test(detail);
+      fail(detail, { kind: 'transport', sessionReusable: !refused }, refused);
     };
     child.closed.then(
       ({ code, stderr }) => died(`claude exited with code ${code}. ${stderr.trim()}`.trim()),
@@ -1204,7 +1298,13 @@ export class ClaudeAdapter implements AgentAdapter {
       exited: child.exited,
       runTurn(prompt, onEvent, attachments) {
         if (planRefused) {
-          return Promise.resolve({ sessionId, text: planRefused, isError: true, failure: { kind: 'permission', sessionReusable: true } });
+          return Promise.resolve({
+            sessionId,
+            text: planRefused,
+            isError: true,
+            failure: { kind: 'permission', sessionReusable: true },
+            undelivered: true,
+          });
         }
         if (!alive) {
           return Promise.resolve({
@@ -1212,6 +1312,7 @@ export class ClaudeAdapter implements AgentAdapter {
             text: 'claude is not running',
             isError: true,
             failure: { kind: 'transport' },
+            undelivered: true,
           });
         }
         let content: Array<Record<string, unknown>>;
@@ -1223,11 +1324,12 @@ export class ClaudeAdapter implements AgentAdapter {
             text: `could not read an attachment: ${error instanceof Error ? error.message : String(error)}`,
             isError: true,
             failure: { kind: 'unknown' },
+            undelivered: true,
           });
         }
         const uuid = randomUUID();
         return new Promise<TurnResult>((finish) => {
-          turn = {
+          const mine: Turn = {
             onEvent,
             finish,
             uuid,
@@ -1239,7 +1341,21 @@ export class ClaudeAdapter implements AgentAdapter {
             spent: {},
             withdraw: new AbortController(),
           };
-          child.write({ type: 'user', message: { role: 'user', content }, uuid });
+          turn = mine;
+          // Reserved is begun: a reading asked before belongs to an earlier turn, even if this prompt waits.
+          turnsBegun++;
+          const go = () => {
+            if (turn !== mine || !mine.held) return;
+            mine.held = false;
+            // What the CLI did by itself since the last turn: not this turn's, but not lost.
+            for (const said of ownAnswers.splice(0)) {
+              onEvent({ type: 'notice', level: 'warning', code: 'background_turn', text: ownTurnNotice(said) });
+            }
+            child.write({ type: 'user', message: { role: 'user', content }, uuid });
+          };
+          mine.held = true;
+          if (own) own.waiting.push(go);
+          else go();
         });
       },
       runCommand(text, onEvent) {
@@ -1254,7 +1370,7 @@ export class ClaudeAdapter implements AgentAdapter {
       },
       steer(text, id, attachments) {
         const current = turn;
-        if (!alive || !current || current.interrupting || !steerable) return Promise.resolve(false);
+        if (!alive || !current || current.interrupting || current.held || !steerable) return Promise.resolve(false);
         let content: Array<Record<string, unknown>>;
         try {
           content = userContent(text, attachments);
@@ -1288,6 +1404,11 @@ export class ClaudeAdapter implements AgentAdapter {
       interrupt() {
         if (!turn || turn.interrupting) return;
         turn.interrupting = true;
+        // Not written yet: nothing of it reached the CLI, whose own turn is not ours to stop.
+        if (turn.held) {
+          settle({ sessionId, text: 'interrupted', isError: true, interrupted: true });
+          return;
+        }
         child.write(interruptRequest());
       },
       close() {

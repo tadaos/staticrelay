@@ -3,7 +3,7 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { EngineEvent, ItemRecord, MessageRecord, RecordChange, TurnRecord } from './types.ts';
 
 /** The record types of the contract; the snapshot and the catch-up hand out these only. */
-const RECORD_TYPES = ['agent', 'message', 'turn', 'request', 'item', 'commands', 'conversation', 'task', 'models'] as const satisfies readonly RecordChange['type'][];
+const RECORD_TYPES = ['agent', 'message', 'turn', 'request', 'item', 'commands', 'conversation', 'task', 'models', 'schedule'] as const satisfies readonly RecordChange['type'][];
 // A type of record the contract gains and this list lacks would never reach a client: caught here.
 const everyType: [Exclude<RecordChange['type'], (typeof RECORD_TYPES)[number]>] extends [never] ? true : never = true;
 void everyType;
@@ -21,7 +21,7 @@ const STEERED = "type = 'message' AND json_extract(data, '$.steered') = 1";
  * shows: an answer, or an item a transcript shows (a failed one with none did
  * not reach it). The same for what is read and what is counted as left out.
  */
-const SHOWN_TURN = `json_extract(data, '$.status') <> 'running' AND (json_extract(data, '$.delivered') = 1 OR (json_extract(data, '$.delivered') IS NULL AND (json_extract(data, '$.status') <> 'failed' OR EXISTS (SELECT 1 FROM records AS i WHERE i.type = 'item' AND json_extract(i.data, '$.event.type') IN ('tool_use', 'plan', 'message') AND json_extract(i.data, '$.turn') = CAST(records.id AS INTEGER)))))`;
+const SHOWN_TURN = `json_extract(data, '$.status') <> 'running' AND json_extract(data, '$.command') IS NULL AND (json_extract(data, '$.delivered') = 1 OR (json_extract(data, '$.delivered') IS NULL AND (json_extract(data, '$.status') <> 'failed' OR EXISTS (SELECT 1 FROM records AS i WHERE i.type = 'item' AND json_extract(i.data, '$.event.type') IN ('tool_use', 'plan', 'message') AND json_extract(i.data, '$.turn') = CAST(records.id AS INTEGER)))))`;
 
 /**
  * A record the engine keeps for itself: stored with the others, in the same

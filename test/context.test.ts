@@ -1076,3 +1076,90 @@ describe('what the closing check of task 17 found', () => {
     expect(done).not.toContain('OUTPUT_VALUE');
   });
 });
+
+describe('with the work of task 20', () => {
+  test('a turn whose adapter says the prompt never reached the CLI is not in it', async () => {
+    const engine = open();
+    const lost: AgentAdapter = {
+      kind: 'alpha',
+      open: () => ({
+        alive: true,
+        async runTurn(prompt, onEvent) {
+          onEvent({ type: 'session', sessionId: 's-l' });
+          if (prompt.endsWith('\nlost')) return { sessionId: 's-l', text: 'could not resume', isError: true, undelivered: true };
+          return { sessionId: 's-l', text: 'fine', isError: false };
+        },
+        interrupt() {},
+        close() {},
+      }),
+    };
+    engine.addAgent({ name: 'a', adapter: lost });
+    await engine.ask(USER, 'a', 'seen');
+    await engine.ask(USER, 'a', 'lost').catch(() => {});
+    expect(engine.snapshot().turns.map((t) => t.delivered)).toEqual([true, false]);
+    const text = engine.contextOf('a');
+    expect(text).toContain('seen');
+    expect(text).not.toContain('lost');
+  });
+
+  test("a scheduled message is in it as what the agent got; the engine's compaction is not, as no command is", async () => {
+    const engine = open();
+    const a = cli('alpha', { commands: true }, {}, (_action, input) => {
+      input.onCommands?.([{ name: 'compact' }]);
+      input.onStatus?.({ context: { usedTokens: 90, maxTokens: 100 } });
+    });
+    engine.addAgent({ name: 'a', adapter: a.adapter, autoCompact: 0.5 });
+    const schedule = engine.addSchedule({ agent: 'a', text: 'THE-SCHEDULED-TEXT', when: { type: 'interval', everyMs: 3_600_000 } });
+    engine.runSchedule(schedule.id);
+    await engine.idle();
+    await new Promise((res) => setTimeout(res, 20));
+    await engine.idle();
+    // The engine compacted after the turn left the context full.
+    expect(a.prompts).toContain('/compact');
+    expect(engine.snapshot().turns.some((t) => t.command)).toBe(true);
+    const text = engine.contextOf('a');
+    expect(text).toContain('wrote (a scheduled message):\n  THE-SCHEDULED-TEXT');
+    expect(text).not.toContain('/compact');
+    expect(text).not.toContain('compacted');
+  });
+
+  test('after a switch, a cut turn cannot be continued, and the context stays pending', async () => {
+    const dbPath = join(scratch(), 'state.db');
+    const store = new Store(dbPath);
+    store.put([
+      { type: 'agent', record: { name: 'a', adapter: 'alpha', sessionId: 's', busy: true } },
+      { type: 'conversation', record: { id: 1, agent: 'a', adapter: 'alpha', sessionId: 's', createdAt: 0, lastUsedAt: 0, used: 1 } },
+      { type: 'message', record: { id: 1, ts: 0, from: USER, to: 'a', kind: 'ask', text: 'CUT-WORK', status: 'started', turn: 1 } },
+      { type: 'turn', record: { id: 1, agent: 'a', messageId: 1, sessionId: 's', conversation: 1, status: 'running', startedAt: 0, delivered: true } },
+    ]);
+    store.close();
+    const engine = open({ dbPath });
+    engine.addAgent({ name: 'a', adapter: cli('alpha').adapter });
+    const schedule = engine.addSchedule({ agent: 'a', text: 'later', when: { type: 'interval', everyMs: 3_600_000 } });
+    engine.updateAgent('a', { adapter: cli('beta').adapter });
+    const pending = record(engine, 'a').contextFrom;
+    expect(pending).toMatchObject({ agent: 'a', conversation: 1 });
+    expect(() => engine.continueInterrupted('a')).toThrow(/"alpha" CLI; a now runs on "beta"/);
+    expect(record(engine, 'a').contextFrom).toEqual(pending);
+    // Its schedules stay.
+    const kept = engine.snapshot().schedules.find((one) => one.id === schedule.id)!;
+    expect(kept).toMatchObject({ agent: 'a', enabled: true });
+    expect(kept.removed).toBeFalsy();
+  });
+
+  test('autoCompact stays through a switch, and acts only where the new CLI has the command', async () => {
+    const engine = open();
+    const a = cli('alpha', { commands: true });
+    engine.addAgent({ name: 'a', adapter: a.adapter, autoCompact: 0.5 });
+    await engine.ask(USER, 'a', 'hi');
+    // The new CLI lists no commands: nothing is compacted, however full it says it is.
+    const beta = cli('beta', {}, {}, (_action, input) => input.onStatus?.({ context: { usedTokens: 95, maxTokens: 100 } }));
+    engine.updateAgent('a', { adapter: beta.adapter });
+    expect(record(engine, 'a').autoCompact).toBe(0.5);
+    await engine.ask(USER, 'a', 'go');
+    await new Promise((res) => setTimeout(res, 20));
+    await engine.idle();
+    expect(beta.prompts.some((prompt) => prompt.includes('/compact'))).toBe(false);
+    expect(engine.snapshot().turns.some((t) => t.command)).toBe(false);
+  });
+});
