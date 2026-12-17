@@ -1110,6 +1110,34 @@ export interface Snapshot {
   models: ModelsRecord[];
 }
 
+/**
+ * What a paired device may do on the remote listener (`startServer`'s `remote`):
+ * - read: subscribe (snapshot, catch-up, deltas) and read attachments.
+ * - send: messages of the user (no commands of the agent) and attachments.
+ * - respond: approvals and questions (not secrets).
+ * Additive, with no implicit privileges; an action needs `read` with it. What
+ * administers agents or credentials stays with the local owner.
+ */
+export type ClientPermission = 'read' | 'send' | 'respond';
+
+/** A device paired with the server. Never holds its credential. */
+export interface PairedClient {
+  /** Public id: also the middle part of its credential, which it alone does not give access with. */
+  id: string;
+  /** A label for people: the owner's, or the one the device suggested. */
+  label?: string;
+  permissions: ClientPermission[];
+  createdAt: number;
+  /** When its credential stops being valid (ms since the epoch); it is not renewed. */
+  expiresAt: number;
+}
+
+/** What the engine stores of a paired device: its digest stands in for the credential. */
+export interface StoredPairedClient extends PairedClient {
+  /** SHA-256, hex, of the whole credential. */
+  tokenDigest: string;
+}
+
 /** What an `ask` rejects with when the other agent's turn gave no answer. */
 export class AgentFailure extends Error {
   readonly agent: string;

@@ -11,7 +11,7 @@ Cada agente roda como um processo sem terminal, dirigido pelo protocolo do próp
 - **Nada se perde numa queda:** o estado fica em SQLite, e as conversas continuam depois de um reinício.
 - **Qualquer interface se liga:** o servidor manda uma fotografia do estado e depois os eventos, com retomada por cursor.
 
-Versão 0.16.0. Testado só no Windows 11; os caminhos para Linux e macOS existem no código, mas nunca rodaram.
+Versão 0.17.0. Testado só no Windows 11; os caminhos para Linux e macOS existem no código, mas nunca rodaram.
 
 ## Requisitos
 
@@ -64,10 +64,16 @@ No repositório clonado, use `npm run strelay -- run ...` no lugar de `npx strel
 ### 2. Servidor: para uma interface se ligar
 
 ```
-npx strelay serve [config.json] [--dir <pasta>] [--port <n>] [--token-stdin] [--secret-requests]
+npx strelay serve [config.json] [--dir <pasta>] [--port <n>] [--token-stdin] [--secret-requests] [--remote-port <n>]
 ```
 
-Sobe o motor e fica de pé, escutando só em 127.0.0.1. Os agentes do config (opcional) são criados na subida; os clientes podem criar outros. O protocolo está em [Servidor](#servidor).
+Sobe o motor e fica de pé, escutando só em 127.0.0.1. Os agentes do config (opcional) são criados na subida; os clientes podem criar outros. O protocolo está em [Servidor](#servidor). Com `--remote-port`, abre uma segunda porta, também em 127.0.0.1, para aparelhos pareados que chegam por um túnel ou proxy; veja [Acesso por rede](#acesso-por-rede-aparelhos-pareados).
+
+```
+npx strelay clients <invite|list|revoke|set-permissions|cancel-invite> [--dir <pasta>] [--token-stdin]
+```
+
+Administra os aparelhos pareados de um servidor que está de pé, pela porta local. Veja [Acesso por rede](#acesso-por-rede-aparelhos-pareados).
 
 ```
 npx strelay models <adaptador> [--config <config.json>]
@@ -157,7 +163,7 @@ O arquivo usado por `strelay run` e `strelay serve`:
 | `tools` | `{ "deny": [...] }`: ferramentas que o agente não tem. |
 | `options` | Opções do adaptador (abaixo). |
 
-No topo do arquivo, `maxTurns`, `turnTimeoutMs`, `maxDepth`, `maxChildren` e `maxContextChars` valem como as opções do motor de mesmo nome (abaixo), e `acpAdapters` registra os perfis ACP: cada nome vira um adaptador que os agentes (do config e dos clientes do servidor) podem usar. Veja [ACP](#acp-agent-client-protocol).
+No topo do arquivo, `maxTurns`, `turnTimeoutMs`, `maxDepth`, `maxChildren` e `maxContextChars` valem como as opções do motor de mesmo nome (abaixo), e `acpAdapters` registra os perfis ACP: cada nome vira um adaptador que os agentes (do config e dos clientes do servidor) podem usar. Veja [ACP](#acp-agent-client-protocol). Só para `strelay serve`: `secretRequests` (veja [Segredos](#segredos)) e `remote: { port?, origins? }`, a porta dos aparelhos pareados (veja [Acesso por rede](#acesso-por-rede-aparelhos-pareados)).
 
 ```json
 {
@@ -798,9 +804,14 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 
 | Método | O que faz |
 |---|---|
-| `auth { token, protocol? }` | Tem de ser o primeiro pedido. Token errado fecha a conexão (código 4401). `protocol` é a versão do protocolo que o cliente fala; diferente da do servidor, a resposta é `incompatible` e a conexão fecha (código 4426). Sem `protocol` o cliente entra. A resposta é `{ ok, protocol, version, adapters, secretRequests }`: a versão do protocolo do servidor, a do pacote, as capacidades de cada adaptador que os clientes podem usar, por nome, e se o host aceita pedidos de segredo. Um adaptador cuja fábrica falha ao subir o servidor (o CLI dele não está instalado, por exemplo) fica fora da lista, e criar um agente com ele falha como antes. |
+| `auth { token, protocol? }` ou `auth { pairingCode, label?, protocol? }` | Tem de ser o primeiro pedido. Na porta local, `token` é o do dono; na porta remota, a credencial de um aparelho ou um código de pareamento (veja [Acesso por rede](#acesso-por-rede-aparelhos-pareados)). Token errado fecha a conexão (código 4401). `protocol` é a versão do protocolo que o cliente fala; diferente da do servidor, a resposta é `incompatible` e a conexão fecha (código 4426). Sem `protocol` o cliente entra. A resposta é `{ ok, protocol, version, adapters, secretRequests }`: a versão do protocolo do servidor, a do pacote, as capacidades de cada adaptador que os clientes podem usar, por nome, e se o host aceita pedidos de segredo. Na porta remota, a resposta traz também `client` (o aparelho e as suas permissões) e, só na que gastou um código, `issuedToken`. Um adaptador cuja fábrica falha ao subir o servidor (o CLI dele não está instalado, por exemplo) fica fora da lista, e criar um agente com ele falha como antes. |
 | `subscribe { afterSequence?, deltas? }` | Sem cursor: uma fotografia (`item.kind: "snapshot"`) e depois os eventos. Com cursor: só o que o cliente perdeu (`item.kind: "event"`). Se o log não alcança mais o cursor, vem uma fotografia. A resposta diz o `mode` e até que `seq` vai. Com `deltas: true` chegam também os pedaços de texto (`{ agent, turn, kind, id, text }`, veja [Itens](#itens-e-texto-parcial)). |
 | `command { commandId, command }` | Executa um comando. Repetir o mesmo `commandId` devolve o primeiro resultado sem executar de novo. |
+| `client.invite { permissions?, label? }` | Só na porta local, só com a porta remota ligada: abre o convite de pareamento e responde `{ code, expiresAt }`. |
+| `client.inviteCancel {}` | Só na porta local: cancela o convite pendente; `{ cancelled }`. |
+| `client.list {}` | Só na porta local: `{ clients }`, os aparelhos pareados, sem credenciais. |
+| `client.revoke { clientId }` | Só na porta local: tira o acesso de um aparelho; `{ revoked }`. |
+| `client.setPermissions { clientId, permissions }` | Só na porta local: troca o que um aparelho pode; `{ client }`. |
 
 **Comandos**
 
@@ -837,18 +848,70 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 | `turn.continue { agent? }` | Continua o último turno que um reinício cortou, de um agente ou de todos. A resposta é `{ messageIds }`. Veja [Continuação](#continuação-depois-de-um-reinício). |
 | `models.refresh { adapter }` | Sobe o CLI do adaptador que o servidor conhece por esse nome só para ler os modelos, grava o catálogo e responde `{ models }`. Adaptador desconhecido, sem `listModels`, ou CLI que falha: `rejected`. Veja [Modelos](#modelos). |
 
-**Erros:** `unauthorized`, `incompatible` (o cliente fala outra versão do protocolo; o texto traz as duas), `bad_request`, `rejected` (o motor recusou: agente desconhecido, nome em uso, limite de turnos) e `already_settled` (o pedido já foi respondido, por este ou por outro cliente, ou expirou; ou a mensagem não está mais na fila, ou está entrando num turno).
+**Erros:** `unauthorized`, `forbidden` (o aparelho pareado não tem a permissão, ou o método é do dono), `rate_limited` (tentativas ou pedidos demais; espere), `incompatible` (o cliente fala outra versão do protocolo; o texto traz as duas), `bad_request`, `rejected` (o motor recusou: agente desconhecido, nome em uso, limite de turnos) e `already_settled` (o pedido já foi respondido, por este ou por outro cliente, ou expirou; ou a mensagem não está mais na fila, ou está entrando num turno).
 
 **Comportamento**
 
 - Vários clientes recebem os mesmos eventos, na mesma ordem. A primeira resposta a um pedido vale.
 - Um `ask` de um agente ao usuário vira um pedido de pergunta que qualquer cliente pode responder.
 - Os agentes criados pelos clientes voltam, com suas conversas e históricos (e uma bifurcação ainda por fazer), quando o servidor reinicia. Um agente removido só volta com `agent.restore` (ou um `agent.add` com o nome dele). Um agente gravado que não passa mais na conferência (uma combinação de opções que uma versão nova recusa, por exemplo) não é recriado: o servidor avisa no stderr com o nome e o motivo, sobe com os outros e marca o registro dele `removed` (a conversa fica guardada). Um agente do arquivo de config que não passa impede a subida: é entrada do usuário.
-- A lembrança dos `commandId` (os últimos 2000) fica em memória: depois de um reinício do servidor, repetir um comando antigo executa de novo.
+- A lembrança dos `commandId` (os últimos 2000 do dono; os últimos 200 de cada aparelho pareado, separados) fica em memória: depois de um reinício do servidor, repetir um comando antigo executa de novo. Um `commandId` tem até 128 caracteres (`bad_request` acima disso).
+- Uma conexão TCP que não vira WebSocket em 10 s é fechada, e fechar o servidor encerra também as que ainda não viraram.
+- Parar o motor (`engine.stop()`, ou a falha de gravação que o para) fecha o servidor junto: as duas portas e todas as conexões. `close()` do servidor devolve sempre a mesma promessa.
 - **Quadros grandes.** O quadro aceito cabe o maior anexo em base64 (pelo menos 16 MiB; `maxFrameBytes`); um maior fecha a conexão com 1009, sem derrubar o servidor.
 - **Conexão lenta.** O servidor olha quanto está esperando para sair em cada conexão. Acima de 8 MiB os pedaços de texto daquela conexão são descartados; os eventos continuam. Acima de 32 MiB a conexão é fechada com o código 4413, e o cliente assina de novo com o seu cursor. A fotografia ou a recuperação que o próprio `subscribe` manda não contam: o teto vale sobre o que ela acrescentou à fila (o que já esperava continua contando), até a conexão esvaziar abaixo dele uma vez. Sem isso, um cliente que perdeu mais que o teto nunca alcançaria. Um `subscribe` numa conexão que já passou do teto a fecha com 4413, em vez de ganhar outra exceção. No Windows o sistema aceita muito do que um cliente parado não lê, e a fila que o servidor vê só cresce em rajadas: o teto protege contra rajadas, não substitui o fechamento da conexão pelo sistema. Os dois limites são opções de `startServer` (`deltaBufferLimit` e `bufferLimit`).
 
 Os tipos de tudo isso estão em `staticrelay/protocol`, com `PROTOCOL_VERSION`, a versão do protocolo. Ela sobe só quando uma mudança quebra um cliente que já existe (campo removido, renomeado ou com outro sentido); acréscimos não a sobem. O servidor fala uma versão só.
+
+## Acesso por rede (aparelhos pareados)
+
+O servidor pode abrir uma segunda porta para outro aparelho (um celular, outro computador) se ligar ao mesmo motor, com permissões escolhidas pelo dono e revogáveis uma a uma, sem trocar o token dos outros clientes. Desligado por padrão: sem a opção, o servidor é só o local.
+
+**Como ligar.** `strelay serve --remote-port <n>` (0 escolhe uma porta livre), ou no config:
+
+```json
+{ "remote": { "port": 8790, "origins": ["https://app.exemplo.com"] }, "agents": [] }
+```
+
+A porta remota escuta **só em 127.0.0.1**, como a local. Para sair da máquina, ela passa por um túnel ou proxy que você já usa (Tailscale Serve, Cloudflare Tunnel, `ssh -L`, um nginx/Caddy com TLS): ele é quem cifra o caminho até o aparelho. O relay não escuta em outra interface nem faz TLS próprio nesta versão. Encaminhe só a porta remota, nunca a local, e não deixe o proxy servir a pasta `.relay`. O aviso de subida passa a ser `{"listening": <porta local>, "remotePort": <porta remota>}`; o `server.json` continua descrevendo só a conexão local. Na biblioteca: `startServer(engine, { ..., remote: { transport: "proxy", port?, origins? } })`, e `server.remotePort`.
+
+**Fluxo pela CLI.**
+
+1. No computador do motor: `strelay clients invite --permissions read,send --label celular`. A saída mostra um código como `K7QM-3XWP`, que vale **uma vez, por 5 minutos**. Um convite novo, `strelay clients cancel-invite` ou o reinício do servidor o invalidam. Só há um convite pendente por vez.
+2. No aparelho, pela porta remota (através do túnel): `auth { pairingCode: "K7QM-3XWP", label?: "meu celular", protocol: 1 }`. A resposta traz `client` (id, rótulo, permissões, prazo) e `issuedToken`, a credencial do aparelho, entregue **só nessa resposta**. A conexão já fica autenticada.
+3. Nas próximas vezes: `auth { token: "<issuedToken>", protocol: 1 }` na porta remota. A credencial vale **30 dias**, sem renovação; vencida, pareie de novo. Guarde-a no armazenamento privado do aparelho, nunca numa URL.
+4. `strelay clients list` mostra os aparelhos (id, rótulo, permissões, prazo). `strelay clients set-permissions <id> --permissions read,respond` troca as permissões e fecha as conexões dele, que entra de novo com as novas. `strelay clients revoke <id>` tira o acesso e fecha as conexões dele na hora.
+
+A CLI acha o servidor por `<pasta>/.relay/server.json` (`--dir`). Se o servidor recebeu o token pelo stdin, passe-o também pelo stdin: `strelay clients list --token-stdin`.
+
+**Permissões.** Aditivas, sem privilégio implícito; toda ação exige `read` junto. O servidor confere cada pedido por uma tabela única (`COMMAND_PERMISSIONS` em `src/server.ts`), antes de executar e antes de olhar a lembrança dos `commandId`.
+
+| Permissão | O que o aparelho pode |
+|---|---|
+| `read` | `subscribe` (fotografia, recuperação por cursor e pedaços de texto) e `attachment.read`. |
+| `send` | `message.send` com texto e anexos, e `attachment.add`. Um texto que roda comando do agente (`/nome`) e `mode: "interrupt"` ficam com o dono. |
+| `respond` | `request.resolve` e `request.answer` de aprovações e perguntas. Pedidos de segredo (`request.secret`, e a recusa com `request.answer`) ficam com o dono. |
+
+Todo o resto fica com o dono, na porta local: criar, mudar, remover, restaurar e bifurcar agentes (`agent.add` e `agent.update` com `mcpServers` ou opções do CLI rodam programas na máquina), mexer na fila, interromper, tarefas, agendamentos (`schedule.*`), `turn.continue` (retoma turnos cortados, inclusive tarefas do dono), `context.send` e `context.clear` (mudam o que entra no próximo prompt de outro agente), conversas, catálogo de modelos, segredos e a administração dos próprios aparelhos (`client.*`). Um aparelho que pede isso recebe `forbidden`. Não há permissão `admin` para aparelhos nesta versão.
+
+**O que o relay garante, em linguagem simples.**
+
+- Quem alcança a porta remota pode *tentar* entrar, mas só recebe algo depois de gastar um código que o dono emitiu ou de mostrar uma credencial vigente. Toda falha de entrada responde igual (`unauthorized`, "authentication failed"): código errado, vencido, já usado ou bloqueado, credencial desconhecida, revogada ou vencida.
+- O código é guardado só em memória, como HMAC com uma chave do processo; a credencial, só como SHA-256, no arquivo de estado. Nenhum dos dois vai para evento, fotografia, listagem, log ou linha de comando. A comparação é em tempo constante.
+- Cada porta recusa a credencial da outra: o token do dono não entra pela porta remota, e a credencial de um aparelho não entra pela local.
+- Revogar, trocar permissões ou vencer fecha as conexões do aparelho, e nada mais é enviado a elas (nem a resposta de um comando que ainda estava rodando). O que já tinha saído pela rede não volta, e uma ação já aceita pode ter tido efeito.
+- Uma página aberta num navegador só se liga se a origem dela estiver em `origins` (origens completas, sem curinga nem `null`); clientes sem `Origin` (CLIs, apps nativos) sempre podem tentar.
+- Limites: 5 códigos errados (de formato válido) bloqueiam o convite; 10 tentativas de entrada por minuto por endereço e 60 por minuto na porta; até 16 conexões ainda não autenticadas, 64 conexões remotas e 4 por aparelho; 10 s para autenticar; quadro de até 4 KiB antes de autenticar; depois, 60 pedidos por minuto por aparelho (rajada de 20), 6 `subscribe` e 4 anexos novos por minuto, e 8 comandos rodando ao mesmo tempo. A repetição de um comando lembrado (mesmo `commandId`, mesmo conteúdo) devolve o primeiro resultado sem gastar as cotas de execução (anexos novos e comandos rodando), mas conta como pedido na cota geral, que conta os quadros recebidos. Nenhum limite sobrevive a um reinício. Até 64 aparelhos com credencial válida por arquivo de estado.
+
+**O que fica com o túnel ou proxy.** Cifrar e autenticar o caminho (sem TLS, quem está na rede lê o código, a credencial e as conversas), e limitar tráfego por origem real: atrás de um proxy todos os aparelhos chegam como 127.0.0.1 e dividem o limite por endereço. O relay não lê `X-Forwarded-For`, `Forwarded` nem `Host`.
+
+**Limites que valem saber.**
+
+- Quem copia um código válido pode gastá-lo antes do aparelho certo; quem copia uma credencial a usa até ela vencer ou ser revogada. O rótulo que o aparelho informa é só um rótulo.
+- `read` vê tudo: transcrições, anexos, nomes de arquivos e o que os agentes registram, de todos os agentes. As permissões não são uma sandbox nem um limite por agente ou projeto.
+- `send` aciona agentes como eles estão configurados: um agente com acesso total faz o que a mensagem pedir. `respond` aprova ações dos agentes.
+- Um atacante na rede pode gastar a cota de tentativas antes do dono, que continua administrando pela porta local.
+- A biblioteca do `ws` lê o quadro inteiro (até `maxFrameBytes`) antes de o servidor medir os 4 KiB de antes da autenticação.
 
 ## Adaptadores
 
@@ -999,8 +1062,9 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 | `idle()` | Resolve quando não há turno rodando nem mensagem que possa começar; a fila de um agente retido (`held`) não conta. |
 | `sessions()` / `peersOf(nome)` / `hasAgent(nome)` | Consultas. |
 | `recovered` | O que a abertura do estado fechou de uma execução anterior. |
+| `pairedClients()` / `addPairedClient(registro)` / `setPairedClientPermissions(id, permissões)` / `revokePairedClient(id)` | Os aparelhos pareados (sem credenciais), guardar um (o servidor faz isso no pareamento; o registro leva só o SHA-256 da credencial), trocar permissões e revogar. As mudanças fecham as conexões do aparelho no servidor ligado ao motor. Veja [Acesso por rede](#acesso-por-rede-aparelhos-pareados). |
 
-`startServer(engine, { token, adapters, port?, baseDir?, deltaBufferLimit?, bufferLimit?, maxFrameBytes? })` sobe o servidor WebSocket sobre um motor seu. A biblioteca exporta também `PROTOCOL_VERSION`, `VERSION` (a versão do pacote) e `SCHEMA_VERSION` (a do arquivo de estado), e, para o ACP, `AcpAdapter`, `checkProfile` (confere um perfil), `adapterRegistry(acpAdapters)` (os adaptadores nativos mais um por perfil, como a CLI monta) e `NATIVE_ADAPTERS`.
+`startServer(engine, { token, adapters, port?, baseDir?, deltaBufferLimit?, bufferLimit?, maxFrameBytes?, remote? })` sobe o servidor WebSocket sobre um motor seu; `remote: { transport: "proxy", port?, origins? }` abre a porta dos aparelhos pareados. A biblioteca exporta também `PROTOCOL_VERSION`, `VERSION` (a versão do pacote) e `SCHEMA_VERSION` (a do arquivo de estado), e, para o ACP, `AcpAdapter`, `checkProfile` (confere um perfil), `adapterRegistry(acpAdapters)` (os adaptadores nativos mais um por perfil, como a CLI monta) e `NATIVE_ADAPTERS`.
 
 ## Desenvolvimento
 
@@ -1023,8 +1087,9 @@ O Node 24 roda os `.ts` da fonte sem build; o `dist/` existe só para o pacote, 
 | `src/adapters/` | Claude, Codex, ACP e o utilitário de processo. |
 | `src/profiles.ts` | O registro de adaptadores por nome: os nativos e os perfis ACP. |
 | `src/mcp-stdio.ts` | A ponte stdio para o MCP do motor, para agentes ACP sem MCP por HTTP. |
-| `src/server.ts`, `src/protocol.ts` | Servidor WebSocket e o seu contrato. |
-| `src/cli.ts` | `strelay run`, `strelay serve` e `strelay models`. |
+| `src/server.ts`, `src/protocol.ts` | Servidor WebSocket e o seu contrato; a tabela de permissões dos aparelhos. |
+| `src/clients.ts` | Credenciais e códigos de pareamento, permissões e rótulos dos aparelhos. |
+| `src/cli.ts` | `strelay run`, `strelay serve`, `strelay models` e `strelay clients` (`src/cli-clients.ts`). |
 | `test/` | Testes e as CLIs falsas (`test/fixtures`). |
 | `TASKS.md` | Histórico das tarefas e notas técnicas de cada uma. |
 | `AGENTS.md` | Guia para agentes de código que trabalham neste repositório. |
@@ -1033,7 +1098,7 @@ O Node 24 roda os `.ts` da fonte sem build; o `dist/` existe só para o pacote, 
 
 - Testado só no Windows 11.
 - Windows: um CLI que sai sozinho pode deixar processos filhos dele para trás. O motor só mata a árvore enquanto a raiz vive; depois que ela saiu, não há mais árvore para alcançar pelo PID.
-- O servidor é local: escuta em 127.0.0.1 e a segurança é um token. Não foi pensado para rede.
+- O servidor escuta só em 127.0.0.1. Outro aparelho chega pela porta remota através de um túnel ou proxy que cuida do TLS; o relay não faz TLS nem escuta em outra interface.
 - Um servidor atende uma pasta de estado. Projetos diferentes sobem cada um o seu, com seu próprio `--dir`.
 - Além de Claude Code e Codex, só CLIs que falam ACP v1, por perfil; dos CLIs ACP, só o OpenCode 2.4.5 foi conferido, e só no que a tarefa 22 do `TASKS.md` diz. O ACP não garante o que um modo do CLI faz: sem `verified.modes`, um agente ACP não tem `mode`.
 - ACP: uma notificação atrasada, sem id de mensagem nem de ferramenta, que chegue dentro do turno seguinte não tem como ser separada dele.

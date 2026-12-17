@@ -6,6 +6,7 @@ import { startBridge, type Bridge, type BridgeCaller, type DelegateRequest } fro
 import { checkMaxChars, contextBlock, DEFAULT_CONTEXT_CHARS, transcript } from './context.ts';
 import { checkSchema, MAX_OUTPUT_BYTES, validate, type JsonSchema } from './schema.ts';
 import { cleanModels, knownFlags } from './models.ts';
+import { checkLabel, checkPermissions, CLIENT_ID, MAX_PAIRED_CLIENTS, publicClient } from './clients.ts';
 import { Store, type InternalChange, type Migration } from './store.ts';
 import {
   EnvironmentProblem,
@@ -33,6 +34,9 @@ import {
   type Attachment,
   type MessageAttachment,
   type TurnAttachment,
+  type ClientPermission,
+  type PairedClient,
+  type StoredPairedClient,
   type ConversationRecord,
   type ConversationRef,
   type ContextRef,
@@ -991,7 +995,38 @@ const RETRY_REMOVAL_MS = 10 * 60_000;
 /** Takes an attachment out of the pending ones in the state. */
 const unpend = (id: string): InternalChange => ({ type: 'pending_attachment', id });
 
-const isCommand = (text: string) => /^\/\S/.test(text);
+/** A decision as given, checked and copied with only its own fields. Throws with the reason. */
+export function checkDecision(value: unknown): ApprovalDecision {
+  const type = typeof value === 'object' && value !== null ? (value as { type?: unknown }).type : undefined;
+  if (type === 'accept' || type === 'acceptForSession' || type === 'cancel') return { type };
+  if (type === 'decline') {
+    const message = (value as { message?: unknown }).message;
+    if (message !== undefined && typeof message !== 'string') throw new Error('the message of a decline must be a string');
+    return message === undefined ? { type } : { type, message };
+  }
+  throw new Error('a decision is { type: "accept" | "acceptForSession" | "decline" | "cancel" }');
+}
+
+/** Answers as given, checked: question ids to lists of strings. Throws with the reason. */
+export function checkAnswers(value: unknown): UserAnswers {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('answers must be an object');
+  const answers: UserAnswers = {};
+  for (const [id, picked] of Object.entries(value)) {
+    if (!Array.isArray(picked)) throw new Error('each answer must be a list of strings');
+    // Position by position: `every` skips the holes of a sparse list.
+    const copy: string[] = [];
+    for (let i = 0; i < picked.length; i++) {
+      if (typeof picked[i] !== 'string') throw new Error('each answer must be a list of strings');
+      copy.push(picked[i]);
+    }
+    // Defined, not assigned: an id such as "__proto__" stays an answer.
+    Object.defineProperty(answers, id, { value: copy, enumerable: true, writable: true, configurable: true });
+  }
+  return answers;
+}
+
+/** A text of the user that runs a command of the agent's CLI instead of being a message. */
+export const isCommand = (text: string) => /^\/\S/.test(text);
 
 /** Pieces of text are gathered and handed on at most this often. */
 const DELTA_INTERVAL_MS = 50;
@@ -1133,6 +1168,12 @@ export class Engine {
   private readonly probes = new Map<string, Promise<AgentModel[]>>();
   /** What stops each of them; `stop()` aborts them all. */
   private readonly probeStops = new Set<AbortController>();
+  /** The paired devices, as stored, by id. */
+  private readonly paired = new Map<string, StoredPairedClient>();
+  /** Told the id of a paired device whose record changed or went (the server). */
+  private readonly pairedListeners = new Set<(id: string) => void>();
+  /** Told once, when a stop begins (the server); the stop waits for what they return. */
+  private readonly stopListeners = new Set<() => void | Promise<void>>();
 
   constructor(options: EngineOptions = {}) {
     this.options = {
@@ -1187,6 +1228,9 @@ export class Engine {
       this.nextUse = Math.max(this.nextUse, (record.used ?? 0) + 1);
     }
     for (const record of this.store.all<ModelsRecord>('models')) this.catalogs.set(record.adapter, record);
+    for (const record of this.store.all<StoredPairedClient>('paired_client')) {
+      if (typeof record?.id === 'string') this.paired.set(record.id, record);
+    }
     this.recovered = this.recover();
     this.loadAttachments();
   }
@@ -1833,6 +1877,18 @@ export class Engine {
 
   private async shutDown(): Promise<void> {
     this.stopped = true;
+    // What admits requests for the engine stops admitting them first; its closing is waited for at the end.
+    const closings: Array<Promise<void>> = [];
+    for (const listener of [...this.stopListeners]) {
+      try {
+        const closing = listener();
+        if (closing instanceof Promise) closings.push(closing.catch(() => {}));
+      } catch {
+        // Whoever listens closes its own things; the stop goes on.
+      }
+    }
+    this.stopListeners.clear();
+    this.pairedListeners.clear();
     this.scheduling = false;
     this.disarmSchedules();
     // One cap for the whole stop, from now: no grace, no wait already under way, adds to it.
@@ -1905,6 +1961,8 @@ export class Engine {
     this.timers.clear();
     for (const immediate of this.immediates) clearImmediate(immediate);
     this.immediates.clear();
+    // Closing a server waits on nothing of the engine: no wait in a circle.
+    await Promise.all(closings);
     // Nothing of a state in memory outlives it: the files the engine made go, and the folder if that
     // left it empty. A stored state keeps its attachments for the next run.
     if (this.ephemeral) {
@@ -2108,6 +2166,134 @@ export class Engine {
       ...(sessionId ? this.conversationChanges(checked, sessionId, {}) : []),
       ...(borrowed ? [{ type: 'commands' as const, record: { agent: spec.name, commands: borrowed.commands } }] : []),
     ];
+  }
+
+  /**
+   * The devices paired with the server (see `startServer`'s `remote`), without
+   * what stands in for their credentials. One whose credential expired stays
+   * listed until a new pairing clears it.
+   */
+  pairedClients(): PairedClient[] {
+    return [...this.paired.values()].map(publicClient);
+  }
+
+  /** @internal The stored record of a paired device, digest included: for the server only. */
+  pairedClientRecord(id: string): StoredPairedClient | undefined {
+    return this.paired.get(id);
+  }
+
+  /**
+   * Stores a paired device. The server makes the record when a device redeems
+   * a pairing code; the credential itself is never given, only its SHA-256.
+   * Records whose credential expired by `createdAt` go in the same write. Throws
+   * with the reason when the record does not pass, the id is in use, or there
+   * are already 64 devices whose credential is valid; with the `StateFailure`
+   * when the write failed.
+   */
+  addPairedClient(record: StoredPairedClient): PairedClient {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    const { id, label, createdAt, expiresAt, tokenDigest } = record ?? {};
+    if (typeof id !== 'string' || !CLIENT_ID.test(id)) throw new Error('the id of a paired device must be 16 bytes in base64url');
+    if (this.paired.has(id)) throw new Error(`a paired device with the id ${id} already exists`);
+    if (!Number.isSafeInteger(createdAt) || !Number.isSafeInteger(expiresAt) || expiresAt <= createdAt) {
+      throw new Error('createdAt and expiresAt must be whole milliseconds, expiresAt after createdAt');
+    }
+    if (typeof tokenDigest !== 'string' || !/^[0-9a-f]{64}$/.test(tokenDigest)) {
+      throw new Error('tokenDigest must be a SHA-256 in hex');
+    }
+    const stored: StoredPairedClient = {
+      id,
+      ...(label !== undefined ? { label: checkLabel(label) } : {}),
+      permissions: checkPermissions(record.permissions),
+      createdAt,
+      expiresAt,
+      tokenDigest,
+    };
+    const expired = [...this.paired.values()].filter((client) => client.expiresAt <= createdAt);
+    if (this.paired.size - expired.length >= MAX_PAIRED_CLIENTS) {
+      throw new Error(`there are already ${MAX_PAIRED_CLIENTS} paired devices; revoke one first`);
+    }
+    this.write([], [
+      ...expired.map((client): InternalChange => ({ type: 'paired_client', id: client.id })),
+      { type: 'paired_client', id, record: stored },
+    ]);
+    if (this.failed) throw this.failed;
+    for (const client of expired) {
+      this.paired.delete(client.id);
+      this.pairedChanged(client.id);
+    }
+    this.paired.set(id, stored);
+    return publicClient(stored);
+  }
+
+  /**
+   * Replaces what a paired device may do. Its connections are closed, so that
+   * it authenticates again under the new permissions. Undefined for a device
+   * the engine does not know; throws when the permissions do not pass.
+   */
+  setPairedClientPermissions(id: string, permissions: ClientPermission[]): PairedClient | undefined {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    const known = this.paired.get(id);
+    if (!known) return undefined;
+    const stored: StoredPairedClient = { ...known, permissions: checkPermissions(permissions) };
+    this.write([], [{ type: 'paired_client', id, record: stored }]);
+    if (this.failed) throw this.failed;
+    this.paired.set(id, stored);
+    this.pairedChanged(id);
+    return publicClient(stored);
+  }
+
+  /** Takes a paired device's access away; its connections are closed. False if the engine does not know it. */
+  revokePairedClient(id: string): boolean {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    if (!this.paired.has(id)) return false;
+    this.write([], [{ type: 'paired_client', id }]);
+    if (this.failed) throw this.failed;
+    this.paired.delete(id);
+    this.pairedChanged(id);
+    return true;
+  }
+
+  /**
+   * @internal Told the id of a paired device whose record changed or went,
+   * after the write, outside the operation that did it. For the server.
+   */
+  onPairedClientChange(listener: (id: string) => void): () => void {
+    this.pairedListeners.add(listener);
+    return () => this.pairedListeners.delete(listener);
+  }
+
+  /**
+   * @internal Told once, as a stop begins (a failed write's included): whatever
+   * admits requests for the engine stops admitting them. The stop resolves only
+   * after the promise it returns settles, so it must not wait on the stop. Told
+   * at once, outside the call, when the engine already stopped.
+   */
+  onStop(listener: () => void | Promise<void>): () => void {
+    // Once the shutdown began it has told its listeners already (a failed write sets `stopped` a little before).
+    if (this.stopping) {
+      queueMicrotask(() => void listener());
+      return () => {};
+    }
+    this.stopListeners.add(listener);
+    return () => this.stopListeners.delete(listener);
+  }
+
+  private pairedChanged(id: string): void {
+    queueMicrotask(() => {
+      for (const listener of [...this.pairedListeners]) {
+        try {
+          listener(id);
+        } catch {
+          // The server's own business.
+        }
+      }
+    });
+  }
+
+  /** @internal The kind of a pending request; undefined when none with this id is pending. */
+  pendingRequestKind(id: number): RequestRecord['kind'] | undefined {
+    return this.requests.get(id)?.record.kind;
   }
 
   /**
@@ -3140,6 +3326,8 @@ export class Engine {
     attachmentIds?: unknown,
     givenSchema?: JsonSchema,
   ): { record: MessageRecord; message: Message; delivery: Promise<Delivery> } {
+    // Checked before anything reads it: the classification of a command, the queue and the record take a text.
+    if (typeof text !== 'string') throw new Error('the text of a message must be a string');
     // Tasks and their results are made by the engine only, with what they carry.
     if (kind !== 'ask' && kind !== 'send') throw new Error(`a message of the user is of kind "ask" or "send", not "${String(kind)}"`);
     checkDeliveryMode(mode);
@@ -3873,7 +4061,9 @@ export class Engine {
   }
 
   /** The host's answer to a pending approval request. False if it was already settled. */
-  resolveApproval(id: number, decision: ApprovalDecision): boolean {
+  resolveApproval(id: number, given: ApprovalDecision): boolean {
+    // Checked before the request leaves the pending ones: a decision that cannot be read would leave it unanswered.
+    let decision = checkDecision(given);
     const pending = this.requests.get(id);
     if (pending?.kind !== 'approval' || pending.record.kind !== 'approval') return false;
     const { agent } = pending.record;
@@ -3952,7 +4142,8 @@ export class Engine {
    * The user's answers to a pending question request; undefined when they will
    * not answer. False if it was already settled.
    */
-  answerQuestion(id: number, answers: UserAnswers | undefined): boolean {
+  answerQuestion(id: number, given: UserAnswers | undefined): boolean {
+    const answers = given === undefined ? undefined : checkAnswers(given);
     const pending = this.requests.get(id);
     if (pending?.kind === 'secret') {
       if (answers !== undefined) throw new Error(`request ${id} asks for a secret: give it with provideSecret, or refuse with no answers`);

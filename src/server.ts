@@ -1,11 +1,25 @@
-import { timingSafeEqual } from 'node:crypto';
-import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createServer, type IncomingMessage, type Server } from 'node:http';
+import type { AddressInfo, Socket } from 'node:net';
 import { resolve } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { shown, type Engine } from './engine.ts';
+import {
+  checkLabel,
+  checkPermissions,
+  CLIENT_TTL_MS,
+  credentialId,
+  digestMatches,
+  digestOf,
+  MAX_PAIRED_CLIENTS,
+  newCode,
+  newCredential,
+  normalizeCode,
+  publicClient,
+} from './clients.ts';
+import { checkAnswers, checkDecision, isCommand, shown, type Engine } from './engine.ts';
 import {
   PROTOCOL_VERSION,
+  type AuthParams,
   type Command,
   type CommandResult,
   type ErrorCode,
@@ -14,11 +28,77 @@ import {
   type ServerFrame,
   type StreamItem,
 } from './protocol.ts';
-import type { AdapterCapabilities, AgentAdapter, EngineEvent } from './types.ts';
+import type {
+  AdapterCapabilities,
+  AgentAdapter,
+  ClientPermission,
+  EngineEvent,
+  StoredPairedClient,
+} from './types.ts';
 import { VERSION } from './version.ts';
 
+/**
+ * A second listener, for devices paired by the owner. It listens on 127.0.0.1
+ * only, on a port of its own: a tunnel or reverse proxy the person already runs
+ * takes it to the network and protects the way (TLS); the relay never listens
+ * elsewhere.
+ */
+export interface RemoteListenOptions {
+  /** The only one in this version: loopback behind a proxy or tunnel. */
+  transport: 'proxy';
+  /** Port on 127.0.0.1; 0 (default) picks a free one. */
+  port?: number;
+  /**
+   * Full origins (`https://host:port`) a browser page may connect from. By
+   * default none: only clients that send no `Origin` (CLIs, native apps).
+   */
+  origins?: string[];
+}
+
+/** The limits of the remote listener; none is kept across a restart. */
+export interface RemoteLimits {
+  /** Wrong codes of a valid form an invite takes before it is blocked. */
+  inviteFailures: number;
+  /** Authentication attempts per minute from one address (behind a proxy, all share 127.0.0.1). */
+  authPerAddress: number;
+  /** Authentication attempts per minute on the whole listener. */
+  authPerListener: number;
+  /** Connections open that have not authenticated. */
+  unauthenticatedSockets: number;
+  /** Connections open on the listener. */
+  remoteSockets: number;
+  /** Connections open per device. */
+  socketsPerClient: number;
+  /** Largest frame before authenticating, in bytes, measured before it is parsed. */
+  preAuthFrameBytes: number;
+  /** Requests per minute per device, `command` included, after a burst of `requestBurst`. */
+  requestsPerMinute: number;
+  requestBurst: number;
+  /** `subscribe`s per minute per device. */
+  subscribesPerMinute: number;
+  /** `attachment.add`s per minute per device. */
+  attachmentsPerMinute: number;
+  /** Commands of one device still running at once. */
+  concurrentCommands: number;
+}
+
+const REMOTE_LIMITS: RemoteLimits = {
+  inviteFailures: 5,
+  authPerAddress: 10,
+  authPerListener: 60,
+  unauthenticatedSockets: 16,
+  remoteSockets: 64,
+  socketsPerClient: 4,
+  preAuthFrameBytes: 4096,
+  requestsPerMinute: 60,
+  requestBurst: 20,
+  subscribesPerMinute: 6,
+  attachmentsPerMinute: 4,
+  concurrentCommands: 8,
+};
+
 export interface ServerOptions {
-  /** Secret every client must present in its first request. */
+  /** Secret every client of the local listener must present in its first request. */
   token: string;
   /** Port to listen on; 0 (default) picks a free one. */
   port?: number;
@@ -44,7 +124,78 @@ export interface ServerOptions {
    * takes, in base64, and never less than 16 MiB.
    */
   maxFrameBytes?: number;
+  /** A second listener for paired devices. Absent (default): only the local one. */
+  remote?: RemoteListenOptions;
+  /** @internal The clock of credentials, invites and limits. */
+  now?: () => number;
+  /** @internal Where the pairing codes' randomness comes from. */
+  random?: (size: number) => Buffer;
+  /** @internal How long a device credential lasts. */
+  clientTtlMs?: number;
+  /** @internal How long a TCP connection may stay without upgrading to WebSocket. Default 10 s. */
+  upgradeTimeoutMs?: number;
+  /** @internal Other limits for the remote listener. */
+  remoteLimits?: Partial<RemoteLimits>;
 }
+
+/** What a command needs on the remote listener; `owner`: only on the local one. */
+export type Requirement = ClientPermission | 'owner';
+
+/**
+ * The permission each command needs from a paired device. One table for every
+ * command of the protocol (the type makes a new one fail to compile until it
+ * has its line); `message.send` is further narrowed by `remoteNarrowing`.
+ * What runs a program on the machine, gives a secret or administers agents
+ * stays with the owner.
+ */
+export const COMMAND_PERMISSIONS: { readonly [K in Command['type']]: Requirement } = {
+  'message.send': 'send',
+  'attachment.add': 'send',
+  'attachment.read': 'read',
+  'message.edit': 'owner',
+  'message.cancel': 'owner',
+  'message.move': 'owner',
+  'request.resolve': 'respond',
+  'request.answer': 'respond',
+  'request.secret': 'owner',
+  'turn.interrupt': 'owner',
+  'task.start': 'owner',
+  'task.cancel': 'owner',
+  'agent.resume': 'owner',
+  'agent.add': 'owner',
+  'agent.remove': 'owner',
+  'agent.setPeers': 'owner',
+  'agent.update': 'owner',
+  'agent.restore': 'owner',
+  'agent.fork': 'owner',
+  'session.reset': 'owner',
+  'session.switch': 'owner',
+  'session.forget': 'owner',
+  'session.rename': 'owner',
+  'models.refresh': 'owner',
+  // A schedule sends messages later, with no one there: as administration, the owner's.
+  'schedule.add': 'owner',
+  'schedule.update': 'owner',
+  'schedule.remove': 'owner',
+  'schedule.run': 'owner',
+  // Each reaches past one message: another agent's pending context (what its next prompt carries, a
+  // scheduled turn's included), or turns cut short (a task the owner started among them).
+  'turn.continue': 'owner',
+  'context.send': 'owner',
+  'context.clear': 'owner',
+};
+
+/** The same for the methods; `none`: before authenticating. `command` also needs its command's. */
+export const METHOD_PERMISSIONS: { readonly [K in keyof Methods]: Requirement | 'none' } = {
+  auth: 'none',
+  subscribe: 'read',
+  command: 'read',
+  'client.invite': 'owner',
+  'client.inviteCancel': 'owner',
+  'client.list': 'owner',
+  'client.revoke': 'owner',
+  'client.setPermissions': 'owner',
+};
 
 /** Bytes of what `data`, base64, decodes to; undefined if it is not base64. */
 function base64Size(data: string): number | undefined {
@@ -54,9 +205,23 @@ function base64Size(data: string): number | undefined {
 
 /** Close code of a connection that fell too far behind on what it was sent. */
 const CLOSE_TOO_SLOW = 4413;
+/** Close code of a connection whose authentication failed or no longer holds. */
+const CLOSE_UNAUTHORIZED = 4401;
+/** Close code of a connection that made too many attempts. */
+const CLOSE_RATE_LIMITED = 4429;
+
+/** How long a pairing code lasts. */
+const INVITE_TTL_MS = 5 * 60_000;
+/** Longest a `setTimeout` waits; a later expiry is checked again when it fires. */
+const LONGEST_TIMER = 2 ** 31 - 1;
+/** Addresses whose authentication attempts are counted at once. */
+const TRACKED_ADDRESSES = 1024;
 
 export interface EngineServer {
   readonly port: number;
+  /** Port of the remote listener, when there is one. */
+  readonly remotePort?: number;
+  /** Closes both listeners and every connection; the same promise on every call. */
   close(): Promise<void>;
 }
 
@@ -76,17 +241,137 @@ class Refusal extends Error {
 
 type Outcome = { result: CommandResult } | { error: Refusal };
 
-/** Outcomes of commands already run, so that a repeated id does not run again. */
+/** A command run, by its key: what it gave, and on the remote listener what it was. */
+interface Remembered {
+  /** Absent for a read of a device: only its id and what it was are kept. */
+  outcome?: Outcome | Promise<Outcome>;
+  /** SHA-256 of the command, for a key of a paired device: the same id with another command is refused. */
+  fingerprint?: string;
+}
+
+/** Outcomes of the owner's commands already run, so that a repeated id does not run again. */
 const REMEMBERED_COMMANDS = 2000;
+/** The same, for each paired device. */
+const REMEMBERED_PER_DEVICE = 200;
+/** Longest `commandId`: a UUID (what the staticCore sends) has 36. */
+const COMMAND_ID_LENGTH = 128;
+
+/** JSON with the keys of every object in order: the same command written in another order is the same. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((item) => (item === undefined ? 'null' : canonical(item))).join(',')}]`;
+  if (typeof value === 'object' && value !== null) {
+    const entries = Object.entries(value)
+      .filter(([, item]) => item !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonical(item)}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+/** Whether every number in a value, at any depth, is finite. */
+function finite(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value === 'object' && value !== null) return Object.values(value).every(finite);
+  return true;
+}
+
+/** Counts per key in windows of a minute; a bounded number of keys, refusing when full. */
+class Windows {
+  private readonly counts = new Map<string, { start: number; count: number }>();
+  private readonly limit: number;
+  private readonly now: () => number;
+  private readonly keys: number;
+  constructor(limit: number, now: () => number, keys = TRACKED_ADDRESSES) {
+    this.limit = limit;
+    this.now = now;
+    this.keys = keys;
+  }
+
+  /** Counts one; false when the key is over its limit (or there is no room to count it). */
+  take(key: string): boolean {
+    const now = this.now();
+    let entry = this.counts.get(key);
+    if (!entry || now - entry.start >= 60_000) {
+      if (!entry && this.counts.size >= this.keys) {
+        for (const [known, counted] of this.counts) if (now - counted.start >= 60_000) this.counts.delete(known);
+        if (this.counts.size >= this.keys) return false;
+      }
+      entry = { start: now, count: 0 };
+      this.counts.set(key, entry);
+    }
+    if (entry.count >= this.limit) return false;
+    entry.count++;
+    return true;
+  }
+
+  forget(key: string): void {
+    this.counts.delete(key);
+  }
+}
+
+/** The pending pairing invite. The code itself is not kept: only its HMAC under a key of this process. */
+interface Invite {
+  mac: Buffer;
+  expiresAt: number;
+  permissions: ClientPermission[];
+  label?: string;
+  failures: number;
+}
+
+/** One connection, on either listener. */
+interface Connection {
+  socket: WebSocket;
+  remote: boolean;
+  /** The peer as the socket sees it; behind a proxy, the proxy. */
+  address: string;
+  authed: boolean;
+  /** On the remote listener, once authenticated: the device and its record as it was then. */
+  clientId?: string;
+  record?: StoredPairedClient;
+  /** Closed by the server: nothing more goes out. */
+  cut: boolean;
+  /** Ends its subscription, if any. */
+  stopStreams: () => void;
+  authTimer?: NodeJS.Timeout;
+}
+
+function checkRemote(remote: RemoteListenOptions): Required<RemoteListenOptions> {
+  if (remote.transport !== 'proxy') {
+    throw new Error('remote.transport must be "proxy": the remote listener stays on 127.0.0.1, behind a tunnel or proxy that does TLS');
+  }
+  const port = remote.port ?? 0;
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('remote.port must be a port number');
+  const origins = remote.origins ?? [];
+  if (!Array.isArray(origins)) throw new Error('remote.origins must be a list of origins');
+  for (const origin of origins) {
+    let parsed: URL | undefined;
+    try {
+      parsed = new URL(origin);
+    } catch {}
+    if (typeof origin !== 'string' || origin === 'null' || origin.includes('*') || parsed?.origin !== origin) {
+      throw new Error(`remote.origins takes full origins such as "https://host:8443", not ${JSON.stringify(origin)}`);
+    }
+  }
+  return { transport: 'proxy', port, origins: [...origins] };
+}
 
 /**
- * Exposes an engine to local clients over WebSocket (127.0.0.1 only): they
- * subscribe to its events and send commands. Every client sees the same events.
+ * Exposes an engine over WebSocket: clients subscribe to its events and send
+ * commands. Every client sees the same events. The local listener (127.0.0.1)
+ * takes the owner's token; with `remote`, a second one (also 127.0.0.1, for a
+ * tunnel or proxy) takes the devices the owner paired, with their permissions.
  */
 export async function startServer(engine: Engine, options: ServerOptions): Promise<EngineServer> {
+  const remoteOptions = options.remote ? checkRemote(options.remote) : undefined;
+  const limits: RemoteLimits = { ...REMOTE_LIMITS, ...options.remoteLimits };
+  const now = options.now ?? Date.now;
+  const clientTtl = options.clientTtlMs ?? CLIENT_TTL_MS;
   const expected = Buffer.from(options.token);
-  const outcomes = new Map<string, Outcome | Promise<Outcome>>();
-  const clients = new Set<WebSocket>();
+  /** The owner's memory of commands, shared by the connections of the local listener. */
+  const outcomes = new Map<string, Remembered>();
+  /** Each device's, by its id; across its reconnections. */
+  const deviceOutcomes = new Map<string, Map<string, Remembered>>();
+  const connections = new Set<Connection>();
   // A factory that throws (its CLI is not installed, say) only keeps its adapter
   // out of the list: `agent.add` with it fails as it always did.
   const capabilities = Object.fromEntries(
@@ -121,16 +406,47 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   /** An optional kind of adapter a client names. */
   const kindOf = (value: unknown): string | undefined => (value === undefined ? undefined : text(value, 'adapter'));
 
+  const requestIdOf = (value: unknown): number => {
+    if (!Number.isSafeInteger(value)) throw new Refusal('bad_request', 'requestId must be a whole number');
+    return value as number;
+  };
+  const decisionOf = (value: unknown) => {
+    try {
+      return checkDecision(value);
+    } catch (error) {
+      throw new Refusal('bad_request', error instanceof Error ? error.message : String(error));
+    }
+  };
+  /** `null` (or absent) is no answer; anything else must be answers. */
+  const answersOf = (value: unknown) => {
+    if (value === null || value === undefined) return undefined;
+    try {
+      return checkAnswers(value);
+    } catch (error) {
+      throw new Refusal('bad_request', error instanceof Error ? error.message : String(error));
+    }
+  };
+
   const notQueued = (id: number) =>
     new Refusal('already_settled', `message ${shown(id)} is not queued: it started, ended, or is going into a running turn`);
 
   const run = (command: Command): CommandResult | Promise<CommandResult> => {
     switch (command.type) {
       case 'message.send': {
-        const { to, text, kind, mode, attachments, outputSchema } = command;
+        const { to, text: body, kind, mode, attachments, outputSchema } = command;
+        // Every field of its type before the engine classifies the text or stores anything.
+        text(to, 'to');
+        if (typeof body !== 'string') throw new Refusal('bad_request', 'text must be a string');
+        // `kind` and `mode` the engine checks first, before anything else (refused as `rejected`, as always).
+        if (attachments !== undefined && (!Array.isArray(attachments) || !attachments.every((id) => typeof id === 'string'))) {
+          throw new Refusal('bad_request', 'attachments must be a list of ids');
+        }
+        if (outputSchema !== undefined && (typeof outputSchema !== 'object' || outputSchema === null || Array.isArray(outputSchema))) {
+          throw new Refusal('bad_request', 'outputSchema must be a JSON Schema object');
+        }
         return engine
           // Absent fields take their defaults in the engine; null is refused there.
-          .dispatch(to, text, {
+          .dispatch(to, body, {
             kind,
             mode,
             ...(attachments !== undefined ? { attachments } : {}),
@@ -179,19 +495,19 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         if (!engine.resume(command.name)) throw new Refusal('rejected', `unknown agent ${shown(command.name)}`);
         return { type: command.type };
       case 'request.resolve':
-        if (!engine.resolveApproval(command.requestId, command.decision)) {
+        if (!engine.resolveApproval(requestIdOf(command.requestId), decisionOf(command.decision))) {
           throw new Refusal('already_settled', `request ${shown(command.requestId)} was already answered or has expired`);
         }
         return { type: command.type };
       case 'request.answer':
-        if (!engine.answerQuestion(command.requestId, command.answers ?? undefined)) {
+        if (!engine.answerQuestion(requestIdOf(command.requestId), answersOf(command.answers))) {
           throw new Refusal('already_settled', `request ${shown(command.requestId)} was already answered or has expired`);
         }
         return { type: command.type };
       case 'request.secret': {
         // The value goes to the engine and nowhere else: not into a message, an error or the remembered outcome.
         if (typeof command.value !== 'string' || !command.value) throw new Refusal('bad_request', 'value must be a non-empty string');
-        if (!engine.provideSecret(command.requestId, command.value)) {
+        if (!engine.provideSecret(requestIdOf(command.requestId), command.value)) {
           throw new Refusal('already_settled', `request ${command.requestId} was already answered or has expired`);
         }
         return { type: command.type };
@@ -327,6 +643,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     }
   };
 
+
   // What the engine refuses comes as a plain error with the reason.
   const refusalOf = (error: unknown) =>
     error instanceof Refusal ? error : new Refusal('rejected', error instanceof Error ? error.message : String(error));
@@ -336,32 +653,68 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     return outcome.result;
   };
 
-  /** Over the limit, forgets the oldest finished command; one still running is never forgotten. */
-  const forgetOldest = () => {
-    if (outcomes.size <= REMEMBERED_COMMANDS) return;
-    for (const [id, known] of outcomes) {
-      if (known instanceof Promise) continue;
-      outcomes.delete(id);
+  /** Over its limit, a memory forgets its oldest finished command; one still running is never forgotten. */
+  const forgetOldest = (memory: Map<string, Remembered>, limit: number) => {
+    if (memory.size <= limit) return;
+    for (const [key, known] of memory) {
+      if (known.outcome instanceof Promise) continue;
+      memory.delete(key);
       return;
     }
   };
 
-  /** Runs a command once per id; one that settles later (`message.send`, `task.cancel`) is remembered as it runs. */
-  const runOnce = (commandId: string, command: Command): CommandResult | Promise<CommandResult> => {
-    // A read changes nothing, and its outcome holds the whole content: not kept.
-    if (command.type === 'attachment.read') {
+  /**
+   * What a key already gave in a memory, if anything: undefined when it is new,
+   * or a device's read (which runs again). With a `fingerprint` (a device's),
+   * the same key with another command is refused.
+   */
+  const recall = (
+    memory: Map<string, Remembered>,
+    key: string,
+    fingerprint?: string,
+  ): CommandResult | Promise<CommandResult> | undefined => {
+    const known = memory.get(key);
+    if (!known) return undefined;
+    if (known.fingerprint !== fingerprint) throw new Refusal('bad_request', 'this commandId was already used for another command');
+    return known.outcome === undefined ? undefined : unwrap(known.outcome);
+  };
+
+  /**
+   * Runs a command once per key of a memory; one that settles later
+   * (`message.send`, `task.cancel`) is remembered as it runs. With a
+   * `fingerprint` (a device's), the same key with another command is refused.
+   */
+  const runOnce = (
+    memory: Map<string, Remembered>,
+    limit: number,
+    key: string,
+    command: Command,
+    fingerprint?: string,
+  ): CommandResult | Promise<CommandResult> => {
+    const read = () => {
       try {
         return run(command);
       } catch (error) {
         throw refusalOf(error);
       }
+    };
+    // A read changes nothing, and its outcome holds the whole content: not kept. The owner's runs
+    // before anything is recalled, as it always did.
+    if (command.type === 'attachment.read' && fingerprint === undefined) return read();
+    const known = recall(memory, key, fingerprint);
+    if (known !== undefined) return known;
+    if (command.type === 'attachment.read') {
+      // A device's read still takes its id (what it was, not what it gave): it cannot name another command later.
+      if (!memory.has(key)) {
+        memory.set(key, { fingerprint });
+        forgetOldest(memory, limit);
+      }
+      return read();
     }
-    const known = outcomes.get(commandId);
-    if (known) return unwrap(known);
-    let outcome: Outcome | Promise<Outcome>;
+    const entry: Remembered = { outcome: { error: new Refusal('rejected', 'not run') }, fingerprint };
     try {
       const result = run(command);
-      outcome =
+      entry.outcome =
         result instanceof Promise
           ? result
               .then(
@@ -370,30 +723,293 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
               )
               .then((settled) => {
                 // Same place in the order; from now on it may be forgotten like any other.
-                if (outcomes.get(commandId) === outcome) outcomes.set(commandId, settled);
+                if (memory.get(key) === entry) entry.outcome = settled;
                 return settled;
               })
           : { result };
     } catch (error) {
-      outcome = { error: refusalOf(error) };
+      entry.outcome = { error: refusalOf(error) };
     }
-    outcomes.set(commandId, outcome);
-    forgetOldest();
-    return unwrap(outcome);
+    memory.set(key, entry);
+    forgetOldest(memory, limit);
+    return unwrap(entry.outcome!);
   };
 
-  const http = createServer((_req, res) => res.writeHead(426).end());
+  /** A device's memory of commands: its own, so that no one else's fills it or empties it. */
+  const memoryOf = (id: string) => {
+    let memory = deviceOutcomes.get(id);
+    if (!memory) deviceOutcomes.set(id, (memory = new Map()));
+    return memory;
+  };
+
+  // The pairing invite: its code is known only as an HMAC under a key that dies with the process.
+  const inviteKey = randomBytes(32);
+  const macOf = (code: string) => createHmac('sha256', inviteKey).update(code).digest();
+  let invite: Invite | undefined;
+  const authByAddress = new Windows(limits.authPerAddress, now);
+  const authOnListener = new Windows(limits.authPerListener, now, 1);
+  const subscribes = new Windows(limits.subscribesPerMinute, now, MAX_PAIRED_CLIENTS * 2);
+  const attachmentsAdded = new Windows(limits.attachmentsPerMinute, now, MAX_PAIRED_CLIENTS * 2);
+  /** Requests each device may still make: a bucket that fills at `requestsPerMinute`, up to the burst. */
+  const buckets = new Map<string, { tokens: number; at: number }>();
+  /** Commands of each device that have not settled. */
+  const running = new Map<string, number>();
+  let closed = false;
+  let expiryTimer: NodeJS.Timeout | undefined;
+
+  /** Whether a connection may still be sent to and heard: on the remote listener, its credential as it was admitted, unexpired. */
+  const standing = (conn: Connection): boolean => {
+    if (!conn.remote || !conn.authed) return true;
+    const record = engine.pairedClientRecord(conn.clientId!);
+    return record !== undefined && record === conn.record && record.expiresAt > now();
+  };
+
+  const cut = (conn: Connection, reason: string) => {
+    if (conn.cut) return;
+    conn.cut = true;
+    conn.stopStreams();
+    conn.socket.close(CLOSE_UNAUTHORIZED, reason);
+  };
+
+  /** What the server keeps of a device that is gone: its commands, buckets and counts. */
+  const forgetClient = (id: string) => {
+    deviceOutcomes.delete(id);
+    buckets.delete(id);
+    running.delete(id);
+    subscribes.forget(id);
+    attachmentsAdded.forget(id);
+  };
+
+  /** Closes the connections (of a device, or all) whose credential no longer holds. */
+  const recheck = (id?: string) => {
+    for (const conn of connections) {
+      if (!conn.remote || !conn.authed || conn.cut || (id !== undefined && conn.clientId !== id)) continue;
+      if (!standing(conn)) cut(conn, 'the credential is no longer valid');
+    }
+    if (id !== undefined && !engine.pairedClientRecord(id)) forgetClient(id);
+  };
+
+  /** One timer for the server: the next expiry among the open connections of devices. */
+  const scheduleExpiry = () => {
+    clearTimeout(expiryTimer);
+    expiryTimer = undefined;
+    if (closed) return;
+    let next = Number.POSITIVE_INFINITY;
+    for (const conn of connections) {
+      if (conn.remote && conn.authed && !conn.cut && conn.record) next = Math.min(next, conn.record.expiresAt);
+    }
+    if (next === Number.POSITIVE_INFINITY) return;
+    expiryTimer = setTimeout(
+      () => {
+        expiryTimer = undefined;
+        recheck();
+        scheduleExpiry();
+      },
+      Math.min(Math.max(0, next - now()), LONGEST_TIMER),
+    );
+    expiryTimer.unref();
+  };
+
+  const takeRequest = (id: string): boolean => {
+    const at = now();
+    const bucket = buckets.get(id) ?? { tokens: limits.requestBurst, at };
+    bucket.tokens = Math.min(limits.requestBurst, bucket.tokens + (Math.max(0, at - bucket.at) * limits.requestsPerMinute) / 60_000);
+    bucket.at = at;
+    buckets.set(id, bucket);
+    if (bucket.tokens < 1) return false;
+    bucket.tokens -= 1;
+    return true;
+  };
+
+  const forbidden = (what: string) => new Refusal('forbidden', `${what} is not allowed for this device`);
+
+  /** Refuses what a paired device may not do: by the tables, then what `message.send` and `request.answer` narrow. */
+  const authorize = (conn: Connection, request: Request) => {
+    const { permissions } = conn.record!;
+    const allowed = (requirement: Requirement | 'none') =>
+      requirement === 'none' || (requirement !== 'owner' && permissions.includes(requirement));
+    const method = request.method;
+    if (typeof method !== 'string' || !Object.hasOwn(METHOD_PERMISSIONS, method)) {
+      throw new Refusal('bad_request', `unknown method ${shown(method)}`);
+    }
+    if (!allowed(METHOD_PERMISSIONS[method])) throw forbidden(method);
+    if (request.method !== 'command') return;
+    const command = request.params?.command as Partial<Command> | undefined;
+    const type = command?.type;
+    if (typeof type !== 'string' || !Object.hasOwn(COMMAND_PERMISSIONS, type)) {
+      throw new Refusal('bad_request', `unknown command ${shown(type)}`);
+    }
+    if (!allowed(COMMAND_PERMISSIONS[type])) throw forbidden(type);
+    if (command!.type === 'message.send') {
+      // The engine's own test of a command of the agent: such a text runs in the CLI, not as a message.
+      if (typeof command!.text === 'string' && isCommand(command!.text)) throw forbidden('a command of the agent');
+      if (command!.mode === 'interrupt') throw forbidden('interrupting a turn');
+    }
+    if (command!.type === 'request.answer' && engine.pendingRequestKind(command!.requestId as number) === 'secret') {
+      throw forbidden('answering a secret request');
+    }
+  };
+
+  const denied = () => new Refusal('unauthorized', 'authentication failed');
+
+  const admit = (conn: Connection, record: StoredPairedClient) => {
+    conn.authed = true;
+    conn.clientId = record.id;
+    conn.record = record;
+    clearTimeout(conn.authTimer);
+    scheduleExpiry();
+  };
+
+  /** Spends the pending invite's code: one synchronous step from the check to the stored device. */
+  const redeem = (conn: Connection, pairingCode: unknown, label: unknown): Methods['auth']['result'] => {
+    let suggested: string | undefined;
+    if (label !== undefined) {
+      try {
+        suggested = checkLabel(label);
+      } catch (error) {
+        throw new Refusal('bad_request', error instanceof Error ? error.message : String(error));
+      }
+    }
+    const pending = invite;
+    if (!pending) throw denied();
+    if (now() >= pending.expiresAt) {
+      invite = undefined;
+      throw denied();
+    }
+    const code = normalizeCode(pairingCode);
+    if (code === undefined) throw denied();
+    if (!timingSafeEqual(macOf(code), pending.mac)) {
+      pending.failures++;
+      if (pending.failures >= limits.inviteFailures) invite = undefined;
+      throw denied();
+    }
+    invite = undefined;
+    const { id, token } = newCredential();
+    const createdAt = now();
+    const ownLabel = pending.label ?? suggested;
+    let client;
+    try {
+      client = engine.addPairedClient({
+        id,
+        ...(ownLabel !== undefined ? { label: ownLabel } : {}),
+        permissions: pending.permissions,
+        createdAt,
+        expiresAt: createdAt + clientTtl,
+        tokenDigest: digestOf(token),
+      });
+    } catch {
+      // Not stored (a failed write stops the engine, and the server with it): no credential leaves.
+      throw denied();
+    }
+    admit(conn, engine.pairedClientRecord(id)!);
+    return { ...welcome, client, issuedToken: token };
+  };
+
+  /** Stands in for a digest when the id is unknown, so that the work done does not tell which ids exist. */
+  const NO_DIGEST = createHash('sha256').update('').digest('hex');
+
+  const verify = (conn: Connection, token: unknown): Methods['auth']['result'] => {
+    const id = credentialId(token);
+    const record = id === undefined ? undefined : engine.pairedClientRecord(id);
+    const matches = digestMatches(record?.tokenDigest ?? NO_DIGEST, typeof token === 'string' ? token : '');
+    if (!record || !matches || record.expiresAt <= now()) throw denied();
+    let open = 0;
+    for (const other of connections) if (other.clientId === record.id && !other.cut) open++;
+    if (open >= limits.socketsPerClient) throw new Refusal('rate_limited', 'too many connections for this device');
+    admit(conn, record);
+    return { ...welcome, client: publicClient(record) };
+  };
+
+  /** `auth` on the remote listener. Every way it fails says the same, but for the version and the rate. */
+  const authenticate = (conn: Connection, params: unknown): Methods['auth']['result'] => {
+    // Counted before anything of it is read.
+    if (!authByAddress.take(conn.address) || !authOnListener.take('listener')) {
+      throw new Refusal('rate_limited', 'too many authentication attempts: wait a minute');
+    }
+    const given = (typeof params === 'object' && params !== null ? params : {}) as Partial<AuthParams>;
+    // Before a code is spent.
+    if (given.protocol !== undefined && given.protocol !== PROTOCOL_VERSION) {
+      throw new Refusal(
+        'incompatible',
+        `the client speaks protocol ${JSON.stringify(given.protocol)}; this server speaks ${PROTOCOL_VERSION}`,
+      );
+    }
+    const hasToken = given.token !== undefined;
+    const hasCode = given.pairingCode !== undefined;
+    if (hasToken === hasCode) throw denied();
+    return hasCode ? redeem(conn, given.pairingCode, given.label) : verify(conn, given.token);
+  };
+
+  /** The owner's methods, on the local listener only. */
+  const ownerMethod = (request: Request): unknown => {
+    const params = (typeof request.params === 'object' && request.params !== null ? request.params : {}) as Record<string, unknown>;
+    const permissionsOf = (value: unknown) => {
+      try {
+        return checkPermissions(value);
+      } catch (error) {
+        throw new Refusal('bad_request', error instanceof Error ? error.message : String(error));
+      }
+    };
+    switch (request.method) {
+      case 'client.invite': {
+        if (!remoteOptions) throw new Refusal('rejected', 'this server has no remote listener: start it with remote');
+        // The default only for a field left out: null, like any other value, is checked.
+        const permissions = permissionsOf(params.permissions === undefined ? ['read'] : params.permissions);
+        let label: string | undefined;
+        if (params.label !== undefined) {
+          try {
+            label = checkLabel(params.label);
+          } catch (error) {
+            throw new Refusal('bad_request', error instanceof Error ? error.message : String(error));
+          }
+        }
+        const valid = engine.pairedClients().filter((client) => client.expiresAt > now()).length;
+        if (valid >= MAX_PAIRED_CLIENTS) {
+          throw new Refusal('rejected', `there are already ${MAX_PAIRED_CLIENTS} paired devices; revoke one first`);
+        }
+        const code = newCode(options.random);
+        // Replaces the earlier one, whose code stops working now.
+        invite = { mac: macOf(code), expiresAt: now() + INVITE_TTL_MS, permissions, ...(label !== undefined ? { label } : {}), failures: 0 };
+        return { code, expiresAt: invite.expiresAt } satisfies Methods['client.invite']['result'];
+      }
+      case 'client.inviteCancel': {
+        const cancelled = invite !== undefined;
+        invite = undefined;
+        return { cancelled } satisfies Methods['client.inviteCancel']['result'];
+      }
+      case 'client.list':
+        return { clients: engine.pairedClients() } satisfies Methods['client.list']['result'];
+      case 'client.revoke': {
+        const id = text(params.clientId, 'clientId');
+        const revoked = engine.revokePairedClient(id);
+        // At once, not only when the engine's notice comes.
+        recheck(id);
+        return { revoked } satisfies Methods['client.revoke']['result'];
+      }
+      case 'client.setPermissions': {
+        const id = text(params.clientId, 'clientId');
+        const client = engine.setPairedClientPermissions(id, permissionsOf(params.permissions));
+        if (!client) throw new Refusal('rejected', `unknown device ${shown(id)}`);
+        recheck(id);
+        return { client } satisfies Methods['client.setPermissions']['result'];
+      }
+      default:
+        throw new Refusal('bad_request', `unknown method ${shown(request.method)}`);
+    }
+  };
+
   // A frame of `attachment.add` holds the content in base64 (4 bytes for every 3), and the rest of the command.
   const largestAttachment = Math.max(engine.attachmentLimits.maxImageBytes, engine.attachmentLimits.maxFileBytes);
   const maxPayload = options.maxFrameBytes ?? Math.max(16 * 1024 * 1024, Math.ceil(largestAttachment / 3) * 4 + 64 * 1024);
-  const wss = new WebSocketServer({ server: http, maxPayload });
 
   const deltaBufferLimit = options.deltaBufferLimit ?? 8 * 1024 * 1024;
   const bufferLimit = options.bufferLimit ?? 32 * 1024 * 1024;
 
-  wss.on('connection', (socket) => {
-    clients.add(socket);
-    let authed = false;
+  const accept = (socket: WebSocket, req: IncomingMessage, remote: boolean) => {
+    if (closed) {
+      socket.terminate();
+      return;
+    }
     let unsubscribe: (() => void) | undefined;
     let unsubscribeDeltas: (() => void) | undefined;
     const stopStreams = () => {
@@ -401,6 +1017,15 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
       unsubscribeDeltas?.();
       unsubscribe = unsubscribeDeltas = undefined;
     };
+    const conn: Connection = {
+      socket,
+      remote,
+      address: req.socket.remoteAddress ?? '',
+      authed: false,
+      cut: false,
+      stopStreams,
+    };
+    connections.add(conn);
     /** Set once the connection is being closed for falling behind: nothing more goes out. */
     let dropped = false;
     /**
@@ -412,13 +1037,23 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
      */
     let allowance = bufferLimit;
     let catchingUp = false;
+    /**
+     * Every close the server starts goes through here: the connection is cut at
+     * once, so that frames still in the receiver are not handled while it closes.
+     */
+    const shut = (code: number, reason: string) => {
+      conn.cut = true;
+      stopStreams();
+      socket.close(code, reason);
+    };
     const tooSlow = () => {
       dropped = true;
-      stopStreams();
-      socket.close(CLOSE_TOO_SLOW, 'too far behind: subscribe again from your cursor');
+      shut(CLOSE_TOO_SLOW, 'too far behind: subscribe again from your cursor');
     };
     const send = (frame: ServerFrame) => {
-      if (dropped || socket.readyState !== socket.OPEN) return;
+      if (dropped || conn.cut || socket.readyState !== socket.OPEN) return;
+      // A device revoked, changed or expired gets nothing more, a late answer included.
+      if (!standing(conn)) return cut(conn, 'the credential is no longer valid');
       // Checked before sending, so that one large frame alone does not close the connection.
       const waiting = socket.bufferedAmount;
       if (waiting <= bufferLimit) allowance = bufferLimit;
@@ -427,19 +1062,25 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     };
     const push = (item: StreamItem) => send({ stream: 'events', item });
 
-    const authTimer = setTimeout(() => socket.close(4401, 'authentication timed out'), options.authTimeoutMs ?? 10_000);
+    conn.authTimer = setTimeout(() => shut(CLOSE_UNAUTHORIZED, 'authentication timed out'), options.authTimeoutMs ?? 10_000);
     socket.on('close', () => {
-      clearTimeout(authTimer);
+      clearTimeout(conn.authTimer);
       stopStreams();
-      clients.delete(socket);
+      connections.delete(conn);
     });
     // A frame past `maxPayload` (or a broken one) comes as an error and then the close (1009):
     // without a listener the error would take the whole server down.
     socket.on('error', () => {});
 
     const handle = (request: Request): unknown => {
+      // Nothing is dispatched once the server (or the engine under it) is closing.
+      if (closed) throw new Refusal('rejected', 'the server is closing');
       if (request.method === 'auth') {
-        const given = Buffer.from(String(request.params?.token ?? ''));
+        if (remote) {
+          if (conn.authed) throw new Refusal('bad_request', 'already authenticated');
+          return authenticate(conn, request.params);
+        }
+        const given = Buffer.from(String((request.params as { token?: unknown } | undefined)?.token ?? ''));
         if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
           throw new Refusal('unauthorized', 'wrong token');
         }
@@ -450,13 +1091,28 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
             `the client speaks protocol ${JSON.stringify(spoken)}; this server speaks ${PROTOCOL_VERSION}`,
           );
         }
-        authed = true;
-        clearTimeout(authTimer);
+        conn.authed = true;
+        clearTimeout(conn.authTimer);
         return welcome;
       }
-      if (!authed) throw new Refusal('unauthorized', 'the first request must be auth');
+      if (!conn.authed) throw new Refusal('unauthorized', 'the first request must be auth');
+      if (remote) {
+        if (!standing(conn)) {
+          cut(conn, 'the credential is no longer valid');
+          return undefined;
+        }
+        if (!takeRequest(conn.clientId!)) throw new Refusal('rate_limited', 'too many requests: slow down');
+        authorize(conn, request);
+      } else if (typeof request.method === 'string' && request.method.startsWith('client.')) {
+        try {
+          return ownerMethod(request);
+        } catch (error) {
+          throw refusalOf(error);
+        }
+      }
 
       if (request.method === 'subscribe') {
+        if (remote && !subscribes.take(conn.clientId!)) throw new Refusal('rate_limited', 'too many subscriptions: wait a minute');
         stopStreams();
         // What still waits from before (an earlier catch-up included) counts as
         // anything else: a client over the limit cannot earn a new exception.
@@ -512,26 +1168,72 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         if (typeof commandId !== 'string' || !commandId || typeof command?.type !== 'string') {
           throw new Refusal('bad_request', 'a command needs a commandId and a command with a type');
         }
-        return runOnce(commandId, command);
+        if (commandId.length > COMMAND_ID_LENGTH) {
+          throw new Refusal('bad_request', `a commandId has at most ${COMMAND_ID_LENGTH} characters`);
+        }
+        if (!remote) return runOnce(outcomes, REMEMBERED_COMMANDS, commandId, command);
+        const id = conn.clientId!;
+        // JSON reads 1e999 as Infinity, which the fingerprint would take for null: refused before it is used.
+        if (!finite(command)) throw new Refusal('bad_request', 'numbers must be finite');
+        const memory = memoryOf(id);
+        const key = commandId;
+        const fingerprint = createHash('sha256').update(canonical(command)).digest('hex');
+        // A repeat gets what the first gave, and costs nothing of the limits on running below.
+        const known = recall(memory, key, fingerprint);
+        if (known !== undefined) return known;
+        if (command.type === 'attachment.add' && !attachmentsAdded.take(id)) {
+          throw new Refusal('rate_limited', 'too many attachments: wait a minute');
+        }
+        if ((running.get(id) ?? 0) >= limits.concurrentCommands) {
+          throw new Refusal('rate_limited', 'too many commands still running for this device');
+        }
+        const result = runOnce(memory, REMEMBERED_PER_DEVICE, key, command, fingerprint);
+        if (!(result instanceof Promise)) return result;
+        running.set(id, (running.get(id) ?? 0) + 1);
+        const settle = () => {
+          const left = (running.get(id) ?? 1) - 1;
+          if (left > 0) running.set(id, left);
+          else running.delete(id);
+        };
+        result.then(settle, settle);
+        return result;
       }
       throw new Refusal('bad_request', `unknown method ${shown((request as { method?: unknown }).method)}`);
     };
 
     socket.on('message', (data) => {
+      if (conn.cut) return;
+      if (remote && !conn.authed) {
+        // Measured before it is parsed: a stranger gets no large frame read.
+        const size = Buffer.isBuffer(data)
+          ? data.length
+          : Array.isArray(data)
+            ? data.reduce((sum, part) => sum + part.length, 0)
+            : data.byteLength;
+        if (size > limits.preAuthFrameBytes) {
+          shut(1009, 'frame too large before authentication');
+          return;
+        }
+      }
       let request: Request;
       try {
         request = JSON.parse(String(data)) as Request;
         if (typeof request !== 'object' || request === null || request.id === undefined) throw new Error('no id');
       } catch {
         send({ id: null, error: { code: 'bad_request', message: 'frames must be JSON objects with an id' } });
+        if (remote && !conn.authed) shut(CLOSE_UNAUTHORIZED, 'unauthorized');
         return;
       }
       const fail = (error: unknown) => {
         const refusal =
           error instanceof Refusal ? error : new Refusal('bad_request', error instanceof Error ? error.message : String(error));
         send({ id: request.id, error: { code: refusal.code, message: refusal.message } });
-        if (refusal.code === 'unauthorized') socket.close(4401, 'unauthorized');
-        if (refusal.code === 'incompatible') socket.close(4426, 'incompatible protocol');
+        if (refusal.code === 'incompatible') shut(4426, 'incompatible protocol');
+        else if (refusal.code === 'unauthorized') shut(CLOSE_UNAUTHORIZED, 'unauthorized');
+        // A stranger gets one try per connection.
+        else if (remote && !conn.authed) {
+          shut(refusal.code === 'rate_limited' ? CLOSE_RATE_LIMITED : CLOSE_UNAUTHORIZED, refusal.code);
+        }
       };
       try {
         const result = handle(request);
@@ -542,20 +1244,118 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         fail(error);
       }
     });
-  });
-
-  await new Promise<void>((res, rej) => {
-    http.once('error', rej);
-    http.listen(options.port ?? 0, '127.0.0.1', res);
-  });
-  const { port } = http.address() as AddressInfo;
-
-  return {
-    port,
-    close: () =>
-      new Promise((res) => {
-        for (const socket of clients) socket.terminate();
-        wss.close(() => http.close(() => res()));
-      }),
   };
+
+  /** Every TCP connection either listener took, upgraded or not: a close ends them all. */
+  const raw = new Set<Socket>();
+  const upgradeTimeout = options.upgradeTimeoutMs ?? 10_000;
+  const httpServer = () => {
+    const server = createServer((_req, res) => res.writeHead(426).end());
+    server.on('connection', (socket: Socket) => {
+      if (closed) return void socket.destroy();
+      raw.add(socket);
+      socket.once('close', () => raw.delete(socket));
+      // A connection that never upgrades must not stay: `ws` takes this timeout off once it does.
+      socket.setTimeout(upgradeTimeout);
+      socket.once('timeout', () => socket.destroy());
+    });
+    return server;
+  };
+  const http = httpServer();
+  const wss = new WebSocketServer({ server: http, maxPayload });
+  wss.on('connection', (socket, req) => accept(socket, req, false));
+  // An error of the HTTP server (a port in use) comes here too; `listen` below handles it.
+  wss.on('error', () => {});
+
+  let remoteHttp: Server | undefined;
+  let remoteWss: WebSocketServer | undefined;
+  if (remoteOptions) {
+    remoteHttp = httpServer();
+    remoteWss = new WebSocketServer({
+      server: remoteHttp,
+      maxPayload,
+      perMessageDeflate: false,
+      verifyClient: (info: { req: IncomingMessage }, done: (ok: boolean, code?: number) => void) => {
+        if (closed) return done(false, 503);
+        const { headers } = info.req;
+        const origin = headers.origin ?? headers['sec-websocket-origin'];
+        // A page in a browser always says where it is from; only the origins given may connect.
+        if (origin !== undefined && !remoteOptions.origins.includes(String(origin))) return done(false, 403);
+        let open = 0;
+        let waiting = 0;
+        for (const conn of connections) {
+          if (!conn.remote) continue;
+          open++;
+          if (!conn.authed) waiting++;
+        }
+        if (open >= limits.remoteSockets || waiting >= limits.unauthenticatedSockets) return done(false, 503);
+        done(true);
+      },
+    });
+    remoteWss.on('connection', (socket, req) => accept(socket, req, true));
+    remoteWss.on('error', () => {});
+  }
+
+  /** Rejects a start still under way when the server closes before both listeners are up. */
+  let abortStart!: (error: Error) => void;
+  const aborted = new Promise<never>((_resolve, reject) => (abortStart = reject));
+  aborted.catch(() => {});
+  let closing: Promise<void> | undefined;
+  const close = (why = 'the server was closed while it was starting'): Promise<void> =>
+    (closing ??= (async () => {
+      closed = true;
+      abortStart(new Error(why));
+      invite = undefined;
+      clearTimeout(expiryTimer);
+      expiryTimer = undefined;
+      unsubscribeChanges();
+      for (const conn of connections) {
+        conn.cut = true;
+        clearTimeout(conn.authTimer);
+        conn.stopStreams();
+        conn.socket.terminate();
+      }
+      const shut = (sockets: WebSocketServer, server: Server) =>
+        Promise.all([
+          new Promise<void>((res) => server.close(() => res())),
+          new Promise<void>((res) => sockets.close(() => res())),
+        ]);
+      const closing = Promise.all([shut(wss, http), ...(remoteWss && remoteHttp ? [shut(remoteWss, remoteHttp)] : [])]);
+      // Not accepting any more (above); what is still open, upgraded or not, ends now.
+      for (const socket of raw) socket.destroy();
+      await closing;
+      // Only now: an engine stop that begins while this close runs waits for it too.
+      unsubscribeStop();
+    })());
+
+  const unsubscribeChanges = engine.onPairedClientChange((id) => {
+    recheck(id);
+    scheduleExpiry();
+  });
+  // The engine stopping (a failed write included) closes the server: nothing is admitted after it refuses.
+  // The engine's stop waits for this close; the close waits on nothing of the engine.
+  const unsubscribeStop = engine.onStop(() => close('the engine stopped while the server was starting'));
+
+  const listen = (server: Server, port: number) =>
+    new Promise<number>((res, rej) => {
+      server.once('error', rej);
+      server.listen(port, '127.0.0.1', () => {
+        server.off('error', rej);
+        res((server.address() as AddressInfo).port);
+      });
+    });
+  let port: number;
+  let remotePort: number | undefined;
+  try {
+    port = await Promise.race([listen(http, options.port ?? 0), aborted]);
+    if (remoteHttp) remotePort = await Promise.race([listen(remoteHttp, remoteOptions!.port), aborted]);
+    // Closed between the last listen and here: refused all the same.
+    if (closed) await aborted;
+  } catch (error) {
+    // Nothing half up: what already listens closes.
+    await close();
+    throw error;
+  }
+
+  return { port, ...(remotePort !== undefined ? { remotePort } : {}), close: () => close() };
 }

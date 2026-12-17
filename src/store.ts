@@ -28,7 +28,7 @@ const SHOWN_TURN = `json_extract(data, '$.status') <> 'running' AND json_extract
  * transaction, but with no event, and never in a snapshot or a catch-up (the
  * lists of types above leave it out). Without `record` it is deleted.
  */
-export type InternalChange = { type: 'pending_attachment'; id: string; record?: unknown };
+export type InternalChange = { type: 'pending_attachment' | 'paired_client'; id: string; record?: unknown };
 
 const key = (change: RecordChange): string =>
   change.type === 'agent'
