@@ -26,7 +26,7 @@ export async function modelsCommand(
 ): Promise<number> {
   const make = name !== undefined && Object.hasOwn(adapters, name) ? adapters[name] : undefined;
   if (!make) {
-    io.error(name === undefined ? io.usage : `adaptador desconhecido "${name}"; use ${Object.keys(adapters).join(' ou ')}`);
+    io.error(name === undefined ? io.usage : `adaptador desconhecido "${name}"; use ${Object.keys(adapters).join(', ')}`);
     return 2;
   }
   const engine = new Engine({ workDir: tmpdir() });
