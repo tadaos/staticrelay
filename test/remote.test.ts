@@ -1,11 +1,11 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createServer as createNetServer } from 'node:net';
+import { connect as connectTcp, createServer as createNetServer } from 'node:net';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, test } from 'vitest';
 import WebSocket from 'ws';
-import { Engine } from '../src/engine.ts';
+import { checkAnswers, Engine } from '../src/engine.ts';
 import {
   PROTOCOL_VERSION,
   type Command,
@@ -419,7 +419,7 @@ test('the table has a line for every command and method, and keeps administratio
   for (const type of ['request.secret', 'agent.add', 'agent.update', 'agent.fork', 'agent.restore', 'task.start', 'turn.interrupt', 'schedule.add', 'schedule.update', 'schedule.remove', 'schedule.run']) {
     expect(owners).toContain(type);
   }
-  for (const type of ['turn.continue', 'context.send', 'context.clear']) expect(COMMAND_PERMISSIONS[type as Command['type']]).toBe('send');
+  for (const type of ['turn.continue', 'context.send', 'context.clear']) expect(COMMAND_PERMISSIONS[type as Command['type']]).toBe('owner');
   expect(Object.entries(METHOD_PERMISSIONS).filter(([method]) => method.startsWith('client.')).every(([, needed]) => needed === 'owner')).toBe(
     true,
   );
@@ -802,4 +802,85 @@ test('review 7: an invite with permissions null is refused, not given the defaul
   const ctx = await setup();
   await expect(ctx.owner.call('client.invite', { permissions: null } as never)).rejects.toMatchObject({ code: 'bad_request' });
   await expect(ctx.owner.call('client.invite', { label: null } as never)).rejects.toMatchObject({ code: 'bad_request' });
+});
+
+// The closing check of task 23.
+
+test('closing 1: a TCP connection that never upgrades holds neither stop nor close, and is ended after its timeout', async () => {
+  const engine = new Engine({ workDir: scratch() });
+  const server = await startServer(engine, { token: TOKEN, adapters: {}, remote: { transport: 'proxy' }, upgradeTimeoutMs: 200 });
+  closers.push(() => engine.stop(), () => server.close());
+  const rawTo = async (port: number) => {
+    const socket = connectTcp(port, '127.0.0.1');
+    closers.push(() => void socket.destroy());
+    await new Promise((res) => socket.once('connect', res));
+    return new Promise<void>((res) => socket.once('close', () => res()));
+  };
+  // Ended by the server, with nothing sent.
+  await Promise.all([rawTo(server.port), rawTo(server.remotePort!)]);
+  // And a close does not wait for them.
+  const held = [rawTo(server.port), rawTo(server.remotePort!)];
+  await new Promise((res) => setTimeout(res, 20));
+  const outcome = await Promise.race([engine.stop().then(() => 'stopped'), new Promise((res) => setTimeout(() => res('held'), 150))]);
+  expect(outcome).toBe('stopped');
+  await Promise.all(held);
+});
+
+test('closing 2: on the local listener a read runs before the memory, as it did: it never gets a write\'s answer', async () => {
+  const ctx = await setup();
+  const added = (await ctx.owner.command(SAMPLES['attachment.add'], 'same')) as { attachment: { id: string } };
+  const read = await ctx.owner.command({ type: 'attachment.read', id: added.attachment.id }, 'same');
+  expect(read).toMatchObject({ type: 'attachment.read', data: SAMPLES['attachment.add'].data });
+});
+
+test('closing 3: commandIds have at most 128 characters; each device has a memory of its own, and the owner\'s is untouched', async () => {
+  const ctx = await setup({ limits: { requestBurst: 10_000 } });
+  const { device } = await pair(ctx, { permissions: ['read', 'send'] });
+  for (const client of [ctx.owner, device]) {
+    await expect(client.command(SAMPLES['attachment.read'], 'x'.repeat(129))).rejects.toMatchObject({ code: 'bad_request' });
+    await expect(client.command(SAMPLES['attachment.read'], 'x'.repeat(128))).rejects.toMatchObject({ code: 'rejected' });
+  }
+  const owners = (await ctx.owner.command(SAMPLES['attachment.add'], 'kept')) as { attachment: { id: string } };
+  // More reads than a device remembers: its oldest id is forgotten, and nothing of the owner's.
+  for (let i = 0; i < 201; i++) await expect(device.command(SAMPLES['attachment.read'], `r${i}`)).rejects.toMatchObject({ code: 'rejected' });
+  await expect(device.command(SAMPLES['attachment.add'], 'r0')).resolves.toMatchObject({ type: 'attachment.add' });
+  await expect(device.command(SAMPLES['attachment.add'], 'r200')).rejects.toMatchObject({ code: 'bad_request' });
+  expect(await ctx.owner.command(SAMPLES['attachment.add'], 'kept')).toEqual(owners);
+});
+
+test('closing 5: an outputSchema that is not a plain object is refused by the server, on both listeners', async () => {
+  const ctx = await setup();
+  await ctx.owner.command({ type: 'agent.add', agent: { name: 'a', adapter: 'asker' } });
+  const { device } = await pair(ctx, { permissions: ['read', 'send'] });
+  for (const client of [ctx.owner, device]) {
+    for (const outputSchema of [[], true, false]) {
+      await expect(
+        client.command({ type: 'message.send', to: 'a', text: 'x', outputSchema } as unknown as Command),
+      ).rejects.toMatchObject({ code: 'bad_request' });
+    }
+  }
+  expect(ctx.engine.snapshot().messages).toEqual([]);
+});
+
+test('closing 6: a number that is not finite is refused before the memory, so it never matches a null remembered there', async () => {
+  const ctx = await setup();
+  const { device } = await pair(ctx, { permissions: ['read', 'send'] });
+  // Remembered with null in a field the command does not use.
+  await expect(device.command({ ...SAMPLES['attachment.read'], n: null } as never, 'm')).rejects.toMatchObject({ code: 'rejected' });
+  // Written by hand: JSON.stringify would turn the number into null.
+  device.socket.send('{"id":900,"method":"command","params":{"commandId":"m","command":{"type":"attachment.read","id":"nothing","n":1e999}}}');
+  await until(() => device.frames.some((frame) => JSON.parse(frame).id === 900));
+  expect(JSON.parse(device.frames.find((frame) => JSON.parse(frame).id === 900)!).error).toMatchObject({
+    code: 'bad_request',
+    message: 'numbers must be finite',
+  });
+});
+
+test('closing 7: answers are checked position by position: a sparse list is refused', () => {
+  expect(() => checkAnswers({ q: new Array(1) })).toThrow(/list of strings/);
+  expect(() => checkAnswers({ q: ['a', , 'b'] })).toThrow(/list of strings/);
+  expect(checkAnswers({ q: ['a', 'b'] })).toEqual({ q: ['a', 'b'] });
+  const engine = new Engine({ workDir: scratch() });
+  closers.push(() => engine.stop());
+  expect(() => engine.answerQuestion(999, { q: new Array(1) })).toThrow(/list of strings/);
 });

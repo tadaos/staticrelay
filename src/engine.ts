@@ -1012,11 +1012,15 @@ export function checkAnswers(value: unknown): UserAnswers {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('answers must be an object');
   const answers: UserAnswers = {};
   for (const [id, picked] of Object.entries(value)) {
-    if (!Array.isArray(picked) || !picked.every((answer) => typeof answer === 'string')) {
-      throw new Error('each answer must be a list of strings');
+    if (!Array.isArray(picked)) throw new Error('each answer must be a list of strings');
+    // Position by position: `every` skips the holes of a sparse list.
+    const copy: string[] = [];
+    for (let i = 0; i < picked.length; i++) {
+      if (typeof picked[i] !== 'string') throw new Error('each answer must be a list of strings');
+      copy.push(picked[i]);
     }
     // Defined, not assigned: an id such as "__proto__" stays an answer.
-    Object.defineProperty(answers, id, { value: [...picked], enumerable: true, writable: true, configurable: true });
+    Object.defineProperty(answers, id, { value: copy, enumerable: true, writable: true, configurable: true });
   }
   return answers;
 }

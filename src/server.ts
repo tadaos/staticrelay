@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import type { AddressInfo, Socket } from 'node:net';
 import { resolve } from 'node:path';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
@@ -132,6 +132,8 @@ export interface ServerOptions {
   random?: (size: number) => Buffer;
   /** @internal How long a device credential lasts. */
   clientTtlMs?: number;
+  /** @internal How long a TCP connection may stay without upgrading to WebSocket. Default 10 s. */
+  upgradeTimeoutMs?: number;
   /** @internal Other limits for the remote listener. */
   remoteLimits?: Partial<RemoteLimits>;
 }
@@ -176,10 +178,11 @@ export const COMMAND_PERMISSIONS: { readonly [K in Command['type']]: Requirement
   'schedule.update': 'owner',
   'schedule.remove': 'owner',
   'schedule.run': 'owner',
-  // These only queue messages of the user, as `message.send` does.
-  'turn.continue': 'send',
-  'context.send': 'send',
-  'context.clear': 'send',
+  // Each reaches past one message: another agent's pending context (what its next prompt carries, a
+  // scheduled turn's included), or turns cut short (a task the owner started among them).
+  'turn.continue': 'owner',
+  'context.send': 'owner',
+  'context.clear': 'owner',
 };
 
 /** The same for the methods; `none`: before authenticating. `command` also needs its command's. */
@@ -246,8 +249,12 @@ interface Remembered {
   fingerprint?: string;
 }
 
-/** Outcomes of commands already run, so that a repeated id does not run again. */
+/** Outcomes of the owner's commands already run, so that a repeated id does not run again. */
 const REMEMBERED_COMMANDS = 2000;
+/** The same, for each paired device. */
+const REMEMBERED_PER_DEVICE = 200;
+/** Longest `commandId`: a UUID (what the staticCore sends) has 36. */
+const COMMAND_ID_LENGTH = 128;
 
 /** JSON with the keys of every object in order: the same command written in another order is the same. */
 function canonical(value: unknown): string {
@@ -259,6 +266,13 @@ function canonical(value: unknown): string {
     return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonical(item)}`).join(',')}}`;
   }
   return JSON.stringify(value) ?? 'null';
+}
+
+/** Whether every number in a value, at any depth, is finite. */
+function finite(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value === 'object' && value !== null) return Object.values(value).every(finite);
+  return true;
 }
 
 /** Counts per key in windows of a minute; a bounded number of keys, refusing when full. */
@@ -353,7 +367,10 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   const now = options.now ?? Date.now;
   const clientTtl = options.clientTtlMs ?? CLIENT_TTL_MS;
   const expected = Buffer.from(options.token);
+  /** The owner's memory of commands, shared by the connections of the local listener. */
   const outcomes = new Map<string, Remembered>();
+  /** Each device's, by its id; across its reconnections. */
+  const deviceOutcomes = new Map<string, Map<string, Remembered>>();
   const connections = new Set<Connection>();
   // A factory that throws (its CLI is not installed, say) only keeps its adapter
   // out of the list: `agent.add` with it fails as it always did.
@@ -424,8 +441,8 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         if (attachments !== undefined && (!Array.isArray(attachments) || !attachments.every((id) => typeof id === 'string'))) {
           throw new Refusal('bad_request', 'attachments must be a list of ids');
         }
-        if (outputSchema !== undefined && (typeof outputSchema !== 'object' || outputSchema === null) && typeof outputSchema !== 'boolean') {
-          throw new Refusal('bad_request', 'outputSchema must be a JSON Schema');
+        if (outputSchema !== undefined && (typeof outputSchema !== 'object' || outputSchema === null || Array.isArray(outputSchema))) {
+          throw new Refusal('bad_request', 'outputSchema must be a JSON Schema object');
         }
         return engine
           // Absent fields take their defaults in the engine; null is refused there.
@@ -636,48 +653,63 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     return outcome.result;
   };
 
-  /** Over the limit, forgets the oldest finished command; one still running is never forgotten. */
-  const forgetOldest = () => {
-    if (outcomes.size <= REMEMBERED_COMMANDS) return;
-    for (const [key, known] of outcomes) {
+  /** Over its limit, a memory forgets its oldest finished command; one still running is never forgotten. */
+  const forgetOldest = (memory: Map<string, Remembered>, limit: number) => {
+    if (memory.size <= limit) return;
+    for (const [key, known] of memory) {
       if (known.outcome instanceof Promise) continue;
-      outcomes.delete(key);
+      memory.delete(key);
       return;
     }
   };
 
   /**
-   * What a key already gave, if anything: undefined when it is new, or a read
-   * (which runs again). With a `fingerprint` (a paired device's), the same key
-   * with another command is refused.
+   * What a key already gave in a memory, if anything: undefined when it is new,
+   * or a device's read (which runs again). With a `fingerprint` (a device's),
+   * the same key with another command is refused.
    */
-  const recall = (key: string, fingerprint?: string): CommandResult | Promise<CommandResult> | undefined => {
-    const known = outcomes.get(key);
+  const recall = (
+    memory: Map<string, Remembered>,
+    key: string,
+    fingerprint?: string,
+  ): CommandResult | Promise<CommandResult> | undefined => {
+    const known = memory.get(key);
     if (!known) return undefined;
     if (known.fingerprint !== fingerprint) throw new Refusal('bad_request', 'this commandId was already used for another command');
     return known.outcome === undefined ? undefined : unwrap(known.outcome);
   };
 
   /**
-   * Runs a command once per key; one that settles later (`message.send`,
-   * `task.cancel`) is remembered as it runs. With a `fingerprint` (a paired
-   * device's), the same key with another command is refused.
+   * Runs a command once per key of a memory; one that settles later
+   * (`message.send`, `task.cancel`) is remembered as it runs. With a
+   * `fingerprint` (a device's), the same key with another command is refused.
    */
-  const runOnce = (key: string, command: Command, fingerprint?: string): CommandResult | Promise<CommandResult> => {
-    const known = recall(key, fingerprint);
-    if (known !== undefined) return known;
-    // A read changes nothing, and its outcome holds the whole content: not kept. A device's id is
-    // still taken by it (what it was, not what it gave), so that it cannot name another command later.
-    if (command.type === 'attachment.read') {
-      if (fingerprint !== undefined && !outcomes.has(key)) {
-        outcomes.set(key, { fingerprint });
-        forgetOldest();
-      }
+  const runOnce = (
+    memory: Map<string, Remembered>,
+    limit: number,
+    key: string,
+    command: Command,
+    fingerprint?: string,
+  ): CommandResult | Promise<CommandResult> => {
+    const read = () => {
       try {
         return run(command);
       } catch (error) {
         throw refusalOf(error);
       }
+    };
+    // A read changes nothing, and its outcome holds the whole content: not kept. The owner's runs
+    // before anything is recalled, as it always did.
+    if (command.type === 'attachment.read' && fingerprint === undefined) return read();
+    const known = recall(memory, key, fingerprint);
+    if (known !== undefined) return known;
+    if (command.type === 'attachment.read') {
+      // A device's read still takes its id (what it was, not what it gave): it cannot name another command later.
+      if (!memory.has(key)) {
+        memory.set(key, { fingerprint });
+        forgetOldest(memory, limit);
+      }
+      return read();
     }
     const entry: Remembered = { outcome: { error: new Refusal('rejected', 'not run') }, fingerprint };
     try {
@@ -691,16 +723,23 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
               )
               .then((settled) => {
                 // Same place in the order; from now on it may be forgotten like any other.
-                if (outcomes.get(key) === entry) entry.outcome = settled;
+                if (memory.get(key) === entry) entry.outcome = settled;
                 return settled;
               })
           : { result };
     } catch (error) {
       entry.outcome = { error: refusalOf(error) };
     }
-    outcomes.set(key, entry);
-    forgetOldest();
+    memory.set(key, entry);
+    forgetOldest(memory, limit);
     return unwrap(entry.outcome!);
+  };
+
+  /** A device's memory of commands: its own, so that no one else's fills it or empties it. */
+  const memoryOf = (id: string) => {
+    let memory = deviceOutcomes.get(id);
+    if (!memory) deviceOutcomes.set(id, (memory = new Map()));
+    return memory;
   };
 
   // The pairing invite: its code is known only as an HMAC under a key that dies with the process.
@@ -734,7 +773,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
 
   /** What the server keeps of a device that is gone: its commands, buckets and counts. */
   const forgetClient = (id: string) => {
-    for (const key of [...outcomes.keys()]) if (key.startsWith(`r:${id}:`)) outcomes.delete(key);
+    deviceOutcomes.delete(id);
     buckets.delete(id);
     running.delete(id);
     subscribes.forget(id);
@@ -1129,12 +1168,18 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         if (typeof commandId !== 'string' || !commandId || typeof command?.type !== 'string') {
           throw new Refusal('bad_request', 'a command needs a commandId and a command with a type');
         }
-        if (!remote) return runOnce(`l:${commandId}`, command);
+        if (commandId.length > COMMAND_ID_LENGTH) {
+          throw new Refusal('bad_request', `a commandId has at most ${COMMAND_ID_LENGTH} characters`);
+        }
+        if (!remote) return runOnce(outcomes, REMEMBERED_COMMANDS, commandId, command);
         const id = conn.clientId!;
-        const key = `r:${id}:${commandId}`;
+        // JSON reads 1e999 as Infinity, which the fingerprint would take for null: refused before it is used.
+        if (!finite(command)) throw new Refusal('bad_request', 'numbers must be finite');
+        const memory = memoryOf(id);
+        const key = commandId;
         const fingerprint = createHash('sha256').update(canonical(command)).digest('hex');
-        // A repeat gets what the first gave, and costs nothing of the limits below.
-        const known = recall(key, fingerprint);
+        // A repeat gets what the first gave, and costs nothing of the limits on running below.
+        const known = recall(memory, key, fingerprint);
         if (known !== undefined) return known;
         if (command.type === 'attachment.add' && !attachmentsAdded.take(id)) {
           throw new Refusal('rate_limited', 'too many attachments: wait a minute');
@@ -1142,7 +1187,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         if ((running.get(id) ?? 0) >= limits.concurrentCommands) {
           throw new Refusal('rate_limited', 'too many commands still running for this device');
         }
-        const result = runOnce(key, command, fingerprint);
+        const result = runOnce(memory, REMEMBERED_PER_DEVICE, key, command, fingerprint);
         if (!(result instanceof Promise)) return result;
         running.set(id, (running.get(id) ?? 0) + 1);
         const settle = () => {
@@ -1201,7 +1246,22 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     });
   };
 
-  const http = createServer((_req, res) => res.writeHead(426).end());
+  /** Every TCP connection either listener took, upgraded or not: a close ends them all. */
+  const raw = new Set<Socket>();
+  const upgradeTimeout = options.upgradeTimeoutMs ?? 10_000;
+  const httpServer = () => {
+    const server = createServer((_req, res) => res.writeHead(426).end());
+    server.on('connection', (socket: Socket) => {
+      if (closed) return void socket.destroy();
+      raw.add(socket);
+      socket.once('close', () => raw.delete(socket));
+      // A connection that never upgrades must not stay: `ws` takes this timeout off once it does.
+      socket.setTimeout(upgradeTimeout);
+      socket.once('timeout', () => socket.destroy());
+    });
+    return server;
+  };
+  const http = httpServer();
   const wss = new WebSocketServer({ server: http, maxPayload });
   wss.on('connection', (socket, req) => accept(socket, req, false));
   // An error of the HTTP server (a port in use) comes here too; `listen` below handles it.
@@ -1210,7 +1270,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   let remoteHttp: Server | undefined;
   let remoteWss: WebSocketServer | undefined;
   if (remoteOptions) {
-    remoteHttp = createServer((_req, res) => res.writeHead(426).end());
+    remoteHttp = httpServer();
     remoteWss = new WebSocketServer({
       server: remoteHttp,
       maxPayload,
@@ -1256,8 +1316,14 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         conn.socket.terminate();
       }
       const shut = (sockets: WebSocketServer, server: Server) =>
-        new Promise<void>((res) => sockets.close(() => server.close(() => res())));
-      await Promise.all([shut(wss, http), ...(remoteWss && remoteHttp ? [shut(remoteWss, remoteHttp)] : [])]);
+        Promise.all([
+          new Promise<void>((res) => server.close(() => res())),
+          new Promise<void>((res) => sockets.close(() => res())),
+        ]);
+      const closing = Promise.all([shut(wss, http), ...(remoteWss && remoteHttp ? [shut(remoteWss, remoteHttp)] : [])]);
+      // Not accepting any more (above); what is still open, upgraded or not, ends now.
+      for (const socket of raw) socket.destroy();
+      await closing;
       // Only now: an engine stop that begins while this close runs waits for it too.
       unsubscribeStop();
     })());
