@@ -15,6 +15,13 @@ const TURN_INDEX = (field: string) =>
 const KEPT_ITEM = "type = 'item' AND json_extract(data, '$.event.type') IN ('tool_use', 'plan', 'message')";
 const MESSAGE_ITEM = "type = 'item' AND json_extract(data, '$.event.type') = 'message'";
 const STEERED = "type = 'message' AND json_extract(data, '$.steered') = 1";
+/**
+ * A turn a transcript shows: over, and whose message reached the CLI. Every turn
+ * since this version says so (`delivered`); of an older one, what the state
+ * shows: an answer, or an item a transcript shows (a failed one with none did
+ * not reach it). The same for what is read and what is counted as left out.
+ */
+const SHOWN_TURN = `json_extract(data, '$.status') <> 'running' AND (json_extract(data, '$.delivered') = 1 OR (json_extract(data, '$.delivered') IS NULL AND (json_extract(data, '$.status') <> 'failed' OR EXISTS (SELECT 1 FROM records AS i WHERE i.type = 'item' AND json_extract(i.data, '$.event.type') IN ('tool_use', 'plan', 'message') AND json_extract(i.data, '$.turn') = CAST(records.id AS INTEGER)))))`;
 
 /**
  * A record the engine keeps for itself: stored with the others, in the same
@@ -251,7 +258,7 @@ export class Store {
   rowsRead = 0;
 
   /** Records as the transcript's reads give them back, one by one, counted. */
-  private *rows<T>(sql: string, ...params: Array<string | number>): Generator<T> {
+  private *rows<T>(sql: string, ...params: Array<string | number | null>): Generator<T> {
     if (!this.open) return;
     for (const row of this.db.prepare(sql).iterate(...params)) {
       this.rowsRead++;
@@ -263,7 +270,7 @@ export class Store {
   private turnsBy(field: 'conversation' | 'startedIn', conversation: number, upTo: number): Generator<TurnRecord> {
     // Written as the index is: the index gives the range, and the order, by itself.
     return this.rows<TurnRecord>(
-      `SELECT data FROM records WHERE type = 'turn' AND json_extract(data, '$.${field}') = ? AND CAST(id AS INTEGER) <= ? ORDER BY CAST(id AS INTEGER) DESC`,
+      `SELECT data FROM records WHERE type = 'turn' AND json_extract(data, '$.${field}') = ? AND CAST(id AS INTEGER) <= ? AND ${SHOWN_TURN} ORDER BY CAST(id AS INTEGER) DESC`,
       conversation,
       upTo,
     );
@@ -277,31 +284,34 @@ export class Store {
   *turnsIn(conversation: number, upTo: number): Generator<TurnRecord> {
     const ended = this.turnsBy('conversation', conversation, upTo);
     const began = this.turnsBy('startedIn', conversation, upTo);
-    let a = ended.next();
-    let b = began.next();
-    while (!a.done || !b.done) {
-      if (b.done || (!a.done && a.value.id > b.value.id)) {
-        yield a.value!;
-        a = ended.next();
-      } else {
-        yield b.value;
-        b = began.next();
+    try {
+      let a = ended.next();
+      let b = began.next();
+      while (!a.done || !b.done) {
+        if (b.done || (!a.done && a.value.id > b.value.id)) {
+          yield a.value!;
+          a = ended.next();
+        } else {
+          yield b.value;
+          b = began.next();
+        }
       }
+    } finally {
+      // Taken by hand, not by a loop: a reader that stops early must still let the statements go, or they hold
+      // the file (a checkpoint of another connection stays busy).
+      ended.return(undefined);
+      began.return(undefined);
     }
   }
 
-  /**
-   * How many turns `turnsIn` gives up to turn `upTo` that reached the CLI
-   * (`TurnRecord.delivered`; of a turn written before it, one that did not
-   * fail). Counted in the index: no record comes back.
-   */
+  /** How many turns `turnsIn` gives up to turn `upTo`: the same turns, counted in SQLite (one row comes back). */
   countTurnsIn(conversation: number, upTo: number): number {
     if (!this.open) return 0;
     let total = 0;
     for (const field of ['conversation', 'startedIn']) {
       const row = this.db
         .prepare(
-          `SELECT COUNT(*) AS n FROM records WHERE type = 'turn' AND json_extract(data, '$.${field}') = ? AND CAST(id AS INTEGER) <= ? AND (json_extract(data, '$.delivered') = 1 OR (json_extract(data, '$.delivered') IS NULL AND json_extract(data, '$.status') <> 'failed'))`,
+          `SELECT COUNT(*) AS n FROM records WHERE type = 'turn' AND json_extract(data, '$.${field}') = ? AND CAST(id AS INTEGER) <= ? AND ${SHOWN_TURN}`,
         )
         .get(conversation, upTo);
       total += Number(row?.n ?? 0);
@@ -309,26 +319,26 @@ export class Store {
     return total;
   }
 
-  /** The items of turn `turn` a transcript shows (tools, plans, messages), the latest first; no other is read. */
-  keptItems(turn: number): Generator<ItemRecord> {
-    return this.rows<ItemRecord>(`SELECT data FROM records WHERE ${KEPT_ITEM} AND json_extract(data, '$.turn') = ? ORDER BY rowid DESC`, turn);
+  /**
+   * The items of turn `turn` a transcript shows (tools, plans, messages) in
+   * conversation `conversation`, the latest first; no other is read. An item
+   * written before the turn knew a conversation is of `fallback`, the turn's.
+   */
+  keptItems(turn: number, conversation: number, fallback: number | undefined): Generator<ItemRecord> {
+    return this.rows<ItemRecord>(
+      `SELECT data FROM records WHERE ${KEPT_ITEM} AND json_extract(data, '$.turn') = ? AND coalesce(json_extract(data, '$.conversation'), ?) = ? ORDER BY rowid DESC`,
+      turn,
+      fallback ?? null,
+      conversation,
+    );
   }
 
-  /** Whether turn `turn` has an item a transcript shows. */
-  hasItems(turn: number): boolean {
-    if (!this.open) return false;
-    return this.db.prepare(`SELECT 1 FROM records WHERE ${KEPT_ITEM} AND json_extract(data, '$.turn') = ? LIMIT 1`).get(turn) !== undefined;
-  }
-
-  /** The messages that went into turn `turn` while it ran, the latest first. */
-  steeredOf(turn: number): Generator<MessageRecord> {
-    return this.rows<MessageRecord>(`SELECT data FROM records WHERE ${STEERED} AND json_extract(data, '$.turn') = ? ORDER BY rowid DESC`, turn);
-  }
-
-  /** Whether message `id` has an item: the point of its turn where the agent took it in. */
-  hasMessageItem(id: number): boolean {
-    if (!this.open) return false;
-    return this.db.prepare(`SELECT 1 FROM records WHERE ${MESSAGE_ITEM} AND json_extract(data, '$.event.messageId') = ? LIMIT 1`).get(id) !== undefined;
+  /** The messages that went into turn `turn` while it ran and that have no item (no point where the agent took them in), the latest first. */
+  unplacedOf(turn: number): Generator<MessageRecord> {
+    return this.rows<MessageRecord>(
+      `SELECT data FROM records WHERE ${STEERED} AND json_extract(data, '$.turn') = ? AND NOT EXISTS (SELECT 1 FROM records AS i WHERE i.type = 'item' AND json_extract(i.data, '$.event.type') = 'message' AND json_extract(i.data, '$.event.messageId') = CAST(records.id AS INTEGER)) ORDER BY rowid DESC`,
+      turn,
+    );
   }
 
   /** Message `id`, counted as the transcript's other reads are. */

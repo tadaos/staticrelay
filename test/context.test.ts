@@ -18,6 +18,7 @@ import {
   type EngineEvent,
   type RecordChange,
   type SessionInput,
+  type TurnRecord,
   type TurnResult,
 } from '../src/types.ts';
 
@@ -258,7 +259,9 @@ describe('the transcript', () => {
     // and reasoning of each turn are never read. The whole state has 2 000 turns and 150 000 items.
     const perTurnRows = 1 + 1 + perTurn;
     const turnsIn = (text: string) => (text.match(/> a answered:/g) ?? []).length;
-    for (const { text, rows } of [small, usual, whole]) expect(rows).toBeLessThanOrEqual((turnsIn(text) + 1) * perTurnRows);
+    // Besides the turns in it: the turn that did not fit, and one more that may have been kept and then let go to make
+    // room for the line of the turns left out.
+    for (const { text, rows } of [small, usual, whole]) expect(rows).toBeLessThanOrEqual((turnsIn(text) + 2) * perTurnRows);
     expect(small.rows).toBeLessThanOrEqual(2 * perTurnRows);
   }, 120_000);
 
@@ -311,7 +314,7 @@ describe('the transcript', () => {
     expect(text).not.toContain('NEVER-SENT');
     const turns = engine.snapshot().turns;
     expect(turns[0]!.delivered).toBe(true);
-    expect(turns[1]!.delivered).toBeUndefined();
+    expect(turns[1]!.delivered).toBe(false);
 
     // Turns written before the field: a failed one with nothing to show did not reach the CLI; others did.
     const dbPath = join(scratch(), 'state.db');
@@ -909,5 +912,157 @@ describe.each(['claude', 'codex'])('the prompt that reaches a fake %s CLI', (kin
     expect(block.lines.at(-1)).toBe('prompt');
     expect(record(engine, 'a').contextFrom).toBeUndefined();
     expect(blockOf(await engine.ask(USER, 'a', 'prompt'))).toBeUndefined();
+  });
+});
+
+describe('what the closing check of task 17 found', () => {
+  /** A state with agent `a` in conversation 1, written as the engine would, and the engine that opens it. */
+  function stored(changes: RecordChange[]) {
+    const dbPath = join(scratch(), 'state.db');
+    const store = new Store(dbPath);
+    store.put([
+      { type: 'agent', record: { name: 'a', adapter: 'alpha', sessionId: 's', busy: false } },
+      { type: 'conversation', record: { id: 1, agent: 'a', adapter: 'alpha', sessionId: 's', createdAt: 0, lastUsedAt: 0, used: 1 } },
+      ...changes,
+    ]);
+    store.close();
+    const engine = open({ dbPath });
+    engine.addAgent({ name: 'a', adapter: cli('alpha').adapter });
+    const reads = () => (engine as unknown as { store: Store }).store.rowsRead;
+    return { engine, dbPath, reads };
+  }
+  const turn = (
+    id: number,
+    fields: Partial<TurnRecord> & Pick<TurnRecord, 'status'>,
+    text = `message ${id}`,
+    conversation = 1,
+  ): RecordChange[] => [
+    { type: 'message', record: { id, ts: 0, from: USER, to: 'a', kind: 'ask', text, status: 'started', turn: id } },
+    { type: 'turn', record: { id, agent: 'a', messageId: id, sessionId: 's', conversation, startedAt: 0, endedAt: 0, ...fields } },
+  ];
+
+  test('1. a message stopped while the turn waited for the old process never reached the CLI, and is not in it', async () => {
+    const engine = open({ interruptGraceMs: 5_000 });
+    let gone!: () => void;
+    const exited = new Promise<void>((res) => (gone = res));
+    const a = cli('alpha');
+    const opening = a.adapter.open.bind(a.adapter);
+    let opens = 0;
+    // Only the first session's process is slow to go.
+    a.adapter.open = (input) => Object.assign(opening(input), ++opens === 1 ? { exited } : {});
+    engine.addAgent({ name: 'a', adapter: a.adapter });
+    await engine.ask(USER, 'a', 'FIRST');
+    // Its instructions change: the next turn closes the session and waits for its process.
+    engine.addAgent({ name: 'b', adapter: cli('beta').adapter });
+    const second = engine.ask(USER, 'a', 'NEVER-HANDED').catch(() => 'stopped');
+    await new Promise((res) => setTimeout(res, 30));
+    engine.interrupt('a');
+    gone();
+    expect(await second).toBe('stopped');
+    expect(a.prompts).toEqual(['[relay from=user kind=ask]\nFIRST']);
+    const turns = engine.snapshot().turns;
+    expect(turns.map((t) => t.delivered)).toEqual([true, false]);
+    const text = engine.contextOf('a');
+    expect(text).toContain('FIRST');
+    expect(text).not.toContain('NEVER-HANDED');
+  });
+
+  test('2. a reading cut short lets its statements go: another connection can checkpoint the file', () => {
+    const changes: RecordChange[] = [];
+    for (let id = 1; id <= 300; id++) changes.push(...turn(id, { status: 'completed', text: 'answer '.repeat(20), delivered: true }));
+    const { engine, dbPath } = stored(changes);
+    // Writes after the open leave pages in the log.
+    engine.addAgent({ name: 'other', adapter: cli('alpha').adapter });
+    expect(engine.contextOf('a', { maxChars: 1_000 })).toMatch(/^\[\d+ earlier turns/);
+    const other = new DatabaseSync(dbPath);
+    try {
+      expect(other.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()).toMatchObject({ busy: 0 });
+    } finally {
+      other.close();
+    }
+  });
+
+  test('3. what does not go in is not read: turns that never reached the CLI, placed messages, items of another conversation', () => {
+    const changes: RecordChange[] = [...turn(1, { status: 'completed', text: 'THE-ONLY-ANSWER', delivered: true })];
+    for (let id = 2; id <= 501; id++) changes.push(...turn(id, { status: 'failed', delivered: false, text: 'refused' }));
+    // A turn of the conversation with 200 messages that went in where the agent said, and 200 items of another conversation.
+    changes.push(...turn(502, { status: 'completed', text: 'SECOND', delivered: true }));
+    let item = 0;
+    for (let i = 0; i < 200; i++) {
+      const id = 1_000 + i;
+      changes.push({ type: 'message', record: { id, ts: 0, from: USER, to: 'a', kind: 'ask', text: `steered ${i}`, status: 'started', turn: 502, steered: true } });
+      changes.push({ type: 'item', record: { id: ++item, ts: 0, agent: 'a', turn: 502, conversation: 2, event: { type: 'message', messageId: id, text: `steered ${i}` } } });
+      changes.push({ type: 'item', record: { id: ++item, ts: 0, agent: 'a', turn: 502, conversation: 2, event: { type: 'tool_use', id: `u${i}`, name: 'Elsewhere', input: {} } } });
+    }
+    const { engine, reads } = stored(changes);
+    const before = reads();
+    const text = engine.contextOf('a');
+    expect(text).toContain('THE-ONLY-ANSWER');
+    expect(text).toContain('SECOND');
+    expect(text).not.toContain('refused');
+    expect(text).not.toContain('steered');
+    // Two turns, each its record and its message.
+    expect(reads() - before).toBe(4);
+  });
+
+  test('4. a check that changes what it is given and refuses leaves the agent as it was', async () => {
+    const engine = open();
+    engine.addAgent({
+      name: 'a',
+      adapter: cli('alpha', { mcp: { stdio: true }, toolDeny: true }).adapter,
+      mcpServers: { docs: { type: 'stdio', command: 'node', args: ['docs.mjs'] } },
+      tools: { deny: ['mcp:docs:write'] },
+      options: { keep: 'this' },
+    });
+    await engine.ask(USER, 'a', 'hi');
+    const meddling = cli('beta', { mcp: { stdio: true }, toolDeny: true }, {
+      checkSpec(spec) {
+        if (spec.mcpServers?.docs?.type === 'stdio') spec.mcpServers.docs.command = 'changed';
+        spec.tools?.deny?.push('Bash');
+        (spec.options as Record<string, unknown>).keep = 'changed';
+        throw new Error('no');
+      },
+    });
+    const before = JSON.stringify(engine.agentRecord('a'));
+    expect(() => engine.updateAgent('a', { adapter: meddling.adapter, options: { keep: 'this' } })).toThrow('no');
+    const same = cli('alpha', { mcp: { stdio: true }, toolDeny: true }, { checkSpec: meddling.adapter.checkSpec });
+    expect(() => engine.updateAgent('a', { adapter: same.adapter })).toThrow('no');
+    expect(JSON.stringify(engine.agentRecord('a'))).toBe(before);
+    expect(JSON.stringify(engine.snapshot().agents.find((agent) => agent.name === 'a'))).toBe(before);
+    // What the next session gets is what was given.
+    await engine.ask(USER, 'a', 'again');
+  });
+
+  test('5. the count of turns left out is of the turns it would show: an old failed turn with an item counts', () => {
+    const { engine } = stored([
+      // Written before `delivered`: failed, but with an item, so it reached the CLI.
+      ...turn(1, { status: 'failed', failure: { kind: 'unknown', sessionReusable: true } }, 'OLD-WITH-ITEM'),
+      { type: 'item', record: { id: 1, ts: 0, agent: 'a', turn: 1, event: { type: 'tool_use', id: 'u', name: 'Bash', input: {} } } },
+      // Failed with nothing: it did not.
+      ...turn(2, { status: 'failed', failure: { kind: 'unknown', sessionReusable: true } }, 'OLD-WITHOUT'),
+      ...turn(3, { status: 'completed', text: 'x'.repeat(600) }),
+      ...turn(4, { status: 'completed', text: 'y'.repeat(600) }),
+    ]);
+    expect(engine.contextOf('a', { maxChars: 1_000 })).toMatch(/^\[2 earlier turns of it left out/);
+    const all = engine.contextOf('a', { maxChars: 10_000 });
+    expect(all).toContain('OLD-WITH-ITEM');
+    expect(all).not.toContain('OLD-WITHOUT');
+  });
+
+  test('6. a conversation that fits whole is not cut for a note it does not need', () => {
+    for (let size = 400; size <= 480; size++) {
+      const { engine } = stored(turn(1, { status: 'completed', text: 'z'.repeat(size), delivered: true }, 'q'.repeat(size)));
+      const whole = engine.contextOf('a', { maxChars: MAX_CONTEXT_CHARS });
+      if (whole.length > 1_000) break;
+      expect(engine.contextOf('a', { maxChars: 1_000 })).toBe(whole);
+    }
+  });
+
+  test('a turn whose message asked for structured output shows its text', async () => {
+    const engine = open();
+    engine.addAgent({ name: 'a', adapter: cli('alpha').adapter });
+    await engine.ask(USER, 'a', 'plain');
+    const text = engine.contextOf('a');
+    expect(text).toContain('ok plain');
   });
 });

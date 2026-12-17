@@ -124,14 +124,6 @@ function messageEntry(message: MessageRecord): Entry {
 }
 
 /**
- * Whether the CLI got the turn's message. Recorded since this version; for a
- * turn of an older one, what the state shows: an item or an answer. A turn
- * that failed with neither did not reach it.
- */
-const reached = (store: Store, turn: TurnRecord): boolean =>
-  turn.delivered ?? (turn.status !== 'failed' || store.hasItems(turn.id));
-
-/**
  * The entries of one turn that belong to conversation `conversation`, the
  * latest first, read as they are taken: its answer, the messages that went
  * into it with no point the agent said, what the agent did and the messages
@@ -145,10 +137,9 @@ function* turnEntries(store: Store, agent: string, turn: TurnRecord, conversatio
     if (turn.status === 'completed') yield { header: `> ${agent} answered:`, text: turn.text ?? '' };
     else yield { header: `> ${agent} gave no answer (${turn.failure?.kind ?? turn.status})` };
     // Where the title takes them too: after the others, in the conversation the turn ended in.
-    for (const message of store.steeredOf(turn.id)) if (!store.hasMessageItem(message.id)) yield messageEntry(message);
+    for (const message of store.unplacedOf(turn.id)) yield messageEntry(message);
   }
-  for (const item of store.keptItems(turn.id)) {
-    if ((item.conversation ?? turn.conversation) !== conversation) continue;
+  for (const item of store.keptItems(turn.id, conversation, turn.conversation)) {
     const entry = itemEntry(store, item, agent);
     if (entry) yield entry;
   }
@@ -185,8 +176,42 @@ function itemEntry(store: Store, item: ItemRecord, agent: string): Entry | undef
  * time, and stops once the limit is reached.
  */
 export function transcript(store: Store, conversation: ConversationRecord, upTo: number, maxChars: number): string {
+  // Room for the line that says how many turns were left out only when some are: then the oldest turns kept
+  // go, one by one, until it fits. One turn alone is built again within the room.
+  let built = build(store, conversation, upTo, maxChars);
+  let left = built.leftFrom === undefined ? 0 : store.countTurnsIn(conversation.id, built.leftFrom);
+  const over = () => left > 0 && built.used + leftOutLine(left).length + 2 > maxChars;
+  while (over() && built.turns.length > 1) {
+    const oldest = built.turns.pop()!;
+    built.kept.splice(built.kept.length - oldest.count);
+    built.used -= oldest.size;
+    built.included--;
+    left++;
+  }
+  if (over()) {
+    built = build(store, conversation, upTo, maxChars - LEFT_OUT_ROOM);
+    left = built.leftFrom === undefined ? 0 : store.countTurnsIn(conversation.id, built.leftFrom);
+  }
+  const lines = built.kept.reverse();
+  if (left > 0) lines.unshift(leftOutLine(left), '');
+  if (built.included === 0 && left === 0) lines.push('[it has no turns]');
+  return lines.join('\n');
+}
+
+const leftOutLine = (left: number) => `[${left} earlier turn${left === 1 ? '' : 's'} of it left out: over the limit]`;
+
+/**
+ * One building of the transcript within `limit`: the lines kept, the latest
+ * first, their length joined, how many turns are in, and the turn from which
+ * down they are left out, if any.
+ */
+function build(
+  store: Store,
+  conversation: ConversationRecord,
+  upTo: number,
+  limit: number,
+): { kept: string[]; used: number; included: number; leftFrom?: number; turns: Array<{ count: number; size: number }> } {
   const agent = conversation.agent;
-  const limit = maxChars - LEFT_OUT_ROOM;
   // The latest first; turned around at the end. Joined by line breaks: each one after the first costs one more.
   const kept: string[] = [];
   let used = 0;
@@ -194,8 +219,9 @@ export function transcript(store: Store, conversation: ConversationRecord, upTo:
   let included = 0;
   /** Turns from this one down are left out. */
   let leftFrom: number | undefined;
+  /** Of each turn kept, the latest first: how many lines (its gap included) and how many characters it takes. */
+  const turns: Array<{ count: number; size: number }> = [];
   for (const turn of store.turnsIn(conversation.id, upTo)) {
-    if (turn.status === 'running' || !reached(store, turn)) continue;
     // A blank line between turns.
     const gap = included > 0 ? 1 : 0;
     const taken: string[] = [];
@@ -223,7 +249,7 @@ export function transcript(store: Store, conversation: ConversationRecord, upTo:
       taken.push(TURN_CUT);
       break;
     }
-    // Nothing of it is in this conversation (it ran in another one).
+    // Nothing of it is in this conversation.
     if (fits && taken.length === 0) continue;
     if (!fits && included > 0) {
       leftFrom = turn.id;
@@ -232,17 +258,14 @@ export function transcript(store: Store, conversation: ConversationRecord, upTo:
     if (gap) kept.push('');
     kept.push(...taken);
     used += size;
+    turns.push({ count: taken.length + gap, size });
     included++;
     if (!fits) {
       leftFrom = turn.id - 1;
       break;
     }
   }
-  const left = leftFrom === undefined ? 0 : store.countTurnsIn(conversation.id, leftFrom);
-  const lines = kept.reverse();
-  if (left > 0) lines.unshift(`[${left} earlier turn${left === 1 ? '' : 's'} of it left out: over the limit]`, '');
-  if (included === 0 && left === 0) lines.push('[it has no turns]');
-  return lines.join('\n');
+  return { kept, used, included, leftFrom, turns };
 }
 
 /**

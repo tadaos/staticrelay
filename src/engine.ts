@@ -489,6 +489,15 @@ const mcpOf = (settings: McpSettings): McpSettings => ({
   ...(settings.tools !== undefined ? { tools: settings.tools } : {}),
 });
 
+/** A copy of settings that shares nothing with them; what the state could not keep (a function) is left out, as storing it would. */
+function detached<T>(value: T): T {
+  try {
+    return structuredClone(value);
+  } catch {
+    return JSON.parse(JSON.stringify(value)) as T;
+  }
+}
+
 /** The record without what a session said of its MCP servers: that session is over. */
 function withoutMcpStatus(record: AgentRecord): AgentRecord {
   if (record.status?.mcp === undefined) return record;
@@ -1443,12 +1452,13 @@ export class Engine {
    */
   private checkSettings(adapter: AgentAdapter, capabilities: AdapterCapabilities | undefined, settings: Settings): void {
     checkMcp(settings, capabilities, RELAY);
+    // Copies: a check that changes what it is given and then refuses must leave the agent as it was.
     adapter.checkSpec?.({
       mode: settings.mode,
       interaction: settings.interaction,
-      options: settings.options ?? {},
+      options: detached(settings.options ?? {}),
       mcpName: RELAY,
-      ...mcpOf(settings),
+      ...detached(mcpOf(settings)),
     });
   }
 
@@ -3437,6 +3447,8 @@ export class Engine {
       ...(agent.record.sessionId ? { sessionId: agent.record.sessionId } : {}),
       status: 'running',
       startedAt: Date.now(),
+      // Until the adapter has it: a turn stopped or refused before that never showed the CLI its message.
+      delivered: false,
     };
     message.record = {
       ...message.record,

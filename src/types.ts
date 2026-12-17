@@ -764,8 +764,11 @@ export interface TurnRecord {
    * one it ended in.
    */
   startedIn?: number;
-  /** The message reached the CLI (the engine handed it over). Absent: it did not, or the turn is of an older version. */
-  delivered?: true;
+  /**
+   * Whether the message reached the CLI: false from the turn's start, true once
+   * the engine handed it to the adapter. Absent only in a turn of an older version.
+   */
+  delivered?: boolean;
   status: 'running' | 'completed' | 'failed' | 'interrupted';
   startedAt: number;
   endedAt?: number;
