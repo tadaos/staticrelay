@@ -735,7 +735,9 @@ export class AcpAdapter implements AgentAdapter {
       for (const callId of current.tools.keys()) remember(`tool ${callId}`);
       clearTimeout(current.violationTimer);
       current.withdraw.abort();
-      current.finish(scrub({ sessionId, ...result }, secrets));
+      // Ended before its prompt was written: surely never reached the CLI.
+      const undelivered = current.promptId === undefined && !result.interrupted ? { undelivered: true } : {};
+      current.finish(scrub({ sessionId, ...result, ...undelivered }, secrets));
       // A CLI that left the mode it was held to does not get another prompt.
       if (current.violation) shut(current.violation, { kind: 'permission', sessionReusable: true });
     };

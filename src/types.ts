@@ -1,3 +1,7 @@
+import type { JsonSchema } from './schema.ts';
+
+export type { JsonSchema };
+
 /** Name of the pseudo-agent that represents the human / host program. */
 export const USER = 'user';
 
@@ -20,6 +24,44 @@ export const RUN_MODES: readonly RunMode[] = ['approval-required', 'auto-accept-
 export type InteractionMode = 'default' | 'plan';
 
 export const INTERACTION_MODES: readonly InteractionMode[] = ['default', 'plan'];
+
+/**
+ * A value of an MCP server's environment variable or HTTP header: the text
+ * itself, which is stored as given, or `{ fromEnv }`, the name of a variable of
+ * the engine's own environment, read when the agent's session opens and never
+ * stored.
+ */
+export type McpValue = string | { fromEnv: string };
+
+/**
+ * An MCP server an agent gets besides the engine's own. `stdio` runs `command`
+ * on this machine, with the user's rights; `http` reaches `url`.
+ */
+export type McpServer =
+  | { type: 'stdio'; command: string; args?: string[]; env?: Record<string, McpValue> }
+  | { type: 'http'; url: string; headers?: Record<string, McpValue> };
+
+/** An MCP server as the adapter gets it: every `{ fromEnv }` replaced by the variable's value. */
+export type ResolvedMcpServer =
+  | { type: 'stdio'; command: string; args?: string[]; env?: Record<string, string> }
+  | { type: 'http'; url: string; headers?: Record<string, string> };
+
+/**
+ * Tools an agent does without. Each entry of `deny` is a tool's name as its CLI
+ * names it, `mcp:<server>` for every tool of a server, or `mcp:<server>:<tool>`.
+ * The engine's own tools are never among them.
+ */
+export interface ToolRules {
+  deny?: string[];
+}
+
+/** An MCP server of an agent's session, as its CLI last said. */
+export interface McpServerState {
+  name: string;
+  status: 'starting' | 'ready' | 'failed';
+  /** Why it failed, as the CLI said (cut short). */
+  error?: string;
+}
 
 /**
  * What a tool call does, in terms every adapter shares, so that a client shows
@@ -181,6 +223,19 @@ export interface SessionInput {
   /** MCP endpoint the agent uses to reach the other agents. */
   mcp: { name: string; url: string };
   /**
+   * MCP servers of the agent's own, values resolved; none is named `mcp.name`.
+   * Given only with servers of the types the adapter declares (`capabilities.mcp`).
+   */
+  mcpServers?: Record<string, ResolvedMcpServer>;
+  /**
+   * False: the servers the user configured in the CLI are left out; only
+   * `mcpServers` and the engine's own count. Given only when the agent says,
+   * and `false` only to an adapter that declares `mcp.userMcp`.
+   */
+  userMcp?: boolean;
+  /** Tools to turn off (`ToolRules`); given only to an adapter that declares `toolDeny`. */
+  tools?: { deny: string[] };
+  /**
    * Asks the host whether the agent may use a tool. Set when the host decides
    * approvals; otherwise anything not pre-approved is denied. Refused once the
    * session is not the agent's live one.
@@ -210,10 +265,25 @@ export interface SessionInput {
    * fields given change; may be called at any time while the session is open.
    */
   onCapabilities?: (capabilities: Partial<AdapterCapabilities>) => void;
+  /**
+   * Tells the host the work the agent left running in the background (commands,
+   * subagents), the whole list each time; empty when none is left. May be
+   * called at any time while the session is open. Offered when
+   * `capabilities.background` is declared.
+   */
+  onBackground?: (tasks: BackgroundTask[]) => void;
   /** Directory where the adapter may write scratch files. */
   workDir: string;
   /** Adapter-specific options straight from the agent spec. */
   options: Record<string, unknown>;
+}
+
+/** Work an agent left running in the background, as its CLI reports it. */
+export interface BackgroundTask {
+  /** The CLI's id for it. */
+  id: string;
+  kind: 'command' | 'subagent' | 'other';
+  description?: string;
 }
 
 /**
@@ -223,9 +293,11 @@ export interface SessionInput {
  * - transport: the agent process died, hung or could not be reached.
  * - permission: the agent is not allowed to proceed (credentials, sandbox, policy).
  * - interrupted: stopped on request.
+ * - output: the message asked for structured output (`outputSchema`) and the
+ *   turn ended without a valid one handed to `submit_output`.
  * - unknown: anything else.
  */
-export type FailureKind = 'usage_limit' | 'provider' | 'transport' | 'permission' | 'interrupted' | 'unknown';
+export type FailureKind = 'usage_limit' | 'provider' | 'transport' | 'permission' | 'interrupted' | 'output' | 'unknown';
 
 export interface TurnFailure {
   kind: FailureKind;
@@ -247,6 +319,12 @@ export interface TurnResult {
   failure?: TurnFailure;
   /** The turn was stopped on request: neither an answer nor a failure of the agent. */
   interrupted?: boolean;
+  /**
+   * The adapter knows the prompt never reached the CLI (the session could not
+   * open or resume the conversation before it was written). Set only when that
+   * is certain: an uncertain delivery counts as made.
+   */
+  undelivered?: boolean;
   costUsd?: number;
   /** Tokens this turn spent. */
   usage?: TokenUsage;
@@ -343,6 +421,8 @@ export interface AdapterCapabilities {
   usage?: boolean;
   /** Takes a message into the turn that is running (`steer`). */
   steer?: boolean;
+  /** Reports the work the agent leaves running in the background (`onBackground`). */
+  background?: boolean;
   /** Tells the models of its CLI: from a session (`onModels`) and without one (`listModels`). */
   models?: boolean;
   /**
@@ -350,6 +430,13 @@ export interface AdapterCapabilities {
    * reaches the agent as its path in the text.
    */
   attachments?: AttachmentCapabilities;
+  /**
+   * MCP servers of the agent's own (`SessionInput.mcpServers`), by type; and
+   * `userMcp`: leaves the servers the user configured in the CLI out (`userMcp: false`).
+   */
+  mcp?: { stdio?: boolean; http?: boolean; userMcp?: boolean };
+  /** Turns tools off (`SessionInput.tools`). */
+  toolDeny?: boolean;
 }
 
 /** What `AgentAdapter.listModels` is given. */
@@ -384,15 +471,22 @@ export interface AgentAdapter {
   readonly capabilities?: AdapterCapabilities;
   /**
    * Throws, naming what is wrong, when the options contradict the modes (an
-   * option that changes permissions next to a `mode`) or touch the engine's own
-   * MCP server, `mcpName` (`SessionInput.mcp.name`), whatever the mode. Called
-   * when an agent is added or updated, before anything changes.
+   * option that changes permissions next to a `mode`), the agent's MCP servers
+   * or the tools it does without (an option that sets them next to
+   * `mcpServers`, `userMcp` or `tools`), or touch the engine's own MCP server,
+   * `mcpName` (`SessionInput.mcp.name`), whatever the mode; and when `tools`
+   * names what the CLI cannot turn off. Called when an agent is added or
+   * updated, before anything changes.
    */
   checkSpec?(spec: {
     mode?: RunMode;
     interaction?: InteractionMode;
     options: Record<string, unknown>;
     mcpName: string;
+    /** As the agent gives them, values unresolved; the engine already checked their form. */
+    mcpServers?: Record<string, McpServer>;
+    userMcp?: boolean;
+    tools?: ToolRules;
   }): void;
   open(input: SessionInput): AgentSession;
   /**
@@ -420,6 +514,18 @@ export interface AgentSpec {
   mode?: RunMode;
   /** Whether it carries out messages or only plans. */
   interaction?: InteractionMode;
+  /**
+   * Compacts its conversation by itself (its CLI's `/compact`) when a turn ends
+   * with more than this fraction of the context window in use: from 0.5 to 0.95.
+   * Absent: never.
+   */
+  autoCompact?: number;
+  /** MCP servers of its own, by name (letters, digits, `_` and `-`). */
+  mcpServers?: Record<string, McpServer>;
+  /** False: the MCP servers the user configured in the CLI are left out. Default true. */
+  userMcp?: boolean;
+  /** Tools it does without. */
+  tools?: ToolRules;
   options?: Record<string, unknown>;
 }
 
@@ -430,8 +536,94 @@ export interface AgentSpec {
  *   answer of the turn it starts is the task's result.
  * - task_result: the engine's message with the results of tasks the receiver
  *   delegated (`tasks`); from the agent that carried out the first of them.
+ * - scheduled: the text of a schedule (`ScheduleRecord`) that came due; from
+ *   `schedule`. Nobody waits.
+ * - continuation: the engine asks the agent to go on with a turn a restart
+ *   cut short (`continues`); from `engine`. Nobody waits.
+ *
+ * Only `ask` and `send` come from clients and agents; the others are made by
+ * the engine alone.
  */
-export type MessageKind = 'ask' | 'send' | 'task' | 'task_result';
+export type MessageKind = 'ask' | 'send' | 'task' | 'task_result' | 'scheduled' | 'continuation';
+
+/**
+ * What `from` says of a message of a schedule (`MessageRecord.from`). Only a
+ * label: an agent may have this name too; such a message is told by its kind.
+ */
+export const SCHEDULE = 'schedule';
+
+/**
+ * What `from` says of the engine's own messages (a continuation, an automatic
+ * compaction). Only a label, as `SCHEDULE`: they are told by their kind and fields.
+ */
+export const ENGINE = 'engine';
+
+/** What a message of kind `continuation` says to the agent. */
+export const CONTINUATION_TEXT =
+  'Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.';
+
+/**
+ * When a schedule comes due:
+ * - once: at the instant `at` (epoch ms).
+ * - interval: every `everyMs` (at least 60 000) from when it was set or last ran.
+ * - daily: at `time` ("HH:MM", 24 h) of the machine's time zone, on `weekdays`
+ *   only when given (0 is Sunday, as `Date.getDay`).
+ */
+export type ScheduleWhen =
+  | { type: 'once'; at: number }
+  | { type: 'interval'; everyMs: number }
+  | { type: 'daily'; time: string; weekdays?: number[] };
+
+/**
+ * A `when` as a client gives it: as `ScheduleWhen`, and a `once` may also give
+ * `at` as an instant in ISO 8601 with its time zone ("2030-01-31T09:00:00Z").
+ */
+export type ScheduleWhenInput = ScheduleWhen | { type: 'once'; at: string };
+
+/**
+ * A message the engine hands to an agent by itself when it comes due, as a
+ * message of kind `scheduled`.
+ */
+export interface ScheduleRecord {
+  id: number;
+  /** Who gets the message. */
+  agent: string;
+  text: string;
+  when: ScheduleWhen;
+  /** The agent's conversation starts anew before each run's message. */
+  fresh?: boolean;
+  /** Off: it never comes due (a `once` that ran is off). */
+  enabled: boolean;
+  /**
+   * Why it is off: set so by the user (`user`) or by the agent that set it
+   * (`agent`), three failures in a row (`failures`), or a `once` that ran
+   * (`done`). Absent while on. A restart never turns on one that was set off on purpose.
+   */
+  offBy?: 'user' | 'agent' | 'failures' | 'done';
+  /** When it comes due next; absent when off. Never before `lastRunAt`. */
+  nextRunAt?: number;
+  /** When it last ran (or was skipped, or failed). */
+  lastRunAt?: number;
+  /**
+   * How the last run went: its message was queued (`started`), there was no
+   * agent to take it or the time was missed (`skipped`), or it could not be
+   * queued (`failed`, with `lastError`).
+   */
+  lastStatus?: 'started' | 'skipped' | 'failed';
+  lastError?: string;
+  /** Messages it queued so far. */
+  runs: number;
+  /**
+   * Failures in a row (its message could not be queued, or did not reach the
+   * agent's CLI); three turn it off. Absent when none.
+   */
+  failures?: number;
+  /** `user`, or the agent that set it (for itself). */
+  createdBy: string;
+  createdAt: number;
+  /** Taken out (`schedule.remove`, or its agent was removed); kept for the history that mentions it. */
+  removed?: boolean;
+}
 
 /**
  * How a message of the user is handed to its receiver:
@@ -533,6 +725,14 @@ export interface AgentStatus {
   /** Tokens of the conversation that the next request carries, and the model's window. */
   context?: { usedTokens: number; maxTokens?: number };
   limits?: UsageWindow[];
+  /** The MCP servers of its live session, as its CLI said; absent while no open session has said. */
+  mcp?: McpServerState[];
+  /**
+   * Work it left running in the background, while its process is open: the
+   * engine does not close an idle process that has some (up to a limit).
+   * Absent or empty when none.
+   */
+  background?: BackgroundTask[];
   /**
    * Whether the agent's `model` (the CLI's default, without one) is in the
    * catalog of its adapter (`ModelsRecord`). Absent without a catalog. A model
@@ -562,6 +762,17 @@ export interface AgentRecord {
   mode?: RunMode;
   /** Interaction mode asked for; `status.interaction` says the one in effect. */
   interaction?: InteractionMode;
+  /** Fraction of the context window past which the engine compacts its conversation (see `AgentSpec.autoCompact`). */
+  autoCompact?: number;
+  /**
+   * MCP servers of its own, as given: a `{ fromEnv }` stays a name, its value is
+   * never stored. `status.mcp` says how they are.
+   */
+  mcpServers?: Record<string, McpServer>;
+  /** False: the user's own MCP servers are left out. */
+  userMcp?: boolean;
+  /** Tools it does without. */
+  tools?: ToolRules;
   /** Agents it may contact; absent means everyone. */
   peers?: string[];
   /** Conversation the next turn continues. */
@@ -614,10 +825,31 @@ export interface MessageRecord {
   order?: number;
   /** Went into turn `turn` while it was running. */
   steered?: boolean;
+  /**
+   * A message of the user, or a task, that asks for structured output: the
+   * agent hands a JSON value that fits this schema to the `submit_output` tool,
+   * and the turn keeps it in `TurnRecord.output` (a task too, in
+   * `TaskRecord.output`). Such a message never goes into a running turn and is
+   * never a command.
+   */
+  outputSchema?: JsonSchema;
   /** Of a `task_result`: the tasks whose results it carries, in the order they ended. */
   tasks?: number[];
   /** What the user attached, without the content (`Engine.readAttachment`). Only messages of the user have them. */
   attachments?: MessageAttachment[];
+  /** Of a `scheduled` message: the schedule that queued it. */
+  schedule?: number;
+  /**
+   * `compact`: the engine's own `/compact`, sent because the context passed
+   * `autoCompact` (from `engine`, kind `send`). It runs as the agent's command.
+   */
+  auto?: 'compact';
+  /**
+   * Of a `continuation`: the turn a restart cut short that it goes on with, and
+   * the first turn of that line (the one it continues, unless that one was a
+   * continuation too).
+   */
+  continues?: { turn: number; origin: number };
 }
 
 /**
@@ -652,6 +884,16 @@ export interface TaskRecord {
   child?: boolean;
   /** The `task_result` message that carries its result to `from`, once there is one. */
   wake?: number;
+  /**
+   * `from` was removed after a restart cut the task short: it has no one to take
+   * its result anymore, and its turn is never continued.
+   */
+  orphaned?: boolean;
+  /**
+   * The structured output its turn handed to `submit_output`, when the task was
+   * given an `outputSchema` (in its message's `outputSchema`). Stored as it comes.
+   */
+  output?: unknown;
 }
 
 export interface TurnRecord {
@@ -679,12 +921,27 @@ export interface TurnRecord {
   costUsd?: number;
   /** Tokens the turn spent, when the agent said. */
   usage?: TokenUsage;
+  /** It was asked to stop (an interrupt, or a cancel of its task) before it ended. */
+  interrupting?: boolean;
+  /**
+   * A restart of the engine ended it while it ran (`running`), or while it
+   * waited for the host to answer a request (`waiting`). Only the first can be
+   * continued (`turn.continue`).
+   */
+  cut?: 'running' | 'waiting';
+  /**
+   * The value the agent handed to `submit_output` (the last valid one) when the
+   * message that started the turn had an `outputSchema`. Stored as it comes,
+   * while the turn runs.
+   */
+  output?: unknown;
 }
 
 /**
  * Something an agent waits for the host to answer.
  * - pending: waiting.
- * - resolved: answered (a question may be resolved with no `answers`).
+ * - resolved: answered (a question may be resolved with no `answers`; a secret
+ *   request says only whether the value was `provided`, never the value).
  * - expired: the turn ended, or the engine restarted, before an answer.
  */
 export type RequestRecord = {
@@ -697,6 +954,12 @@ export type RequestRecord = {
 } & (
   | { kind: 'approval'; tool: string; input: unknown; decision?: ApprovalDecision }
   | { kind: 'question'; questions: UserQuestion[]; answers?: UserAnswers }
+  /**
+   * A value only the user has (a token, a password), asked by the agent with the
+   * `request_secret` tool. The value never reaches the state: the agent gets the
+   * path of a file that holds it, removed when the turn ends.
+   */
+  | { kind: 'secret'; label: string; reason: string; provided?: boolean }
 );
 
 /**
@@ -782,7 +1045,8 @@ export type RecordChange =
   | { type: 'commands'; record: CommandsRecord }
   | { type: 'conversation'; record: ConversationRecord }
   | { type: 'models'; record: ModelsRecord }
-  | { type: 'task'; record: TaskRecord };
+  | { type: 'task'; record: TaskRecord }
+  | { type: 'schedule'; record: ScheduleRecord };
 
 /**
  * Every event carries the full record after the change, so applying one twice,
@@ -802,6 +1066,7 @@ export interface Snapshot {
   commands: CommandsRecord[];
   conversations: ConversationRecord[];
   tasks: TaskRecord[];
+  schedules: ScheduleRecord[];
   models: ModelsRecord[];
 }
 

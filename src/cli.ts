@@ -9,18 +9,26 @@ import { PROTOCOL_VERSION, type ConnectionFile } from './protocol.ts';
 import { modelsCommand } from './cli-models.ts';
 import { adapterRegistry } from './profiles.ts';
 import { createRenderer, short } from './render.ts';
+import { terminalReader } from './terminal.ts';
 import { startServer } from './server.ts';
 import {
   USER,
   type ApprovalDecision,
   type InteractionMode,
+  type JsonSchema,
+  type McpServer,
   type RunMode,
+  type ToolRules,
   type UserAnswers,
   type UserQuestion,
 } from './types.ts';
 
 interface Config {
   maxTurns?: number;
+  /** `strelay serve` goes on by itself with the turns a stop of the engine cut short. */
+  autoContinue?: boolean;
+  /** `strelay serve`: the clients answer secret requests (see `EngineOptions.secretRequests`). */
+  secretRequests?: boolean;
   turnTimeoutMs?: number;
   maxDepth?: number;
   maxChildren?: number;
@@ -35,14 +43,23 @@ interface Config {
     peers?: string[];
     mode?: RunMode;
     interaction?: InteractionMode;
+    autoCompact?: number;
+    mcpServers?: Record<string, McpServer>;
+    userMcp?: boolean;
+    tools?: ToolRules;
     options?: Record<string, unknown>;
   }>;
 }
 
-const USAGE = `uso: strelay run <config.json> [--to <agente>] [--resume] "<mensagem>"
+const USAGE = `uso: strelay run <config.json> [--to <agente>] [--resume] [--output-schema <arquivo>] "<mensagem>"
+     strelay run <config.json> --continue
 
-  --to      agente que recebe a mensagem (padrao: o primeiro do config)
-  --resume  continua as conversas da execucao anterior deste config
+  --to             agente que recebe a mensagem (padrao: o primeiro do config)
+  --resume         continua as conversas da execucao anterior deste config
+  --output-schema  JSON Schema (num arquivo) do resultado que o agente entrega
+                   por submit_output; o JSON entregue e impresso no fim
+  --continue       em vez de uma mensagem nova, retoma os turnos que a execucao
+                   anterior deixou cortados (o motor caiu ou foi morto no meio)
 
 O estado fica em .relay/state.db, ao lado do config.
 
@@ -53,10 +70,15 @@ Ctrl+C interrompe os turnos em andamento; Ctrl+C de novo encerra.
   Sobe o motor como servidor WebSocket local (127.0.0.1) para interfaces se
   ligarem. Os agentes do config sao criados na subida; os clientes podem criar
   outros. O estado fica em <pasta>/.relay/state.db e os agentes criados antes
-  voltam com suas conversas.
+  voltam com suas conversas. Os agendamentos rodam enquanto o servidor esta
+  de pe. Com "autoContinue": true no config, os turnos cortados por uma queda
+  sao retomados na subida.
 
   --dir          pasta base (padrao: a do config, ou a atual)
   --port         porta (padrao: uma livre)
+  --secret-requests  os clientes respondem pedidos de segredo (o mesmo que
+                 "secretRequests": true no config); sem isso, o agente que pede
+                 um segredo e recusado na hora
   --token-stdin  le o token de acesso da primeira linha do stdin e encerra
                  quando o stdin fechar; sem isso, gera um token e o grava com
                  a porta em <pasta>/.relay/server.json
@@ -86,39 +108,38 @@ function parseAnswer(answer: string, question: UserQuestion): string[] {
 
 /** Answers approval requests and agent questions on the terminal, one at a time. */
 function terminalHost(engine: Engine): { close(): void } {
-  const rl = createInterface({ input: process.stdin });
-  const buffered: string[] = [];
-  let waiter: ((line: string | undefined) => void) | undefined;
-  let closed = false;
-
-  rl.on('line', (line) => {
-    if (waiter) waiter(line);
-    else buffered.push(line);
-  });
-  rl.on('close', () => {
-    closed = true;
-    waiter?.(undefined);
-  });
-
-  const nextLine = (): Promise<string | undefined> => {
-    if (buffered.length > 0) return Promise.resolve(buffered.shift());
-    if (closed) return Promise.resolve(undefined);
-    return new Promise((res) => {
-      waiter = (line) => {
-        waiter = undefined;
-        res(line);
-      };
-    });
+  // Ctrl+C typed while a secret is read (raw mode, no signal): refused, then handled as any Ctrl+C.
+  // A terminal that cannot be put back after a hidden read: the run ends as on a second Ctrl+C, with the
+  // engine stopped (its agents' processes closed), instead of the error taking the CLI down with them open.
+  const reader = terminalReader(
+    process.stdin,
+    () => process.emit('SIGINT'),
+    (error) => {
+      console.error(`\nnao foi possivel devolver o terminal ao modo normal: ${error instanceof Error ? error.message : String(error)}`);
+      void engine.stop().then(() => process.exit(1));
+    },
+  );
+  const { nextLine } = reader;
+  const hiddenLine = async (): Promise<string | undefined> => {
+    try {
+      return await reader.hiddenLine();
+    } finally {
+      if (process.stdin.isTTY) process.stdout.write('\n');
+    }
   };
 
   // A request may expire (turn ended, cancelled) while it waits for its turn at the terminal.
   const open = new Set<number>();
+  /** The secret request whose value is being typed, if any. */
+  let reading: number | undefined;
   let queue = Promise.resolve();
   engine.on((event) => {
     if (event.type !== 'request') return;
     const request = event.record;
     if (request.status !== 'pending') {
       open.delete(request.id);
+      // Expired while its value was being typed: the hidden read ends now, not at the next Enter.
+      if (request.id === reading && reader.cancelHidden()) console.log('  o pedido expirou antes da resposta');
       return;
     }
     open.add(request.id);
@@ -135,6 +156,27 @@ function terminalHost(engine: Engine): { close(): void } {
           return;
         }
         engine.resolveApproval(request.id, parseDecision(answer));
+      });
+    } else if (request.kind === 'secret') {
+      queue = queue.then(async () => {
+        if (!open.has(request.id)) return;
+        // The agent's reason may have line breaks: shown on one line.
+        const reason = request.reason.replace(/\s+/g, ' ');
+        process.stdout.write(
+          `\n  [${request.agent}] pede o segredo "${request.label}": ${reason}\n  digite o valor (nao aparece; vazio = recusar) > `,
+        );
+        reading = request.id;
+        const value = await hiddenLine();
+        reading = undefined;
+        if (!open.has(request.id)) return;
+        try {
+          if (value) engine.provideSecret(request.id, value);
+          else engine.answerQuestion(request.id, undefined);
+        } catch (error) {
+          // Never the value: only why it was not taken.
+          console.log(`  segredo nao entregue: ${error instanceof Error ? error.message : String(error)}`);
+          engine.answerQuestion(request.id, undefined);
+        }
       });
     } else {
       queue = queue.then(async () => {
@@ -160,13 +202,14 @@ function terminalHost(engine: Engine): { close(): void } {
     }
   });
 
-  return { close: () => rl.close() };
+  return { close: () => reader.close() };
 }
 
 interface ServeFlags {
   dir?: string;
   port?: string;
   'token-stdin'?: boolean;
+  'secret-requests'?: boolean;
 }
 
 async function serve(configArg: string | undefined, flags: ServeFlags): Promise<number> {
@@ -198,9 +241,11 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
     turnTimeoutMs: config.turnTimeoutMs,
     maxDepth: config.maxDepth,
     maxChildren: config.maxChildren,
+    autoContinue: config.autoContinue === true,
     workDir,
     dbPath,
     approvals: true,
+    secretRequests: flags['secret-requests'] === true || config.secretRequests === true,
     onFailure: (failure) => {
       failed = failure;
       console.error(`o estado nao pode ser gravado; encerrando: ${failure.message}`);
@@ -231,7 +276,7 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
       console.error(`  agente ${agent.name} ignorado: adaptador desconhecido "${agent.adapter}"`);
       continue;
     }
-    const { name, role, model, peers, mode, interaction, options } = agent;
+    const { name, role, model, peers, mode, interaction, autoCompact, mcpServers, userMcp, tools, options } = agent;
     try {
       engine.addAgent({
         name,
@@ -240,6 +285,10 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
         peers,
         mode,
         interaction,
+        autoCompact,
+        mcpServers,
+        userMcp,
+        tools,
         options,
         adapter: make(),
         cwd: resolve(baseDir, agent.cwd ?? '.'),
@@ -292,9 +341,12 @@ async function main(): Promise<number> {
       to: { type: 'string' },
       resume: { type: 'boolean' },
       config: { type: 'string' },
+      continue: { type: 'boolean' },
+      'output-schema': { type: 'string' },
       dir: { type: 'string' },
       port: { type: 'string' },
       'token-stdin': { type: 'boolean' },
+      'secret-requests': { type: 'boolean' },
     },
   });
   const [command, configArg, ...rest] = positionals;
@@ -309,7 +361,8 @@ async function main(): Promise<number> {
     });
   }
   const prompt = rest.join(' ');
-  if (command !== 'run' || !configArg || !prompt) {
+  const continuing = values.continue === true;
+  if (command !== 'run' || !configArg || (!prompt && !continuing) || (prompt && continuing)) {
     console.error(USAGE);
     return 2;
   }
@@ -330,6 +383,8 @@ async function main(): Promise<number> {
     workDir,
     dbPath,
     approvals: true,
+    // The terminal answers secret requests itself.
+    secretRequests: true,
   });
   for (const turn of engine.recovered.turns) {
     console.log(`  [${turn.agent}] turno ${turn.id} estava em andamento quando o motor parou: interrompido pelo reinicio`);
@@ -343,8 +398,8 @@ async function main(): Promise<number> {
       adapter: make(),
       cwd: resolve(dirname(configPath), agent.cwd ?? '.'),
     });
-    // The state remembers each agent's conversation; without --resume start a new one.
-    if (!values.resume) engine.resetSession(agent.name);
+    // The state remembers each agent's conversation; without --resume (or --continue) start a new one.
+    if (!values.resume && !continuing) engine.resetSession(agent.name);
   }
 
   const render = createRenderer();
@@ -355,6 +410,18 @@ async function main(): Promise<number> {
   });
 
   const to = values.to ?? config.agents[0]!.name;
+  const outputSchema = values['output-schema']
+    ? (JSON.parse(readFileSync(resolve(values['output-schema']), 'utf8')) as JsonSchema)
+    : undefined;
+  // The turn the message starts says where its structured output is.
+  let asked: number | undefined;
+  let output: { value: unknown } | undefined;
+  engine.on((event) => {
+    if (event.type === 'message' && event.record.from === USER && event.record.outputSchema) asked ??= event.record.id;
+    if (event.type === 'turn' && event.record.messageId === asked && 'output' in event.record) {
+      output = { value: event.record.output };
+    }
+  });
   await engine.start();
   // First Ctrl+C stops the running turns; a second one, or one with nothing running, quits.
   let interrupting = false;
@@ -368,10 +435,27 @@ async function main(): Promise<number> {
   });
 
   let exit = 0;
+  if (continuing) {
+    try {
+      const sent = engine.continueInterrupted();
+      if (sent.length === 0) console.log('nada a retomar: nenhum turno da execucao anterior ficou cortado (ou pode ser retomado)');
+      // The answers come in the events; wait for every turn they start.
+      await engine.idle();
+    } catch (error) {
+      console.error(`\nfalhou: ${error instanceof Error ? error.message : String(error)}`);
+      exit = 1;
+    } finally {
+      await engine.stop();
+      approver.close();
+    }
+    console.log(`\nlog: ${logPath}\nestado: ${dbPath}`);
+    return exit;
+  }
   try {
-    const answer = await engine.ask(USER, to, prompt);
+    const answer = await engine.ask(USER, to, prompt, 'queue', { outputSchema });
     await engine.idle(); // Let any `send` still in flight finish.
     console.log(`\n=== resposta de ${to} ===\n${answer}`);
+    if (outputSchema) console.log(`\n=== saida estruturada ===\n${JSON.stringify(output?.value, null, 2)}`);
   } catch (error) {
     // A state that could not be saved stops the engine; its cause is in the message.
     console.error(`\nfalhou: ${error instanceof Error ? error.message : String(error)}`);

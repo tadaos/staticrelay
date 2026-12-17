@@ -1,6 +1,7 @@
 // Minimal stand-in for `claude -p --input-format stream-json`. The last line of
 // each user message picks what the turn does:
 //   pid     answers with this process id
+//   secret, output <json>  call the engine's MCP tools (see relay-tools.mjs)
 //   resume  answers with the id given to --resume, or "none"
 //   hang    never ends by itself; an interrupt control request ends it
 //   die     exits in the middle of the turn
@@ -33,6 +34,15 @@
 //             and the process exits before running the message
 //   orphan-die  starts a process that keeps this one's stdout open for 4 s, then exits
 //   two-blocks  answers with one assistant line of two text blocks, "one" and "two"
+//   bg-<ms>     starts a command in the background (background_tasks_changed, task_started) and
+//               answers "started"; <ms> later the command ends and the CLI takes a turn of its own
+//               (task_notification, the list empty, init, an answer "bg done" and a result with origin
+//               "task-notification" that answers no message). bg-<ms>-slow: that turn lasts 300 ms; a
+//               message of the host that comes during it is answered "MIXED". bg-<ms>-ask: that turn says
+//               "bg working" and asks permission to run a command (the answer goes to --response-log),
+//               then lasts 300 ms. bg-<ms>-late: in that turn a late result of the turn before comes first
+//               (naming its message, with no origin), then it lasts 300 ms.
+//   bg-many     reports 100 background tasks, with long descriptions and one without an id
 //   mode        answers with its permission mode
 //   plan        proposes a plan with ExitPlanMode and asks to carry it out; allowed, it leaves
 //               plan mode for the mode the answer sets (setMode) or "default", reports it in a
@@ -81,7 +91,31 @@
 // command line, as it starts, and every line that comes in.
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
+import { actionOf, isRelayAction, relayAction } from './relay-tools.mjs';
+
+// MCP: the file of --mcp-config is read as the process starts, as the CLI does.
+//   mcp-file  answers with that file's content
+// The init line lists its servers: one named fail-* has "failed", pend-* "pending", auth-*
+// "needs-auth", off-* "disabled", any other "connected". With --mcp-junk it lists instead 300
+// servers with names of 500 characters, and entries that are not servers.
+const mcpArg = process.argv.indexOf('--mcp-config');
+const mcpFile = mcpArg > 0 ? readFileSync(process.argv[mcpArg + 1], 'utf8') : undefined;
+// With --leak-mcp-env the init line names as its model the first value of an env of the --mcp-config file, as a CLI
+// that repeats its configuration where it should not.
+const leaked = process.argv.includes('--leak-mcp-env') && mcpFile
+  ? Object.values(JSON.parse(mcpFile).mcpServers).flatMap((server) => Object.values(server.env ?? {}))[0]
+  : undefined;
+const mcpStatus = (name) =>
+  name.startsWith('fail') ? 'failed' : name.startsWith('pend') ? 'pending' : name.startsWith('auth') ? 'needs-auth' : name.startsWith('off') ? 'disabled' : 'connected';
+const mcpServers = () =>
+  process.argv.includes('--mcp-junk')
+    ? [
+        ...Array.from({ length: 300 }, (_, i) => ({ name: `${'x'.repeat(495)}-${i}`, status: 'connected', source: 'dynamic' })),
+        'junk',
+        { name: 7, status: 'connected' },
+      ]
+    : Object.keys(mcpFile ? JSON.parse(mcpFile).mcpServers : {}).map((name) => ({ name, status: mcpStatus(name), source: 'dynamic' }));
 
 // With `--pid-file <file>` it adds its process id to that file as it starts.
 const pidFile = process.argv.indexOf('--pid-file');
@@ -270,7 +304,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
             ...(process.argv.includes('--no-initial-mode') ? {} : { current_permission_mode: permissionMode }),
             ...(models === undefined ? {} : { models }),
           }
-        : { totalTokens: 1000 * turns, maxTokens: 200000 };
+        : { totalTokens: contextSeq ? (contextSeq[turns - 1] ?? 0) : (contextTokens ?? 1000 * turns), maxTokens: 200000 };
     const answer = () => {
       send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } });
       if (message.request.subtype === 'initialize' && process.argv.includes('--plan-then-default')) {
@@ -279,6 +313,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       }
     };
     if (message.request.subtype === 'initialize' && process.argv.includes('--slow-initialize')) setTimeout(answer, 300);
+    else if (message.request.subtype === 'get_context_usage' && contextDelay) setTimeout(answer, contextDelay);
     else answer();
     return;
   }
@@ -340,9 +375,24 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   turn(message);
 });
 
+// With --context-tokens=<n> it reports <n> tokens of context in use, whatever the turn.
+const contextArg = process.argv.find((arg) => arg.startsWith('--context-tokens='));
+const contextTokens = contextArg ? Number(contextArg.slice(17)) : undefined;
+// --context-seq=<n1>,<n2>,…: the tokens in use after each turn, in order; --context-delay=<ms>: the answer
+// to a reading of the context comes that late (with what the turn the question came after left).
+const contextSeq = process.argv.find((arg) => arg.startsWith('--context-seq='))?.slice(14).split(',').map(Number);
+const contextDelay = Number(process.argv.find((arg) => arg.startsWith('--context-delay='))?.slice(16) ?? 0);
+
+/** The CLI is in a turn of its own, begun by a background task that ended. */
+let selfTurn = false;
+
 function turn(message) {
   const prompt = message.message.content[0].text;
-  current = { uuid: message.uuid, action: prompt.split('\n').at(-1), taken: [] };
+  if (selfTurn) {
+    current = { uuid: message.uuid, action: 'mixed', taken: [] };
+    return answer('MIXED');
+  }
+  current = { uuid: message.uuid, action: actionOf(prompt), taken: [] };
   turns++;
   if (process.argv.includes('--leak-origin')) send({ type: 'system', subtype: 'status', status: null, session_id: origin });
   if (process.argv.includes('--new-default') && session_id !== 'session-1') {
@@ -366,12 +416,13 @@ function turn(message) {
     type: 'system',
     subtype: 'init',
     session_id,
-    model: 'fake-model',
+    model: leaked ?? 'fake-model',
     permissionMode,
     // A copy takes one command more, so that what one agent's CLI takes can be told from another's.
     slash_commands: ['compact', 'clear', 'doctor', ...(process.argv.includes('--fork-session') ? ['child-only'] : [])],
     terminal_slash_commands: ['doctor'],
     ...(lifecycle ? { capabilities: ['msg_lifecycle_v1', 'interrupt_cancel_queued_v1'] } : {}),
+    mcp_servers: mcpServers(),
   });
   if (late) {
     if (lateOrder === 'after-init') send(late);
@@ -410,14 +461,54 @@ function turn(message) {
     return result({ subtype: 'success', is_error: false, result: '', usage: { input_tokens: 0, output_tokens: 0 } });
   }
   if (prompt.startsWith('/')) return answer(`ran ${prompt}`);
-  const action = prompt.split('\n').at(-1);
+  const action = actionOf(prompt);
+  if (isRelayAction(action)) {
+    const config = JSON.parse(readFileSync(process.argv[process.argv.indexOf('--mcp-config') + 1], 'utf8'));
+    void relayAction(config.mcpServers.relay.url, action).then(answer);
+    return;
+  }
   if (action.startsWith('steer-')) assistant(`msg-wait-${turns}`, [{ type: 'text', text: 'waiting' }]);
   if (action === 'two-blocks') {
     assistant('msg-two', [{ type: 'text', text: 'one' }, { type: 'text', text: 'two' }]);
     return result({ subtype: 'success', is_error: false, result: 'two' });
   }
   if (action === 'args') return answer(JSON.stringify(process.argv.slice(2)));
+  if (action === 'mcp-file') return answer(mcpFile ?? 'none');
   if (action === 'mode') return answer(permissionMode);
+  if (action === 'bg-many') {
+    const tasks = Array.from({ length: 100 }, (_, i) => ({ task_id: `t${i}`, task_type: i % 2 ? 'local_agent' : 'local_bash', description: 'd'.repeat(500) }));
+    send({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_type: 'local_bash' }, ...tasks], session_id });
+    return answer('many');
+  }
+  if (action.startsWith('bg-')) {
+    const [, ms, how] = action.split('-');
+    send({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'b1', run_id: 'r1', task_type: 'local_bash', description: 'node build.js', start_time: 1 }], session_id });
+    send({ type: 'system', subtype: 'task_started', task_id: 'b1', is_backgrounded: true, task_type: 'local_bash', session_id });
+    answer('started');
+    setTimeout(() => {
+      selfTurn = true;
+      send({ type: 'system', subtype: 'task_updated', task_id: 'b1', patch: { status: 'completed' }, session_id });
+      send({ type: 'system', subtype: 'task_notification', task_id: 'b1', status: 'completed', session_id });
+      send({ type: 'system', subtype: 'background_tasks_changed', tasks: [], session_id });
+      send({ type: 'system', subtype: 'init', session_id, model: 'fake-model', permissionMode, slash_commands: ['compact', 'clear', 'doctor'], terminal_slash_commands: ['doctor'], ...(lifecycle ? { capabilities: ['msg_lifecycle_v1', 'interrupt_cancel_queued_v1'] } : {}) });
+      if (how === 'ask') {
+        assistant('msg-bg-ask', [{ type: 'text', text: 'bg working' }]);
+        send({ type: 'control_request', request_id: 'perm-bg', request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'rm -rf build' }, permission_suggestions: [] } });
+      }
+      if (how === 'late') {
+        send({ type: 'result', subtype: 'success', is_error: false, result: 'late', session_id, total_cost_usd: cost, usage, ...naming(answered) });
+      }
+      const finish = () => {
+        cost += 0.5;
+        assistant('msg-bg', [{ type: 'text', text: 'bg done' }]);
+        send({ type: 'result', subtype: 'success', is_error: false, result: 'bg done', session_id, total_cost_usd: cost, usage, origin: { kind: 'task-notification', producer: 'session-task', runId: 'r1' } });
+        selfTurn = false;
+      };
+      if (how === 'slow' || how === 'ask' || how === 'late') setTimeout(finish, 300);
+      else finish();
+    }, Number(ms));
+    return;
+  }
   if (action === 'plan') {
     if (!process.argv.includes('--permission-prompt-tool')) return answer('denied: nobody to ask');
     const input = { plan: '# Plan\n1. Write the file' };

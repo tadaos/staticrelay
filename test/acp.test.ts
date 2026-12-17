@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, test } from 'vitest';
 import { AcpAdapter, MCP_STDIO_SHIM, MCP_URL_ENV, checkProfile, type AcpProfile, type AcpVerified } from '../src/adapters/acp.ts';
 import { Engine } from '../src/engine.ts';
+import { ENGINE_TOOLS } from '../src/mcp.ts';
 import { adapterRegistry } from '../src/profiles.ts';
 import {
   AgentFailure,
@@ -484,7 +485,8 @@ describe('the relay MCP', () => {
     engine.addAgent({ name: 'a', adapter: acp(), role: 'tester' });
     engine.addAgent({ name: 'b', adapter: acp(), role: 'other' });
     const answer = JSON.parse(await engine.ask(USER, 'a', 'mcp'));
-    expect(answer.tools).toEqual(expect.arrayContaining(['ask', 'list_agents', 'send']));
+    // All of the engine's tools, as they are: the bridge passes the list on.
+    expect(answer.tools).toEqual([...ENGINE_TOOLS].sort());
     expect(JSON.parse(answer.result)).toContainEqual({ name: 'b', role: 'other', busy: false });
   }, 30_000);
 
@@ -882,5 +884,40 @@ describe('review of the first version', () => {
       expect(() => checkProfile('p', { command: 'x', timeoutMs })).toThrow(/whole number of milliseconds/);
     }
     expect(() => checkProfile('p', { command: 'x', timeoutMs: 2_147_483_647 })).not.toThrow();
+  });
+});
+
+describe('with the tasks merged from main', () => {
+  test('an ACP agent declares no MCP servers of its own nor tool rules, and one asking for them is refused', () => {
+    expect(acp().capabilities.mcp).toBeUndefined();
+    expect(acp().capabilities.toolDeny).toBeUndefined();
+    const engine = open();
+    expect(() =>
+      engine.addAgent({ name: 'a', adapter: acp(), mcpServers: { files: { type: 'stdio', command: 'node', args: ['server.js'] } } }),
+    ).toThrow();
+    expect(() => engine.addAgent({ name: 'b', adapter: acp(), tools: { deny: ['bash'] } })).toThrow();
+    expect(engine.hasAgent('a') || engine.hasAgent('b')).toBe(false);
+  });
+
+  test('a turn that ends before its prompt is written says it was not delivered; one written does not', async () => {
+    const adapter = acp(['--models=config']);
+    const input = {
+      agent: 'a',
+      cwd: tempDir(),
+      instructions: '',
+      mcp: { name: 'relay', url: '' },
+      workDir: tempDir(),
+      options: {},
+    };
+    const refused = adapter.open({ ...input, model: 'huge' });
+    const before = await refused.runTurn('ok', () => {});
+    expect(before).toMatchObject({ isError: true, undelivered: true });
+    refused.close();
+    const session = adapter.open(input);
+    const written = await session.runTurn('stop-weird', () => {});
+    expect(written.isError).toBe(true);
+    expect(written.undelivered).toBeUndefined();
+    session.close();
+    await Promise.all([refused.exited, session.exited]);
   });
 });

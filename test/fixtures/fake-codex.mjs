@@ -29,6 +29,7 @@
 //         destination in `networkApprovalContext`, the same reason for every host
 //   question  asks the user a question and answers with what came back
 //   pid   answers with this process id
+//   secret, output <json>  call the engine's MCP tools (see relay-tools.mjs)
 //   hang  never ends by itself; `turn/interrupt` ends it as interrupted
 //   die   exits in the middle of the turn
 //   fail-<codexErrorInfo>  fails the turn with that error (after reporting a used-up quota)
@@ -112,6 +113,34 @@
 // appends to <file> the command line, as it starts, and every line that comes in.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { actionOf, isRelayAction, relayAction } from './relay-tools.mjs';
+
+// MCP: once a thread is started or resumed, each server of its config (`mcp_servers.<name>.command`
+// or `.url`, but the engine's own and those with `enabled` false) reports "starting", then "ready";
+// one named fail-* reports "failed", with an error that quotes its env and headers, as a CLI
+// that repeats its config may. With --mcp-early they come before the answer. With --mcp-junk
+// 100 more servers report, with names and errors of 2000 characters. With --config-error the
+// thread is refused with an error that quotes its whole config.
+const mcpStartup = (config = {}) => {
+  const names = new Set();
+  for (const key of Object.keys(config)) {
+    const match = /^mcp_servers\.([^.]+)\.(command|url)$/.exec(key);
+    if (match && match[1] !== 'relay' && config[`mcp_servers.${match[1]}.enabled`] !== false) names.add(match[1]);
+  }
+  const status = (name, state, error = null) =>
+    send({ method: 'mcpServer/startupStatus/updated', params: { threadId, name, environmentId: null, status: state, durationMs: null, error, failureReason: null } });
+  for (const name of names) status(name, 'starting');
+  for (const name of names) {
+    if (!name.startsWith('fail')) status(name, 'ready');
+    else {
+      const env = JSON.stringify({ ...config[`mcp_servers.${name}.env`], ...config[`mcp_servers.${name}.http_headers`] });
+      status(name, 'failed', `MCP client for \`${name}\` failed to start with ${env}`);
+    }
+  }
+  if (process.argv.includes('--mcp-junk')) {
+    for (let i = 0; i < 100; i++) status(`${'y'.repeat(1990)}-${i}`, 'failed', 'e'.repeat(2000));
+  }
+};
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 let threadId = 'thread-1';
@@ -247,9 +276,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       break;
     case 'thread/start':
       if (refusesReviewer(message, false)) break;
+      if (process.argv.includes('--config-error')) {
+        send({ id: message.id, error: { code: -32600, message: `failed to load configuration: ${JSON.stringify(message.params.config)}` } });
+        break;
+      }
       threadId = message.params.config?.fake_thread ?? threadId;
       threadSettings = { sandbox: message.params.sandbox, approvalPolicy: message.params.approvalPolicy, approvalsReviewer: message.params.approvalsReviewer, config: message.params.config };
+      if (process.argv.includes('--mcp-early')) mcpStartup(message.params.config);
       send({ id: message.id, result: { thread: { id: threadId }, model: message.params.model ?? 'fake-model', reasoningEffort: 'medium' } });
+      if (!process.argv.includes('--mcp-early')) mcpStartup(message.params.config);
       break;
     case 'thread/compact/start': {
       const turnId = `turn-${++turns}`;
@@ -287,6 +322,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       if (restored) ({ total, lastSpent } = JSON.parse(readFileSync(stateFile, 'utf8')));
       send({ id: message.id, result: { thread: { id: message.params.threadId }, model: message.params.model ?? 'fake-model', reasoningEffort: 'medium' } });
       if (restored && !process.argv.includes('--no-replay')) usageUpdate('restored-turn');
+      mcpStartup(message.params.config);
       break;
     case 'thread/fork': {
       if (refusesReviewer(message, false)) break;
@@ -438,7 +474,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       if (collaborationMode) threadMode = collaborationMode.mode;
       const turnId = `turn-${++turns}`;
       running = turnId;
-      const action = message.params.input[0].text.split('\n').at(-1);
+      const action = actionOf(message.params.input[0].text);
       active = turnId;
       activeAction = action;
       if (action === 'mute') break;
@@ -581,6 +617,13 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         say(interrupted, 'late');
         complete(interrupted, 'interrupted');
         interrupted = undefined;
+      }
+      if (isRelayAction(action)) {
+        void relayAction(threadSettings.config['mcp_servers.relay.url'], action).then((text) => {
+          say(turnId, text);
+          complete(turnId);
+        });
+        break;
       }
       if (action.startsWith('steer-')) finished(turnId, { type: 'agentMessage', id: `wait-${turnId}`, text: 'waiting' });
       if (action === 'rich') {
