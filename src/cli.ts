@@ -8,6 +8,7 @@ import { ClaudeAdapter } from './adapters/claude.ts';
 import { CodexAdapter } from './adapters/codex.ts';
 import { Engine } from './engine.ts';
 import { PROTOCOL_VERSION, type ConnectionFile } from './protocol.ts';
+import { clientsCommand } from './cli-clients.ts';
 import { modelsCommand } from './cli-models.ts';
 import { createRenderer, short } from './render.ts';
 import { terminalReader } from './terminal.ts';
@@ -29,6 +30,8 @@ interface Config {
   maxTurns?: number;
   /** `strelay serve`: the clients answer secret requests (see `EngineOptions.secretRequests`). */
   secretRequests?: boolean;
+  /** `strelay serve`: a second listener, on 127.0.0.1, for paired devices behind a tunnel or proxy. */
+  remote?: { port?: number; origins?: string[] };
   turnTimeoutMs?: number;
   maxDepth?: number;
   maxChildren?: number;
@@ -65,6 +68,7 @@ O estado fica em .relay/state.db, ao lado do config.
 Ctrl+C interrompe os turnos em andamento; Ctrl+C de novo encerra.
 
      strelay serve [config.json] [--dir <pasta>] [--port <n>] [--token-stdin]
+                   [--remote-port <n>]
 
   Sobe o motor como servidor WebSocket local (127.0.0.1) para interfaces se
   ligarem. Os agentes do config sao criados na subida; os clientes podem criar
@@ -79,6 +83,25 @@ Ctrl+C interrompe os turnos em andamento; Ctrl+C de novo encerra.
   --token-stdin  le o token de acesso da primeira linha do stdin e encerra
                  quando o stdin fechar; sem isso, gera um token e o grava com
                  a porta em <pasta>/.relay/server.json
+  --remote-port  abre uma segunda porta, tambem so em 127.0.0.1, para aparelhos
+                 pareados (o mesmo que "remote": { "port": <n> } no config; 0
+                 escolhe uma livre). Ela so deve sair da maquina por um tunel ou
+                 proxy que cuide do TLS. Os aparelhos entram com o codigo de
+                 strelay clients invite
+
+     strelay clients invite [--permissions read,send,respond] [--label <nome>]
+     strelay clients list
+     strelay clients revoke <id>
+     strelay clients set-permissions <id> --permissions <lista>
+     strelay clients cancel-invite
+          [--dir <pasta>] [--token-stdin]
+
+  Administra os aparelhos pareados de um servidor que esta de pe, pela porta
+  local (le <pasta>/.relay/server.json). invite mostra um codigo de 8 simbolos
+  que vale uma vez, por 5 minutos; o aparelho o troca por uma credencial de
+  30 dias. Permissoes: read (ver), send (mandar mensagens e anexos), respond
+  (responder aprovacoes e perguntas); read sempre vai junto. Padrao: read.
+  Com --token-stdin, o token do dono vem da primeira linha do stdin.
 
      strelay models <claude|codex>
 
@@ -204,6 +227,7 @@ function terminalHost(engine: Engine): { close(): void } {
 interface ServeFlags {
   dir?: string;
   port?: string;
+  'remote-port'?: string;
   'token-stdin'?: boolean;
   'secret-requests'?: boolean;
 }
@@ -300,18 +324,36 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
     if (line) console.log(line);
   });
 
-  await engine.start();
-  const server = await startServer(engine, {
-    token,
-    port: flags.port ? Number(flags.port) : undefined,
-    adapters,
-    baseDir,
-  });
+  const remote =
+    flags['remote-port'] !== undefined || config.remote
+      ? {
+          transport: 'proxy' as const,
+          port: flags['remote-port'] !== undefined ? Number(flags['remote-port']) : config.remote?.port,
+          origins: config.remote?.origins,
+        }
+      : undefined;
+  let server;
+  try {
+    await engine.start();
+    server = await startServer(engine, {
+      token,
+      port: flags.port ? Number(flags.port) : undefined,
+      adapters,
+      baseDir,
+      remote,
+    });
+  } catch (error) {
+    // Nothing half up: the agents' processes and the state close with the engine.
+    console.error(`o servidor nao subiu: ${error instanceof Error ? error.message : String(error)}`);
+    await engine.stop();
+    input.close();
+    return 1;
+  }
   const connection: ConnectionFile = { port: server.port, pid: process.pid, protocol: PROTOCOL_VERSION };
   if (!flags['token-stdin']) connection.token = token;
   writeFileSync(connectionPath, JSON.stringify(connection), { mode: 0o600 });
   // Whoever started us reads the port here.
-  console.log(JSON.stringify({ listening: server.port }));
+  console.log(JSON.stringify({ listening: server.port, ...(server.remotePort !== undefined ? { remotePort: server.remotePort } : {}) }));
 
   // Not once: a second signal during the shutdown waits for it instead of ending the process.
   process.on('SIGINT', finish);
@@ -338,10 +380,36 @@ async function main(): Promise<number> {
       port: { type: 'string' },
       'token-stdin': { type: 'boolean' },
       'secret-requests': { type: 'boolean' },
+      'remote-port': { type: 'string' },
+      permissions: { type: 'string' },
+      label: { type: 'string' },
     },
   });
   const [command, configArg, ...rest] = positionals;
   if (command === 'serve') return serve(configArg, values);
+  if (command === 'clients') {
+    const input = createInterface({ input: process.stdin });
+    try {
+      return await clientsCommand(
+        {
+          action: configArg,
+          id: rest[0],
+          dir: resolve(values.dir ?? '.'),
+          permissions: values.permissions,
+          label: values.label,
+          tokenStdin: values['token-stdin'],
+        },
+        {
+          log: console.log,
+          error: console.error,
+          readToken: () => new Promise<string>((res) => input.once('line', res).once('close', () => res(''))),
+          usage: USAGE,
+        },
+      );
+    } finally {
+      input.close();
+    }
+  }
   if (command === 'models') {
     return modelsCommand(configArg, adapters, { log: console.log, error: console.error, signals: process, usage: USAGE });
   }
