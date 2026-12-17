@@ -150,12 +150,11 @@ describe('making a worktree', { timeout: 60_000 }, () => {
     expect(late).toMatchObject({ status: 'failed', error: 'the setup did not end within 300 ms' });
     await engine.stop();
     const second = reopen(dir, { setupTimeoutMs: 60_000 });
+    // A setup that says when it runs: the stop comes once it does.
+    second.updateProject(project.id, { setup: { command: process.execPath, args: ['-e', "require('fs').writeFileSync('started.txt', ''); setTimeout(() => {}, 60000)"] } });
     const id = randomUUID();
     const making = second.createWorktree({ id, projectId: project.id, runSetup: true });
-    // Once the checkout is there, the setup is what runs.
-    for (let i = 0; i < 500 && !existsSync(join(dir, '.relay', 'wt')); i++) await tick(20);
-    for (let i = 0; i < 500 && !second.snapshot().worktrees!.some((w) => w.id === id && existsSync(join(w.path, 'a.txt'))); i++) await tick(20);
-    await tick(200);
+    for (let i = 0; i < 1000 && !second.snapshot().worktrees!.some((w) => w.id === id && existsSync(join(w.path, 'started.txt'))); i++) await tick(20);
     const started = Date.now();
     await second.stop();
     expect(Date.now() - started).toBeLessThan(6000);

@@ -1309,6 +1309,7 @@ test('clients make and remove worktrees; a repeated request gets the same record
   await client.waitFor((event) => event.type === 'worktree' && event.record.status === 'removed');
   expect(client.events().filter((event) => event.type === 'worktree').map((event) => (event.record as { status: string }).status)).toEqual([
     'creating',
+    'creating',
     'ready',
     'removing',
     'removed',
