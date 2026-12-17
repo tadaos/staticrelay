@@ -131,7 +131,7 @@ test('a write that fails stores nothing and stops the engine with the StateFailu
   db.exec(`CREATE TRIGGER fail_writes BEFORE INSERT ON records WHEN NEW.type = 'paired_client' BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
   db.close();
   const stops: number[] = [];
-  engine.onStop(() => stops.push(1));
+  engine.onStop(() => { stops.push(1); });
   expect(() => engine.addPairedClient(record().record)).toThrow(StateFailure);
   expect(engine.pairedClients()).toEqual([]);
   await engine.stop();
@@ -144,13 +144,13 @@ test('a write that fails stores nothing and stops the engine with the StateFailu
 test('onStop is told once as the stop begins, and at once (outside the call) when already stopped', async () => {
   const engine = open();
   const told: string[] = [];
-  engine.onStop(() => told.push('first'));
+  engine.onStop(() => { told.push('first'); });
   const stopping = engine.stop();
   expect(told).toEqual(['first']);
   await stopping;
   await engine.stop();
   expect(told).toEqual(['first']);
-  engine.onStop(() => told.push('late'));
+  engine.onStop(() => { told.push('late'); });
   expect(told).toEqual(['first']);
   await Promise.resolve();
   expect(told).toEqual(['first', 'late']);

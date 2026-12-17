@@ -651,3 +651,147 @@ test('closing leaves no timer behind', async () => {
   await new Promise((res) => setTimeout(res, 20));
   expect(timers()).toBeLessThanOrEqual(before);
 });
+
+// The review of task 23: one test per finding.
+
+test('review 1: message.send checks the type of every field, on both listeners, before the engine classifies or stores anything', async () => {
+  const ctx = await setup();
+  await ctx.owner.command({ type: 'agent.add', agent: { name: 'a', adapter: 'asker' } });
+  const { device } = await pair(ctx, { permissions: ['read', 'send', 'respond'] });
+  const bad = [
+    { text: 5 },
+    { text: { toString: '/compact' } },
+    { text: null },
+    { text: ['/compact'] },
+    { to: 7 },
+    { attachments: 'id' },
+    { attachments: [1] },
+    { outputSchema: 'x' },
+  ];
+  for (const client of [ctx.owner, device]) {
+    for (const fields of bad) {
+      const command = { type: 'message.send', to: 'a', text: 'hi', ...fields } as unknown as Command;
+      await expect(client.command(command), JSON.stringify(fields)).rejects.toMatchObject({ code: 'bad_request' });
+    }
+    // These the engine refuses itself, before anything is stored, as it always did.
+    for (const fields of [{ kind: 5 }, { kind: 'task' }, { mode: 'never' }, { mode: null }]) {
+      const command = { type: 'message.send', to: 'a', text: 'hi', ...fields } as unknown as Command;
+      await expect(client.command(command), JSON.stringify(fields)).rejects.toMatchObject({ code: 'rejected' });
+    }
+    for (const command of [
+      { type: 'request.resolve', requestId: 'x', decision: { type: 'accept' } },
+      { type: 'request.answer', requestId: 1.5, answers: null },
+      { type: 'request.answer', requestId: 1, answers: { q: 'not a list' } },
+      { type: 'request.answer', requestId: 1, answers: [] },
+      { type: 'attachment.read', id: 5 },
+    ]) {
+      await expect(client.command(command as unknown as Command), JSON.stringify(command)).rejects.toMatchObject({
+        code: 'bad_request',
+      });
+    }
+  }
+  expect(ctx.engine.snapshot().messages).toEqual([]);
+  // The library refuses too, before anything is stored.
+  await expect(ctx.engine.dispatch('a', 5 as never)).rejects.toThrow(/string/);
+  expect(ctx.engine.snapshot().messages).toEqual([]);
+});
+
+test('review 2: a decision that is not one is refused and leaves the request pending, on both listeners and in the engine', async () => {
+  const ctx = await setup();
+  await ctx.owner.command({ type: 'agent.add', agent: { name: 'a', adapter: 'asker' } });
+  await ctx.owner.call('subscribe', {});
+  const { device } = await pair(ctx, { permissions: ['read', 'respond'] });
+  ctx.engine.submit('a', 'ls');
+  const request = await (async () => {
+    await until(() => ctx.owner.events().some((event) => event.type === 'request' && event.record.status === 'pending'));
+    return ctx.owner.events().find((event) => event.type === 'request')!.record as { id: number };
+  })();
+  for (const client of [ctx.owner, device]) {
+    for (const decision of [null, {}, { type: 'nope' }, { type: 'decline', message: 5 }, 'accept']) {
+      await expect(
+        client.command({ type: 'request.resolve', requestId: request.id, decision } as unknown as Command),
+        JSON.stringify(decision),
+      ).rejects.toMatchObject({ code: 'bad_request' });
+    }
+  }
+  expect(() => ctx.engine.resolveApproval(request.id, { type: 'bogus' } as never)).toThrow(/decision/);
+  expect(ctx.engine.pendingRequestKind(request.id)).toBe('approval');
+  // Still answerable, and what is stored is the decision alone.
+  await device.command({ type: 'request.resolve', requestId: request.id, decision: { type: 'decline', message: 'no', extra: 'x' } as never });
+  await until(() => ctx.owner.events().some((event) => event.type === 'request' && event.record.status === 'resolved'));
+  const resolved = ctx.owner.events().findLast((event) => event.type === 'request')!.record as { decision: unknown };
+  expect(resolved.decision).toEqual({ type: 'decline', message: 'no' });
+});
+
+test('review 3: once an authentication fails, frames still in the receiver are not handled', async () => {
+  const ctx = await setup();
+  const { code } = await ctx.owner.call('client.invite', {});
+  const wrong = code === 'ZZZZZZZZ' ? 'YYYYYYYY' : 'ZZZZZZZZ';
+  const device = await open(ctx.server.remotePort!);
+  // Both in one go: the second is already in the server's receiver when the first fails.
+  device.socket.send(JSON.stringify({ id: 1, method: 'auth', params: { pairingCode: wrong } }));
+  device.socket.send(JSON.stringify({ id: 2, method: 'auth', params: { pairingCode: code } }));
+  expect(await device.closed).toBe(4401);
+  expect(device.frames.map((frame) => JSON.parse(frame).id)).toEqual([1]);
+  // The code was not spent there.
+  const next = await open(ctx.server.remotePort!);
+  expect((await next.call('auth', { pairingCode: code })).issuedToken).toBeDefined();
+
+  const owner = await open(ctx.server.port);
+  owner.socket.send(JSON.stringify({ id: 1, method: 'auth', params: { token: 'wrong' } }));
+  owner.socket.send(JSON.stringify({ id: 2, method: 'auth', params: { token: TOKEN } }));
+  expect(await owner.closed).toBe(4401);
+  expect(owner.frames.map((frame) => JSON.parse(frame).id)).toEqual([1]);
+});
+
+test('review 4: repeating an upload with its commandId gives the first answer, not a limit', async () => {
+  const ctx = await setup({ limits: { attachmentsPerMinute: 1, concurrentCommands: 1 } });
+  const { device } = await pair(ctx, { permissions: ['read', 'send'] });
+  const first = await device.command(SAMPLES['attachment.add'], 'up');
+  expect(await device.command(SAMPLES['attachment.add'], 'up')).toEqual(first);
+  await expect(device.command(SAMPLES['attachment.add'], 'other')).rejects.toMatchObject({ code: 'rate_limited' });
+});
+
+test('review 5: a commandId names one command whatever the order of its fields; reads take their id too', async () => {
+  const ctx = await setup();
+  const { device } = await pair(ctx, { permissions: ['read', 'send'] });
+  const { name, mimeType, data } = SAMPLES['attachment.add'];
+  const first = (await device.command({ type: 'attachment.add', name, mimeType, data }, 'up')) as { attachment: { id: string } };
+  expect(await device.command({ data, mimeType, name, type: 'attachment.add' } as Command, 'up')).toEqual(first);
+  await expect(device.command({ type: 'attachment.read', id: first.attachment.id }, 'up')).rejects.toMatchObject({ code: 'bad_request' });
+  const read = { type: 'attachment.read', id: first.attachment.id } as const;
+  expect(await device.command(read, 'down')).toMatchObject({ data });
+  // Read again: it runs again (nothing of the content is kept), and the id stays a read's.
+  expect(await device.command(read, 'down')).toMatchObject({ data });
+  await expect(device.command(SAMPLES['attachment.add'], 'down')).rejects.toMatchObject({ code: 'bad_request' });
+});
+
+test('review 6: engine.stop() waits for the server to close, and refuses a start still under way', async () => {
+  const engine = new Engine({ workDir: scratch() });
+  const starting = startServer(engine, { token: TOKEN, adapters: {}, remote: { transport: 'proxy' } });
+  const stopped = engine.stop();
+  await expect(starting).rejects.toThrow(/engine stopped while the server was starting/);
+  await stopped;
+
+  const ctx = await setup();
+  await pair(ctx);
+  let closed = false;
+  void ctx.server.close().then(() => (closed = true));
+  // Taken back: the close is the same one the stop starts and waits for.
+  const stopping = ctx.engine.stop();
+  await stopping;
+  expect(closed).toBe(true);
+  await expect(open(ctx.server.remotePort!)).rejects.toThrow();
+
+  // The other way round, too: closing the server alone waits on nothing of the engine.
+  const other = await setup();
+  await other.server.close();
+  expect(other.engine.failure).toBeUndefined();
+  await other.engine.stop();
+});
+
+test('review 7: an invite with permissions null is refused, not given the default', async () => {
+  const ctx = await setup();
+  await expect(ctx.owner.call('client.invite', { permissions: null } as never)).rejects.toMatchObject({ code: 'bad_request' });
+  await expect(ctx.owner.call('client.invite', { label: null } as never)).rejects.toMatchObject({ code: 'bad_request' });
+});

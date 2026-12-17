@@ -16,7 +16,7 @@ import {
   normalizeCode,
   publicClient,
 } from './clients.ts';
-import { isCommand, shown, type Engine } from './engine.ts';
+import { checkAnswers, checkDecision, isCommand, shown, type Engine } from './engine.ts';
 import {
   PROTOCOL_VERSION,
   type AuthParams,
@@ -231,13 +231,26 @@ type Outcome = { result: CommandResult } | { error: Refusal };
 
 /** A command run, by its key: what it gave, and on the remote listener what it was. */
 interface Remembered {
-  outcome: Outcome | Promise<Outcome>;
+  /** Absent for a read of a device: only its id and what it was are kept. */
+  outcome?: Outcome | Promise<Outcome>;
   /** SHA-256 of the command, for a key of a paired device: the same id with another command is refused. */
   fingerprint?: string;
 }
 
 /** Outcomes of commands already run, so that a repeated id does not run again. */
 const REMEMBERED_COMMANDS = 2000;
+
+/** JSON with the keys of every object in order: the same command written in another order is the same. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map((item) => (item === undefined ? 'null' : canonical(item))).join(',')}]`;
+  if (typeof value === 'object' && value !== null) {
+    const entries = Object.entries(value)
+      .filter(([, item]) => item !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonical(item)}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
 
 /** Counts per key in windows of a minute; a bounded number of keys, refusing when full. */
 class Windows {
@@ -361,16 +374,47 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   /** An optional kind of adapter a client names. */
   const kindOf = (value: unknown): string | undefined => (value === undefined ? undefined : text(value, 'adapter'));
 
+  const requestIdOf = (value: unknown): number => {
+    if (!Number.isSafeInteger(value)) throw new Refusal('bad_request', 'requestId must be a whole number');
+    return value as number;
+  };
+  const decisionOf = (value: unknown) => {
+    try {
+      return checkDecision(value);
+    } catch (error) {
+      throw new Refusal('bad_request', error instanceof Error ? error.message : String(error));
+    }
+  };
+  /** `null` (or absent) is no answer; anything else must be answers. */
+  const answersOf = (value: unknown) => {
+    if (value === null || value === undefined) return undefined;
+    try {
+      return checkAnswers(value);
+    } catch (error) {
+      throw new Refusal('bad_request', error instanceof Error ? error.message : String(error));
+    }
+  };
+
   const notQueued = (id: number) =>
     new Refusal('already_settled', `message ${shown(id)} is not queued: it started, ended, or is going into a running turn`);
 
   const run = (command: Command): CommandResult | Promise<CommandResult> => {
     switch (command.type) {
       case 'message.send': {
-        const { to, text, kind, mode, attachments, outputSchema } = command;
+        const { to, text: body, kind, mode, attachments, outputSchema } = command;
+        // Every field of its type before the engine classifies the text or stores anything.
+        text(to, 'to');
+        if (typeof body !== 'string') throw new Refusal('bad_request', 'text must be a string');
+        // `kind` and `mode` the engine checks first, before anything else (refused as `rejected`, as always).
+        if (attachments !== undefined && (!Array.isArray(attachments) || !attachments.every((id) => typeof id === 'string'))) {
+          throw new Refusal('bad_request', 'attachments must be a list of ids');
+        }
+        if (outputSchema !== undefined && (typeof outputSchema !== 'object' || outputSchema === null) && typeof outputSchema !== 'boolean') {
+          throw new Refusal('bad_request', 'outputSchema must be a JSON Schema');
+        }
         return engine
           // Absent fields take their defaults in the engine; null is refused there.
-          .dispatch(to, text, {
+          .dispatch(to, body, {
             kind,
             mode,
             ...(attachments !== undefined ? { attachments } : {}),
@@ -419,19 +463,19 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         if (!engine.resume(command.name)) throw new Refusal('rejected', `unknown agent ${shown(command.name)}`);
         return { type: command.type };
       case 'request.resolve':
-        if (!engine.resolveApproval(command.requestId, command.decision)) {
+        if (!engine.resolveApproval(requestIdOf(command.requestId), decisionOf(command.decision))) {
           throw new Refusal('already_settled', `request ${shown(command.requestId)} was already answered or has expired`);
         }
         return { type: command.type };
       case 'request.answer':
-        if (!engine.answerQuestion(command.requestId, command.answers ?? undefined)) {
+        if (!engine.answerQuestion(requestIdOf(command.requestId), answersOf(command.answers))) {
           throw new Refusal('already_settled', `request ${shown(command.requestId)} was already answered or has expired`);
         }
         return { type: command.type };
       case 'request.secret': {
         // The value goes to the engine and nowhere else: not into a message, an error or the remembered outcome.
         if (typeof command.value !== 'string' || !command.value) throw new Refusal('bad_request', 'value must be a non-empty string');
-        if (!engine.provideSecret(command.requestId, command.value)) {
+        if (!engine.provideSecret(requestIdOf(command.requestId), command.value)) {
           throw new Refusal('already_settled', `request ${command.requestId} was already answered or has expired`);
         }
         return { type: command.type };
@@ -553,23 +597,37 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   };
 
   /**
+   * What a key already gave, if anything: undefined when it is new, or a read
+   * (which runs again). With a `fingerprint` (a paired device's), the same key
+   * with another command is refused.
+   */
+  const recall = (key: string, fingerprint?: string): CommandResult | Promise<CommandResult> | undefined => {
+    const known = outcomes.get(key);
+    if (!known) return undefined;
+    if (known.fingerprint !== fingerprint) throw new Refusal('bad_request', 'this commandId was already used for another command');
+    return known.outcome === undefined ? undefined : unwrap(known.outcome);
+  };
+
+  /**
    * Runs a command once per key; one that settles later (`message.send`,
    * `task.cancel`) is remembered as it runs. With a `fingerprint` (a paired
    * device's), the same key with another command is refused.
    */
   const runOnce = (key: string, command: Command, fingerprint?: string): CommandResult | Promise<CommandResult> => {
-    // A read changes nothing, and its outcome holds the whole content: not kept.
+    const known = recall(key, fingerprint);
+    if (known !== undefined) return known;
+    // A read changes nothing, and its outcome holds the whole content: not kept. A device's id is
+    // still taken by it (what it was, not what it gave), so that it cannot name another command later.
     if (command.type === 'attachment.read') {
+      if (fingerprint !== undefined && !outcomes.has(key)) {
+        outcomes.set(key, { fingerprint });
+        forgetOldest();
+      }
       try {
         return run(command);
       } catch (error) {
         throw refusalOf(error);
       }
-    }
-    const known = outcomes.get(key);
-    if (known) {
-      if (known.fingerprint !== fingerprint) throw new Refusal('bad_request', 'this commandId was already used for another command');
-      return unwrap(known.outcome);
     }
     const entry: Remembered = { outcome: { error: new Refusal('rejected', 'not run') }, fingerprint };
     try {
@@ -592,7 +650,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     }
     outcomes.set(key, entry);
     forgetOldest();
-    return unwrap(entry.outcome);
+    return unwrap(entry.outcome!);
   };
 
   // The pairing invite: its code is known only as an HMAC under a key that dies with the process.
@@ -806,7 +864,8 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     switch (request.method) {
       case 'client.invite': {
         if (!remoteOptions) throw new Refusal('rejected', 'this server has no remote listener: start it with remote');
-        const permissions = permissionsOf(params.permissions ?? ['read']);
+        // The default only for a field left out: null, like any other value, is checked.
+        const permissions = permissionsOf(params.permissions === undefined ? ['read'] : params.permissions);
         let label: string | undefined;
         if (params.label !== undefined) {
           try {
@@ -889,10 +948,18 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
      */
     let allowance = bufferLimit;
     let catchingUp = false;
+    /**
+     * Every close the server starts goes through here: the connection is cut at
+     * once, so that frames still in the receiver are not handled while it closes.
+     */
+    const shut = (code: number, reason: string) => {
+      conn.cut = true;
+      stopStreams();
+      socket.close(code, reason);
+    };
     const tooSlow = () => {
       dropped = true;
-      stopStreams();
-      socket.close(CLOSE_TOO_SLOW, 'too far behind: subscribe again from your cursor');
+      shut(CLOSE_TOO_SLOW, 'too far behind: subscribe again from your cursor');
     };
     const send = (frame: ServerFrame) => {
       if (dropped || conn.cut || socket.readyState !== socket.OPEN) return;
@@ -906,7 +973,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     };
     const push = (item: StreamItem) => send({ stream: 'events', item });
 
-    conn.authTimer = setTimeout(() => socket.close(CLOSE_UNAUTHORIZED, 'authentication timed out'), options.authTimeoutMs ?? 10_000);
+    conn.authTimer = setTimeout(() => shut(CLOSE_UNAUTHORIZED, 'authentication timed out'), options.authTimeoutMs ?? 10_000);
     socket.on('close', () => {
       clearTimeout(conn.authTimer);
       stopStreams();
@@ -1014,14 +1081,18 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         }
         if (!remote) return runOnce(`l:${commandId}`, command);
         const id = conn.clientId!;
+        const key = `r:${id}:${commandId}`;
+        const fingerprint = createHash('sha256').update(canonical(command)).digest('hex');
+        // A repeat gets what the first gave, and costs nothing of the limits below.
+        const known = recall(key, fingerprint);
+        if (known !== undefined) return known;
         if (command.type === 'attachment.add' && !attachmentsAdded.take(id)) {
           throw new Refusal('rate_limited', 'too many attachments: wait a minute');
         }
         if ((running.get(id) ?? 0) >= limits.concurrentCommands) {
           throw new Refusal('rate_limited', 'too many commands still running for this device');
         }
-        const fingerprint = createHash('sha256').update(JSON.stringify(command)).digest('hex');
-        const result = runOnce(`r:${id}:${commandId}`, command, fingerprint);
+        const result = runOnce(key, command, fingerprint);
         if (!(result instanceof Promise)) return result;
         running.set(id, (running.get(id) ?? 0) + 1);
         const settle = () => {
@@ -1045,8 +1116,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
             ? data.reduce((sum, part) => sum + part.length, 0)
             : data.byteLength;
         if (size > limits.preAuthFrameBytes) {
-          conn.cut = true;
-          socket.close(1009, 'frame too large before authentication');
+          shut(1009, 'frame too large before authentication');
           return;
         }
       }
@@ -1056,18 +1126,18 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         if (typeof request !== 'object' || request === null || request.id === undefined) throw new Error('no id');
       } catch {
         send({ id: null, error: { code: 'bad_request', message: 'frames must be JSON objects with an id' } });
-        if (remote && !conn.authed) socket.close(CLOSE_UNAUTHORIZED, 'unauthorized');
+        if (remote && !conn.authed) shut(CLOSE_UNAUTHORIZED, 'unauthorized');
         return;
       }
       const fail = (error: unknown) => {
         const refusal =
           error instanceof Refusal ? error : new Refusal('bad_request', error instanceof Error ? error.message : String(error));
         send({ id: request.id, error: { code: refusal.code, message: refusal.message } });
-        if (refusal.code === 'incompatible') socket.close(4426, 'incompatible protocol');
-        else if (refusal.code === 'unauthorized') socket.close(CLOSE_UNAUTHORIZED, 'unauthorized');
+        if (refusal.code === 'incompatible') shut(4426, 'incompatible protocol');
+        else if (refusal.code === 'unauthorized') shut(CLOSE_UNAUTHORIZED, 'unauthorized');
         // A stranger gets one try per connection.
         else if (remote && !conn.authed) {
-          socket.close(refusal.code === 'rate_limited' ? CLOSE_RATE_LIMITED : CLOSE_UNAUTHORIZED, refusal.code);
+          shut(refusal.code === 'rate_limited' ? CLOSE_RATE_LIMITED : CLOSE_UNAUTHORIZED, refusal.code);
         }
       };
       try {
@@ -1116,15 +1186,19 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     remoteWss.on('error', () => {});
   }
 
+  /** Rejects a start still under way when the server closes before both listeners are up. */
+  let abortStart!: (error: Error) => void;
+  const aborted = new Promise<never>((_resolve, reject) => (abortStart = reject));
+  aborted.catch(() => {});
   let closing: Promise<void> | undefined;
-  const close = (): Promise<void> =>
+  const close = (why = 'the server was closed while it was starting'): Promise<void> =>
     (closing ??= (async () => {
       closed = true;
+      abortStart(new Error(why));
       invite = undefined;
       clearTimeout(expiryTimer);
       expiryTimer = undefined;
       unsubscribeChanges();
-      unsubscribeStop();
       for (const conn of connections) {
         conn.cut = true;
         clearTimeout(conn.authTimer);
@@ -1134,6 +1208,8 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
       const shut = (sockets: WebSocketServer, server: Server) =>
         new Promise<void>((res) => sockets.close(() => server.close(() => res())));
       await Promise.all([shut(wss, http), ...(remoteWss && remoteHttp ? [shut(remoteWss, remoteHttp)] : [])]);
+      // Only now: an engine stop that begins while this close runs waits for it too.
+      unsubscribeStop();
     })());
 
   const unsubscribeChanges = engine.onPairedClientChange((id) => {
@@ -1141,7 +1217,8 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     scheduleExpiry();
   });
   // The engine stopping (a failed write included) closes the server: nothing is admitted after it refuses.
-  const unsubscribeStop = engine.onStop(() => void close());
+  // The engine's stop waits for this close; the close waits on nothing of the engine.
+  const unsubscribeStop = engine.onStop(() => close('the engine stopped while the server was starting'));
 
   const listen = (server: Server, port: number) =>
     new Promise<number>((res, rej) => {
@@ -1154,13 +1231,15 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   let port: number;
   let remotePort: number | undefined;
   try {
-    port = await listen(http, options.port ?? 0);
-    if (remoteHttp) remotePort = await listen(remoteHttp, remoteOptions!.port);
+    port = await Promise.race([listen(http, options.port ?? 0), aborted]);
+    if (remoteHttp) remotePort = await Promise.race([listen(remoteHttp, remoteOptions!.port), aborted]);
+    // Closed between the last listen and here: refused all the same.
+    if (closed) await aborted;
   } catch (error) {
     // Nothing half up: what already listens closes.
     await close();
     throw error;
   }
 
-  return { port, ...(remotePort !== undefined ? { remotePort } : {}), close };
+  return { port, ...(remotePort !== undefined ? { remotePort } : {}), close: () => close() };
 }

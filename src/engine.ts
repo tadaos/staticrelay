@@ -738,6 +738,32 @@ const RETRY_REMOVAL_MS = 10 * 60_000;
 /** Takes an attachment out of the pending ones in the state. */
 const unpend = (id: string): InternalChange => ({ type: 'pending_attachment', id });
 
+/** A decision as given, checked and copied with only its own fields. Throws with the reason. */
+export function checkDecision(value: unknown): ApprovalDecision {
+  const type = typeof value === 'object' && value !== null ? (value as { type?: unknown }).type : undefined;
+  if (type === 'accept' || type === 'acceptForSession' || type === 'cancel') return { type };
+  if (type === 'decline') {
+    const message = (value as { message?: unknown }).message;
+    if (message !== undefined && typeof message !== 'string') throw new Error('the message of a decline must be a string');
+    return message === undefined ? { type } : { type, message };
+  }
+  throw new Error('a decision is { type: "accept" | "acceptForSession" | "decline" | "cancel" }');
+}
+
+/** Answers as given, checked: question ids to lists of strings. Throws with the reason. */
+export function checkAnswers(value: unknown): UserAnswers {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('answers must be an object');
+  const answers: UserAnswers = {};
+  for (const [id, picked] of Object.entries(value)) {
+    if (!Array.isArray(picked) || !picked.every((answer) => typeof answer === 'string')) {
+      throw new Error('each answer must be a list of strings');
+    }
+    // Defined, not assigned: an id such as "__proto__" stays an answer.
+    Object.defineProperty(answers, id, { value: [...picked], enumerable: true, writable: true, configurable: true });
+  }
+  return answers;
+}
+
 /** A text of the user that runs a command of the agent's CLI instead of being a message. */
 export const isCommand = (text: string) => /^\/\S/.test(text);
 
@@ -872,8 +898,8 @@ export class Engine {
   private readonly paired = new Map<string, StoredPairedClient>();
   /** Told the id of a paired device whose record changed or went (the server). */
   private readonly pairedListeners = new Set<(id: string) => void>();
-  /** Told once, when a stop begins (the server). */
-  private readonly stopListeners = new Set<() => void>();
+  /** Told once, when a stop begins (the server); the stop waits for what they return. */
+  private readonly stopListeners = new Set<() => void | Promise<void>>();
 
   constructor(options: EngineOptions = {}) {
     this.options = {
@@ -1470,9 +1496,12 @@ export class Engine {
 
   private async shutDown(): Promise<void> {
     this.stopped = true;
+    // What admits requests for the engine stops admitting them first; its closing is waited for at the end.
+    const closings: Array<Promise<void>> = [];
     for (const listener of [...this.stopListeners]) {
       try {
-        listener();
+        const closing = listener();
+        if (closing instanceof Promise) closings.push(closing.catch(() => {}));
       } catch {
         // Whoever listens closes its own things; the stop goes on.
       }
@@ -1541,6 +1570,8 @@ export class Engine {
     this.timers.clear();
     for (const immediate of this.immediates) clearImmediate(immediate);
     this.immediates.clear();
+    // Closing a server waits on nothing of the engine: no wait in a circle.
+    await Promise.all(closings);
     // Nothing of a state in memory outlives it: the files the engine made go, and the folder if that
     // left it empty. A stored state keeps its attachments for the next run.
     if (this.ephemeral) {
@@ -1835,12 +1866,14 @@ export class Engine {
 
   /**
    * @internal Told once, as a stop begins (a failed write's included): whatever
-   * admits requests for the engine stops admitting them. Must not wait on the
-   * stop. Told at once, outside the call, when the engine already stopped.
+   * admits requests for the engine stops admitting them. The stop resolves only
+   * after the promise it returns settles, so it must not wait on the stop. Told
+   * at once, outside the call, when the engine already stopped.
    */
-  onStop(listener: () => void): () => void {
-    if (this.stopped) {
-      queueMicrotask(listener);
+  onStop(listener: () => void | Promise<void>): () => void {
+    // Once the shutdown began it has told its listeners already (a failed write sets `stopped` a little before).
+    if (this.stopping) {
+      queueMicrotask(() => void listener());
       return () => {};
     }
     this.stopListeners.add(listener);
@@ -2646,6 +2679,8 @@ export class Engine {
     attachmentIds?: unknown,
     givenSchema?: JsonSchema,
   ): { record: MessageRecord; message: Message; delivery: Promise<Delivery> } {
+    // Checked before anything reads it: the classification of a command, the queue and the record take a text.
+    if (typeof text !== 'string') throw new Error('the text of a message must be a string');
     // Tasks and their results are made by the engine only, with what they carry.
     if (kind !== 'ask' && kind !== 'send') throw new Error(`a message of the user is of kind "ask" or "send", not "${String(kind)}"`);
     checkDeliveryMode(mode);
@@ -3369,7 +3404,9 @@ export class Engine {
   }
 
   /** The host's answer to a pending approval request. False if it was already settled. */
-  resolveApproval(id: number, decision: ApprovalDecision): boolean {
+  resolveApproval(id: number, given: ApprovalDecision): boolean {
+    // Checked before the request leaves the pending ones: a decision that cannot be read would leave it unanswered.
+    let decision = checkDecision(given);
     const pending = this.requests.get(id);
     if (pending?.kind !== 'approval' || pending.record.kind !== 'approval') return false;
     const { agent } = pending.record;
@@ -3438,7 +3475,8 @@ export class Engine {
    * The user's answers to a pending question request; undefined when they will
    * not answer. False if it was already settled.
    */
-  answerQuestion(id: number, answers: UserAnswers | undefined): boolean {
+  answerQuestion(id: number, given: UserAnswers | undefined): boolean {
+    const answers = given === undefined ? undefined : checkAnswers(given);
     const pending = this.requests.get(id);
     if (pending?.kind === 'secret') {
       if (answers !== undefined) throw new Error(`request ${id} asks for a secret: give it with provideSecret, or refuse with no answers`);
