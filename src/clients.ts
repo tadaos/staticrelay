@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { ClientPermission } from './types.ts';
+import type { ClientPermission, PairedClient, StoredPairedClient } from './types.ts';
 
 /** Every permission a paired device can hold, in the order they are listed. */
 export const CLIENT_PERMISSIONS: readonly ClientPermission[] = ['read', 'send', 'respond'];
@@ -85,3 +85,13 @@ export function normalizeCode(value: unknown): string | undefined {
   const code = value.replace(/[\s-]/g, '').toUpperCase();
   return code.length === CODE_LENGTH && [...code].every((symbol) => CODE_ALPHABET.includes(symbol)) ? code : undefined;
 }
+
+/** A paired device as clients see it: a copy, without its digest. */
+export const publicClient = (client: StoredPairedClient): PairedClient => ({
+  id: client.id,
+  ...(client.label !== undefined ? { label: client.label } : {}),
+  permissions: [...client.permissions],
+  createdAt: client.createdAt,
+  expiresAt: client.expiresAt,
+});
+

@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { startBridge, type Bridge, type BridgeCaller, type DelegateRequest } from './bridge.ts';
 import { checkSchema, MAX_OUTPUT_BYTES, validate, type JsonSchema } from './schema.ts';
 import { cleanModels, knownFlags } from './models.ts';
-import { checkLabel, checkPermissions, CLIENT_ID, MAX_PAIRED_CLIENTS } from './clients.ts';
+import { checkLabel, checkPermissions, CLIENT_ID, MAX_PAIRED_CLIENTS, publicClient } from './clients.ts';
 import { Store, type InternalChange, type Migration } from './store.ts';
 import {
   EnvironmentProblem,
@@ -737,15 +737,6 @@ const RETRY_REMOVAL_MS = 10 * 60_000;
 
 /** Takes an attachment out of the pending ones in the state. */
 const unpend = (id: string): InternalChange => ({ type: 'pending_attachment', id });
-
-/** A paired device as clients see it: a copy, without its digest. */
-const publicClient = (client: StoredPairedClient): PairedClient => ({
-  id: client.id,
-  ...(client.label !== undefined ? { label: client.label } : {}),
-  permissions: [...client.permissions],
-  createdAt: client.createdAt,
-  expiresAt: client.expiresAt,
-});
 
 /** A text of the user that runs a command of the agent's CLI instead of being a message. */
 export const isCommand = (text: string) => /^\/\S/.test(text);
