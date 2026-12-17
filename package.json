@@ -1,9 +1,9 @@
 {
   "name": "staticrelay",
-  "version": "0.15.0",
+  "version": "0.16.0",
   "private": true,
   "type": "module",
-  "description": "Motor que liga agentes de CLI (Claude Code, Codex) entre si por protocolo estruturado: turnos, aprovações, estado persistente e um servidor WebSocket local.",
+  "description": "Motor que liga agentes de CLI (Claude Code, Codex e os que falam ACP) entre si por protocolo estruturado: turnos, aprovações, estado persistente e um servidor WebSocket local.",
   "keywords": [
     "agents",
     "claude-code",

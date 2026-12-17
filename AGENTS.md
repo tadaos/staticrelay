@@ -4,7 +4,7 @@ Este arquivo é para quem vai alterar o staticRelay: o que o projeto é, como co
 
 ## O que é
 
-Um motor que liga agentes de CLI (Claude Code, Codex) entre si por protocolo estruturado. Ele é usado de três formas: como biblioteca (`Engine`), como CLI (`strelay run`) e como servidor WebSocket local (`strelay serve`), ao qual interfaces como o staticCore se ligam.
+Um motor que liga agentes de CLI (Claude Code, Codex e os que falam ACP, como o OpenCode) entre si por protocolo estruturado. Ele é usado de três formas: como biblioteca (`Engine`), como CLI (`strelay run`) e como servidor WebSocket local (`strelay serve`), ao qual interfaces como o staticCore se ligam.
 
 ## Comandos
 
@@ -30,13 +30,16 @@ Uma mudança só está pronta com `typecheck` e `test` passando.
 | `src/mcp.ts` | Servidores MCP e ferramentas de cada agente: a conferência do que é dado, a leitura de `{ fromEnv }` na abertura da sessão e o corte do estado que o CLI informa. |
 | `src/adapters/claude.ts` | Claude Code por `stream-json` no stdin e stdout. |
 | `src/adapters/codex.ts` | Codex por `codex app-server` (JSON-RPC). |
+| `src/adapters/acp.ts` | Qualquer CLI de Agent Client Protocol v1 (JSON-RPC por stdio), por um perfil do host; o nome do perfil é o `kind`. |
+| `src/mcp-stdio.ts` | Ponte stdio para o MCP HTTP do motor, que o adaptador ACP dá a um CLI sem MCP por HTTP. É uma entrada do build (`dist/mcp-stdio.js`). |
+| `src/profiles.ts` | O registro de adaptadores por nome que a CLI e o servidor usam: os nativos e um por perfil de `acpAdapters`. |
 | `src/adapters/process.ts` | Sobe um processo que fala uma linha de JSON por vez; mata a árvore inteira. |
 | `src/server.ts` | Servidor WebSocket sobre um `Engine`. |
 | `src/protocol.ts` | Contrato do servidor e `PROTOCOL_VERSION`. Só tipos e essa constante; clientes o importam. |
 | `src/version.ts` | `VERSION`, a versão do pacote, que o servidor anuncia no `auth`. |
-| `src/cli.ts` | `strelay run`, `strelay serve` e `strelay models`, e o registro de adaptadores por nome. |
+| `src/cli.ts` | `strelay run`, `strelay serve` e `strelay models`. |
 | `src/cli-models.ts` | `strelay models`, separado para ser testado com adaptadores falsos e um Ctrl+C simulado. |
-| `test/fixtures/fake-claude.mjs`, `fake-codex.mjs` | CLIs falsas. A última linha do prompt escolhe o que o turno faz. |
+| `test/fixtures/fake-claude.mjs`, `fake-codex.mjs`, `fake-acp.mjs` | CLIs falsas. A última linha do prompt escolhe o que o turno faz. |
 | `test/helpers.ts` | Seletores de eventos para os testes. |
 
 ## Convenções
@@ -108,6 +111,7 @@ Estas são as invariantes. Uma mudança que quebre uma delas precisa de um motiv
 Não confie na memória: os protocolos mudam de versão para versão.
 
 - **Codex:** `codex app-server generate-ts --out <pasta>` gera os tipos do protocolo da versão instalada (`--experimental` inclui o que é experimental). `STRELAY_DEBUG=1` imprime as mensagens cruas trocadas com o Codex.
+- **ACP (OpenCode e outros):** uma sonda pequena que sobe o comando do perfil (`opencode acp`) e fala JSON-RPC por stdio: `initialize`, `session/new`, `session/resume`/`session/load`, `session/set_config_option` não gastam tokens; um `session/prompt` gasta, então só com um modelo gratuito ou barato e "responda só OK". O `cwd` vai como caminho do Windows (`cygpath -m`), não como `/tmp` do Git Bash.
 - **Claude Code:** escreva uma sonda pequena que sobe `claude -p --input-format stream-json --output-format stream-json --verbose` e imprime as linhas. Foi assim que os formatos de mensagem, interrupção e permissão foram levantados.
 - Anote em `TASKS.md` o que descobriu e em que versão do CLI.
 
@@ -116,6 +120,7 @@ Não confie na memória: os protocolos mudam de versão para versão.
 - **Windows e `detached`:** os processos dos agentes sobem com `detached` para não receber o Ctrl+C do console. Um processo iniciado pelo shell não pode: o `codex app-server` assim nunca responde. Por isso o adaptador do Codex resolve o atalho `.cmd` para `node <script>` e evita o shell.
 - **Matar processos no Windows:** `child.kill()` deixa os filhos para trás. Use `taskkill /T /F`, como `process.ts` faz.
 - **CLI que sai sozinho deixando filhos (Windows):** o motor só mata a árvore enquanto a raiz vive. Depois que ela saiu, o PID pode ser de outro processo e a árvore não é mais alcançável por ele, então `kill()` não tenta nada. É um limite conhecido, das sessões e das sondas; não há mecanismo para isso.
+- **Matar processos fora do Windows:** `kill()` de `process.ts` manda `SIGTERM` ao grupo e não escala para `SIGKILL`. Um CLI que ignore o sinal fica vivo depois da graça da interrupção, do prazo do adaptador ACP depois de uma mudança de modo e do `stop()`. Vale para os três adaptadores; o projeto só é testado no Windows, onde `taskkill /T /F` força. É um limite conhecido, não corrigido.
 - **Custo no Claude:** `total_cost_usd` é acumulado por processo; o adaptador devolve a diferença por turno.
 - **Limite de quota guardado:** o último `rate_limit_event` rejeitado só explica uma falha que não tem status próprio. Não classifique um 401 como limite de uso por causa de um evento antigo.
 - **`cancel` no Claude:** a própria CLI encerra o turno ao receber a recusa com `interrupt`. O motor só chama `interrupt` depois de entregar a recusa (`setImmediate`), para não interromper duas vezes. Esse `Immediate` fica num registro, como os temporizadores, e `stop()` o cancela.
@@ -125,6 +130,7 @@ Não confie na memória: os protocolos mudam de versão para versão.
 - **Custo depois de `/clear`:** o Claude zera o `total_cost_usd` ao começar a conversa nova; o adaptador trata um total menor que o anterior como recomeço.
 - **Descrições de comandos:** são cortadas em 200 caracteres. A lista inteira vai em cada evento `commands`, e o Claude lista perto de cem.
 - **Anexos no Codex:** um `localImage` cujo caminho não existe, ou que não é imagem, não dá erro: o turno termina e o modelo diz que não viu imagem. Por isso o motor confere os arquivos dos anexos antes do turno.
+- **Serviço do OpenCode:** o OpenCode 2 sobe, no primeiro uso de qualquer comando dele (até `opencode models`), um serviço em segundo plano (`opencode serve --service`), compartilhado com as outras sessões do usuário e fora da árvore do `opencode acp`. O motor não o encerra. Numa verificação com o OpenCode real, confira se foi você que o subiu antes de encerrá-lo.
 - **`node:sqlite`** emite um aviso de recurso experimental. A CLI o silencia pelo shebang.
 - **Vite e `ws`:** quem empacota o motor com um bundler precisa resolver pacotes como o Node faz (`mainFields: ['module', 'main']`, `conditions: ['node']`), senão o `ws` vem na versão de navegador, que não tem servidor.
 
