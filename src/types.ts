@@ -265,10 +265,25 @@ export interface SessionInput {
    * fields given change; may be called at any time while the session is open.
    */
   onCapabilities?: (capabilities: Partial<AdapterCapabilities>) => void;
+  /**
+   * Tells the host the work the agent left running in the background (commands,
+   * subagents), the whole list each time; empty when none is left. May be
+   * called at any time while the session is open. Offered when
+   * `capabilities.background` is declared.
+   */
+  onBackground?: (tasks: BackgroundTask[]) => void;
   /** Directory where the adapter may write scratch files. */
   workDir: string;
   /** Adapter-specific options straight from the agent spec. */
   options: Record<string, unknown>;
+}
+
+/** Work an agent left running in the background, as its CLI reports it. */
+export interface BackgroundTask {
+  /** The CLI's id for it. */
+  id: string;
+  kind: 'command' | 'subagent' | 'other';
+  description?: string;
 }
 
 /**
@@ -304,6 +319,12 @@ export interface TurnResult {
   failure?: TurnFailure;
   /** The turn was stopped on request: neither an answer nor a failure of the agent. */
   interrupted?: boolean;
+  /**
+   * The adapter knows the prompt never reached the CLI (the session could not
+   * open or resume the conversation before it was written). Set only when that
+   * is certain: an uncertain delivery counts as made.
+   */
+  undelivered?: boolean;
   costUsd?: number;
   /** Tokens this turn spent. */
   usage?: TokenUsage;
@@ -400,6 +421,8 @@ export interface AdapterCapabilities {
   usage?: boolean;
   /** Takes a message into the turn that is running (`steer`). */
   steer?: boolean;
+  /** Reports the work the agent leaves running in the background (`onBackground`). */
+  background?: boolean;
   /** Tells the models of its CLI: from a session (`onModels`) and without one (`listModels`). */
   models?: boolean;
   /**
@@ -491,6 +514,12 @@ export interface AgentSpec {
   mode?: RunMode;
   /** Whether it carries out messages or only plans. */
   interaction?: InteractionMode;
+  /**
+   * Compacts its conversation by itself (its CLI's `/compact`) when a turn ends
+   * with more than this fraction of the context window in use: from 0.5 to 0.95.
+   * Absent: never.
+   */
+  autoCompact?: number;
   /** MCP servers of its own, by name (letters, digits, `_` and `-`). */
   mcpServers?: Record<string, McpServer>;
   /** False: the MCP servers the user configured in the CLI are left out. Default true. */
@@ -507,8 +536,94 @@ export interface AgentSpec {
  *   answer of the turn it starts is the task's result.
  * - task_result: the engine's message with the results of tasks the receiver
  *   delegated (`tasks`); from the agent that carried out the first of them.
+ * - scheduled: the text of a schedule (`ScheduleRecord`) that came due; from
+ *   `schedule`. Nobody waits.
+ * - continuation: the engine asks the agent to go on with a turn a restart
+ *   cut short (`continues`); from `engine`. Nobody waits.
+ *
+ * Only `ask` and `send` come from clients and agents; the others are made by
+ * the engine alone.
  */
-export type MessageKind = 'ask' | 'send' | 'task' | 'task_result';
+export type MessageKind = 'ask' | 'send' | 'task' | 'task_result' | 'scheduled' | 'continuation';
+
+/**
+ * What `from` says of a message of a schedule (`MessageRecord.from`). Only a
+ * label: an agent may have this name too; such a message is told by its kind.
+ */
+export const SCHEDULE = 'schedule';
+
+/**
+ * What `from` says of the engine's own messages (a continuation, an automatic
+ * compaction). Only a label, as `SCHEDULE`: they are told by their kind and fields.
+ */
+export const ENGINE = 'engine';
+
+/** What a message of kind `continuation` says to the agent. */
+export const CONTINUATION_TEXT =
+  'Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.';
+
+/**
+ * When a schedule comes due:
+ * - once: at the instant `at` (epoch ms).
+ * - interval: every `everyMs` (at least 60 000) from when it was set or last ran.
+ * - daily: at `time` ("HH:MM", 24 h) of the machine's time zone, on `weekdays`
+ *   only when given (0 is Sunday, as `Date.getDay`).
+ */
+export type ScheduleWhen =
+  | { type: 'once'; at: number }
+  | { type: 'interval'; everyMs: number }
+  | { type: 'daily'; time: string; weekdays?: number[] };
+
+/**
+ * A `when` as a client gives it: as `ScheduleWhen`, and a `once` may also give
+ * `at` as an instant in ISO 8601 with its time zone ("2030-01-31T09:00:00Z").
+ */
+export type ScheduleWhenInput = ScheduleWhen | { type: 'once'; at: string };
+
+/**
+ * A message the engine hands to an agent by itself when it comes due, as a
+ * message of kind `scheduled`.
+ */
+export interface ScheduleRecord {
+  id: number;
+  /** Who gets the message. */
+  agent: string;
+  text: string;
+  when: ScheduleWhen;
+  /** The agent's conversation starts anew before each run's message. */
+  fresh?: boolean;
+  /** Off: it never comes due (a `once` that ran is off). */
+  enabled: boolean;
+  /**
+   * Why it is off: set so by the user (`user`) or by the agent that set it
+   * (`agent`), three failures in a row (`failures`), or a `once` that ran
+   * (`done`). Absent while on. A restart never turns on one that was set off on purpose.
+   */
+  offBy?: 'user' | 'agent' | 'failures' | 'done';
+  /** When it comes due next; absent when off. Never before `lastRunAt`. */
+  nextRunAt?: number;
+  /** When it last ran (or was skipped, or failed). */
+  lastRunAt?: number;
+  /**
+   * How the last run went: its message was queued (`started`), there was no
+   * agent to take it or the time was missed (`skipped`), or it could not be
+   * queued (`failed`, with `lastError`).
+   */
+  lastStatus?: 'started' | 'skipped' | 'failed';
+  lastError?: string;
+  /** Messages it queued so far. */
+  runs: number;
+  /**
+   * Failures in a row (its message could not be queued, or did not reach the
+   * agent's CLI); three turn it off. Absent when none.
+   */
+  failures?: number;
+  /** `user`, or the agent that set it (for itself). */
+  createdBy: string;
+  createdAt: number;
+  /** Taken out (`schedule.remove`, or its agent was removed); kept for the history that mentions it. */
+  removed?: boolean;
+}
 
 /**
  * How a message of the user is handed to its receiver:
@@ -613,6 +728,12 @@ export interface AgentStatus {
   /** The MCP servers of its live session, as its CLI said; absent while no open session has said. */
   mcp?: McpServerState[];
   /**
+   * Work it left running in the background, while its process is open: the
+   * engine does not close an idle process that has some (up to a limit).
+   * Absent or empty when none.
+   */
+  background?: BackgroundTask[];
+  /**
    * Whether the agent's `model` (the CLI's default, without one) is in the
    * catalog of its adapter (`ModelsRecord`). Absent without a catalog. A model
    * that is not there still runs: the catalog may be old, and the CLI decides.
@@ -641,6 +762,8 @@ export interface AgentRecord {
   mode?: RunMode;
   /** Interaction mode asked for; `status.interaction` says the one in effect. */
   interaction?: InteractionMode;
+  /** Fraction of the context window past which the engine compacts its conversation (see `AgentSpec.autoCompact`). */
+  autoCompact?: number;
   /**
    * MCP servers of its own, as given: a `{ fromEnv }` stays a name, its value is
    * never stored. `status.mcp` says how they are.
@@ -660,6 +783,13 @@ export interface AgentRecord {
    * its conversation's id (or by `session.reset` or `session.switch`).
    */
   forkFrom?: ConversationRef;
+  /**
+   * A pending context: the transcript of that conversation goes, as a block of
+   * text, before the first message of the next turn that reaches the agent's CLI
+   * (not a command of the CLI). Cleared once that turn shows the CLI worked, or
+   * by `context.clear`; a new one replaces it.
+   */
+  contextFrom?: ContextRef;
   /** A turn is running. */
   busy: boolean;
   /** What the agent last reported about itself. */
@@ -714,6 +844,19 @@ export interface MessageRecord {
   tasks?: number[];
   /** What the user attached, without the content (`Engine.readAttachment`). Only messages of the user have them. */
   attachments?: MessageAttachment[];
+  /** Of a `scheduled` message: the schedule that queued it. */
+  schedule?: number;
+  /**
+   * `compact`: the engine's own `/compact`, sent because the context passed
+   * `autoCompact` (from `engine`, kind `send`). It runs as the agent's command.
+   */
+  auto?: 'compact';
+  /**
+   * Of a `continuation`: the turn a restart cut short that it goes on with, and
+   * the first turn of that line (the one it continues, unless that one was a
+   * continuation too).
+   */
+  continues?: { turn: number; origin: number };
 }
 
 /**
@@ -749,6 +892,11 @@ export interface TaskRecord {
   /** The `task_result` message that carries its result to `from`, once there is one. */
   wake?: number;
   /**
+   * `from` was removed after a restart cut the task short: it has no one to take
+   * its result anymore, and its turn is never continued.
+   */
+  orphaned?: boolean;
+  /**
    * The structured output its turn handed to `submit_output`, when the task was
    * given an `outputSchema` (in its message's `outputSchema`). Stored as it comes.
    */
@@ -770,6 +918,19 @@ export interface TurnRecord {
    * the same `sessionId` to conversations of one agent.
    */
   conversation?: number;
+  /**
+   * The conversation (its record's `id`) the turn's message went to, when the
+   * turn then moved to another one (a `/clear` in it): `conversation` is the
+   * one it ended in.
+   */
+  startedIn?: number;
+  /**
+   * Whether the message reached the CLI: false from the turn's start, true once
+   * the engine handed it to the adapter. Absent only in a turn of an older version.
+   */
+  delivered?: boolean;
+  /** It ran a command of the CLI (`runCommand`), the engine's own compaction included, not a message. */
+  command?: true;
   status: 'running' | 'completed' | 'failed' | 'interrupted';
   startedAt: number;
   endedAt?: number;
@@ -780,6 +941,14 @@ export interface TurnRecord {
   costUsd?: number;
   /** Tokens the turn spent, when the agent said. */
   usage?: TokenUsage;
+  /** It was asked to stop (an interrupt, or a cancel of its task) before it ended. */
+  interrupting?: boolean;
+  /**
+   * A restart of the engine ended it while it ran (`running`), or while it
+   * waited for the host to answer a request (`waiting`). Only the first can be
+   * continued (`turn.continue`).
+   */
+  cut?: 'running' | 'waiting';
   /**
    * The value the agent handed to `submit_output` (the last valid one) when the
    * message that started the turn had an `outputSchema`. Stored as it comes,
@@ -827,6 +996,8 @@ export interface ItemRecord {
   ts: number;
   agent: string;
   turn: number;
+  /** The conversation (its record's `id`) the turn was in when this was written, once known. */
+  conversation?: number;
   event: ItemEvent;
 }
 
@@ -852,6 +1023,20 @@ export interface ConversationRef {
 }
 
 /**
+ * A conversation whose transcript an agent is to get (`AgentRecord.contextFrom`),
+ * as it was when this was set: its turns up to `upTo`, none it ran afterwards.
+ */
+export interface ContextRef {
+  /** The agent whose conversation it is. */
+  agent: string;
+  /** `id` of its `ConversationRecord`. */
+  conversation: number;
+  createdAt: number;
+  /** The last turn (`TurnRecord.id`) of that conversation it takes in. */
+  upTo: number;
+}
+
+/**
  * One conversation of an agent, in the history it can go back to. Clients key
  * it by `id`; there is one per agent, kind of adapter and `sessionId` (two CLIs
  * may give the same id to conversations that have nothing in common). Agents are known by name: an
@@ -874,8 +1059,12 @@ export interface ConversationRecord {
    * history goes by it, not by the clock.
    */
   used: number;
-  /** The conversation it began as a copy of. */
-  forkedFrom?: ConversationRef;
+  /**
+   * The conversation it began as a copy of. With `portable`, it began with the
+   * transcript of that one (a pending context, `AgentRecord.contextFrom`), not as
+   * a copy made by the CLI; `adapter` is then the kind of CLI that one is of.
+   */
+  forkedFrom?: ConversationRef & { portable?: true; adapter?: string };
   /** Taken out of the history (`session.forget`); the CLI may still have it. */
   forgotten?: boolean;
 }
@@ -896,7 +1085,8 @@ export type RecordChange =
   | { type: 'commands'; record: CommandsRecord }
   | { type: 'conversation'; record: ConversationRecord }
   | { type: 'models'; record: ModelsRecord }
-  | { type: 'task'; record: TaskRecord };
+  | { type: 'task'; record: TaskRecord }
+  | { type: 'schedule'; record: ScheduleRecord };
 
 /**
  * Every event carries the full record after the change, so applying one twice,
@@ -916,6 +1106,7 @@ export interface Snapshot {
   commands: CommandsRecord[];
   conversations: ConversationRecord[];
   tasks: TaskRecord[];
+  schedules: ScheduleRecord[];
   models: ModelsRecord[];
 }
 

@@ -404,14 +404,22 @@ const SAMPLES: { [K in Command['type']]: Extract<Command, { type: K }> } = {
   'session.forget': { type: 'session.forget', agent: 'nobody', sessionId: 's' },
   'session.rename': { type: 'session.rename', agent: 'nobody', sessionId: 's', title: 't' },
   'models.refresh': { type: 'models.refresh', adapter: 'asker' },
+  'schedule.add': { type: 'schedule.add', agent: 'a', text: 'x', when: { every: 60_000 } as never },
+  'schedule.update': { type: 'schedule.update', scheduleId: 999, enabled: false },
+  'schedule.remove': { type: 'schedule.remove', scheduleId: 999 },
+  'schedule.run': { type: 'schedule.run', scheduleId: 999 },
+  'turn.continue': { type: 'turn.continue', agent: 'a' },
+  'context.send': { type: 'context.send', from: 'a', to: 'nobody' },
+  'context.clear': { type: 'context.clear', agent: 'nobody' },
 };
 
 test('the table has a line for every command and method, and keeps administration and secrets with the owner', () => {
   expect(Object.keys(COMMAND_PERMISSIONS).sort()).toEqual(Object.keys(SAMPLES).sort());
   const owners = Object.entries(COMMAND_PERMISSIONS).filter(([, needed]) => needed === 'owner').map(([type]) => type);
-  for (const type of ['request.secret', 'agent.add', 'agent.update', 'agent.fork', 'agent.restore', 'task.start', 'turn.interrupt']) {
+  for (const type of ['request.secret', 'agent.add', 'agent.update', 'agent.fork', 'agent.restore', 'task.start', 'turn.interrupt', 'schedule.add', 'schedule.update', 'schedule.remove', 'schedule.run']) {
     expect(owners).toContain(type);
   }
+  for (const type of ['turn.continue', 'context.send', 'context.clear']) expect(COMMAND_PERMISSIONS[type as Command['type']]).toBe('send');
   expect(Object.entries(METHOD_PERMISSIONS).filter(([method]) => method.startsWith('client.')).every(([, needed]) => needed === 'owner')).toBe(
     true,
   );

@@ -171,6 +171,15 @@ export const COMMAND_PERMISSIONS: { readonly [K in Command['type']]: Requirement
   'session.forget': 'owner',
   'session.rename': 'owner',
   'models.refresh': 'owner',
+  // A schedule sends messages later, with no one there: as administration, the owner's.
+  'schedule.add': 'owner',
+  'schedule.update': 'owner',
+  'schedule.remove': 'owner',
+  'schedule.run': 'owner',
+  // These only queue messages of the user, as `message.send` does.
+  'turn.continue': 'send',
+  'context.send': 'send',
+  'context.clear': 'send',
 };
 
 /** The same for the methods; `none`: before authenticating. `command` also needs its command's. */
@@ -371,6 +380,12 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     return value;
   };
 
+  /** A command with no field but these. */
+  const only = (command: object, fields: string[]): void => {
+    const extra = Object.keys(command).find((key) => !fields.includes(key));
+    if (extra !== undefined) throw new Refusal('bad_request', `unknown field ${shown(extra)}`);
+  };
+
   /** An optional kind of adapter a client names. */
   const kindOf = (value: unknown): string | undefined => (value === undefined ? undefined : text(value, 'adapter'));
 
@@ -513,8 +528,15 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         }
         return { type: command.type };
       case 'agent.update': {
-        const { name, type, ...changes } = command;
-        if (!engine.updateAgent(name, changes)) {
+        const { name, type, adapter, ...changes } = command;
+        let made: AgentAdapter | undefined;
+        if (adapter !== undefined) {
+          const kind = text(adapter, 'adapter');
+          const make = Object.hasOwn(options.adapters, kind) ? options.adapters[kind] : undefined;
+          if (!make) throw new Refusal('rejected', `unknown adapter ${shown(kind)}`);
+          made = make();
+        }
+        if (!engine.updateAgent(name, { ...changes, ...(made ? { adapter: made } : {}) })) {
           throw new Refusal('rejected', `${shown(name)} is unknown or in the middle of a turn`);
         }
         return { type };
@@ -544,6 +566,15 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         if (!make) throw new Refusal('rejected', `unknown adapter "${name}"`);
         return engine.refreshModels(make()).then((models) => ({ type: command.type, models }));
       }
+      case 'context.send': {
+        only(command, ['type', 'from', 'to']);
+        engine.sendContext(text(command.from, 'from'), text(command.to, 'to'));
+        return { type: command.type };
+      }
+      case 'context.clear':
+        only(command, ['type', 'agent']);
+        engine.clearContext(text(command.agent, 'agent'));
+        return { type: command.type };
       case 'agent.restore': {
         const name = text(command.name, 'name');
         const known = engine.agentRecord(name);
@@ -571,6 +602,25 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         });
         return { type: command.type };
       }
+      case 'turn.continue': {
+        const agent = command.agent === undefined ? undefined : text(command.agent, 'agent');
+        return { type: command.type, messageIds: engine.continueInterrupted(agent).map((message) => message.id) };
+      }
+      case 'schedule.add': {
+        const { agent, text: body, when, fresh, enabled } = command;
+        return { type: command.type, schedule: engine.addSchedule({ agent, text: body, when, fresh, enabled }) };
+      }
+      case 'schedule.update': {
+        const { scheduleId, text: body, when, fresh, enabled } = command;
+        if (typeof scheduleId !== 'number') throw new Refusal('bad_request', 'scheduleId must be a number');
+        return { type: command.type, schedule: engine.updateSchedule(scheduleId, { text: body, when, fresh, enabled }) };
+      }
+      case 'schedule.remove':
+        if (typeof command.scheduleId !== 'number') throw new Refusal('bad_request', 'scheduleId must be a number');
+        return { type: command.type, schedule: engine.removeSchedule(command.scheduleId) };
+      case 'schedule.run':
+        if (typeof command.scheduleId !== 'number') throw new Refusal('bad_request', 'scheduleId must be a number');
+        return { type: command.type, schedule: engine.runSchedule(command.scheduleId) };
       default:
         throw new Refusal('bad_request', `unknown command ${shown((command as { type?: unknown }).type)}`);
     }

@@ -28,6 +28,8 @@ import {
 
 interface Config {
   maxTurns?: number;
+  /** `strelay serve` goes on by itself with the turns a stop of the engine cut short. */
+  autoContinue?: boolean;
   /** `strelay serve`: the clients answer secret requests (see `EngineOptions.secretRequests`). */
   secretRequests?: boolean;
   /** `strelay serve`: a second listener, on 127.0.0.1, for paired devices behind a tunnel or proxy. */
@@ -35,6 +37,7 @@ interface Config {
   turnTimeoutMs?: number;
   maxDepth?: number;
   maxChildren?: number;
+  maxContextChars?: number;
   agents: Array<{
     name: string;
     adapter: string;
@@ -44,6 +47,7 @@ interface Config {
     peers?: string[];
     mode?: RunMode;
     interaction?: InteractionMode;
+    autoCompact?: number;
     mcpServers?: Record<string, McpServer>;
     userMcp?: boolean;
     tools?: ToolRules;
@@ -57,11 +61,14 @@ const adapters: Record<string, () => AgentAdapter> = {
 };
 
 const USAGE = `uso: strelay run <config.json> [--to <agente>] [--resume] [--output-schema <arquivo>] "<mensagem>"
+     strelay run <config.json> --continue
 
   --to             agente que recebe a mensagem (padrao: o primeiro do config)
   --resume         continua as conversas da execucao anterior deste config
   --output-schema  JSON Schema (num arquivo) do resultado que o agente entrega
                    por submit_output; o JSON entregue e impresso no fim
+  --continue       em vez de uma mensagem nova, retoma os turnos que a execucao
+                   anterior deixou cortados (o motor caiu ou foi morto no meio)
 
 O estado fica em .relay/state.db, ao lado do config.
 
@@ -73,7 +80,9 @@ Ctrl+C interrompe os turnos em andamento; Ctrl+C de novo encerra.
   Sobe o motor como servidor WebSocket local (127.0.0.1) para interfaces se
   ligarem. Os agentes do config sao criados na subida; os clientes podem criar
   outros. O estado fica em <pasta>/.relay/state.db e os agentes criados antes
-  voltam com suas conversas.
+  voltam com suas conversas. Os agendamentos rodam enquanto o servidor esta
+  de pe. Com "autoContinue": true no config, os turnos cortados por uma queda
+  sao retomados na subida.
 
   --dir          pasta base (padrao: a do config, ou a atual)
   --port         porta (padrao: uma livre)
@@ -260,6 +269,8 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
     turnTimeoutMs: config.turnTimeoutMs,
     maxDepth: config.maxDepth,
     maxChildren: config.maxChildren,
+    maxContextChars: config.maxContextChars,
+    autoContinue: config.autoContinue === true,
     workDir,
     dbPath,
     approvals: true,
@@ -294,7 +305,7 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
       console.error(`  agente ${agent.name} ignorado: adaptador desconhecido "${agent.adapter}"`);
       continue;
     }
-    const { name, role, model, peers, mode, interaction, mcpServers, userMcp, tools, options } = agent;
+    const { name, role, model, peers, mode, interaction, autoCompact, mcpServers, userMcp, tools, options } = agent;
     try {
       engine.addAgent({
         name,
@@ -303,6 +314,7 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
         peers,
         mode,
         interaction,
+        autoCompact,
         mcpServers,
         userMcp,
         tools,
@@ -375,6 +387,7 @@ async function main(): Promise<number> {
     options: {
       to: { type: 'string' },
       resume: { type: 'boolean' },
+      continue: { type: 'boolean' },
       'output-schema': { type: 'string' },
       dir: { type: 'string' },
       port: { type: 'string' },
@@ -414,7 +427,8 @@ async function main(): Promise<number> {
     return modelsCommand(configArg, adapters, { log: console.log, error: console.error, signals: process, usage: USAGE });
   }
   const prompt = rest.join(' ');
-  if (command !== 'run' || !configArg || !prompt) {
+  const continuing = values.continue === true;
+  if (command !== 'run' || !configArg || (!prompt && !continuing) || (prompt && continuing)) {
     console.error(USAGE);
     return 2;
   }
@@ -431,6 +445,7 @@ async function main(): Promise<number> {
     turnTimeoutMs: config.turnTimeoutMs,
     maxDepth: config.maxDepth,
     maxChildren: config.maxChildren,
+    maxContextChars: config.maxContextChars,
     workDir,
     dbPath,
     approvals: true,
@@ -449,8 +464,8 @@ async function main(): Promise<number> {
       adapter: make(),
       cwd: resolve(dirname(configPath), agent.cwd ?? '.'),
     });
-    // The state remembers each agent's conversation; without --resume start a new one.
-    if (!values.resume) engine.resetSession(agent.name);
+    // The state remembers each agent's conversation; without --resume (or --continue) start a new one.
+    if (!values.resume && !continuing) engine.resetSession(agent.name);
   }
 
   const render = createRenderer();
@@ -486,6 +501,22 @@ async function main(): Promise<number> {
   });
 
   let exit = 0;
+  if (continuing) {
+    try {
+      const sent = engine.continueInterrupted();
+      if (sent.length === 0) console.log('nada a retomar: nenhum turno da execucao anterior ficou cortado (ou pode ser retomado)');
+      // The answers come in the events; wait for every turn they start.
+      await engine.idle();
+    } catch (error) {
+      console.error(`\nfalhou: ${error instanceof Error ? error.message : String(error)}`);
+      exit = 1;
+    } finally {
+      await engine.stop();
+      approver.close();
+    }
+    console.log(`\nlog: ${logPath}\nestado: ${dbPath}`);
+    return exit;
+  }
   try {
     const answer = await engine.ask(USER, to, prompt, 'queue', { outputSchema });
     await engine.idle(); // Let any `send` still in flight finish.

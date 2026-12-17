@@ -24,6 +24,8 @@ import type {
   MessageKind,
   PairedClient,
   RunMode,
+  ScheduleRecord,
+  ScheduleWhenInput,
   Snapshot,
   TaskRecord,
   TextDelta,
@@ -48,11 +50,13 @@ export type {
   AgentCommand,
   AgentRecord,
   AgentStatus,
+  BackgroundTask,
   CommandsRecord,
   AgentModel,
   ModelsRecord,
   ConversationRecord,
   ConversationRef,
+  ContextRef,
   InteractionMode,
   JsonSchema,
   McpServer,
@@ -72,6 +76,9 @@ export type {
   MessageRecord,
   RequestRecord,
   Snapshot,
+  ScheduleRecord,
+  ScheduleWhen,
+  ScheduleWhenInput,
   TaskRecord,
   TurnRecord,
   UserAnswers,
@@ -98,6 +105,8 @@ export interface AgentDefinition {
   mode?: RunMode;
   /** `plan`: it only proposes plans, when the adapter has a plan mode. */
   interaction?: InteractionMode;
+  /** Compacts its conversation by itself past this fraction of the context window (0.5 to 0.95). */
+  autoCompact?: number;
   /**
    * MCP servers of its own (`capabilities.mcp` says which types). A `stdio`
    * server is a command run on the server's machine: as powerful as running a program.
@@ -201,11 +210,21 @@ export type Command =
       options?: Record<string, unknown> | null;
       mode?: RunMode | null;
       interaction?: InteractionMode | null;
+      autoCompact?: number | null;
       /** Replaced whole; `null` clears it. */
       mcpServers?: Record<string, McpServer> | null;
       userMcp?: boolean | null;
       /** Replaced whole; `null` clears it. */
       tools?: ToolRules | null;
+      /**
+       * Name of an adapter the server knows: the agent runs on that CLI from its
+       * next turn on, in a new conversation that gets the transcript of the one
+       * it leaves (`contextFrom`), which stays in its history. `options` of the
+       * old adapter are dropped (but those given here), `model` goes back to the
+       * default unless given; modes, role and peers stay, checked by the new
+       * adapter. Refused for a child and for an agent with children.
+       */
+      adapter?: string;
     }
   /**
    * Brings back an agent the engine has a record of and is not running (removed,
@@ -215,11 +234,11 @@ export type Command =
   | { type: 'agent.restore'; name: string }
   /**
    * Creates the agent `agent` describes (what it leaves out comes from `from`,
-   * the adapter included) with a conversation that starts as a copy of the
-   * current one of `from`. The copy is made on its first turn. Refused when
-   * `from` has no conversation or is in the middle of a turn, its adapter does
-   * not declare `fork`, the adapter asked for is of another kind, or the name is
-   * in use or belongs to an agent the engine knows.
+   * the adapter included) with the current conversation of `from`: a copy the
+   * CLI makes on its first turn when the adapter is of the same kind and
+   * declares `fork`; else a new conversation that gets its transcript
+   * (`contextFrom`). Refused when `from` has no conversation or is in the middle
+   * of a turn, or the name is in use or belongs to an agent the engine knows.
    */
   | { type: 'agent.fork'; from: string; agent: Partial<Omit<AgentDefinition, 'name'>> & { name: string } }
   /**
@@ -240,6 +259,35 @@ export type Command =
   | { type: 'session.forget'; agent: string; sessionId: string; adapter?: string }
   /** Gives a conversation of the agent's history a title (one line, at most 200 characters); `adapter` as in `session.forget`. */
   | { type: 'session.rename'; agent: string; sessionId: string; title: string; adapter?: string }
+  /**
+   * Gives `to` the transcript of the current conversation of `from` as a pending
+   * context (`AgentRecord.contextFrom`), to read before the first message of its
+   * next turn. Replaces one `to` had. Refused when `from` has no conversation.
+   */
+  | { type: 'context.send'; from: string; to: string }
+  /** Takes away the pending context of an agent, if it has one. */
+  | { type: 'context.clear'; agent: string }
+  /**
+   * Sets a message for `agent` to get when `when` comes due (`ScheduleRecord`),
+   * as a message of kind `scheduled`. `fresh`: its conversation starts anew
+   * before each run. `enabled: false` sets it off. The answer gives the schedule.
+   */
+  | { type: 'schedule.add'; agent: string; text: string; when: ScheduleWhenInput; fresh?: boolean; enabled?: boolean }
+  /**
+   * Changes a schedule: only the fields given. A new `when`, or setting it on,
+   * counts the next run from now.
+   */
+  | { type: 'schedule.update'; scheduleId: number; text?: string; when?: ScheduleWhenInput; fresh?: boolean; enabled?: boolean }
+  /** Takes a schedule out (`removed`): it never runs again. */
+  | { type: 'schedule.remove'; scheduleId: number }
+  /** Runs a schedule now, as if it came due; its next run counts from now (a `once` is then off). */
+  | { type: 'schedule.run'; scheduleId: number }
+  /**
+   * Goes on with the last turn of `agent` (of every agent when omitted) that a
+   * restart of the engine cut short: queues a message of kind `continuation`.
+   * With `agent`, refused saying why when it cannot.
+   */
+  | { type: 'turn.continue'; agent?: string }
   /**
    * Starts the CLI of the adapter the server knows by the name `adapter` only to
    * read the models it offers (no turn, no tokens), stores them as the catalog
@@ -340,6 +388,9 @@ export type CommandResult =
   | { type: 'task.cancel'; task: TaskRecord }
   | { type: 'attachment.add'; attachment: Attachment }
   | { type: 'attachment.read'; attachment: Attachment; data: string }
+  | { type: 'schedule.add' | 'schedule.update' | 'schedule.remove' | 'schedule.run'; schedule: ScheduleRecord }
+  /** The continuation messages queued. */
+  | { type: 'turn.continue'; messageIds: number[] }
   | { type: 'models.refresh'; models: AgentModel[] }
   | {
       type: Exclude<
@@ -350,6 +401,11 @@ export type CommandResult =
         | 'task.cancel'
         | 'attachment.add'
         | 'attachment.read'
+        | 'schedule.add'
+        | 'schedule.update'
+        | 'schedule.remove'
+        | 'schedule.run'
+        | 'turn.continue'
         | 'models.refresh'
       >;
     };

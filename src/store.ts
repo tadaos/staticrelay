@@ -1,12 +1,27 @@
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import type { EngineEvent, RecordChange } from './types.ts';
+import type { EngineEvent, ItemRecord, MessageRecord, RecordChange, TurnRecord } from './types.ts';
 
 /** The record types of the contract; the snapshot and the catch-up hand out these only. */
-const RECORD_TYPES = ['agent', 'message', 'turn', 'request', 'item', 'commands', 'conversation', 'task', 'models'] as const satisfies readonly RecordChange['type'][];
+const RECORD_TYPES = ['agent', 'message', 'turn', 'request', 'item', 'commands', 'conversation', 'task', 'models', 'schedule'] as const satisfies readonly RecordChange['type'][];
 // A type of record the contract gains and this list lacks would never reach a client: caught here.
 const everyType: [Exclude<RecordChange['type'], (typeof RECORD_TYPES)[number]>] extends [never] ? true : never = true;
 void everyType;
+
+/** What the indexes of turns hold: the conversation, the id as a number, and what counting reached turns needs. */
+const TURN_INDEX = (field: string) =>
+  `json_extract(data, '$.${field}'), CAST(id AS INTEGER), json_extract(data, '$.delivered'), json_extract(data, '$.status')`;
+/** Items a transcript shows; the others (reasoning, tool output, notices, text) are never read for it. */
+const KEPT_ITEM = "type = 'item' AND json_extract(data, '$.event.type') IN ('tool_use', 'plan', 'message')";
+const MESSAGE_ITEM = "type = 'item' AND json_extract(data, '$.event.type') = 'message'";
+const STEERED = "type = 'message' AND json_extract(data, '$.steered') = 1";
+/**
+ * A turn a transcript shows: over, not a command of the CLI, and whose message reached the CLI. Every turn
+ * since this version says so (`delivered`); of an older one, what the state
+ * shows: an answer, or an item a transcript shows (a failed one with none did
+ * not reach it). The same for what is read and what is counted as left out.
+ */
+const SHOWN_TURN = `json_extract(data, '$.status') <> 'running' AND json_extract(data, '$.command') IS NULL AND (json_extract(data, '$.delivered') = 1 OR (json_extract(data, '$.delivered') IS NULL AND (json_extract(data, '$.status') <> 'failed' OR EXISTS (SELECT 1 FROM records AS i WHERE i.type = 'item' AND json_extract(i.data, '$.event.type') IN ('tool_use', 'plan', 'message') AND json_extract(i.data, '$.turn') = CAST(records.id AS INTEGER)))))`;
 
 /**
  * A record the engine keeps for itself: stored with the others, in the same
@@ -135,6 +150,19 @@ export class Store {
           );
           CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         `);
+        // Not a change of format: what is stored stays as it was, and an engine that does not know them
+        // ignores them. They let a transcript be read from its end, and only what goes in it (`turnsIn`,
+        // `keptItems`, `steeredOf`). The ones before them were made by builds of the branch of task 17 only.
+        this.db.exec(`
+          DROP INDEX IF EXISTS turn_by_conversation;
+          DROP INDEX IF EXISTS item_by_turn;
+          DROP INDEX IF EXISTS message_by_turn;
+          CREATE INDEX IF NOT EXISTS turn_in_conversation ON records (${TURN_INDEX('conversation')}) WHERE type = 'turn';
+          CREATE INDEX IF NOT EXISTS turn_started_in ON records (${TURN_INDEX('startedIn')}) WHERE type = 'turn';
+          CREATE INDEX IF NOT EXISTS item_kept ON records (json_extract(data, '$.turn')) WHERE ${KEPT_ITEM};
+          CREATE INDEX IF NOT EXISTS item_message ON records (json_extract(data, '$.event.messageId')) WHERE ${MESSAGE_ITEM};
+          CREATE INDEX IF NOT EXISTS message_steered ON records (json_extract(data, '$.turn')) WHERE ${STEERED};
+        `);
         let reshaped = false;
         for (let version = found ?? current; version < current; version++) {
           reshaped = migrations[version - 1](this.db)?.recordsReshaped === true || reshaped;
@@ -224,6 +252,100 @@ export class Store {
     if (!this.open) return undefined;
     const row = this.db.prepare('SELECT data FROM records WHERE type = ? AND id = ?').get(type, id);
     return row ? (JSON.parse(row.data as string) as T) : undefined;
+  }
+
+  /** @internal Rows the transcript's reads gave back; for tests. */
+  rowsRead = 0;
+
+  /** Records as the transcript's reads give them back, one by one, counted. */
+  private *rows<T>(sql: string, ...params: Array<string | number | null>): Generator<T> {
+    if (!this.open) return;
+    for (const row of this.db.prepare(sql).iterate(...params)) {
+      this.rowsRead++;
+      yield JSON.parse(row.data as string) as T;
+    }
+  }
+
+  /** Turns up to `upTo` whose `field` is `conversation`, the latest first. */
+  private turnsBy(field: 'conversation' | 'startedIn', conversation: number, upTo: number): Generator<TurnRecord> {
+    // Written as the index is: the index gives the range, and the order, by itself.
+    return this.rows<TurnRecord>(
+      `SELECT data FROM records WHERE type = 'turn' AND json_extract(data, '$.${field}') = ? AND CAST(id AS INTEGER) <= ? AND ${SHOWN_TURN} ORDER BY CAST(id AS INTEGER) DESC`,
+      conversation,
+      upTo,
+    );
+  }
+
+  /**
+   * The turns of conversation `conversation` (a `ConversationRecord` id) up to
+   * turn `upTo`, the latest first, read one by one as they are taken: those
+   * that ended in it and those that began in it and moved to another.
+   */
+  *turnsIn(conversation: number, upTo: number): Generator<TurnRecord> {
+    const ended = this.turnsBy('conversation', conversation, upTo);
+    const began = this.turnsBy('startedIn', conversation, upTo);
+    try {
+      let a = ended.next();
+      let b = began.next();
+      while (!a.done || !b.done) {
+        if (b.done || (!a.done && a.value.id > b.value.id)) {
+          yield a.value!;
+          a = ended.next();
+        } else {
+          yield b.value;
+          b = began.next();
+        }
+      }
+    } finally {
+      // Taken by hand, not by a loop: a reader that stops early must still let the statements go, or they hold
+      // the file (a checkpoint of another connection stays busy).
+      ended.return(undefined);
+      began.return(undefined);
+    }
+  }
+
+  /** How many turns `turnsIn` gives up to turn `upTo`: the same turns, counted in SQLite (one row comes back). */
+  countTurnsIn(conversation: number, upTo: number): number {
+    if (!this.open) return 0;
+    let total = 0;
+    for (const field of ['conversation', 'startedIn']) {
+      const row = this.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM records WHERE type = 'turn' AND json_extract(data, '$.${field}') = ? AND CAST(id AS INTEGER) <= ? AND ${SHOWN_TURN}`,
+        )
+        .get(conversation, upTo);
+      total += Number(row?.n ?? 0);
+    }
+    return total;
+  }
+
+  /**
+   * The items of turn `turn` a transcript shows (tools, plans, messages) in
+   * conversation `conversation`, the latest first; no other is read. An item
+   * written before the turn knew a conversation is of `fallback`, the turn's.
+   */
+  keptItems(turn: number, conversation: number, fallback: number | undefined): Generator<ItemRecord> {
+    return this.rows<ItemRecord>(
+      `SELECT data FROM records WHERE ${KEPT_ITEM} AND json_extract(data, '$.turn') = ? AND coalesce(json_extract(data, '$.conversation'), ?) = ? ORDER BY rowid DESC`,
+      turn,
+      fallback ?? null,
+      conversation,
+    );
+  }
+
+  /** The messages that went into turn `turn` while it ran and that have no item (no point where the agent took them in), the latest first. */
+  unplacedOf(turn: number): Generator<MessageRecord> {
+    return this.rows<MessageRecord>(
+      `SELECT data FROM records WHERE ${STEERED} AND json_extract(data, '$.turn') = ? AND NOT EXISTS (SELECT 1 FROM records AS i WHERE i.type = 'item' AND json_extract(i.data, '$.event.type') = 'message' AND json_extract(i.data, '$.event.messageId') = CAST(records.id AS INTEGER)) ORDER BY rowid DESC`,
+      turn,
+    );
+  }
+
+  /** Message `id`, counted as the transcript's other reads are. */
+  message(id: number): MessageRecord | undefined {
+    const found = this.get<MessageRecord>('message', String(id));
+    if (found) this.rowsRead++;
+    return found;
   }
 
   /** Highest numeric id in use for a type; 0 when there is none. */

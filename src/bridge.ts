@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-import type { AgentModel, TaskRecord } from './types.ts';
+import type { AgentModel, ScheduleRecord, TaskRecord } from './types.ts';
 
 /** What an agent asks for with `delegate`. */
 export interface DelegateRequest {
@@ -37,11 +37,28 @@ export interface BridgeCaller {
   requestSecret(label: string, reason: string): Promise<string>;
   /** Hands the structured output of the turn; returns what the agent is told, throws with what does not fit. */
   submitOutput(json: string): string;
+  /** Sets a message for this agent itself, once: in `inSeconds`, or at `at` (ISO 8601). */
+  scheduleMessage(request: ScheduleRequest): ScheduleRecord;
+  /** The schedules this agent set for itself and that are still there. */
+  listSchedules(): ScheduleRecord[];
+  /** Takes back one of those; returns it as it is then. */
+  cancelSchedule(scheduleId: number): ScheduleRecord;
 }
 
 /** What `delegate` tells the agent besides the ids: the result comes by itself. */
 export const DELEGATED_NEXT =
   'The result comes to you by itself, in a message of kind task_result, when the task ends. Do not poll task_status or wait for it: go on with your other work, and end your turn when none is left.';
+
+/** What an agent asks with `schedule_message`. */
+export interface ScheduleRequest {
+  text: string;
+  inSeconds?: number;
+  at?: string;
+}
+
+/** What `schedule_message` tells the agent besides the id. */
+export const SCHEDULED_NEXT =
+  'The text comes back to you by itself, as a new message of kind scheduled, when it is due. Do not wait for it: end your turn when nothing else is left.';
 
 export interface Bridge {
   /** The URL of the session that holds `secret`. */
@@ -222,6 +239,58 @@ function serverFor(caller: BridgeCaller): McpServer {
     async ({ json }) => {
       try {
         return text(caller.submitOutput(json));
+      } catch (error) {
+        return text(error instanceof Error ? error.message : String(error), true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'schedule_message',
+    {
+      description:
+        'Have a message come back to you later, as a new message (kind scheduled): "wake me up later". Give inSeconds or at, not both. Only for yourself, and once.',
+      inputSchema: z
+        .object({
+          text: z.string().describe('What you want to read then: what to do, with the context you will need'),
+          inSeconds: z.number().int().optional().describe('In how many seconds'),
+          at: z.string().optional().describe('At what instant, in ISO 8601 (e.g. 2030-01-31T09:00:00Z)'),
+        })
+        .strict(),
+    },
+    async (request) => {
+      try {
+        const schedule = caller.scheduleMessage(request);
+        return text(
+          JSON.stringify({ scheduleId: schedule.id, at: new Date(schedule.nextRunAt ?? 0).toISOString(), next: SCHEDULED_NEXT }, null, 2),
+        );
+      } catch (error) {
+        return text(error instanceof Error ? error.message : String(error), true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'list_schedules',
+    { description: 'The messages you scheduled for yourself (schedule_message) that are still there.', inputSchema: z.object({}).strict() },
+    async () => {
+      try {
+        return text(JSON.stringify(caller.listSchedules(), null, 2));
+      } catch (error) {
+        return text(error instanceof Error ? error.message : String(error), true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'cancel_schedule',
+    {
+      description: 'Take back a message you scheduled for yourself: it will not come.',
+      inputSchema: z.object({ scheduleId: z.number().int().describe('Id that schedule_message returned') }).strict(),
+    },
+    async ({ scheduleId }) => {
+      try {
+        return text(JSON.stringify(caller.cancelSchedule(scheduleId), null, 2));
       } catch (error) {
         return text(error instanceof Error ? error.message : String(error), true);
       }
