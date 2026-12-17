@@ -207,6 +207,8 @@ export interface ProbeOptions<T> {
   timeoutMs: number;
   /** Names the CLI in the errors. */
   name: string;
+  /** As in `openJsonl`: a longer line ends the probe with an error. */
+  maxLineBytes?: number;
   /** Writes what the CLI must answer. */
   begin(child: JsonlProcess): void;
   /** Each line of the CLI: a value ends the probe with it, a throw ends it with that error. */
@@ -252,6 +254,8 @@ export function probeJsonl<T>(options: ProbeOptions<T>): Promise<T> {
         args: options.args,
         cwd: options.cwd,
         shell: options.shell,
+        maxLineBytes: options.maxLineBytes,
+        onLineTooLong: () => fail(`${options.name} wrote a line longer than ${options.maxLineBytes} bytes`),
         onJson: (value) => {
           if (outcome) return;
           try {

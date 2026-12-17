@@ -19,6 +19,17 @@
 //   --commands-sync   lists the commands in the same write as the answer that opens the session
 //   --confirm-then-switch  answers a change of mode and, in the same write, says it is in "build"
 //   --refuse-model=<id>    refuses to change to model <id>, though it lists it
+//   --modes=both      offers the modes both ways: a configOption and the legacy `modes`
+//   --refuse-mode=<id>     refuses to change to mode <id>, though it lists it
+//   --secret-session  names the new session after the secret of the relay's MCP address
+//   --close-stdin     on session/new, leaves the answer to a helper that holds only its output and
+//                     exits: its input has no reader from then on, while its output stays open (the
+//                     helper answers 300 ms later and lives 3 s). A Node process cannot close its own
+//                     stdin pipe on Windows; this is how the client's writes come to fail.
+//   --init-no-jsonrpc answers initialize without "jsonrpc"; --long-options answers session/options
+//                     with a line of 9 MiB
+// Resuming "ctl" is refused (-32602) with "session not" + a control character + " found"; "long"
+// with 600 characters and then "session not found".
 // session/new names the session "sess-1"; resuming "missing" is refused as not found
 // (-32602), "flaky" with an internal error (-32603).
 // The last line of the text of a prompt picks what the turn does:
@@ -67,7 +78,11 @@
 //   bad-envelope answers the prompt without "jsonrpc" (which must not count), then "ok" 100 ms later
 //   huge         one chunk of 1,000,001 characters
 //   long-line    writes a line of 9 MiB and never ends
+//   legacy-switch  says by the legacy API that it is in "build", then answers "ok" 50 ms later
+//   perm-overflow  1,000 tool calls that complete, then asks permission for a 1,001st; answers the outcome
+//   empty-error  answers the prompt with `error: {}` (not JSON-RPC), then "ok" 100 ms later
 // A prompt that starts with "/" answers "command: <text>".
+import { spawn } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
@@ -76,10 +91,10 @@ const flag = (name) => args.includes(`--${name}`);
 const value = (name) => args.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
 const stdinLog = value('stdin-log');
 
-const line = (message) => `${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`;
-const send = (message) => process.stdout.write(line(message));
+const encode = (message) => `${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`;
+const send = (message) => process.stdout.write(encode(message));
 /** Several messages in one write: the client reads them in one burst. */
-const sendAll = (...messages) => process.stdout.write(messages.map(line).join(''));
+const sendAll = (...messages) => process.stdout.write(messages.map(encode).join(''));
 const update = (sessionId, body) => send({ method: 'session/update', params: { sessionId, update: body } });
 const text = (sessionId, chunk, messageId, kind = 'agent_message_chunk') =>
   update(sessionId, { sessionUpdate: kind, ...(messageId ? { messageId } : {}), content: { type: 'text', text: chunk } });
@@ -108,7 +123,7 @@ const modeIds = ['ask', 'build', 'plan'].filter((mode) => !(mode === 'ask' && fl
 
 function sessionFields() {
   const configOptions = [];
-  if (modesFlag === 'config') {
+  if (modesFlag === 'config' || modesFlag === 'both') {
     configOptions.push({
       id: 'mode',
       name: 'Mode',
@@ -133,7 +148,7 @@ function sessionFields() {
   }
   return {
     ...(configOptions.length ? { configOptions } : {}),
-    ...(modesFlag === 'legacy'
+    ...(modesFlag === 'legacy' || modesFlag === 'both'
       ? { modes: { currentModeId: session.mode, availableModes: modeIds.map((mode) => ({ id: mode, name: mode })) } }
       : {}),
     ...(modelsFlag === 'legacy'
@@ -421,6 +436,27 @@ async function prompt(id, params) {
     await sleep(50);
     return answer('ok');
   }
+  if (action === 'legacy-switch') {
+    session.mode = 'build';
+    update(sid, { sessionUpdate: 'current_mode_update', currentModeId: 'build' });
+    await sleep(50);
+    return answer('ok');
+  }
+  if (action === 'perm-overflow') {
+    for (let n = 0; n < 1000; n++) update(sid, { sessionUpdate: 'tool_call', toolCallId: `o${n}`, title: `call ${n}`, status: 'completed' });
+    const reply = await ask('session/request_permission', {
+      sessionId: sid,
+      toolCall: { toolCallId: 'o1000', title: 'one too many' },
+      options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }, { optionId: 'no', name: 'Reject', kind: 'reject_once' }],
+    });
+    const outcome = reply.result?.outcome;
+    return answer(`perm: ${outcome?.optionId ?? outcome?.outcome}`);
+  }
+  if (action === 'empty-error') {
+    send({ id, error: {} });
+    await sleep(100);
+    return answer('ok');
+  }
   if (action === 'slow') {
     await sleep(1300);
     return answer('ok');
@@ -503,7 +539,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   switch (method) {
     case 'initialize':
       if (flag('mute-initialize')) return;
-      send({
+      (flag('init-no-jsonrpc') ? (message) => process.stdout.write(`${JSON.stringify(message)}\n`) : send)({
         id,
         result: {
           protocolVersion: Number(value('version') ?? 1),
@@ -523,8 +559,16 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         send({ id, error: { code: -32000, message: 'Authentication required' } });
         return;
       }
-      session.id = 'sess-1';
       session.mcpServers = params.mcpServers;
+      session.id = flag('secret-session')
+        ? `sess-${(session.mcpServers[0].url ?? session.mcpServers[0].env[0].value).split('/').at(-1)}`
+        : 'sess-1';
+      if (flag('close-stdin')) {
+        const answer = encode({ id, result: { sessionId: session.id, ...sessionFields() } });
+        const helper = `setTimeout(() => process.stdout.write(${JSON.stringify(answer)}), 300); setTimeout(() => process.exit(0), 3000);`;
+        spawn(process.execPath, ['-e', helper], { stdio: ['ignore', 'inherit', 'ignore'], detached: true, windowsHide: true }).unref();
+        process.exit(0);
+      }
       opened(id, { sessionId: session.id, ...sessionFields() });
       return;
     case 'session/load':
@@ -532,6 +576,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       if (flag('mute-load')) return;
       if (params.sessionId === 'missing') {
         send({ id, error: { code: -32602, message: `Invalid params: session not found: ${params.sessionId}` } });
+        return;
+      }
+      if (params.sessionId === 'ctl') {
+        send({ id, error: { code: -32602, message: 'Invalid params: session not\u0007 found' } });
+        return;
+      }
+      if (params.sessionId === 'long') {
+        send({ id, error: { code: -32602, message: `Invalid params: ${'x'.repeat(600)} session not found` } });
         return;
       }
       if (params.sessionId === 'flaky') {
@@ -551,7 +603,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     case 'session/set_config_option': {
       const known =
         params.configId === 'mode' ? modeIds.includes(params.value) : params.configId === 'model' ? ['small', 'big'].includes(params.value) : false;
-      if (!known || (params.configId === 'model' && params.value === value('refuse-model'))) {
+      if (!known || params.value === value(params.configId === 'model' ? 'refuse-model' : 'refuse-mode')) {
         send({ id, error: { code: -32602, message: `Invalid params: ${params.configId} ${params.value}` } });
         return;
       }
@@ -565,7 +617,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       return;
     }
     case 'session/set_mode':
-      if (modesFlag !== 'legacy' || !modeIds.includes(params.modeId)) {
+      if ((modesFlag !== 'legacy' && modesFlag !== 'both') || !modeIds.includes(params.modeId)) {
         send({ id, error: { code: -32602, message: 'Invalid params: mode' } });
         return;
       }
@@ -585,7 +637,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         send({ id, error: { code: -32601, message: '"Method not found": session/options' } });
         return;
       }
-      send({ id, result: sessionFields() });
+      send({ id, result: { ...sessionFields(), ...(flag('long-options') ? { padding: 'z'.repeat(9 * 1024 * 1024) } : {}) } });
       return;
     case 'session/prompt':
       void prompt(id, params);

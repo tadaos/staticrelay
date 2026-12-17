@@ -921,3 +921,123 @@ describe('with the tasks merged from main', () => {
     await Promise.all([refused.exited, session.exited]);
   });
 });
+
+describe('closing review', () => {
+  const verified: AcpVerified = { modes: { 'approval-required': 'ask', 'full-access': 'build' }, planModeId: 'plan' };
+
+  test('1a. a change announced by the legacy API stops a turn whose mode the selector confirmed', async () => {
+    const { engine } = withAgent(['--modes=config'], { verified, mode: 'approval-required' }, { interruptGraceMs: 60_000 });
+    const failure = await failureOf(engine.ask(USER, 'a', 'legacy-switch'));
+    expect(failure.kind).toBe('permission');
+    expect(failure.message).toMatch(/changed its mode from "ask" to "build"/);
+  });
+
+  test('1b. with both APIs, losing the selector the mode was confirmed by is a violation', async () => {
+    const { engine } = withAgent(['--modes=both'], { verified, mode: 'approval-required' }, { interruptGraceMs: 60_000 });
+    const failure = await failureOf(engine.ask(USER, 'a', 'drop-mode'));
+    expect(failure.kind).toBe('permission');
+    expect(failure.message).toMatch(/stopped saying its mode/);
+  });
+
+  test('1c. an explicit refusal of the mode fails as permission, and no prompt goes', async () => {
+    const log = join(tempDir(), 'stdin.log');
+    const { engine } = withAgent(['--modes=config', '--refuse-mode=ask', `--stdin-log=${log}`], { verified, mode: 'approval-required' });
+    const failure = await failureOf(engine.ask(USER, 'a', 'ok'));
+    expect(failure.kind).toBe('permission');
+    expect(failure.message).toMatch(/refused mode "ask"/);
+    expect(sent(readLog(log), 'session/prompt')).toEqual([]);
+  });
+
+  test('2. a session id that holds the relay secret is refused before any event; an accepted id is the same everywhere', async () => {
+    const engine = open();
+    await engine.start();
+    engine.addAgent({ name: 'a', adapter: acp(['--secret-session']) });
+    const events: EngineEvent[] = [];
+    engine.on((event) => events.push(event));
+    const failure = await failureOf(engine.ask(USER, 'a', 'ok'));
+    expect(failure.kind).toBe('transport');
+    expect(failure.sessionReusable).toBe(false);
+    expect(engine.sessions()).toEqual({});
+    expect(engine.snapshot().conversations).toEqual([]);
+
+    const ids: string[] = [];
+    const session = acp().open({ agent: 'b', cwd: tempDir(), instructions: '', mcp: { name: 'relay', url: '' }, workDir: tempDir(), options: {} });
+    const result = await session.runTurn('ok', (event) => event.type === 'session' && ids.push(event.sessionId));
+    expect(ids).toEqual(['sess-1']);
+    expect(result.sessionId).toBe('sess-1');
+    session.close();
+    await session.exited;
+  });
+
+  test('3. a permission for a call past the limit of calls is refused without asking', async () => {
+    const engine = open({ approvals: true });
+    engine.addAgent({ name: 'a', adapter: acp() });
+    const events: EngineEvent[] = [];
+    engine.on((event) => {
+      events.push(event);
+      const asked = approvalAsked(event);
+      if (asked) engine.resolveApproval(asked.id, { type: 'accept' });
+    });
+    expect(await engine.ask(USER, 'a', 'perm-overflow')).toBe('perm: no');
+    expect(approvalsAsked(events)).toEqual([]);
+  }, 30_000);
+
+  test('4a. an error without code and message is not an answer', async () => {
+    const { engine, events } = withAgent();
+    expect(await engine.ask(USER, 'a', 'empty-error')).toBe('ok');
+    expect(itemsOf(events).some((event) => event.type === 'notice' && /not valid JSON-RPC/.test(event.text))).toBe(true);
+  });
+
+  test('4b. the probe takes only valid JSON-RPC and lines up to 8 MiB', async () => {
+    const engine = open();
+    const log = join(tempDir(), 'stdin.log');
+    const probe = (flags: string[], kind: string) =>
+      engine.refreshModels(acp(['--models=config', '--options', ...flags], { sessionOptions: true }, kind, { timeoutMs: 3_000 }));
+    await expect(probe(['--init-no-jsonrpc', `--stdin-log=${log}`], 'acp-a')).rejects.toThrow(/did not list its models/);
+    expect(sent(readLog(log), 'session/options')).toEqual([]);
+    await expect(probe(['--long-options'], 'acp-b')).rejects.toThrow(/line longer than/);
+  }, 30_000);
+
+  test('5. a prompt the CLI cannot read (its input closed) fails at once as transport, undelivered', async () => {
+    const session = acp(['--close-stdin']).open({ agent: 'a', cwd: tempDir(), instructions: '', mcp: { name: 'relay', url: '' }, workDir: tempDir(), options: {} });
+    const result = await Promise.race([session.runTurn('ok', () => {}), tick(10_000).then(() => undefined)]);
+    expect(result).toMatchObject({ isError: true, failure: { kind: 'transport' }, undelivered: true });
+    session.close();
+    await session.exited;
+  }, 20_000);
+
+  test('6. whether a conversation is lost is read from the CLI\'s own text, not the cleaned one', async () => {
+    const ctl = withAgent([], { sessionId: 'ctl' });
+    expect((await failureOf(ctl.engine.ask(USER, 'a', 'ok'))).sessionReusable).toBe(true);
+    const long = withAgent([], { sessionId: 'long' });
+    expect((await failureOf(long.engine.ask(USER, 'a', 'ok'))).sessionReusable).toBe(false);
+  });
+
+  test.skipIf(process.platform !== 'win32')('7. a relative batch file is made absolute when the profile is built', async () => {
+    const dir = tempDir();
+    const { copyFileSync, mkdirSync, writeFileSync } = await import('node:fs');
+    const { relative } = await import('node:path');
+    mkdirSync(join(dir, 'bin'));
+    copyFileSync(fake, join(dir, 'bin', 'fake-acp.mjs'));
+    writeFileSync(join(dir, 'fake.cmd'), '@ECHO off\r\n"%dp0%\\bin\\fake-acp.mjs" %*\r\n');
+    // An agent directory at another depth: the relative path would point elsewhere from it.
+    const cwd = join(tempDir(), 'deep', 'er');
+    mkdirSync(cwd, { recursive: true });
+    const engine = open();
+    engine.addAgent({ name: 'a', adapter: new AcpAdapter('fake-acp', { command: relative(process.cwd(), join(dir, 'fake.cmd')) }), cwd });
+    expect(await engine.ask(USER, 'a', 'ok')).toBe('ok');
+  });
+
+  test('8. a handler of events that throws fails the turn; runTurn neither rejects nor hangs', async () => {
+    const session = acp().open({ agent: 'a', cwd: tempDir(), instructions: '', mcp: { name: 'relay', url: '' }, workDir: tempDir(), options: {} });
+    const result = await Promise.race([
+      session.runTurn('ok', (event) => {
+        if (event.type === 'session') throw new Error('host broke');
+      }),
+      tick(10_000).then(() => undefined),
+    ]);
+    expect(result).toMatchObject({ isError: true, failure: { kind: 'unknown' }, text: expect.stringMatching(/host broke/) });
+    session.close();
+    await session.exited;
+  });
+});
