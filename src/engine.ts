@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
-import { canonicalDir, canonicalOrAbsolute, isFolder, samePath } from './paths.ts';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { canonicalDir, canonicalOrAbsolute, isFolder, samePath, within } from './paths.ts';
+import { failureOf as hostFailure, gitSync, GIT_TIMEOUT_MS, listedWorktrees, runGit, runHost, type GitOptions, type HostProcess, type RunResult } from './git.ts';
 import { startBridge, type Bridge, type BridgeCaller, type DelegateRequest } from './bridge.ts';
 import { checkMaxChars, contextBlock, DEFAULT_CONTEXT_CHARS, transcript } from './context.ts';
 import { checkSchema, MAX_OUTPUT_BYTES, validate, type JsonSchema } from './schema.ts';
@@ -46,6 +47,7 @@ import {
   type AgentWorkspace,
   type ProjectRecord,
   type SetupCommand,
+  type WorktreeRecord,
   type AgentSession,
   type AgentStatus,
   type BackgroundTask,
@@ -107,6 +109,11 @@ export interface EngineOptions {
    * turn; past it, the process is closed, and that work with it. Default 4 h.
    */
   backgroundIdleMaxMs?: number;
+  /**
+   * How long the setup command of a project may run in a new worktree
+   * (`createWorktree` with `runSetup`) before it is killed. Default 10 min.
+   */
+  setupTimeoutMs?: number;
   /**
    * How deep agents may create agents with `delegate`: an agent nobody created
    * is at depth 0, its children at 1, and so on. Default 3.
@@ -411,6 +418,8 @@ interface ProcessEntry {
   stuck?: boolean;
   /** The wait under way, shared by whoever waits. */
   waiting?: Promise<boolean>;
+  /** The folder the session was opened in. */
+  cwd?: string;
 }
 
 /**
@@ -477,6 +486,12 @@ function titleOf(text: string, max: number): string | undefined {
 const autoTitle = (message: MessageRecord): string | undefined =>
   message.from === USER && !/^\/\S/.test(message.text) ? titleOf(message.text, AUTO_TITLE_LENGTH) : undefined;
 
+/** A worktree's record without the error of an earlier failure. */
+function withoutError(record: WorktreeRecord): WorktreeRecord {
+  const { error: _error, ...rest } = record;
+  return rest;
+}
+
 /** The record without a pending context. */
 function withoutContext(record: AgentRecord): AgentRecord {
   const { contextFrom: _contextFrom, ...rest } = record;
@@ -531,6 +546,17 @@ function checkTitle(value: unknown): string {
   if (!title) throw new Error('title must not be blank');
   return title;
 }
+
+/** A ref, commit or branch name as given: refused before Git sees it when it could pass for an option. */
+function checkGitName(value: unknown, what: string): string {
+  const text = checkText(value, what);
+  if (text.startsWith('-')) throw new Error(`${what} must not start with "-"`);
+  if (text.length > 1024 || /[\u0000-\u001f\u007f]/.test(text)) throw new Error(`${what} must be a name of at most 1024 characters, on one line`);
+  return text;
+}
+
+/** A path as a key of a lock: without case where the file system ignores it. */
+const keyOf = (path: string): string => (process.platform === 'win32' ? path.toLowerCase() : path);
 
 /** Ids the engine and clients make: a UUID, in any case of hex digits. */
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -1201,6 +1227,14 @@ export class Engine {
   private readonly projects = new Map<string, ProjectRecord>();
   /** Names of the agents (in the engine or only in the state) whose move is under way: see `moveAgentWorkspace`. */
   private readonly moves = new Set<string>();
+  /** Every worktree, by id: those removed too, as records. */
+  private readonly worktrees = new Map<string, WorktreeRecord>();
+  /** The making or removal of a worktree under way, by id, with what was asked: a repeat shares it. */
+  private readonly worktreeOps = new Map<string, { asked: string; done: Promise<WorktreeRecord> }>();
+  /** The last holder of each lock (`exclusive`), by key: a repository, or a worktree. */
+  private readonly locks = new Map<string, Promise<void>>();
+  /** Processes of the host (Git, setup) under way: `stop()` kills them and waits for them. */
+  private readonly hostProcesses = new Set<HostProcess>();
 
   constructor(options: EngineOptions = {}) {
     this.options = {
@@ -1211,6 +1245,7 @@ export class Engine {
       interruptGraceMs: options.interruptGraceMs ?? 10_000,
       idleCloseMs: options.idleCloseMs ?? 10 * 60_000,
       backgroundIdleMaxMs: options.backgroundIdleMaxMs ?? 4 * 60 * 60_000,
+      setupTimeoutMs: options.setupTimeoutMs ?? 10 * 60_000,
       maxDepth: options.maxDepth ?? 3,
       maxChildren: options.maxChildren ?? 8,
       maxContextChars: options.maxContextChars === undefined ? DEFAULT_CONTEXT_CHARS : checkMaxChars(options.maxContextChars, 'maxContextChars'),
@@ -1256,6 +1291,7 @@ export class Engine {
     }
     for (const record of this.store.all<ModelsRecord>('models')) this.catalogs.set(record.adapter, record);
     for (const record of this.store.all<ProjectRecord>('project')) this.projects.set(record.id, record);
+    for (const record of this.store.all<WorktreeRecord>('worktree')) this.worktrees.set(record.id, record);
     this.recovered = this.recover();
     this.loadAttachments();
   }
@@ -1566,8 +1602,45 @@ export class Engine {
       ...agents.map((record) => ({ type: 'agent' as const, record })),
       ...tasks.map((record) => ({ type: 'task' as const, record })),
       ...this.backfill(allAgents, allMessages),
+      ...this.recoverWorktrees(),
     );
     return { turns, requests, messages, tasks };
+  }
+
+  /**
+   * Worktrees whose making or removal a crash cut short. Nothing is run again and
+   * nothing is deleted: one being made is `failed`, with what was stored, to look
+   * at and remove; one being removed is `removed` only when its folder and its
+   * entry in Git are both shown to be gone, else `failed`. A second open finds
+   * nothing to change.
+   */
+  private recoverWorktrees(): RecordChange[] {
+    const changes: RecordChange[] = [];
+    for (const record of this.worktrees.values()) {
+      let next: WorktreeRecord | undefined;
+      if (record.status === 'creating') {
+        next = { ...record, status: 'failed', error: 'a restart cut its making short; look at its folder, then remove it' };
+      } else if (record.status === 'removing') {
+        next = this.goneForGood(record)
+          ? { ...withoutError(record), status: 'removed' }
+          : { ...record, status: 'failed', error: 'a restart cut its removal short; look at its folder, then remove it again' };
+      }
+      if (next) changes.push(this.putWorktree(next));
+    }
+    return changes;
+  }
+
+  /**
+   * Whether the folder of `record` and its entry in Git are both gone, as far as
+   * Git, run here and now, shows. False when that cannot be told.
+   */
+  private goneForGood(record: WorktreeRecord): boolean {
+    if (existsSync(record.path)) return false;
+    // The whole repository gone takes the entry with it.
+    if (!existsSync(record.gitCommonDir)) return true;
+    const listed = gitSync(dirname(record.gitCommonDir), ['--git-dir', record.gitCommonDir, 'worktree', 'list', '--porcelain', '-z']);
+    if (!listed || listed.code !== 0) return false;
+    return !listedWorktrees(listed.stdout).some((path) => samePath(canonicalOrAbsolute(path), canonicalOrAbsolute(record.path)));
   }
 
   /**
@@ -1757,6 +1830,7 @@ export class Engine {
       tasks: this.store.all('task'),
       schedules: this.store.all('schedule'),
       projects: this.store.all('project'),
+      worktrees: this.store.all('worktree'),
     };
   }
 
@@ -1929,6 +2003,8 @@ export class Engine {
     this.departed.clear();
     // Nothing waits for a reading of the context anymore: no compaction starts now.
     for (const agent of [...this.agents.values(), ...this.departed]) this.dropReadingWait(agent);
+    // Git and setup are killed now: the operations that ran them record how they ended, before the state closes.
+    for (const process of this.hostProcesses) process.kill();
     await this.idle(); // Let the abandoned turns record their end.
     // Every task ended with its message or its turn; one that did not, ends here.
     for (const task of [...this.tasks.values()]) {
@@ -1941,9 +2017,11 @@ export class Engine {
     // and all are waited for at once, up to the one cap.
     const running = [...this.unexited];
     for (const entry of running) this.closeOnce(entry.session);
+    for (const process of this.hostProcesses) process.kill();
     await Promise.all([
       ...running.map((entry) => this.exitWithin(entry, Math.max(0, deadline - Date.now()), false)),
       this.probesGone(Math.max(0, deadline - Date.now())),
+      this.hostGone(Math.max(0, deadline - Date.now())),
     ]);
     // The turns removed theirs as they ended; what is left goes now, with the folder.
     for (const path of [...this.secretFiles]) this.removeSecret(path);
@@ -1989,6 +2067,18 @@ export class Engine {
         // Not empty (something the engine did not make), or never made.
       }
     }
+  }
+
+  /** Waits for the processes of the host (Git, setup) to be gone, up to `ms`. */
+  private async hostGone(ms: number): Promise<void> {
+    const running = [...this.hostProcesses];
+    if (running.length === 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.all(running.map((process) => process.exited)),
+      new Promise<void>((done) => (timer = setTimeout(done, ms))),
+    ]);
+    clearTimeout(timer);
   }
 
   /** Waits for the model probes under way to settle (their process gone), up to `ms`. */
@@ -2266,7 +2356,9 @@ export class Engine {
     const project = this.projects.get(workspace.projectId);
     if (!project) throw new Error(`unknown project ${shown(workspace.projectId)}`);
     if (workspace.worktreeId === undefined) return project.root;
-    throw new Error(`unknown worktree ${shown(workspace.worktreeId)}`);
+    const worktree = this.worktrees.get(workspace.worktreeId);
+    if (!worktree || worktree.projectId !== project.id) throw new Error(`unknown worktree ${shown(workspace.worktreeId)} of project "${project.title}"`);
+    return worktree.path;
   }
 
   /** A registered place in words, for messages. */
@@ -2280,7 +2372,14 @@ export class Engine {
    * Throws when `folder`, a folder of an agent's own, is one the engine manages
    * (a worktree), or under one: those are reached as registered places.
    */
-  private checkOwnFolder(_folder: string, _name: string): void {}
+  private checkOwnFolder(folder: string, name: string): void {
+    for (const worktree of this.worktrees.values()) {
+      if (worktree.status === 'removed' || !within(folder, canonicalOrAbsolute(worktree.path))) continue;
+      throw new Error(
+        `${folder} is in worktree ${worktree.id}, which the engine manages; ${name === 'a project' ? 'it cannot be a project' : `move ${name} there with agent.moveWorkspace`}`,
+      );
+    }
+  }
 
   /**
    * Why agent `name`, working at `place`, cannot go on with `conversation`;
@@ -2362,7 +2461,12 @@ export class Engine {
   }
 
   /** Throws while a worktree of `project` is not removed. */
-  private checkNoWorktrees(_project: ProjectRecord): void {}
+  private checkNoWorktrees(project: ProjectRecord): void {
+    const left = [...this.worktrees.values()].filter((worktree) => worktree.projectId === project.id && worktree.status !== 'removed');
+    if (left.length) {
+      throw new Error(`project "${project.title}" still has worktrees (${left.map((worktree) => `${worktree.id}: ${worktree.status}`).join(', ')}); remove them first`);
+    }
+  }
 
   /** Project `id`, not removed; throws otherwise. */
   private liveProject(id: unknown): ProjectRecord {
@@ -2423,6 +2527,11 @@ export class Engine {
         if (earlier && !earlier.gone && !(await this.awaitGone(earlier))) {
           throw new Error(`the previous process of ${name} did not end, even killed; ${name} stays where it is`);
         }
+      }
+      // A worktree is checked in Git, as it is now: its folder still a checkout of the repository it was made in.
+      if (destination.workspace?.worktreeId !== undefined) {
+        const problem = await this.worktreeProblem(destination.workspace.worktreeId);
+        if (problem) throw new Error(problem);
       }
       if (this.stopped) throw new Error(this.stoppedReason());
       if (this.agents.get(name) !== agent) throw new Error(`${name} was ${agent ? 'removed' : 'added'} meanwhile; it did not move`);
@@ -2507,9 +2616,337 @@ export class Engine {
       return { cwd };
     }
     const project = this.liveProject(target.projectId);
-    if (target.worktreeId !== undefined) throw new Error(`unknown worktree ${shown(target.worktreeId)}`);
+    if (target.worktreeId !== undefined) {
+      const worktree = this.worktrees.get(target.worktreeId);
+      if (!worktree || worktree.projectId !== project.id) throw new Error(`unknown worktree ${shown(target.worktreeId)} of project "${project.title}"`);
+      if (worktree.status !== 'ready') {
+        throw new Error(`worktree ${worktree.id} is ${worktree.status}${worktree.error ? ` (${worktree.error})` : ''}; an agent goes only to one that is ready`);
+      }
+      const holder = this.holderOf(worktree.id, name);
+      if (holder !== undefined) throw new Error(`${holder} works in worktree ${worktree.id}; a worktree has one agent at a time`);
+      if (!isFolder(worktree.path)) throw new Error(`the folder of worktree ${worktree.id} (${worktree.path}) is missing`);
+      return { cwd: worktree.path, workspace: { projectId: project.id, worktreeId: worktree.id } };
+    }
     if (!isFolder(project.root)) throw new Error(`the root of project "${project.title}" (${project.root}) is missing`);
     return { cwd: project.root, workspace: { projectId: project.id } };
+  }
+
+  /** Stores a worktree's record as it is now, for a `commit`. */
+  private putWorktree(record: WorktreeRecord): RecordChange {
+    this.worktrees.set(record.id, record);
+    return { type: 'worktree', record };
+  }
+
+  /** The agent (in the engine or only in the state) other than `except` that works in worktree `id`, if one does. */
+  private holderOf(id: string, except?: string): string | undefined {
+    return this.store.all<AgentRecord>('agent').find((agent) => agent.workspace?.worktreeId === id && agent.name !== except)?.name;
+  }
+
+  /**
+   * Why worktree `id` cannot take an agent's process now; undefined when it can:
+   * it is `ready`, its folder is there, and Git says that folder is a checkout of
+   * the repository it was made in, at its top. With `wait`, the host's
+   * operations on it under way (a capture, a restore) end first.
+   */
+  private async worktreeProblem(id: string, wait = false): Promise<string | undefined> {
+    if (wait) await this.locks.get(`tree:${id}`)?.catch(() => {});
+    const record = this.worktrees.get(id);
+    if (!record) return `unknown worktree ${shown(id)}`;
+    if (record.status !== 'ready') return `worktree ${id} is ${record.status}${record.error ? ` (${record.error})` : ''}`;
+    if (!isFolder(record.path)) return `the folder of worktree ${id} (${record.path}) is missing; move the agent elsewhere with agent.moveWorkspace`;
+    let said: RunResult;
+    try {
+      said = await this.git(record.path, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir']);
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+    const [top, common] = said.stdout.toString('utf8').split(/\r?\n/);
+    if (said.code !== 0 || !top || !common) return `the folder of worktree ${id} (${record.path}) is no longer a Git checkout`;
+    if (!samePath(canonicalOrAbsolute(top), canonicalOrAbsolute(record.path)) || !samePath(canonicalOrAbsolute(common), record.gitCommonDir)) {
+      return `the folder of worktree ${id} (${record.path}) is no longer a checkout of the repository it was made in`;
+    }
+    return undefined;
+  }
+
+  /**
+   * Makes a worktree of project `projectId` (a Git checkout, at its root, with a
+   * commit): a checkout of `baseRef` (a ref or commit the repository has, `HEAD`
+   * by default) on a new branch `branch` (by default `relay/` and the start of
+   * the id), in a folder of the engine's own. With `runSetup`, the project's
+   * setup command runs in it and the engine waits for it. `id` is a UUID the
+   * caller chooses: the same request again gets the same record, also once the
+   * first is over (one with other parameters is refused). Resolves with the
+   * record: `ready`, or `failed` with why; rejects, storing nothing, when the
+   * request does not pass. Refused with the state in memory.
+   */
+  createWorktree(input: { id: string; projectId: string; baseRef?: string; branch?: string; runSetup?: boolean }): Promise<WorktreeRecord> {
+    try {
+      return this.answer(this.startWorktree(input));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  private startWorktree(input: { id: string; projectId: string; baseRef?: string; branch?: string; runSetup?: boolean }): Promise<WorktreeRecord> {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    if (this.ephemeral) {
+      throw new Error('worktrees need a state file (dbPath): with the state in memory, the engine would forget checkouts that outlive it');
+    }
+    if (typeof input !== 'object' || input === null) throw new Error('createWorktree needs { id, projectId, baseRef?, branch?, runSetup? }');
+    const extra = Object.keys(input).find((key) => !['id', 'projectId', 'baseRef', 'branch', 'runSetup'].includes(key));
+    if (extra !== undefined) throw new Error(`unknown field ${shown(extra)}`);
+    const id = checkText(input.id, 'id').toLowerCase();
+    if (!UUID.test(id)) throw new Error('id must be a UUID');
+    const projectId = checkText(input.projectId, 'projectId');
+    const baseRef = input.baseRef === undefined ? 'HEAD' : checkGitName(input.baseRef, 'baseRef');
+    const branch = input.branch === undefined ? `relay/${id.slice(0, 8)}` : checkGitName(input.branch, 'branch');
+    if (input.runSetup !== undefined && typeof input.runSetup !== 'boolean') throw new Error('runSetup must be true or false');
+    const runSetup = input.runSetup === true;
+    const asked = JSON.stringify([projectId, baseRef, branch, runSetup]);
+    const known = this.worktrees.get(id);
+    const under = this.worktreeOps.get(id);
+    const same = known
+      ? known.projectId === projectId && known.baseRef === baseRef && known.branch === branch && (known.runSetup === true) === runSetup
+      : under?.asked === asked;
+    if ((known || under) && !same) throw new Error(`worktree ${id} was asked for with other parameters; use a new id`);
+    if (under && under.asked === asked) return under.done;
+    if (known) return Promise.resolve({ ...known });
+    const project = this.liveProject(projectId);
+    if (runSetup && !project.setup) {
+      throw new Error(`project "${project.title}" has no setup command; give it one with project.update, or create the worktree without runSetup`);
+    }
+    const done = this.makeWorktree(id, project, baseRef, branch, runSetup);
+    this.worktreeOps.set(id, { asked, done });
+    void done.catch(() => {}).finally(() => {
+      if (this.worktreeOps.get(id)?.done === done) this.worktreeOps.delete(id);
+    });
+    return done;
+  }
+
+  private async makeWorktree(id: string, project: ProjectRecord, baseRef: string, branch: string, runSetup: boolean): Promise<WorktreeRecord> {
+    this.running++;
+    try {
+      const root = project.root;
+      if (!isFolder(root)) throw new Error(`the root of project "${project.title}" (${root}) is missing`);
+      const top = await this.git(root, ['rev-parse', '--show-toplevel']);
+      if (top.code !== 0) throw new Error(`project "${project.title}" (${root}) is not a Git checkout`);
+      if (!samePath(canonicalOrAbsolute(top.stdout.toString('utf8').trim()), root)) {
+        throw new Error(`the root of project "${project.title}" (${root}) is not the top of its Git checkout`);
+      }
+      if ((await this.git(root, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'])).code !== 0) {
+        throw new Error(`the repository of project "${project.title}" has no commit yet`);
+      }
+      const common = await this.git(root, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
+      if (common.code !== 0) throw new Error(hostFailure('git rev-parse', common, GIT_TIMEOUT_MS));
+      const gitCommonDir = canonicalOrAbsolute(common.stdout.toString('utf8').trim());
+      // One change to the worktrees of a repository at a time: Git keeps their list in one place.
+      return await this.exclusive(`repo:${keyOf(gitCommonDir)}`, async () => {
+        const base = await this.git(root, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${baseRef}^{commit}`]);
+        if (base.code !== 0) throw new Error(`${baseRef} does not name a commit of the repository of project "${project.title}"`);
+        const baseCommit = base.stdout.toString('utf8').trim();
+        if ((await this.git(root, ['check-ref-format', '--branch', branch])).code !== 0) throw new Error(`${branch} is not a valid branch name`);
+        if ((await this.git(root, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0) {
+          throw new Error(`branch ${branch} already exists; choose another`);
+        }
+        // Short and opaque, under the engine's own folder, scoped by the state: the path is the engine's choice.
+        const parent = join(this.options.workDir, 'wt', this.store.stateId);
+        mkdirSync(parent, { recursive: true });
+        const path = join(canonicalDir(parent), id.slice(0, 8));
+        if (existsSync(path)) throw new Error(`the folder for it (${path}) is in use`);
+        if (this.stopped) throw new Error(this.stoppedReason());
+        if (this.worktrees.has(id)) return { ...this.worktrees.get(id)! };
+        if (this.projects.get(project.id)?.removed) throw new Error(`project "${project.title}" was removed`);
+        // The intent first: a crash from here on leaves a record that says what was being done, and where.
+        let record: WorktreeRecord = {
+          id,
+          projectId: project.id,
+          path,
+          baseRef,
+          baseCommit,
+          gitCommonDir,
+          branch,
+          ...(runSetup ? { runSetup: true as const } : {}),
+          status: 'creating',
+        };
+        const attempts = this.attempts;
+        this.commit(this.putWorktree(record));
+        this.saved(attempts);
+        const failed = (error: string): WorktreeRecord => {
+          record = { ...record, status: 'failed', error };
+          this.commit(this.putWorktree(record));
+          return { ...record };
+        };
+        let added: RunResult;
+        try {
+          added = await this.git(root, ['worktree', 'add', '-b', branch, path, baseCommit]);
+        } catch (error) {
+          return failed(error instanceof Error ? error.message : String(error));
+        }
+        if (added.code !== 0) return failed(hostFailure('git worktree add', added, GIT_TIMEOUT_MS));
+        if (runSetup) {
+          // The command the project has now (it was there when the request passed).
+          const setup = this.projects.get(project.id)?.setup ?? project.setup;
+          if (!setup) return failed('the project no longer has a setup command');
+          if (this.stopped) return failed('the engine stopped before its setup ran');
+          const ran = await this.host(
+            runHost(setup.command, setup.args ?? [], { cwd: path, timeoutMs: this.options.setupTimeoutMs, maxOutput: 64 * 1024 }),
+          );
+          // What the script wrote stays out of the state: only how it ended.
+          if (ran.code !== 0) return failed(hostFailure('the setup', { ...ran, stderr: '' }, this.options.setupTimeoutMs));
+        }
+        record = withoutError({ ...record, status: 'ready' });
+        this.commit(this.putWorktree(record));
+        return { ...record };
+      });
+    } finally {
+      this.running--;
+      this.wakeIfIdle();
+    }
+  }
+
+  /**
+   * Removes worktree `id` with `git worktree remove` (never forced): its folder
+   * goes, its branch stays. Refused while an agent (a removed one too) works in
+   * it. Waits first for every process of the engine that worked in it to be
+   * gone. Git refusing (changes not committed, a lock, a file held open) leaves
+   * it as it was and rejects saying why; an outcome that cannot be told is
+   * `failed`, the folder kept. A checkout already gone counts as removed only
+   * when Git no longer lists it. Resolves with the record; again for one
+   * removed, with the same record.
+   */
+  removeWorktree(id: string): Promise<WorktreeRecord> {
+    try {
+      return this.answer(this.startRemoval(id));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  private startRemoval(given: string): Promise<WorktreeRecord> {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    const id = checkText(given, 'id').toLowerCase();
+    const record = this.worktrees.get(id);
+    if (!record) throw new Error(`unknown worktree ${shown(given)}`);
+    const under = this.worktreeOps.get(id);
+    if (under?.asked === 'remove') return under.done;
+    if (under) throw new Error(`worktree ${id} is being made; remove it once that is over`);
+    if (record.status === 'removed') return Promise.resolve({ ...record });
+    const holder = this.holderOf(id);
+    if (holder !== undefined) throw new Error(`${holder} works in worktree ${id}; move it elsewhere first (agent.moveWorkspace), a removed agent too`);
+    const done = this.unmakeWorktree(id);
+    this.worktreeOps.set(id, { asked: 'remove', done });
+    void done.catch(() => {}).finally(() => {
+      if (this.worktreeOps.get(id)?.done === done) this.worktreeOps.delete(id);
+    });
+    return done;
+  }
+
+  private async unmakeWorktree(id: string): Promise<WorktreeRecord> {
+    this.running++;
+    try {
+      const first = this.worktrees.get(id)!;
+      // Every process of the engine that worked in it goes first: Git cannot take a folder one still holds.
+      for (const entry of [...this.unexited]) {
+        if (entry.cwd === undefined || !within(canonicalOrAbsolute(entry.cwd), canonicalOrAbsolute(first.path))) continue;
+        if (!(await this.awaitGone(entry))) throw new Error(`a process that worked in worktree ${id} did not end, even killed; nothing was removed`);
+      }
+      return await this.exclusive(`repo:${keyOf(first.gitCommonDir)}`, () =>
+        this.exclusive(`tree:${id}`, async () => {
+          if (this.stopped) throw new Error(this.stoppedReason());
+          const before = this.worktrees.get(id)!;
+          if (before.status === 'removed') return { ...before };
+          const holder = this.holderOf(id);
+          if (holder !== undefined) throw new Error(`${holder} works in worktree ${id}; move it elsewhere first`);
+          const removed = (): WorktreeRecord => {
+            const record = withoutError({ ...before, status: 'removed' });
+            this.commit(this.putWorktree(record));
+            return { ...record };
+          };
+          // Already gone: removed only if Git shows its entry gone too.
+          if (!existsSync(before.path)) {
+            if (!existsSync(before.gitCommonDir)) return removed();
+            const listed = await this.git(dirname(before.gitCommonDir), ['--git-dir', before.gitCommonDir, 'worktree', 'list', '--porcelain', '-z']);
+            if (listed.code !== 0) throw new Error(hostFailure('git worktree list', listed, GIT_TIMEOUT_MS));
+            const there = listedWorktrees(listed.stdout.toString('utf8')).some((path) => samePath(canonicalOrAbsolute(path), canonicalOrAbsolute(before.path)));
+            if (there) {
+              throw new Error(`the folder of worktree ${id} is gone but Git still lists it; run "git worktree prune" in its repository, then remove it again`);
+            }
+            return removed();
+          }
+          const attempts = this.attempts;
+          this.commit(this.putWorktree({ ...before, status: 'removing' }));
+          this.saved(attempts);
+          let result: RunResult | undefined;
+          let thrown: string | undefined;
+          try {
+            result = await this.git(dirname(before.gitCommonDir), ['--git-dir', before.gitCommonDir, 'worktree', 'remove', before.path]);
+          } catch (error) {
+            thrown = error instanceof Error ? error.message : String(error);
+          }
+          if (result?.code === 0 && !existsSync(before.path)) return removed();
+          const why = thrown ?? (result ? hostFailure('git worktree remove', result, GIT_TIMEOUT_MS) : 'git worktree remove did not run');
+          // Git refused before it deleted anything (changes not committed, a lock, not its checkout), and the checkout
+          // is as it was: the record goes back to how it was, and the removal can be tried again. Anything else (a
+          // file held open midway, say) may have taken part of the folder: what is left is kept for a look.
+          const refused = result !== undefined && /contains modified or untracked files|is locked|is not a working tree|is dirty|use --force/i.test(result.stderr);
+          if (refused && existsSync(before.path) && !(await this.checkoutProblem(before))) {
+            this.commit(this.putWorktree(before));
+            throw new Error(why);
+          }
+          const record: WorktreeRecord = { ...before, status: 'failed', error: `its removal did not complete: ${why}` };
+          this.commit(this.putWorktree(record));
+          throw new Error(record.error);
+        }),
+      );
+    } finally {
+      this.running--;
+      this.wakeIfIdle();
+    }
+  }
+
+  /** Why the folder of `record` is not the checkout the engine made in its repository; undefined when it is. */
+  private async checkoutProblem(record: WorktreeRecord): Promise<string | undefined> {
+    let said: RunResult;
+    try {
+      said = await this.git(record.path, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir']);
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+    const [top, common] = said.stdout.toString('utf8').split(/\r?\n/);
+    if (said.code !== 0 || !top || !common) return `the folder of worktree ${record.id} is not a Git checkout`;
+    if (!samePath(canonicalOrAbsolute(top), canonicalOrAbsolute(record.path)) || !samePath(canonicalOrAbsolute(common), record.gitCommonDir)) {
+      return `the folder of worktree ${record.id} is not a checkout of the repository it was made in`;
+    }
+    return undefined;
+  }
+
+  /** Runs `run` once no other holder of `key` is running: one at a time, in the order they came. */
+  private async exclusive<T>(key: string, run: () => Promise<T>): Promise<T> {
+    const before = this.locks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const mine = new Promise<void>((done) => (release = done));
+    const held = before.then(() => mine);
+    this.locks.set(key, held);
+    try {
+      await before;
+      return await run();
+    } finally {
+      release();
+      if (this.locks.get(key) === held) this.locks.delete(key);
+    }
+  }
+
+  /** A process of the host, tracked until it is gone: `stop()` kills it. */
+  private async host(process: HostProcess): Promise<RunResult> {
+    this.hostProcesses.add(process);
+    void process.exited.then(() => this.hostProcesses.delete(process));
+    return process.result;
+  }
+
+  /** `git` in `cwd`, tracked; refused once the engine is stopping. */
+  private git(cwd: string, args: string[], options?: GitOptions): Promise<RunResult> {
+    if (this.stopped) return Promise.reject(new Error(this.stoppedReason()));
+    return this.host(runGit(cwd, args, options));
   }
 
   /**
@@ -4988,6 +5425,15 @@ export class Engine {
           });
         }
       }
+      // A worktree is checked in Git before a process opens in it: its folder must still be a checkout of the
+      // repository it was made in. The host's operations on it (a capture, a restore) end first.
+      const tree = agent.record.workspace?.worktreeId;
+      if (tree !== undefined && (!agent.session || !agent.session.alive || !this.sessionServes(agent))) {
+        const problem = await Promise.race([this.worktreeProblem(tree, true), abandoned.then(() => undefined)]);
+        if (abandonedWith || this.gone(agent)) throw new Error(this.gone(agent) ?? 'abandoned');
+        if (current.interrupting) throw new Error('interrupted');
+        if (problem) throw new TurnRefusal({ text: `${spec.name} cannot start: ${problem}`, isError: true, failure: { kind: 'unknown', sessionReusable: true } });
+      }
       // From here to the open nothing waits: the modes checked are the ones the session opens with.
       const settings = this.settingsOf(agent);
       // Asked to plan, with no plan mode to plan in: it runs nothing, rather than carry the message out.
@@ -6012,13 +6458,14 @@ export class Engine {
     const asked = <T>(ask: () => Promise<T>, refused: T): Promise<T> =>
       new Promise<T>((settle) => told(() => void ask().then(settle), () => settle(refused)));
     let opened: AgentSession;
+    // A registered place by its records: what the agent's own definition said may be older.
+    const cwd = agent.record.workspace ? this.folderOf(agent.record.workspace) : resolve(spec.cwd ?? '.');
     try {
       opened = spec.adapter.open({
         agent: spec.name,
         sessionId: agent.record.sessionId,
         ...(!agent.record.sessionId && agent.record.forkFrom ? { forkFrom: agent.record.forkFrom.sessionId } : {}),
-        // A registered place by its records: what the agent's own definition said may be older.
-        cwd: agent.record.workspace ? this.folderOf(agent.record.workspace) : resolve(spec.cwd ?? '.'),
+        cwd,
         model: spec.model,
         ...modes,
         instructions,
@@ -6074,7 +6521,7 @@ export class Engine {
       throw new OpenFailure(context.hide(message), this.stopped ? [] : this.familyChanges(agent));
     }
     agent.session = opened;
-    this.track(spec.name, opened);
+    this.track(spec.name, opened, cwd);
     context.session = agent.session;
     // Open: first what the engine says of its modes (what an earlier session said does not hold for this one),
     // then what the session said while opening, in the order it said it.
@@ -6199,12 +6646,12 @@ export class Engine {
    * restored, works on the same conversation. A session without `exited` has
    * nothing to wait for.
    */
-  private track(name: string, session: AgentSession): void {
+  private track(name: string, session: AgentSession, cwd?: string): void {
     if (!session.exited) {
       this.processes.delete(name);
       return;
     }
-    const entry: ProcessEntry = { session, gone: false, exitListeners: new Set() };
+    const entry: ProcessEntry = { session, gone: false, exitListeners: new Set(), ...(cwd !== undefined ? { cwd } : {}) };
     this.processes.set(name, entry);
     this.unexited.add(entry);
     const seen = () => {

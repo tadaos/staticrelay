@@ -29,6 +29,7 @@ import type {
   ScheduleWhenInput,
   SetupCommand,
   Snapshot,
+  WorktreeRecord,
   TaskRecord,
   TextDelta,
   ToolRules,
@@ -82,6 +83,7 @@ export type {
   ScheduleWhenInput,
   ProjectRecord,
   SetupCommand,
+  WorktreeRecord,
   TaskRecord,
   TurnRecord,
   UserAnswers,
@@ -334,7 +336,22 @@ export type Command =
       name: string;
       expected: AgentWorkspace | { cwd: string };
       target: AgentWorkspace | { cwd: string };
-    };
+    }
+  /**
+   * Makes a worktree of a project (`WorktreeRecord`): a checkout of `baseRef`
+   * (default `HEAD`) on a new branch (default `relay/` and the start of the id)
+   * in a folder of the engine's. `id` is a UUID the client chooses: the same
+   * request again gets the same record. With `runSetup`, the project's setup
+   * command runs in it. The answer comes once it is over: `ready`, or `failed`
+   * with why. Refused when the server keeps its state in memory.
+   */
+  | { type: 'worktree.create'; id: string; projectId: string; baseRef?: string; branch?: string; runSetup?: boolean }
+  /**
+   * Removes a worktree with `git worktree remove` (never forced); its branch
+   * stays. Refused while an agent works in it, and when Git refuses (changes
+   * not committed, a lock). The answer comes once it is over.
+   */
+  | { type: 'worktree.remove'; id: string };
 
 export interface Methods {
   /**
@@ -392,6 +409,7 @@ export type CommandResult =
   | { type: 'models.refresh'; models: AgentModel[] }
   | { type: 'project.add' | 'project.update' | 'project.remove'; project: ProjectRecord }
   | { type: 'agent.moveWorkspace'; agent: AgentRecord }
+  | { type: 'worktree.create' | 'worktree.remove'; worktree: WorktreeRecord }
   | {
       type: Exclude<
         Command['type'],
@@ -411,6 +429,8 @@ export type CommandResult =
         | 'project.update'
         | 'project.remove'
         | 'agent.moveWorkspace'
+        | 'worktree.create'
+        | 'worktree.remove'
       >;
     };
 

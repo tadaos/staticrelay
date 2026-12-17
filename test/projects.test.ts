@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, test } from 'vitest';
 import { Engine } from '../src/engine.ts';
-import { USER, type AgentAdapter, type AgentSession, type EngineEvent, type SessionInput, type TurnResult } from '../src/types.ts';
+import { USER, type AgentAdapter, type EngineEvent, type TurnResult } from '../src/types.ts';
 
 /** Every folder a test makes goes under one, removed at the end; names with a space and an accent. */
 const base = mkdtempSync(join(tmpdir(), 'strelay projetos é-'));
@@ -15,58 +15,7 @@ const folder = (name = 'p') => {
   return realpathSync.native(path);
 };
 
-/**
- * Adapter whose sessions say the cwd and conversation they got: each turn
- * answers "<cwd>|<sessionId>". `exits` controls when a closed process is gone:
- * by default at once; `hold()` keeps the next ones until `release()`.
- */
-function placed(kind = 'fake') {
-  const opens: SessionInput[] = [];
-  const closes: number[] = [];
-  let holding = false;
-  const held: Array<() => void> = [];
-  let count = 0;
-  const adapter: AgentAdapter = {
-    kind,
-    capabilities: { fork: true, resume: true },
-    open(input) {
-      opens.push(input);
-      const n = ++count;
-      let gone!: () => void;
-      const exited = new Promise<void>((res) => (gone = res));
-      const sessionId = input.sessionId ?? `${input.forkFrom ? 'fork-' : ''}s${n}`;
-      const session: AgentSession & { alive: boolean } = {
-        alive: true,
-        exited,
-        async runTurn(prompt, onEvent) {
-          onEvent({ type: 'session', sessionId });
-          const last = prompt.split('\n').at(-1)!;
-          return { sessionId, text: last === 'where' ? `${input.cwd}|${sessionId}` : last, isError: false } satisfies TurnResult;
-        },
-        interrupt() {},
-        close() {
-          closes.push(n);
-          session.alive = false;
-          if (holding) held.push(gone);
-          else gone();
-        },
-      };
-      return session;
-    },
-  };
-  return {
-    adapter,
-    opens,
-    closes,
-    hold: () => (holding = true),
-    release: () => {
-      holding = false;
-      for (const go of held.splice(0)) go();
-    },
-  };
-}
-
-const tick = (ms = 5) => new Promise((res) => setTimeout(res, ms));
+import { placed, tick } from './places.ts';
 
 describe('projects', () => {
   test('several projects, a folder without Git among them; the title is the folder name unless given', async () => {

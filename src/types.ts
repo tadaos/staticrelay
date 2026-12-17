@@ -527,6 +527,38 @@ export interface ProjectRecord {
 }
 
 /**
+ * A checkout of a project's repository that the engine made (`git worktree
+ * add`) in a folder of its own, on a new branch, for one agent at a time.
+ * Keyed by `id`, which the client chose.
+ * - creating: base, branch and folder are stored; Git (and the setup, when
+ *   asked) runs.
+ * - ready: an agent can be moved to it.
+ * - removing: `git worktree remove` runs.
+ * - removed: the folder is gone; the branch stays.
+ * - failed: Git or the setup failed, or a restart cut the operation short;
+ *   `error` says why. The folder, if any, is kept as it was, for a look and
+ *   `worktree.remove`.
+ */
+export interface WorktreeRecord {
+  id: string;
+  projectId: string;
+  /** The folder, made by the engine under its own: absolute. */
+  path: string;
+  /** The base as asked (`HEAD` when not given). */
+  baseRef: string;
+  /** The commit the base named when the worktree was made. */
+  baseCommit: string;
+  /** The repository's common folder (`git rev-parse --git-common-dir`), canonical. */
+  gitCommonDir: string;
+  branch: string;
+  /** The project's setup command was asked to run in it. */
+  runSetup?: true;
+  status: 'creating' | 'ready' | 'removing' | 'removed' | 'failed';
+  /** Why it failed, in a line: never the output of a script. */
+  error?: string;
+}
+
+/**
  * Where an agent works, as a registered place: the root of project
  * `projectId`, or its managed worktree `worktreeId`.
  */
@@ -1137,7 +1169,8 @@ export type RecordChange =
   | { type: 'models'; record: ModelsRecord }
   | { type: 'task'; record: TaskRecord }
   | { type: 'schedule'; record: ScheduleRecord }
-  | { type: 'project'; record: ProjectRecord };
+  | { type: 'project'; record: ProjectRecord }
+  | { type: 'worktree'; record: WorktreeRecord };
 
 /**
  * Every event carries the full record after the change, so applying one twice,
@@ -1161,6 +1194,8 @@ export interface Snapshot {
   models: ModelsRecord[];
   /** Absent from an engine before 0.18.0; this one always sends it. */
   projects?: ProjectRecord[];
+  /** Absent from an engine before 0.18.0; this one always sends it. */
+  worktrees?: WorktreeRecord[];
 }
 
 /** What an `ask` rejects with when the other agent's turn gave no answer. */

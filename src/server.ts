@@ -295,6 +295,26 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         const target = place(command.target, 'target');
         return engine.moveAgentWorkspace(name, expected, target).then((agent) => ({ type: command.type, agent }));
       }
+      case 'worktree.create': {
+        only(command, ['type', 'id', 'projectId', 'baseRef', 'branch', 'runSetup']);
+        const id = text(command.id, 'id');
+        const projectId = text(command.projectId, 'projectId');
+        if (command.baseRef !== undefined) text(command.baseRef, 'baseRef');
+        if (command.branch !== undefined) text(command.branch, 'branch');
+        if (command.runSetup !== undefined && typeof command.runSetup !== 'boolean') throw new Refusal('bad_request', 'runSetup must be true or false');
+        return engine
+          .createWorktree({
+            id,
+            projectId,
+            ...(command.baseRef !== undefined ? { baseRef: command.baseRef } : {}),
+            ...(command.branch !== undefined ? { branch: command.branch } : {}),
+            ...(command.runSetup !== undefined ? { runSetup: command.runSetup } : {}),
+          })
+          .then((worktree) => ({ type: command.type, worktree }));
+      }
+      case 'worktree.remove':
+        only(command, ['type', 'id']);
+        return engine.removeWorktree(text(command.id, 'id')).then((worktree) => ({ type: command.type, worktree }));
       case 'agent.remove':
         if (!engine.removeAgent(command.name)) throw new Refusal('rejected', `unknown agent ${shown(command.name)}`);
         return { type: command.type };

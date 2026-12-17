@@ -146,7 +146,7 @@ O arquivo usado por `strelay run` e `strelay serve`:
 | `name` | Nome único; letras, números, `_` e `-`. É como os outros agentes o chamam. |
 | `adapter` | `claude` ou `codex`. |
 | `role` | O que o agente faz. Ele e os seus pares leem. |
-| `cwd` | Pasta de trabalho, relativa ao config. Ignorada para um agente que o estado conhece num lugar cadastrado (veja [Projetos](#projetos-e-pastas-dos-agentes)). |
+| `cwd` | Pasta de trabalho, relativa ao config. Ignorada para um agente que o estado conhece num lugar cadastrado (veja [Projetos](#projetos-worktrees-e-checkpoints)). |
 | `model` | Modelo, no nome que o CLI aceita. Padrão: o do CLI. |
 | `peers` | Com quem pode falar. Padrão: todos, mais `user`. |
 | `mode` | O que pode fazer sem perguntar: `approval-required`, `auto-accept-edits`, `auto` ou `full-access` (veja [Modos](#modos)). Padrão: as opções do adaptador decidem. |
@@ -197,6 +197,7 @@ No topo do arquivo, `maxTurns`, `turnTimeoutMs`, `maxDepth`, `maxChildren` e `ma
 | `turnTimeoutMs` | 30 min | Tempo-limite de um turno. |
 | `interruptGraceMs` | 10 s | Quanto um turno interrompido pode demorar a parar antes de o processo ser morto. |
 | `idleCloseMs` | 10 min | Ociosidade depois da qual o processo do agente é fechado. |
+| `setupTimeoutMs` | 10 min | Prazo do comando de setup de um projeto num worktree novo (veja [Worktrees](#worktrees-gerenciados)). |
 | `backgroundIdleMaxMs` | 4 h | Quanto um processo ocioso fica aberto enquanto o agente tem trabalho em segundo plano (`status.background`), contado do fim do último turno. Veja [Trabalho em segundo plano](#trabalho-em-segundo-plano). |
 | `autoContinue` | `false` | Em `start()`, continua os turnos que a queda anterior cortou (veja [Continuação](#continuação-depois-de-um-reinício)). |
 | `onUserAsk` | — | Responde um `ask` de um agente ao usuário: `(de, texto, sessão)`, em que `sessão.askUser(perguntas)` abre um pedido de pergunta preso à sessão e ao turno em que o agente chamou `ask`. Depois que esse turno termina, `askUser` resolve com `undefined` sem abrir pedido: a pergunta nunca é registrada no turno seguinte. |
@@ -693,9 +694,13 @@ Um motor de versão anterior abre o arquivo, mas ao recriar o agente descarta `c
 
 **Trocar o adaptador de um agente.** `agent.update { name, adapter }` (`updateAgent(nome, { adapter })`, com o objeto adaptador) passa o agente a outro CLI a partir do próximo turno. A conversa em que ele estava fica no histórico (com o tipo antigo, então `session.switch` para ela é recusado enquanto o agente estiver no outro tipo) e o agente começa uma conversa nova no CLI novo, com a anterior como contexto pendente; se ele não tinha conversa, um contexto pendente que já tinha fica. O processo do CLI antigo é fechado, e o novo só abre depois de ele sair (a mesma espera de sempre, pelo nome do agente). As opções do adaptador antigo são descartadas (valem só as dadas na mesma chamada, sem as chaves `null`), `model` volta ao padrão se não for dado, e `mode`, `interaction`, `role`, `peers`, `mcpServers`, `userMcp` e `tools` ficam (os três últimos também podem ser dados na mesma chamada). O adaptador novo confere a configuração que o agente vai ter: os servidores e as ferramentas pelas capacidades dele (`capabilities.mcp`, `toolDeny`), depois o `checkSpec`; se recusa, nada muda, e a recusa diz o motivo. `tools.deny` na forma `mcp:servidor:ferramenta` vale em qualquer CLI; um nome nativo de um CLI (`Bash` do Claude, por exemplo) só passa se o adaptador novo o aceitar. As capacidades do agente passam a ser as do adaptador novo, o `status` recomeça (só `modelKnown`/`effortKnown`, pelo catálogo do tipo novo, se houver), e a lista de comandos passa a ser a de outro agente do tipo novo, ou vazia, até o CLI novo listar os seus. Recusado no meio de um turno (`rejected`, como hoje), para um agente filho (a configuração dele é a do pai) e para um agente com filhos. Um `adapter` do mesmo tipo não troca nada além do objeto: a conversa continua.
 
-## Projetos e pastas dos agentes
+## Projetos, worktrees e checkpoints
 
 Um agente trabalha numa pasta. Ela pode ser **uma pasta própria** (`cwd`, como sempre foi) ou **um lugar cadastrado**: a raiz de um projeto, ou um worktree gerenciado dele. Nada muda para quem só usa `cwd`.
+
+**Requisito.** Projetos sem worktree não precisam de Git. Worktrees (e os checkpoints, que só existem neles) precisam do `git` no `PATH` do processo do motor (testado com o Git for Windows 2.56), e de um estado em arquivo (`dbPath`): com o estado em memória, `worktree.create` é recusado, porque os checkouts durariam mais que o registro deles. O motor chama o Git como processo, com argumentos explícitos e sem shell, sem prompt (`GIT_TERMINAL_PROMPT=0`), com prazo (2 min por chamada) e limite de saída, e ignora `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` e as variáveis semelhantes que herdou. No Windows, cada chamada leva `-c core.longpaths=true`, sem mudar configuração nenhuma. Os ganchos do repositório (um `post-checkout`, por exemplo) rodam como rodariam para o usuário.
+
+### Projetos e pasta do agente
 
 **Projeto.** Registro `project { id, title, root, setup?, removed? }`. `root` é uma pasta que já existe, guardada na forma canônica (absoluta, com links e junções resolvidos e a caixa que o disco tem); `id` é feito pelo motor. Os dois nunca mudam. O título padrão é o nome da pasta. `setup` é o comando que prepara um worktree novo, quando pedido (veja adiante). Uma pasta sem Git serve como projeto: os agentes trabalham nela; só os worktrees exigem Git. Duas raízes ativas iguais, por qualquer caminho (uma junção, um link, outra caixa no Windows), são recusadas. Remover um projeto põe `removed: true` e não apaga nada: nem a pasta, nem o registro, nem o histórico. A remoção é recusada enquanto algum agente, removido inclusive, estiver vinculado a ele.
 
@@ -714,9 +719,30 @@ Um agente trabalha numa pasta. Ela pode ser **uma pasta própria** (`cwd`, como 
 
 **Conversa e pasta.** Quando a pasta muda de verdade, o próximo turno começa uma conversa nova, como num `session.reset`: a anterior fica no histórico, uma bifurcação pendente é abandonada e a leitura do contexto (`status.context`) sai; um contexto pendente (`contextFrom`) fica. Mudar só o vínculo, com a mesma pasta (da pasta própria para o projeto cuja raiz ela é, por exemplo), mantém a conversa e o processo. O registro da conversa ganha `cwd` (a pasta em que ela rodou) quando o CLI a informa a um agente de lugar cadastrado, e a conversa de que um agente sai num movimento também. Uma conversa com `cwd` só continua nessa pasta: `session.switch` para ela de outra pasta é recusado, um `agent.add` com o nome do agente noutra pasta começa uma conversa nova, e uma bifurcação nativa dela para outra pasta é recusada (o Claude guarda as conversas por pasta). Uma conversa sem `cwd` (de antes desta versão) continua como antes num agente de pasta própria; um agente de lugar cadastrado só a retoma se a pasta que ele tinha é a do lugar.
 
+### Worktrees gerenciados
+
+Registro `worktree { id, projectId, path, baseRef, baseCommit, gitCommonDir, branch, runSetup?, status, error? }`. Um worktree é um checkout do repositório do projeto (`git worktree add`) numa branch nova, numa pasta que o motor escolhe: curta e opaca, em `<workDir>/wt/<id do estado>/<começo do id>`. Ele é de um agente por vez. Estados: `creating` (base, branch e pasta já gravados; o Git, e o setup quando pedido, rodam), `ready`, `removing`, `removed` (a pasta saiu; a branch fica) e `failed` (o Git ou o setup falharam, ou um reinício cortou a operação; `error` diz o motivo numa linha, nunca a saída de um script; a pasta, se existe, fica como estava, para olhar e remover).
+
+| Comando do servidor | Método do `Engine` | O que faz |
+|---|---|---|
+| `worktree.create { id, projectId, baseRef?, branch?, runSetup? }` | `createWorktree({ ... })` | Cria e responde `{ worktree }` quando termina, `ready` ou `failed`. |
+| `worktree.remove { id }` | `removeWorktree(id)` | Remove e responde `{ worktree }`. |
+
+**Criar.** `id` é um UUID que o cliente escolhe. O mesmo pedido de novo (o mesmo `id`, projeto, base, branch e `runSetup`) recebe o mesmo registro, também em paralelo e depois de um reinício; com outros parâmetros, é recusado (para tentar de novo depois de uma falha, use outro `id`). A raiz do projeto precisa ser a raiz do seu checkout Git e ter um commit. `baseRef` é uma ref ou um commit que o repositório já tem (padrão: `HEAD` da raiz; uma ref de rastreamento já presente serve, e não há `fetch`); o motor fixa o commit (`baseCommit`) antes de criar. `branch` é validada com `git check-ref-format`; sem ela, `relay/` e o começo do id. Base ou branch vazias ou começando por `-`, branch que já existe e base que não é um commit são recusadas antes de gravar qualquer coisa. O que está sujo na raiz (alterado, não rastreado) fica na raiz: o worktree começa limpo, no commit da base. Criações e remoções de worktrees de um mesmo repositório rodam uma de cada vez.
+
+**Setup.** Só roda quando pedido na criação (`runSetup: true`), e exige um setup cadastrado no projeto. O comando roda no worktree, com os privilégios do processo do motor, com prazo (`setupTimeoutMs`, padrão 10 min; passado, a árvore é morta) e saída limitada, e o motor espera ele sair. Saída diferente de zero, prazo estourado ou um `stop()` no meio deixam o worktree `failed`, com a pasta preservada. Só a biblioteca e os clientes autenticados do servidor pedem setup.
+
+**Agente no worktree.** `agent.moveWorkspace` com `target: { projectId, worktreeId }` leva um agente a um worktree `ready` que nenhum outro agente do estado (removido inclusive) tem. Antes de mover, e antes de abrir cada sessão nele, o motor confere no Git que a pasta ainda é o topo de um checkout do repositório em que foi criada; se a pasta sumiu ou foi reassociada por fora, o turno é recusado dizendo isso, e o agente pode ser movido para outro lugar. A pasta de um worktree (e qualquer subpasta, por qualquer caminho) não pode ser `cwd` de um agente nem raiz de projeto. Neste recorte, um agente num worktree não cria filhos por `delegate` (delegar a um agente que já existe continua valendo) e não pode ser bifurcado.
+
+**Remover.** Só sem agente vinculado (mova antes, um agente removido também). O motor espera a saída confirmada de todo processo dele que trabalhou na pasta (um que não sai recusa a remoção) e roda `git worktree remove`, nunca com `--force`: a branch fica. O Git recusa um worktree com alterações não commitadas ou travado; o registro volta a como estava e a recusa diz o motivo. Uma falha no meio (no Windows, um arquivo ou pasta preso por outro programa, inclusive um processo que sobrou do agente) deixa `failed`, com o que sobrou da pasta para olhar; o Git pode então recusar uma nova tentativa (arquivos já apagados contam como alteração), e a limpeza fica com quem olha. Uma pasta que já sumiu só conta como removida quando o Git também não a lista mais (senão: `git worktree prune` no repositório, e de novo). Repetir para um `removed` devolve o mesmo registro. Remover um agente, um projeto ou parar o motor nunca apaga um checkout. Um projeto com worktree que não está `removed` não pode ser removido.
+
+**Reinício.** Ao abrir o estado, um worktree que ficou `creating` vira `failed` com os dados gravados; um `removing` vira `removed` só se a pasta e a entrada no Git estão comprovadamente ausentes, senão `failed`. Nada é refeito (nem o setup) e nada é apagado. Abrir de novo não muda nada.
+
+**Pasta de estado dentro do projeto.** Com o `strelay serve` numa pasta que é também raiz de projeto, os worktrees ficam em `.relay/wt` dentro dela e aparecem como não rastreados no checkout principal; ponha `.relay/` no `.gitignore`.
+
 ## Estado e eventos
 
-Tudo o que o motor sabe são registros de onze tipos:
+Tudo o que o motor sabe são registros de doze tipos:
 
 | Tipo | O que é | Estados |
 |---|---|---|
@@ -730,7 +756,8 @@ Tudo o que o motor sabe são registros de onze tipos:
 | `task` | Uma tarefa entregue a um agente (veja [Tarefas](#tarefas-e-agentes-filhos)). | `running` → `completed`, `failed`, `interrupted` ou `cancelled`; `delivered` |
 | `schedule` | Uma mensagem agendada (veja [Agendamentos](#agendamentos)). | `enabled`, `lastStatus`, `removed` |
 | `models` | Os modelos que o CLI de um tipo de adaptador oferece (veja [Modelos](#modelos)). | trocado quando a lista muda |
-| `project` | Uma pasta cadastrada (veja [Projetos](#projetos-e-pastas-dos-agentes)). | `removed` |
+| `project` | Uma pasta cadastrada (veja [Projetos](#projetos-worktrees-e-checkpoints)). | `removed` |
+| `worktree` | Um checkout que o motor criou para um agente. | `creating` → `ready` ou `failed`; `removing` → `removed` |
 
 - **Evento:** cada mudança gera `{ seq, ts, type, record }` com o registro inteiro depois da mudança, gravado na mesma transação. Aplicar o mesmo evento duas vezes não causa dano.
 - **Ordem:** `seq` cresce de um em um no motor inteiro, inclusive entre reinícios, e os ouvintes (`engine.on`) recebem nessa ordem.
@@ -837,7 +864,8 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 | `schedule.remove { scheduleId }` | Tira um agendamento. |
 | `schedule.run { scheduleId }` | Roda um agendamento agora. |
 | `turn.continue { agent? }` | Continua o último turno que um reinício cortou, de um agente ou de todos. A resposta é `{ messageIds }`. Veja [Continuação](#continuação-depois-de-um-reinício). |
-| `project.add { root, title?, setup? }` / `project.update { id, title?, setup? }` / `project.remove { id }` | Cadastro de projetos; a resposta é `{ project }`. Veja [Projetos](#projetos-e-pastas-dos-agentes). |
+| `project.add { root, title?, setup? }` / `project.update { id, title?, setup? }` / `project.remove { id }` | Cadastro de projetos; a resposta é `{ project }`. Veja [Projetos](#projetos-worktrees-e-checkpoints). |
+| `worktree.create { id, projectId, baseRef?, branch?, runSetup? }` / `worktree.remove { id }` | Worktrees gerenciados; a resposta é `{ worktree }`, quando a operação termina. |
 | `agent.moveWorkspace { name, expected, target }` | Move um agente de pasta ou de lugar cadastrado; a resposta é `{ agent }`. |
 | `models.refresh { adapter }` | Sobe o CLI do adaptador que o servidor conhece por esse nome só para ler os modelos, grava o catálogo e responde `{ models }`. Adaptador desconhecido, sem `listModels`, ou CLI que falha: `rejected`. Veja [Modelos](#modelos). |
 
@@ -948,7 +976,8 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 | `restoreAgent(nome, adaptador)` / `forkAgent(de, spec)` | Trazem de volta um agente removido e criam um com a cópia da conversa de outro (nativa ou portátil); lançam erro com o motivo quando recusam. |
 | `sendContext(de, para)` / `clearContext(nome)` / `contextOf(nome, opções?)` | Contexto pendente e transcrição de uma conversa. Veja [Contexto entre conversas](#contexto-entre-conversas). |
 | `agentRecord(nome)` | O registro de um agente, no motor, removido ou de uma execução anterior. |
-| `addProject(...)` / `updateProject(id, ...)` / `removeProject(id)` / `moveAgentWorkspace(nome, esperado, destino)` | Projetos e a pasta dos agentes (veja [Projetos](#projetos-e-pastas-dos-agentes)); lançam erro (ou rejeitam) com o motivo quando recusam. |
+| `addProject(...)` / `updateProject(id, ...)` / `removeProject(id)` / `moveAgentWorkspace(nome, esperado, destino)` | Projetos e a pasta dos agentes (veja [Projetos](#projetos-worktrees-e-checkpoints)); lançam erro (ou rejeitam) com o motivo quando recusam. |
+| `createWorktree({ id, projectId, baseRef?, branch?, runSetup? })` / `removeWorktree(id)` | Worktrees gerenciados; resolvem com o registro quando a operação termina. |
 | `on(ouvinte)` | Recebe os eventos, em ordem, depois da operação que os causou; devolve a função que cancela. |
 | `onDelta(ouvinte)` | Recebe os pedaços de texto; devolve a função que cancela. |
 | `snapshot()` / `eventsAfter(seq)` / `pruneEvents(n)` | Estado, eventos perdidos e poda do log. |

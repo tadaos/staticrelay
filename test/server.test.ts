@@ -1235,3 +1235,64 @@ test('clients register projects, add agents at their roots and move agents betwe
   expect(client.events().filter((event) => event.type === 'project')).toHaveLength(3);
   expect(engine.snapshot().projects).toEqual([{ id: project.id, title: 'Um', root, removed: true }]);
 });
+
+test('clients make and remove worktrees; a repeated request gets the same record', { timeout: 60_000 }, async () => {
+  const dir = scratch();
+  const { execFileSync } = await import('node:child_process');
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  const { randomUUID } = await import('node:crypto');
+  const root = join(dir, 'repo');
+  mkdirSync(root);
+  const gitIn = (...args: string[]) =>
+    execFileSync('git', args, {
+      cwd: root,
+      env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' },
+    });
+  gitIn('init', '-q');
+  writeFileSync(join(root, 'a.txt'), 'a');
+  gitIn('add', '-A');
+  gitIn('commit', '-q', '-m', 'one');
+  const engine = new Engine({ approvals: true, dbPath: join(dir, 'state.db'), workDir: join(dir, '.relay') });
+  const server = await startServer(engine, { token: TOKEN, adapters: { silent: () => silent }, baseDir: dir });
+  closers.push(() => engine.stop(), () => server.close());
+  const client = await connect(server);
+  await client.call('subscribe', {});
+  const added = await client.command({ type: 'project.add', root: 'repo' });
+  if (added.type !== 'project.add') throw new Error('unexpected');
+  const projectId = added.project.id;
+  for (const bad of [
+    { type: 'worktree.create', projectId },
+    { type: 'worktree.create', id: randomUUID(), projectId, runSetup: 'yes' },
+    { type: 'worktree.create', id: randomUUID(), projectId, baseRef: '' },
+    { type: 'worktree.create', id: randomUUID(), projectId, path: 'x' },
+    { type: 'worktree.remove' },
+  ]) {
+    await expect(client.command(bad as unknown as Command)).rejects.toMatchObject({ code: 'bad_request' });
+  }
+  await expect(client.command({ type: 'worktree.create', id: randomUUID(), projectId, baseRef: 'nope' })).rejects.toMatchObject({
+    code: 'rejected',
+    message: expect.stringContaining('does not name a commit'),
+  });
+  const id = randomUUID();
+  const create: Command = { type: 'worktree.create', id, projectId };
+  // The same command id at once, and the same request under another command id: one worktree.
+  const [first, second, third] = await Promise.all([client.command(create, 'w-1'), client.command(create, 'w-1'), client.command(create, 'w-2')]);
+  expect(first).toEqual(second);
+  expect(third).toEqual(first);
+  expect(first).toMatchObject({ type: 'worktree.create', worktree: { id, status: 'ready', branch: `relay/${id.slice(0, 8)}` } });
+  await expect(client.command({ type: 'worktree.create', id, projectId, branch: 'x' })).rejects.toMatchObject({ code: 'rejected' });
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'silent', workspace: { projectId } } });
+  await client.command({ type: 'agent.moveWorkspace', name: 'a', expected: { projectId }, target: { projectId, worktreeId: id } });
+  await expect(client.command({ type: 'worktree.remove', id })).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('a works in') });
+  await client.command({ type: 'agent.moveWorkspace', name: 'a', expected: { projectId, worktreeId: id }, target: { projectId } });
+  const removed = await client.command({ type: 'worktree.remove', id });
+  expect(removed).toMatchObject({ type: 'worktree.remove', worktree: { id, status: 'removed' } });
+  await client.waitFor((event) => event.type === 'worktree' && event.record.status === 'removed');
+  expect(client.events().filter((event) => event.type === 'worktree').map((event) => (event.record as { status: string }).status)).toEqual([
+    'creating',
+    'ready',
+    'removing',
+    'removed',
+  ]);
+  expect(engine.snapshot().worktrees).toEqual([expect.objectContaining({ id, status: 'removed' })]);
+});
