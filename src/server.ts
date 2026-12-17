@@ -315,6 +315,32 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
       case 'worktree.remove':
         only(command, ['type', 'id']);
         return engine.removeWorktree(text(command.id, 'id')).then((worktree) => ({ type: command.type, worktree }));
+      case 'checkpoint.diff':
+        only(command, ['type', 'turnId']);
+        if (!Number.isInteger(command.turnId)) throw new Refusal('bad_request', 'turnId must be the id of a turn');
+        return engine.diffCheckpoint(command.turnId).then((diff) => ({ type: command.type, diff }));
+      case 'checkpoint.restore': {
+        only(command, ['type', 'turnId', 'point', 'id', 'expectedRestoreId']);
+        if (!Number.isInteger(command.turnId)) throw new Refusal('bad_request', 'turnId must be the id of a turn');
+        if (command.point !== 'before' && command.point !== 'after') throw new Refusal('bad_request', 'point must be "before" or "after"');
+        const id = text(command.id, 'id');
+        // Required, null included: it is what makes a request made before another restore fail.
+        if (!('expectedRestoreId' in command) || (command.expectedRestoreId !== null && typeof command.expectedRestoreId !== 'string')) {
+          throw new Refusal('bad_request', 'expectedRestoreId must be the id of the last restore seen on the worktree, or null');
+        }
+        return engine
+          .restoreCheckpoint({ turnId: command.turnId, point: command.point, id, expectedRestoreId: command.expectedRestoreId })
+          .then((worktree) => ({ type: command.type, worktree }));
+      }
+      case 'checkpoint.recover': {
+        only(command, ['type', 'worktreeId', 'restoreId', 'action']);
+        const worktreeId = text(command.worktreeId, 'worktreeId');
+        const restoreId = text(command.restoreId, 'restoreId');
+        if (command.action !== 'restoreBackup' && command.action !== 'acceptCurrent') {
+          throw new Refusal('bad_request', 'action must be "restoreBackup" or "acceptCurrent"');
+        }
+        return engine.recoverCheckpointRestore({ worktreeId, restoreId, action: command.action }).then((worktree) => ({ type: command.type, worktree }));
+      }
       case 'agent.remove':
         if (!engine.removeAgent(command.name)) throw new Refusal('rejected', `unknown agent ${shown(command.name)}`);
         return { type: command.type };
@@ -446,9 +472,10 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   /** Runs a command once per id; one that settles later (`message.send`, `task.cancel`) is remembered as it runs. */
   const runOnce = (commandId: string, command: Command): CommandResult | Promise<CommandResult> => {
     // A read changes nothing, and its outcome holds the whole content: not kept.
-    if (command.type === 'attachment.read') {
+    if (command.type === 'attachment.read' || command.type === 'checkpoint.diff') {
       try {
-        return run(command);
+        const result = run(command);
+        return result instanceof Promise ? result.catch((error: unknown) => Promise.reject(refusalOf(error))) : result;
       } catch (error) {
         throw refusalOf(error);
       }

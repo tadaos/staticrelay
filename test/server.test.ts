@@ -1296,3 +1296,85 @@ test('clients make and remove worktrees; a repeated request gets the same record
   ]);
   expect(engine.snapshot().worktrees).toEqual([expect.objectContaining({ id, status: 'removed' })]);
 });
+
+test('clients read the diff of a turn and restore and recover the files of a worktree', { timeout: 90_000 }, async () => {
+  const dir = scratch();
+  const { execFileSync } = await import('node:child_process');
+  const { mkdirSync, writeFileSync, readFileSync } = await import('node:fs');
+  const { randomUUID } = await import('node:crypto');
+  const root = join(dir, 'repo');
+  mkdirSync(root);
+  const gitIn = (cwd: string, ...args: string[]) =>
+    execFileSync('git', args, {
+      cwd,
+      env: { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' },
+    });
+  gitIn(root, 'init', '-q');
+  gitIn(root, 'config', 'core.autocrlf', 'false');
+  writeFileSync(join(root, 'a.txt'), 'a\n');
+  gitIn(root, 'add', '-A');
+  gitIn(root, 'commit', '-q', '-m', 'one');
+  const writer: AgentAdapter = {
+    kind: 'writer',
+    open: (input) => ({
+      alive: true,
+      async runTurn(prompt) {
+        writeFileSync(join(input.cwd, 'a.txt'), `${prompt.split('\n').at(-1)}\n`);
+        return { text: 'wrote', isError: false };
+      },
+      interrupt() {},
+      close() {},
+    }),
+  };
+  const engine = new Engine({ approvals: true, dbPath: join(dir, 'state.db'), workDir: join(dir, '.relay') });
+  const server = await startServer(engine, { token: TOKEN, adapters: { writer: () => writer }, baseDir: dir });
+  closers.push(() => engine.stop(), () => server.close());
+  const client = await connect(server);
+  await client.call('subscribe', {});
+  const added = await client.command({ type: 'project.add', root: 'repo' });
+  if (added.type !== 'project.add') throw new Error('unexpected');
+  const projectId = added.project.id;
+  const worktreeId = randomUUID();
+  await client.command({ type: 'worktree.create', id: worktreeId, projectId });
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'writer', workspace: { projectId } } });
+  await client.command({ type: 'agent.moveWorkspace', name: 'a', expected: { projectId }, target: { projectId, worktreeId } });
+  await engine.ask(USER, 'a', 'changed');
+  const checkpoint = await client.waitFor((event) => event.type === 'checkpoint' && event.record.after.status === 'ready' && event.record);
+  const turnId = checkpoint.id;
+
+  // Read twice under one command id: read twice, never remembered.
+  const diff = await client.command({ type: 'checkpoint.diff', turnId }, 'diff-1');
+  expect(diff).toMatchObject({ type: 'checkpoint.diff', diff: { truncated: false, patch: expect.stringContaining('+changed') } });
+  expect(await client.command({ type: 'checkpoint.diff', turnId }, 'diff-1')).toEqual(diff);
+  await expect(client.command({ type: 'checkpoint.diff', turnId: 999 })).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('no checkpoint') });
+  for (const bad of [
+    { type: 'checkpoint.diff', turnId: '1' },
+    { type: 'checkpoint.restore', turnId, point: 'before', id: randomUUID() },
+    { type: 'checkpoint.restore', turnId, point: 'middle', id: randomUUID(), expectedRestoreId: null },
+    { type: 'checkpoint.restore', turnId, point: 'before', id: randomUUID(), expectedRestoreId: 7 },
+    { type: 'checkpoint.recover', worktreeId, restoreId: 'x', action: 'redo' },
+    { type: 'checkpoint.recover', worktreeId, action: 'acceptCurrent' },
+  ]) {
+    await expect(client.command(bad as unknown as Command)).rejects.toMatchObject({ code: 'bad_request' });
+  }
+  const id = randomUUID();
+  const restore: Command = { type: 'checkpoint.restore', turnId, point: 'before', id, expectedRestoreId: null };
+  const [first, again] = await Promise.all([client.command(restore, 'r-1'), client.command(restore, 'r-1')]);
+  expect(first).toEqual(again);
+  expect(first).toMatchObject({ type: 'checkpoint.restore', worktree: { id: worktreeId, restore: { id, status: 'completed' } } });
+  const path = (first as { worktree: { path: string } }).worktree.path;
+  expect(readFileSync(join(path, 'a.txt'), 'utf8')).toBe('a\n');
+  // A request made before that restore: refused.
+  await expect(client.command({ type: 'checkpoint.restore', turnId, point: 'after', id: randomUUID(), expectedRestoreId: null })).rejects.toMatchObject({
+    code: 'rejected',
+    message: expect.stringContaining('another restore came first'),
+  });
+  await expect(client.command({ type: 'checkpoint.recover', worktreeId, restoreId: id, action: 'acceptCurrent' })).rejects.toMatchObject({
+    code: 'rejected',
+    message: expect.stringContaining('not interrupted'),
+  });
+  // The snapshot has the lists; a restart keeps them.
+  const snapshot = engine.snapshot();
+  expect(snapshot.checkpoints).toEqual([expect.objectContaining({ id: turnId, agent: 'a', worktreeId })]);
+  expect(snapshot.worktrees![0]!.restore).toMatchObject({ id, status: 'completed' });
+});

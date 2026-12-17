@@ -241,7 +241,9 @@ describe('agents in worktrees', { timeout: 60_000 }, () => {
       return {
         ...session,
         alive: true,
-        runTurn: async () => {
+        runTurn: async (prompt: string) => {
+          // Only on the user's message: the result of the task wakes it with another turn, which delegates nothing.
+          if (!prompt.endsWith('\ngo')) return { text: 'thanks', isError: false };
           for (const request of [{ task: 'help' }, { task: 'help', agent: 'peer' }]) {
             try {
               said.push(`ok ${(await bridgeOf(engine, 'a').delegate(request)).taskId}`);

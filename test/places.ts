@@ -70,7 +70,7 @@ export function placed(kind = 'fake', act?: (cwd: string, what: string, emit: (e
         alive: true,
         exited,
         runTurn: run,
-        runCommand: (text, onEvent) => (text.startsWith('/act') ? run(text.slice(1), onEvent) : undefined),
+        runCommand: (text, onEvent) => (text.startsWith('/act ') ? run(text.slice(5), onEvent) : undefined),
         interrupt() {},
         close() {
           closes.push(n);

@@ -83,6 +83,7 @@ function replica() {
         models: of('models'),
         projects: of('project'),
         worktrees: of('worktree'),
+        checkpoints: of('checkpoint'),
       } as Snapshot;
     },
   };

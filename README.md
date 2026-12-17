@@ -10,8 +10,9 @@ Cada agente roda como um processo sem terminal, dirigido pelo protocolo do próp
 - **Resposta com formato:** uma mensagem pode levar um JSON Schema, e o agente entrega um dado conferido em vez de texto livre.
 - **Nada se perde numa queda:** o estado fica em SQLite, e as conversas continuam depois de um reinício.
 - **Qualquer interface se liga:** o servidor manda uma fotografia do estado e depois os eventos, com retomada por cursor.
+- **Projetos e worktrees:** pastas cadastradas, um checkout Git separado por agente, e os arquivos de cada turno guardados em refs ocultas, com diff e volta a um ponto.
 
-Versão 0.14.0. Testado só no Windows 11; os caminhos para Linux e macOS existem no código, mas nunca rodaram.
+Versão 0.18.0. Testado só no Windows 11; os caminhos para Linux e macOS existem no código, mas nunca rodaram.
 
 ## Requisitos
 
@@ -740,9 +741,42 @@ Registro `worktree { id, projectId, path, baseRef, baseCommit, gitCommonDir, bra
 
 **Pasta de estado dentro do projeto.** Com o `strelay serve` numa pasta que é também raiz de projeto, os worktrees ficam em `.relay/wt` dentro dela e aparecem como não rastreados no checkout principal; ponha `.relay/` no `.gitignore`.
 
+### Checkpoints
+
+Registro `checkpoint { id, agent, worktreeId, before, after }`, um por turno (`id` é o do turno) de um agente num worktree gerenciado. Cada ponto é `{ status: "pending" }`, `{ status: "ready", ref, commit, at }` ou `{ status: "unavailable", reason }`. Na raiz de um projeto e numa pasta própria não há checkpoints.
+
+**Quando.** O registro nasce com o turno, com os dois pontos `pending`, no worktree em que o agente estava quando o turno começou (mesmo que o CLI troque de conversa no meio). `before` é capturado depois das esperas do turno (o processo anterior, as operações do host na pasta) e antes de a sessão abrir ou ser usada para a mensagem; `after`, depois que o CLI terminou o turno e respondeu a toda mensagem que entrou nele, no mesmo `commit` que grava o fim do turno, com o `endedAt` do fim do trabalho do CLI. Vale para mensagens e para comandos do CLI (`/compact`), para turnos que dão resposta e para os que falham ou são interrompidos com o fim confirmado pelo CLI. Um turno recusado antes de a mensagem chegar ao CLI fica com `after` indisponível; um turno abandonado sem o fim confirmado (prazo estourado, interrupção que não parou no prazo de graça, remoção do agente, `stop()`) também, porque o processo ainda podia estar escrevendo. Uma captura tem prazo próprio (2 min, todas as chamadas ao Git juntas); o prazo do turno não corre durante a captura `before` e recomeça inteiro depois dela. Erro ou prazo de captura deixam o ponto `unavailable`, com o motivo, e nunca trocam o resultado do turno. Enquanto o `after` é capturado, o agente continua ocupado: a fila espera e nada entra no turno, nem movimento nem restauração. A captura delimita o que o motor vê no disco: uma edição feita por outro programa entre os dois pontos aparece como do turno, e uma feita entre turnos fica no `before` do turno seguinte.
+
+**O que entra.** Os arquivos rastreados e os não rastreados que o Git não ignora, como o Git os representa (atributos, fim de linha e filtros valem): o motor copia o índice do checkout para uma pasta temporária fora dele, roda `git add -A`, `git write-tree` e `git commit-tree` (autor e committer `staticRelay <staticrelay@localhost>`, sem assinatura) nesse índice e cria a ref com `git update-ref` só se ela ainda não existe; a pasta temporária é apagada depois. O índice do checkout, o `HEAD` e as branches nunca mudam. Arquivos ignorados ficam de fora. Um checkout com conflito no índice, esparso (`core.sparseCheckout`) ou com um repositório aninhado ou submódulo tem a captura indisponível.
+
+**Onde ficam.** As capturas são commits soltos, presos por refs do motor: `refs/staticrelay/checkpoints/<id do estado>/<id do worktree>/<id do turno>/before` e `.../after`, e as cópias de segurança das restaurações em `refs/staticrelay/backups/<id do estado>/<id do worktree>/<id da restauração>`. O SQLite guarda só os metadados. O motor não apaga nenhuma: os objetos crescem com os turnos (dois commits e as árvores e arquivos novos de cada turno), e ficam depois que o worktree sai. Para apagá-las, no repositório do projeto, com o motor parado: `git for-each-ref --format="delete %(refname)" refs/staticrelay/ | git update-ref --stdin` (ou só as de um estado ou worktree, pelo prefixo); os objetos saem no próximo `git gc` que os ache sem referência. Os diffs e restaurações desses turnos passam a ser recusados (a ref sumiu).
+
+| Comando do servidor | Método do `Engine` | O que faz |
+|---|---|---|
+| `checkpoint.diff { turnId }` | `diffCheckpoint(turnId)` | Responde `{ diff: { patch, truncated } }`. |
+| `checkpoint.restore { turnId, point, id, expectedRestoreId }` | `restoreCheckpoint({ ... })` | Põe os arquivos do worktree como estavam num ponto do turno; responde `{ worktree }`. |
+| `checkpoint.recover { worktreeId, restoreId, action }` | `recoverCheckpointRestore({ ... })` | Resolve uma restauração interrompida; responde `{ worktree }`. |
+
+**Diff.** `git diff` do commit de `before` ao de `after`, no repositório em que o worktree foi criado (o diff continua disponível depois de o worktree sair, enquanto o repositório e as refs existirem), com cores, diff externo e conversão de texto (`textconv`) desligados e os prefixos `a/` e `b/`; um arquivo binário aparece como "Binary files … differ". O motor confere antes que cada ref ainda aponta para o commit gravado: ref que sumiu ou que aponta para outro commit, e ponto que não está `ready`, são recusados dizendo qual. Dois pontos iguais dão um patch vazio. O patch é cortado em 1 MiB (nunca no meio de um caractere) com `truncated: true`. Não é lembrado pelo `commandId`: ler de novo lê de novo.
+
+**Restaurar.** `checkpoint.restore { turnId, point, id, expectedRestoreId }`: `point` é `before` ou `after`; `id`, um UUID da tentativa; `expectedRestoreId`, o `restore.id` que o cliente viu por último no worktree (`null` se nenhum). Um pedido feito antes de outra restauração (o `expectedRestoreId` não é o atual) é recusado; o mesmo `id` de novo devolve o mesmo resultado. Só num worktree `ready`, sem restauração interrompida, com o agente dele sem turno, sem mensagem na fila e sem tarefa delegada em andamento. O registro `worktree` ganha `restore { id, status, target, backup?, recoveredBy?, error? }`. Passos:
+
+1. O agente fica reservado (como num movimento), o processo ocioso dele é fechado, e o motor espera a saída de todo processo seu que trabalhou na pasta.
+2. Confere a pasta e a associação no Git, e a ref do ponto.
+3. Grava a intenção (`status: "applying"`), captura os arquivos como estão numa cópia de segurança (ref de `backups`) e grava a ref e o commit dela antes de escrever qualquer coisa.
+4. Confere os caminhos que mudam: nada é escrito através de um link ou junção; um arquivo que ficaria onde o ponto tem uma pasta, uma pasta com arquivos que o ponto não cobre (ignorados, por exemplo) onde o ponto tem um arquivo, e, no Windows e no macOS, nomes que diferem só na caixa, recusam a restauração antes de escrever (`status: "failed"`, com o motivo).
+5. Escreve só os arquivos que diferem, e apaga os que o ponto não tem, com `git restore --worktree --no-overlay` sobre um índice temporário que representa o estado de partida.
+6. Captura de novo e compara com o ponto. Só então responde `completed`.
+
+Se a escrita ou a conferência falham, o motor repõe a cópia de segurança, conferida; deu certo, a restauração fica `failed` com o motivo e os arquivos como eram antes dela. Se nem a reposição pode ser confirmada, ela fica `interrupted`: o worktree não roda turno, não recebe agente e não aceita outra restauração até o host escolher, com `checkpoint.recover { worktreeId, restoreId, action }`, entre `restoreBackup` (repõe a cópia, com as mesmas conferências, e só libera a pasta depois de confirmada) e `acceptCurrent` (aceita os arquivos como estão, sem escrever nada). As duas deixam `status: "failed"` com a escolha em `recoveredBy` e mantêm a ref da cópia. Se a pasta está inacessível, o agente pode ser movido para outro lugar mesmo assim.
+
+O que a restauração **não** faz: não mexe no índice (o que estava staged continua staged, e o `git status` passa a mostrar a diferença entre o índice e os arquivos), no `HEAD` nem na branch; não volta a conversa do CLI, nem turnos, itens ou checkpoints (o histórico fica como estava, e a conversa do agente continua dela); não toca nos arquivos ignorados; não restaura o staging de um ponto.
+
+**Reinício.** Ao abrir o estado, uma restauração `applying` vira `interrupted` (os arquivos podem estar pela metade), e um ponto `pending` vira `unavailable` (o disco de agora não é o do turno), mantendo o outro ponto se ele estava pronto. Abrir de novo não muda nada.
+
 ## Estado e eventos
 
-Tudo o que o motor sabe são registros de doze tipos:
+Tudo o que o motor sabe são registros de treze tipos:
 
 | Tipo | O que é | Estados |
 |---|---|---|
@@ -757,7 +791,8 @@ Tudo o que o motor sabe são registros de doze tipos:
 | `schedule` | Uma mensagem agendada (veja [Agendamentos](#agendamentos)). | `enabled`, `lastStatus`, `removed` |
 | `models` | Os modelos que o CLI de um tipo de adaptador oferece (veja [Modelos](#modelos)). | trocado quando a lista muda |
 | `project` | Uma pasta cadastrada (veja [Projetos](#projetos-worktrees-e-checkpoints)). | `removed` |
-| `worktree` | Um checkout que o motor criou para um agente. | `creating` → `ready` ou `failed`; `removing` → `removed` |
+| `worktree` | Um checkout que o motor criou para um agente, com a última restauração de arquivos (`restore`). | `creating` → `ready` ou `failed`; `removing` → `removed` |
+| `checkpoint` | Os arquivos de um worktree antes e depois de um turno (veja [Checkpoints](#checkpoints)). | cada ponto: `pending` → `ready` ou `unavailable` |
 
 - **Evento:** cada mudança gera `{ seq, ts, type, record }` com o registro inteiro depois da mudança, gravado na mesma transação. Aplicar o mesmo evento duas vezes não causa dano.
 - **Ordem:** `seq` cresce de um em um no motor inteiro, inclusive entre reinícios, e os ouvintes (`engine.on`) recebem nessa ordem.
@@ -866,6 +901,8 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 | `turn.continue { agent? }` | Continua o último turno que um reinício cortou, de um agente ou de todos. A resposta é `{ messageIds }`. Veja [Continuação](#continuação-depois-de-um-reinício). |
 | `project.add { root, title?, setup? }` / `project.update { id, title?, setup? }` / `project.remove { id }` | Cadastro de projetos; a resposta é `{ project }`. Veja [Projetos](#projetos-worktrees-e-checkpoints). |
 | `worktree.create { id, projectId, baseRef?, branch?, runSetup? }` / `worktree.remove { id }` | Worktrees gerenciados; a resposta é `{ worktree }`, quando a operação termina. |
+| `checkpoint.diff { turnId }` | O que um turno mudou no worktree: `{ diff: { patch, truncated } }`. Não é lembrado pelo `commandId`. Veja [Checkpoints](#checkpoints). |
+| `checkpoint.restore { turnId, point, id, expectedRestoreId }` / `checkpoint.recover { worktreeId, restoreId, action }` | Restauração dos arquivos de um ponto, e a saída de uma restauração interrompida; a resposta é `{ worktree }`. |
 | `agent.moveWorkspace { name, expected, target }` | Move um agente de pasta ou de lugar cadastrado; a resposta é `{ agent }`. |
 | `models.refresh { adapter }` | Sobe o CLI do adaptador que o servidor conhece por esse nome só para ler os modelos, grava o catálogo e responde `{ models }`. Adaptador desconhecido, sem `listModels`, ou CLI que falha: `rejected`. Veja [Modelos](#modelos). |
 
@@ -978,6 +1015,7 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 | `agentRecord(nome)` | O registro de um agente, no motor, removido ou de uma execução anterior. |
 | `addProject(...)` / `updateProject(id, ...)` / `removeProject(id)` / `moveAgentWorkspace(nome, esperado, destino)` | Projetos e a pasta dos agentes (veja [Projetos](#projetos-worktrees-e-checkpoints)); lançam erro (ou rejeitam) com o motivo quando recusam. |
 | `createWorktree({ id, projectId, baseRef?, branch?, runSetup? })` / `removeWorktree(id)` | Worktrees gerenciados; resolvem com o registro quando a operação termina. |
+| `diffCheckpoint(turnId)` / `restoreCheckpoint({ turnId, point, id, expectedRestoreId })` / `recoverCheckpointRestore({ worktreeId, restoreId, action })` | Checkpoints (veja [Checkpoints](#checkpoints)); rejeitam com o motivo quando recusam. |
 | `on(ouvinte)` | Recebe os eventos, em ordem, depois da operação que os causou; devolve a função que cancela. |
 | `onDelta(ouvinte)` | Recebe os pedaços de texto; devolve a função que cancela. |
 | `snapshot()` / `eventsAfter(seq)` / `pruneEvents(n)` | Estado, eventos perdidos e poda do log. |
@@ -1003,6 +1041,7 @@ O Node 24 roda os `.ts` da fonte sem build; o `dist/` existe só para o pacote, 
 |---|---|
 | `src/engine.ts` | O núcleo: filas, turnos, pedidos, recuperação. |
 | `src/store.ts` | Registros e log de eventos em SQLite. |
+| `src/git.ts`, `src/paths.ts` | Processos do host (Git e setup) e a comparação de caminhos e a conferência de uma restauração. |
 | `src/bridge.ts` | Servidor MCP local com `ask`, `send`, `list_agents`, `delegate`, `task_status`, `task_cancel`, `list_models`, `request_secret`, `submit_output`, `schedule_message`, `list_schedules` e `cancel_schedule`. |
 | `src/models.ts` | Limpeza do catálogo de modelos e a conferência de `modelKnown` e `effortKnown`. |
 | `src/schema.ts` | O validador de JSON Schema da saída estruturada. |

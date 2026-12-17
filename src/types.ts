@@ -556,6 +556,56 @@ export interface WorktreeRecord {
   status: 'creating' | 'ready' | 'removing' | 'removed' | 'failed';
   /** Why it failed, in a line: never the output of a script. */
   error?: string;
+  /**
+   * The last restore of a checkpoint in it (`checkpoint.restore`):
+   * - applying: under way; the files may be changing.
+   * - completed: its files are those of the target, as checked.
+   * - failed: not done, and the files are as they were before it (put back
+   *   from `backup` if it had begun writing), or a recovery released it.
+   * - interrupted: not done, and the files could not be confirmed as either;
+   *   no turn runs in it and no agent moves to it until `checkpoint.recover`.
+   */
+  restore?: {
+    id: string;
+    status: 'applying' | 'completed' | 'failed' | 'interrupted';
+    target: { turnId: number; point: 'before' | 'after' };
+    /** The capture of the files as they were just before it wrote anything. */
+    backup?: { ref: string; commit: string };
+    /** How an interrupted one was resolved. */
+    recoveredBy?: 'restoreBackup' | 'acceptCurrent';
+    error?: string;
+  };
+}
+
+/**
+ * A capture of the files of a worktree: pending while it is to be made, ready
+ * with the commit that holds it (kept by `ref`, never on a branch), or
+ * unavailable, saying why.
+ */
+export type SnapshotPoint =
+  | { status: 'pending' }
+  | { status: 'ready'; ref: string; commit: string; at: number }
+  | { status: 'unavailable'; reason: string };
+
+/**
+ * The files of a worktree around one turn of the agent in it: as they were just
+ * before the CLI got the message, and once it was done. Keyed by `id`, the
+ * turn's id.
+ */
+export interface CheckpointRecord {
+  /** `TurnRecord.id`. */
+  id: number;
+  agent: string;
+  worktreeId: string;
+  before: SnapshotPoint;
+  after: SnapshotPoint;
+}
+
+/** What a turn changed, as `git diff` writes it. */
+export interface CheckpointDiff {
+  patch: string;
+  /** The patch was cut at the limit (1 MiB). */
+  truncated: boolean;
 }
 
 /**
@@ -1170,7 +1220,8 @@ export type RecordChange =
   | { type: 'task'; record: TaskRecord }
   | { type: 'schedule'; record: ScheduleRecord }
   | { type: 'project'; record: ProjectRecord }
-  | { type: 'worktree'; record: WorktreeRecord };
+  | { type: 'worktree'; record: WorktreeRecord }
+  | { type: 'checkpoint'; record: CheckpointRecord };
 
 /**
  * Every event carries the full record after the change, so applying one twice,
@@ -1196,6 +1247,8 @@ export interface Snapshot {
   projects?: ProjectRecord[];
   /** Absent from an engine before 0.18.0; this one always sends it. */
   worktrees?: WorktreeRecord[];
+  /** Absent from an engine before 0.18.0; this one always sends it. */
+  checkpoints?: CheckpointRecord[];
 }
 
 /** What an `ask` rejects with when the other agent's turn gave no answer. */

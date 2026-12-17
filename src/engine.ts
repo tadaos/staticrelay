@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { canonicalDir, canonicalOrAbsolute, isFolder, samePath, within } from './paths.ts';
+import { canonicalDir, canonicalOrAbsolute, isFolder, restoreConflict, samePath, within } from './paths.ts';
 import { failureOf as hostFailure, gitSync, GIT_TIMEOUT_MS, listedWorktrees, runGit, runHost, type GitOptions, type HostProcess, type RunResult } from './git.ts';
 import { startBridge, type Bridge, type BridgeCaller, type DelegateRequest } from './bridge.ts';
 import { checkMaxChars, contextBlock, DEFAULT_CONTEXT_CHARS, transcript } from './context.ts';
@@ -48,6 +49,9 @@ import {
   type ProjectRecord,
   type SetupCommand,
   type WorktreeRecord,
+  type CheckpointRecord,
+  type CheckpointDiff,
+  type SnapshotPoint,
   type AgentSession,
   type AgentStatus,
   type BackgroundTask,
@@ -363,6 +367,8 @@ interface CurrentTurn {
   abandon(reason: string): void;
   /** Marks its record as asked to stop, and gives what stores that; undefined if it already was. */
   stopping(): RecordChange | undefined;
+  /** The captures of the files around it, for an agent in a worktree: in the worktree it had as the turn began. */
+  checkpoint?: CheckpointRecord;
 }
 
 /** What `dispatch` tells of a message of the user. */
@@ -554,6 +560,18 @@ function checkGitName(value: unknown, what: string): string {
   if (text.length > 1024 || /[\u0000-\u001f\u007f]/.test(text)) throw new Error(`${what} must be a name of at most 1024 characters, on one line`);
   return text;
 }
+
+/** How long a capture of the files of a worktree may take, all its calls to Git together. */
+const CAPTURE_MS = 120_000;
+/** The most a patch of `diffCheckpoint` holds; past it, it is cut. */
+const MAX_PATCH_BYTES = 1024 * 1024;
+/** Who the commits of captures are by: the engine, never the user. */
+const RELAY_IDENTITY = {
+  GIT_AUTHOR_NAME: 'staticRelay',
+  GIT_AUTHOR_EMAIL: 'staticrelay@localhost',
+  GIT_COMMITTER_NAME: 'staticRelay',
+  GIT_COMMITTER_EMAIL: 'staticrelay@localhost',
+};
 
 /** A path as a key of a lock: without case where the file system ignores it. */
 const keyOf = (path: string): string => (process.platform === 'win32' ? path.toLowerCase() : path);
@@ -1225,8 +1243,12 @@ export class Engine {
   private readonly probeStops = new Set<AbortController>();
   /** Every project, by id: those taken out too, as records. */
   private readonly projects = new Map<string, ProjectRecord>();
-  /** Names of the agents (in the engine or only in the state) whose move is under way: see `moveAgentWorkspace`. */
-  private readonly moves = new Set<string>();
+  /**
+   * Agents (in the engine or only in the state) held by an operation on their
+   * place, by name, with what it is ("moving to another folder"): they take no
+   * message and no change of session, and their queue does not start.
+   */
+  private readonly reserved = new Map<string, string>();
   /** Every worktree, by id: those removed too, as records. */
   private readonly worktrees = new Map<string, WorktreeRecord>();
   /** The making or removal of a worktree under way, by id, with what was asked: a repeat shares it. */
@@ -1603,6 +1625,7 @@ export class Engine {
       ...tasks.map((record) => ({ type: 'task' as const, record })),
       ...this.backfill(allAgents, allMessages),
       ...this.recoverWorktrees(),
+      ...this.recoverCheckpoints(),
     );
     return { turns, requests, messages, tasks };
   }
@@ -1618,6 +1641,10 @@ export class Engine {
     const changes: RecordChange[] = [];
     for (const record of this.worktrees.values()) {
       let next: WorktreeRecord | undefined;
+      if (record.restore?.status === 'applying') {
+        // Its files may be half written: no turn runs in it until the host says how to go on.
+        next = { ...record, restore: { ...record.restore, status: 'interrupted', error: 'a restart cut the restore short' } };
+      }
       if (record.status === 'creating') {
         next = { ...record, status: 'failed', error: 'a restart cut its making short; look at its folder, then remove it' };
       } else if (record.status === 'removing') {
@@ -1628,6 +1655,25 @@ export class Engine {
       if (next) changes.push(this.putWorktree(next));
     }
     return changes;
+  }
+
+  /**
+   * Captures a crash cut short are unavailable: the files of now are not those of
+   * the turn. A point already made stays.
+   */
+  private recoverCheckpoints(): RecordChange[] {
+    const cut = { status: 'unavailable' as const, reason: 'a restart cut the capture short' };
+    return this.store
+      .all<CheckpointRecord>('checkpoint')
+      .filter((record) => record.before.status === 'pending' || record.after.status === 'pending')
+      .map((record) => ({
+        type: 'checkpoint' as const,
+        record: {
+          ...record,
+          before: record.before.status === 'pending' ? cut : record.before,
+          after: record.after.status === 'pending' ? cut : record.after,
+        },
+      }));
   }
 
   /**
@@ -1831,6 +1877,7 @@ export class Engine {
       schedules: this.store.all('schedule'),
       projects: this.store.all('project'),
       worktrees: this.store.all('worktree'),
+      checkpoints: this.store.all('checkpoint'),
     };
   }
 
@@ -2198,7 +2245,7 @@ export class Engine {
     contextFrom?: ContextRef,
   ): RecordChange[] {
     this.checkName(spec.name);
-    if (this.moves.has(spec.name)) throw new Error(`${spec.name} is moving to another folder; add it once that is done`);
+    if (this.reserved.has(spec.name)) throw new Error(`${spec.name} is ${this.reserved.get(spec.name)}; add it once that is done`);
     checkModes(spec);
     checkAutoCompact(spec.autoCompact);
     if (spec.sessionId !== undefined) checkText(spec.sessionId, 'sessionId');
@@ -2501,7 +2548,7 @@ export class Engine {
     checkText(name, 'name');
     const from = checkPlace(expected, 'expected');
     const to = checkPlace(target, 'target');
-    if (this.moves.has(name)) throw new Error(`${name} is already moving`);
+    if (this.reserved.has(name)) throw new Error(`${name} is already ${this.reserved.get(name)}`);
     const agent = this.agents.get(name);
     const record = agent?.record ?? this.agentRecord(name);
     if (!record) throw new Error(`unknown agent ${shown(name)}`);
@@ -2511,7 +2558,7 @@ export class Engine {
     const folder = this.folderNow(record);
     const moved = !samePath(folder, destination.cwd);
     if (!moved && sameWorkspace(record.workspace, destination.workspace)) return { ...record };
-    this.moves.add(name);
+    this.reserved.set(name, 'moving to another folder');
     this.running++;
     try {
       if (moved) {
@@ -2562,7 +2609,7 @@ export class Engine {
       this.saved(attempts);
       return { ...next };
     } finally {
-      this.moves.delete(name);
+      this.reserved.delete(name);
       this.running--;
       if (agent && this.agents.get(name) === agent) this.pump(agent);
       this.wakeIfIdle();
@@ -2624,6 +2671,9 @@ export class Engine {
       }
       const holder = this.holderOf(worktree.id, name);
       if (holder !== undefined) throw new Error(`${holder} works in worktree ${worktree.id}; a worktree has one agent at a time`);
+      if (worktree.restore?.status === 'interrupted' || worktree.restore?.status === 'applying') {
+        throw new Error(`restore ${worktree.restore.id} of worktree ${worktree.id} is ${worktree.restore.status}; resolve it with checkpoint.recover first`);
+      }
       if (!isFolder(worktree.path)) throw new Error(`the folder of worktree ${worktree.id} (${worktree.path}) is missing`);
       return { cwd: worktree.path, workspace: { projectId: project.id, worktreeId: worktree.id } };
     }
@@ -2653,6 +2703,9 @@ export class Engine {
     const record = this.worktrees.get(id);
     if (!record) return `unknown worktree ${shown(id)}`;
     if (record.status !== 'ready') return `worktree ${id} is ${record.status}${record.error ? ` (${record.error})` : ''}`;
+    if (record.restore?.status === 'interrupted' || record.restore?.status === 'applying') {
+      return `restore ${record.restore.id} of worktree ${id} is ${record.restore.status}; resolve it with checkpoint.recover first`;
+    }
     if (!isFolder(record.path)) return `the folder of worktree ${id} (${record.path}) is missing; move the agent elsewhere with agent.moveWorkspace`;
     let said: RunResult;
     try {
@@ -2829,7 +2882,7 @@ export class Engine {
     if (!record) throw new Error(`unknown worktree ${shown(given)}`);
     const under = this.worktreeOps.get(id);
     if (under?.asked === 'remove') return under.done;
-    if (under) throw new Error(`worktree ${id} is being made; remove it once that is over`);
+    if (under) throw new Error(`worktree ${id} is busy with another operation (being made, or its files restored); remove it once that is over`);
     if (record.status === 'removed') return Promise.resolve({ ...record });
     const holder = this.holderOf(id);
     if (holder !== undefined) throw new Error(`${holder} works in worktree ${id}; move it elsewhere first (agent.moveWorkspace), a removed agent too`);
@@ -2918,6 +2971,491 @@ export class Engine {
       return `the folder of worktree ${record.id} is not a checkout of the repository it was made in`;
     }
     return undefined;
+  }
+
+  /** The checkpoint of turn `id`, as stored. */
+  private checkpointOf(id: number): CheckpointRecord | undefined {
+    return this.store.get<CheckpointRecord>('checkpoint', String(id));
+  }
+
+  /**
+   * The files of `worktree` as they are now: the tracked ones and the untracked
+   * ones Git does not ignore, as Git represents them, put in a tree through an
+   * index of its own (a copy of the checkout's, in a folder outside it, thrown
+   * away after); with `keep`, also in a commit of the engine's own identity
+   * that `keep.ref` is made to name (only if it names nothing yet). The
+   * checkout's index, `HEAD` and branches are never touched. Throws, saying
+   * why, when the files cannot be captured: the checkout is not the one made,
+   * it is sparse, its index has conflicts, or it holds a nested repository.
+   */
+  private async snapshotFiles(worktree: WorktreeRecord, keep?: { ref: string; message: string }): Promise<{ tree: string; commit?: string }> {
+    const deadline = Date.now() + CAPTURE_MS;
+    const run = (args: string[], options: GitOptions = {}) =>
+      this.git(worktree.path, args, { ...options, timeoutMs: Math.max(1, deadline - Date.now()) });
+    const ok = async (what: string, args: string[], options: GitOptions = {}) => {
+      const result = await run(args, options);
+      if (result.code !== 0) throw new Error(hostFailure(what, result, CAPTURE_MS));
+      return result.stdout.toString('utf8');
+    };
+    const problem = await this.checkoutProblem(worktree);
+    if (problem) throw new Error(problem);
+    if ((await run(['config', '--bool', 'core.sparseCheckout'])).stdout.toString('utf8').trim() === 'true') {
+      throw new Error('the checkout is sparse, which captures do not cover');
+    }
+    if ((await ok('git ls-files', ['ls-files', '-u', '-z'])).length > 0) throw new Error('its index has conflicts');
+    const checkoutIndex = (await ok('git rev-parse', ['rev-parse', '--path-format=absolute', '--git-path', 'index'])).trim();
+    const dir = mkdtempSync(join(tmpdir(), 'strelay-index-'));
+    try {
+      const index = join(dir, 'index');
+      if (existsSync(checkoutIndex)) copyFileSync(checkoutIndex, index);
+      await ok('git add', ['add', '-A'], { indexFile: index });
+      const staged = await ok('git ls-files', ['ls-files', '-s', '-z'], { indexFile: index, maxOutput: 64 * 1024 * 1024 });
+      if (/(^|\0)160000 /.test(staged)) throw new Error('it holds a nested repository or a submodule, which captures do not cover');
+      const tree = (await ok('git write-tree', ['write-tree'], { indexFile: index })).trim();
+      if (!keep) return { tree };
+      const commit = (await ok('git commit-tree', ['commit-tree', '--no-gpg-sign', tree, '-m', keep.message], { env: RELAY_IDENTITY })).trim();
+      // Made only if it names nothing yet: a ref of an earlier run is never taken for this one.
+      await ok('git update-ref', ['update-ref', keep.ref, commit, ''], {});
+      return { tree, commit };
+    } finally {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // A temporary folder: the system takes it.
+      }
+    }
+  }
+
+  /**
+   * A point of turn checkpoint `record`, captured now, under the worktree's lock:
+   * ready, or unavailable saying why (an error or a time limit of the capture
+   * never fails the turn).
+   */
+  private async capturePoint(record: CheckpointRecord, point: 'before' | 'after'): Promise<SnapshotPoint> {
+    const worktree = this.worktrees.get(record.worktreeId);
+    if (!worktree) return { status: 'unavailable', reason: `worktree ${record.worktreeId} is unknown` };
+    const ref = `refs/staticrelay/checkpoints/${this.store.stateId}/${worktree.id}/${record.id}/${point}`;
+    try {
+      return await this.exclusive(`tree:${worktree.id}`, async () => {
+        const now = this.worktrees.get(worktree.id)!;
+        if (now.status !== 'ready') throw new Error(`worktree ${now.id} is ${now.status}`);
+        const { commit } = await this.snapshotFiles(now, { ref, message: `staticRelay checkpoint: ${record.agent}, turn ${record.id}, ${point}` });
+        return { status: 'ready' as const, ref, commit: commit!, at: Date.now() };
+      });
+    } catch (error) {
+      return { status: 'unavailable', reason: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  /**
+   * What turn `turnId` changed in its worktree: `git diff` between its two
+   * captures, in the repository the worktree was made in (also once it is
+   * removed), with colors, external diffs and text conversion off, cut at
+   * 1 MiB. Rejects when a point is not ready, or its ref is gone or names
+   * another commit.
+   */
+  diffCheckpoint(turnId: number): Promise<CheckpointDiff> {
+    try {
+      return this.answer(this.readDiff(turnId));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  private async readDiff(turnId: number): Promise<CheckpointDiff> {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    if (!Number.isInteger(turnId)) throw new Error('turnId must be the id of a turn');
+    const record = this.checkpointOf(turnId);
+    if (!record) throw new Error(`turn ${shown(turnId)} has no checkpoint`);
+    const worktree = this.worktrees.get(record.worktreeId);
+    if (!worktree) throw new Error(`worktree ${record.worktreeId} is unknown`);
+    const points = [record.before, record.after].map((point, i) => {
+      const name = i === 0 ? 'before' : 'after';
+      if (point.status !== 'ready') throw new Error(`the "${name}" point of turn ${turnId} is ${point.status}${point.status === 'unavailable' ? `: ${point.reason}` : ''}`);
+      return point;
+    });
+    this.running++;
+    try {
+      for (const point of points) await this.checkRef(worktree, point.ref, point.commit);
+      if (points[0]!.commit === points[1]!.commit) return { patch: '', truncated: false };
+      const result = await this.git(worktree.gitCommonDir, [
+        '--git-dir',
+        worktree.gitCommonDir,
+        'diff',
+        '--no-color',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--src-prefix=a/',
+        '--dst-prefix=b/',
+        points[0]!.commit,
+        points[1]!.commit,
+      ], { maxOutput: MAX_PATCH_BYTES });
+      if (result.code !== 0 && !result.truncated) throw new Error(hostFailure('git diff', result, GIT_TIMEOUT_MS));
+      // Never half a character at the cut: a decoder in stream mode keeps an incomplete one back.
+      const patch = new TextDecoder().decode(result.stdout, { stream: result.truncated });
+      return { patch, truncated: result.truncated };
+    } finally {
+      this.running--;
+      this.wakeIfIdle();
+    }
+  }
+
+  /** Throws unless `ref` names `commit` in the repository of `worktree`. */
+  private async checkRef(worktree: WorktreeRecord, ref: string, commit: string): Promise<void> {
+    if (!existsSync(worktree.gitCommonDir)) throw new Error(`the repository of worktree ${worktree.id} (${worktree.gitCommonDir}) is gone`);
+    const said = await this.git(worktree.gitCommonDir, ['--git-dir', worktree.gitCommonDir, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+    if (said.code !== 0) throw new Error(`ref ${ref} is gone`);
+    const named = said.stdout.toString('utf8').trim();
+    if (named !== commit) throw new Error(`ref ${ref} was changed: it names ${named}, not ${commit}`);
+  }
+
+  /**
+   * Puts the files of the worktree of turn `turnId` back as they were at its
+   * `point`. `id` is a UUID of this attempt; `expectedRestoreId`, the
+   * `restore.id` the caller last saw on the worktree (null for none): a request
+   * made before another restore came is refused. Only in a `ready` worktree,
+   * whose agent has no turn, no message waiting and no capture under way; its
+   * idle process is closed and seen gone first. Before writing, the files as
+   * they are go to a backup capture of their own; the paths are checked; then
+   * only the files that differ are written (or deleted), through an index of
+   * the engine's, and the result is checked against the point. On a failure the
+   * backup is put back; if that cannot be confirmed either, the restore is
+   * `interrupted` and the worktree takes no turn until `recoverCheckpointRestore`.
+   * Resolves with the worktree once its files are checked; rejects saying why.
+   */
+  restoreCheckpoint(input: { turnId: number; point: 'before' | 'after'; id: string; expectedRestoreId: string | null }): Promise<WorktreeRecord> {
+    try {
+      return this.answer(this.startRestore(input));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  private startRestore(input: { turnId: number; point: 'before' | 'after'; id: string; expectedRestoreId: string | null }): Promise<WorktreeRecord> {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    if (typeof input !== 'object' || input === null) throw new Error('restoreCheckpoint needs { turnId, point, id, expectedRestoreId }');
+    const extra = Object.keys(input).find((key) => !['turnId', 'point', 'id', 'expectedRestoreId'].includes(key));
+    if (extra !== undefined) throw new Error(`unknown field ${shown(extra)}`);
+    const { turnId, point } = input;
+    if (!Number.isInteger(turnId)) throw new Error('turnId must be the id of a turn');
+    if (point !== 'before' && point !== 'after') throw new Error('point must be "before" or "after"');
+    const id = checkText(input.id, 'id').toLowerCase();
+    if (!UUID.test(id)) throw new Error('id must be a UUID');
+    const expected = input.expectedRestoreId;
+    if (expected !== null && typeof expected !== 'string') {
+      throw new Error('expectedRestoreId must be the id of the last restore seen on the worktree, or null for none');
+    }
+    const record = this.checkpointOf(turnId);
+    if (!record) throw new Error(`turn ${turnId} has no checkpoint`);
+    const target = record[point];
+    if (target.status !== 'ready') throw new Error(`the "${point}" point of turn ${turnId} is ${target.status}${target.status === 'unavailable' ? `: ${target.reason}` : ''}`);
+    const worktree = this.worktrees.get(record.worktreeId);
+    if (!worktree) throw new Error(`worktree ${record.worktreeId} is unknown`);
+    const asked = JSON.stringify(['restore', turnId, point]);
+    const under = this.worktreeOps.get(worktree.id);
+    if (worktree.restore?.id === id || under?.asked === `${asked}:${id}`) {
+      if (worktree.restore && (worktree.restore.target.turnId !== turnId || worktree.restore.target.point !== point)) {
+        throw new Error(`restore ${id} was asked for another point; use a new id`);
+      }
+      if (under?.asked === `${asked}:${id}`) return under.done;
+      return Promise.resolve({ ...worktree });
+    }
+    if (under) throw new Error(`worktree ${worktree.id} is busy with another operation`);
+    this.checkRestorable(worktree, expected);
+    const holder = this.holderOf(worktree.id);
+    const agent = holder === undefined ? undefined : this.agents.get(holder);
+    if (holder !== undefined && this.reserved.has(holder)) throw new Error(`${holder} is ${this.reserved.get(holder)}`);
+    if (agent) this.checkStill(agent);
+    const done = this.applyRestore(worktree.id, holder, { id, turnId, point, commit: target.commit, ref: target.ref }, expected);
+    this.worktreeOps.set(worktree.id, { asked: `${asked}:${id}`, done });
+    void done.catch(() => {}).finally(() => {
+      if (this.worktreeOps.get(worktree.id)?.done === done) this.worktreeOps.delete(worktree.id);
+    });
+    return done;
+  }
+
+  /** Throws when `worktree` cannot take a restore now, `expected` being the last restore the caller saw. */
+  private checkRestorable(worktree: WorktreeRecord, expected: string | null): void {
+    if (worktree.status !== 'ready') throw new Error(`worktree ${worktree.id} is ${worktree.status}; files are restored only in a ready one`);
+    const last = worktree.restore?.id ?? null;
+    if (last !== expected) throw new Error(`another restore came first (${last ?? 'none'}, not ${expected ?? 'none'}); look at the worktree again`);
+    const status = worktree.restore?.status;
+    if (status === 'applying' || status === 'interrupted') {
+      throw new Error(`restore ${worktree.restore!.id} of worktree ${worktree.id} is ${status}; resolve it with checkpoint.recover first`);
+    }
+  }
+
+  /**
+   * Holds agent `name` (the one in the worktree) for an operation on its files:
+   * its idle process is closed, and every process of the engine that worked in
+   * the folder is seen gone. Returns what lets it go.
+   */
+  private async holdForFiles(worktree: WorktreeRecord, name: string | undefined, what: string): Promise<() => void> {
+    if (name !== undefined) this.reserved.set(name, what);
+    const release = () => {
+      if (name === undefined || this.reserved.get(name) !== what) return;
+      this.reserved.delete(name);
+      const agent = this.agents.get(name);
+      if (agent) this.pump(agent);
+    };
+    try {
+      const agent = name === undefined ? undefined : this.agents.get(name);
+      if (agent?.session) {
+        this.batch(() => {
+          agent.record = withoutMcpStatus(agent.record);
+          this.closeSession(agent);
+          this.commit({ type: 'agent', record: agent.record });
+        });
+      }
+      for (const entry of [...this.unexited]) {
+        if (entry.cwd === undefined || !within(canonicalOrAbsolute(entry.cwd), canonicalOrAbsolute(worktree.path))) continue;
+        if (!(await this.awaitGone(entry))) throw new Error(`a process that worked in worktree ${worktree.id} did not end, even killed; nothing was written`);
+      }
+      return release;
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+
+  private async applyRestore(
+    worktreeId: string,
+    holder: string | undefined,
+    target: { id: string; turnId: number; point: 'before' | 'after'; commit: string; ref: string },
+    expected: string | null,
+  ): Promise<WorktreeRecord> {
+    this.running++;
+    let release: (() => void) | undefined;
+    try {
+      release = await this.holdForFiles(this.worktrees.get(worktreeId)!, holder, 'having the files of its worktree restored');
+      return await this.exclusive(`tree:${worktreeId}`, async () => {
+        if (this.stopped) throw new Error(this.stoppedReason());
+        const worktree = this.worktrees.get(worktreeId)!;
+        this.checkRestorable(worktree, expected);
+        if (this.holderOf(worktreeId) !== holder) throw new Error(`the agent of worktree ${worktreeId} changed meanwhile; nothing was written`);
+        const agent = holder === undefined ? undefined : this.agents.get(holder);
+        if (agent) this.checkStill(agent);
+        const problem = await this.checkoutProblem(worktree);
+        if (problem) throw new Error(`${problem}; nothing was written`);
+        await this.checkRef(worktree, target.ref, target.commit);
+        const targetTree = await this.treeOf(worktree, target.commit);
+        // The intent first, then the backup and its ref with it, all before the first write.
+        let restore: NonNullable<WorktreeRecord['restore']> = { id: target.id, status: 'applying', target: { turnId: target.turnId, point: target.point } };
+        const store = (next: typeof restore) => {
+          restore = next;
+          this.commit(this.putWorktree({ ...this.worktrees.get(worktreeId)!, restore }));
+        };
+        const attempts = this.attempts;
+        store(restore);
+        this.saved(attempts);
+        const backupRef = `refs/staticrelay/backups/${this.store.stateId}/${worktreeId}/${target.id}`;
+        let backup: { tree: string; commit: string };
+        try {
+          const taken = await this.snapshotFiles(worktree, { ref: backupRef, message: `staticRelay backup before restore ${target.id}` });
+          backup = { tree: taken.tree, commit: taken.commit! };
+        } catch (error) {
+          const why = `the files could not be captured before the restore: ${error instanceof Error ? error.message : String(error)}`;
+          store({ ...restore, status: 'failed', error: why });
+          throw new Error(`${why}; nothing was written`);
+        }
+        store({ ...restore, backup: { ref: backupRef, commit: backup.commit } });
+        this.saved(attempts);
+        if (backup.tree === targetTree) {
+          store({ ...restore, status: 'completed' });
+          return { ...this.worktrees.get(worktreeId)! };
+        }
+        const changes = await this.changedPaths(worktree, backup.commit, target.commit);
+        const conflict = restoreConflict(worktree.path, changes.written, changes.deleted);
+        if (conflict) {
+          store({ ...restore, status: 'failed', error: conflict });
+          throw new Error(`${conflict}; nothing was written`);
+        }
+        const failure = await this.putFiles(worktree, backup.commit, target.commit, [...changes.written, ...changes.deleted], targetTree);
+        if (!failure) {
+          store({ ...restore, status: 'completed' });
+          return { ...this.worktrees.get(worktreeId)! };
+        }
+        // Half done: the files as they were go back, and only a check of them lets the folder go.
+        const back = await this.putBack(worktree, backup);
+        if (back === undefined) {
+          store({ ...restore, status: 'failed', error: `${failure}; the files were put back as they were` });
+          throw new Error(`${failure}; the files were put back as they were`);
+        }
+        store({ ...restore, status: 'interrupted', error: `${failure}; putting the files back failed too: ${back}` });
+        throw new Error(`${failure}; putting the files back failed too (${back}): the worktree takes no turn until the restore is resolved with checkpoint.recover`);
+      });
+    } finally {
+      release?.();
+      this.running--;
+      this.wakeIfIdle();
+    }
+  }
+
+  /** The tree of `commit` in the repository of `worktree`. */
+  private async treeOf(worktree: WorktreeRecord, commit: string): Promise<string> {
+    const said = await this.git(worktree.path, ['rev-parse', '--verify', '--quiet', `${commit}^{tree}`]);
+    if (said.code !== 0) throw new Error(`commit ${commit} is not in the repository of worktree ${worktree.id}`);
+    return said.stdout.toString('utf8').trim();
+  }
+
+  /** The paths whose files differ from `from` to `to` (commits or trees): those `to` has, and those it lacks. */
+  private async changedPaths(worktree: WorktreeRecord, from: string, to: string): Promise<{ written: string[]; deleted: string[] }> {
+    const said = await this.git(worktree.path, ['diff-tree', '-r', '-z', '--no-renames', '--name-status', from, to]);
+    if (said.code !== 0) throw new Error(hostFailure('git diff-tree', said, GIT_TIMEOUT_MS));
+    const fields = said.stdout.toString('utf8').split('\0');
+    const written: string[] = [];
+    const deleted: string[] = [];
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      const status = fields[i]!;
+      const path = fields[i + 1]!;
+      if (status.startsWith('D')) deleted.push(path);
+      else written.push(path);
+    }
+    return { written, deleted };
+  }
+
+  /**
+   * Makes the files at `paths` of `worktree` those of `to`, from a state that is
+   * `from` (a commit or tree): `git restore --worktree --no-overlay` through an
+   * index of the engine's that holds `from`, so that a path `to` lacks is
+   * deleted. Then checks the files against `expectedTree`. Returns why it failed;
+   * undefined when the files are as expected.
+   */
+  private async putFiles(worktree: WorktreeRecord, from: string, to: string, paths: string[], expectedTree: string): Promise<string | undefined> {
+    const dir = mkdtempSync(join(tmpdir(), 'strelay-index-'));
+    try {
+      const index = join(dir, 'index');
+      const list = join(dir, 'paths');
+      const read = await this.git(worktree.path, ['read-tree', from], { indexFile: index });
+      if (read.code !== 0) return hostFailure('git read-tree', read, GIT_TIMEOUT_MS);
+      // A path under another one given is left out: the outer one covers it (a folder that becomes a file, say),
+      // and Git refuses the pair.
+      const given = new Set(paths);
+      const outer = paths.filter((path) => !path.split('/').some((_, i, parts) => i > 0 && given.has(parts.slice(0, i).join('/'))));
+      writeFileSync(list, outer.map((path) => `${path}\0`).join(''));
+      const restored = await this.git(
+        worktree.path,
+        ['restore', `--source=${to}`, '--worktree', '--no-overlay', `--pathspec-from-file=${list}`, '--pathspec-file-nul'],
+        { indexFile: index, env: { GIT_LITERAL_PATHSPECS: '1' } },
+      );
+      if (restored.code !== 0) return hostFailure('git restore', restored, GIT_TIMEOUT_MS);
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    } finally {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // A temporary folder: the system takes it.
+      }
+    }
+    // Only what is there now counts: the files are captured again and compared.
+    let now: string;
+    try {
+      now = (await this.snapshotFiles(worktree)).tree;
+    } catch (error) {
+      return `the files could not be checked: ${error instanceof Error ? error.message : String(error)}`;
+    }
+    return now === expectedTree ? undefined : 'the files written do not match the point';
+  }
+
+  /** Puts the files of `worktree` back as `backup` has them, checked. Returns why it could not; undefined when it did. */
+  private async putBack(worktree: WorktreeRecord, backup: { tree: string; commit: string }): Promise<string | undefined> {
+    try {
+      if (this.stopped) return this.stoppedReason();
+      const now = (await this.snapshotFiles(worktree)).tree;
+      if (now === backup.tree) return undefined;
+      const changes = await this.changedPaths(worktree, now, backup.commit);
+      return await this.putFiles(worktree, now, backup.commit, [...changes.written, ...changes.deleted], backup.tree);
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  /**
+   * Resolves the `interrupted` restore `restoreId` of worktree `worktreeId`:
+   * `restoreBackup` puts its files back as the backup has them (with the checks
+   * of a restore; the folder is let go only once they are confirmed),
+   * `acceptCurrent` takes them as they are, writing nothing. The choice is in
+   * `restore.recoveredBy`, and the backup ref stays. Resolves with the worktree.
+   */
+  recoverCheckpointRestore(input: { worktreeId: string; restoreId: string; action: 'restoreBackup' | 'acceptCurrent' }): Promise<WorktreeRecord> {
+    try {
+      return this.answer(this.startRecovery(input));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  private startRecovery(input: { worktreeId: string; restoreId: string; action: 'restoreBackup' | 'acceptCurrent' }): Promise<WorktreeRecord> {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    if (typeof input !== 'object' || input === null) throw new Error('recoverCheckpointRestore needs { worktreeId, restoreId, action }');
+    const extra = Object.keys(input).find((key) => !['worktreeId', 'restoreId', 'action'].includes(key));
+    if (extra !== undefined) throw new Error(`unknown field ${shown(extra)}`);
+    const worktreeId = checkText(input.worktreeId, 'worktreeId').toLowerCase();
+    const restoreId = checkText(input.restoreId, 'restoreId').toLowerCase();
+    const { action } = input;
+    if (action !== 'restoreBackup' && action !== 'acceptCurrent') throw new Error('action must be "restoreBackup" or "acceptCurrent"');
+    const worktree = this.worktrees.get(worktreeId);
+    if (!worktree) throw new Error(`unknown worktree ${shown(input.worktreeId)}`);
+    const restore = worktree.restore;
+    if (!restore || restore.id !== restoreId) throw new Error(`restore ${shown(input.restoreId)} is not the last one of worktree ${worktreeId}`);
+    if (restore.status !== 'interrupted') throw new Error(`restore ${restoreId} is ${restore.status}, not interrupted`);
+    if (this.worktreeOps.has(worktreeId)) throw new Error(`worktree ${worktreeId} is busy with another operation`);
+    if (action === 'acceptCurrent') {
+      const attempts = this.attempts;
+      const record: WorktreeRecord = { ...worktree, restore: { ...restore, status: 'failed', recoveredBy: 'acceptCurrent' } };
+      this.commit(this.putWorktree(record));
+      this.saved(attempts);
+      return Promise.resolve({ ...record });
+    }
+    if (!restore.backup) throw new Error(`restore ${restoreId} has no backup to put back; accept the files as they are`);
+    const holder = this.holderOf(worktreeId);
+    if (holder !== undefined && this.reserved.has(holder)) throw new Error(`${holder} is ${this.reserved.get(holder)}`);
+    const agent = holder === undefined ? undefined : this.agents.get(holder);
+    if (agent) this.checkStill(agent);
+    const done = this.recoverBackup(worktreeId, holder, restoreId, restore.backup);
+    this.worktreeOps.set(worktreeId, { asked: `recover:${restoreId}`, done });
+    void done.catch(() => {}).finally(() => {
+      if (this.worktreeOps.get(worktreeId)?.done === done) this.worktreeOps.delete(worktreeId);
+    });
+    return done;
+  }
+
+  private async recoverBackup(worktreeId: string, holder: string | undefined, restoreId: string, backup: { ref: string; commit: string }): Promise<WorktreeRecord> {
+    this.running++;
+    let release: (() => void) | undefined;
+    try {
+      release = await this.holdForFiles(this.worktrees.get(worktreeId)!, holder, 'having the files of its worktree put back');
+      return await this.exclusive(`tree:${worktreeId}`, async () => {
+        if (this.stopped) throw new Error(this.stoppedReason());
+        const worktree = this.worktrees.get(worktreeId)!;
+        const restore = worktree.restore!;
+        if (restore.id !== restoreId || restore.status !== 'interrupted') throw new Error(`restore ${restoreId} is no longer interrupted`);
+        const problem = await this.checkoutProblem(worktree);
+        if (problem) throw new Error(`${problem}; nothing was written`);
+        await this.checkRef(worktree, backup.ref, backup.commit);
+        const tree = await this.treeOf(worktree, backup.commit);
+        const now = (await this.snapshotFiles(worktree)).tree;
+        if (now !== tree) {
+          const changes = await this.changedPaths(worktree, now, backup.commit);
+          const conflict = restoreConflict(worktree.path, changes.written, changes.deleted);
+          if (conflict) throw new Error(`${conflict}; nothing was written`);
+          const failure = await this.putFiles(worktree, now, backup.commit, [...changes.written, ...changes.deleted], tree);
+          if (failure) {
+            const record: WorktreeRecord = { ...worktree, restore: { ...restore, error: `putting the backup back failed: ${failure}` } };
+            this.commit(this.putWorktree(record));
+            throw new Error(`${failure}; the restore stays interrupted`);
+          }
+        }
+        const record: WorktreeRecord = { ...worktree, restore: { ...restore, status: 'failed', recoveredBy: 'restoreBackup' } };
+        this.commit(this.putWorktree(record));
+        return { ...record };
+      });
+    } finally {
+      release?.();
+      this.running--;
+      this.wakeIfIdle();
+    }
   }
 
   /** Runs `run` once no other holder of `key` is running: one at a time, in the order they came. */
@@ -3111,10 +3649,23 @@ export class Engine {
       Engine.decide(current, { text: 'agent removed', isError: true }, false);
       const result = Engine.outcome(current, { text: 'agent removed', isError: true });
       const failure = failureOf(result);
-      this.commit({
-        type: 'turn',
-        record: { ...current.record(), status: turnStatus(failure), endedAt: Date.now(), text: result.text, failure },
-      });
+      // Its captures still to be made never will: the files may be changing with nobody to see the turn's end.
+      const unseen = { status: 'unavailable' as const, reason: `${name} was removed before the files were captured` };
+      if (current.checkpoint) {
+        const { before, after } = current.checkpoint;
+        current.checkpoint = {
+          ...current.checkpoint,
+          before: before.status === 'pending' ? unseen : before,
+          after: after.status === 'pending' ? unseen : after,
+        };
+      }
+      this.commit(
+        {
+          type: 'turn',
+          record: { ...current.record(), status: turnStatus(failure), endedAt: Date.now(), text: result.text, failure },
+        },
+        ...(current.checkpoint ? [{ type: 'checkpoint' as const, record: current.checkpoint }] : []),
+      );
       const task = current.message.task;
       if (task) {
         const ended = this.endTask(task, this.taskOutcome(name, result, failure));
@@ -3212,7 +3763,7 @@ export class Engine {
       }
     }
     if (!agent || agent.record.busy) return false;
-    if (this.moves.has(name)) throw new Error(`${name} is moving to another folder`);
+    if (this.reserved.has(name)) throw new Error(`${name} is ${this.reserved.get(name)}`);
     if (switching) return this.switchAdapter(agent, given, changes);
     const attempts = this.attempts;
     const previous = agent.spec.adapter;
@@ -5011,7 +5562,7 @@ export class Engine {
     if (this.turns + this.queued() >= this.options.maxTurns) {
       return `turn budget of this session (${this.options.maxTurns}) is exhausted; finish your work with what you have`;
     }
-    if (this.moves.has(to)) return `"${to}" is moving to another folder; try again once it is done`;
+    if (this.reserved.has(to)) return `"${to}" is ${this.reserved.get(to)}; try again once it is done`;
     if (kind === 'ask' && this.blockedOn(to, from)) {
       return `"${to}" is waiting for an answer from you (directly or through other agents), so it cannot take a question now. Put what you need to tell it in your final message, or use send`;
     }
@@ -5109,7 +5660,7 @@ export class Engine {
   private pump(agent: AgentState, gaveUp?: ProcessEntry): void {
     if (agent.busy || this.stopped || agent.record.held || this.agents.get(agent.spec.name) !== agent) return;
     // A move under way holds the queue: the move starts it again when it ends.
-    if (this.moves.has(agent.spec.name)) return;
+    if (this.reserved.has(agent.spec.name)) return;
     // Its turn to start comes once the running turn has said whether it took it.
     if (agent.inbox[0]?.steering) return;
     if (agent.inbox.length === 0) return;
@@ -5227,15 +5778,13 @@ export class Engine {
         res(result);
       };
     });
-    const timer = this.setTimer(
-      () =>
-        abandon({
-          text: `turn timed out after ${this.options.turnTimeoutMs} ms`,
-          isError: true,
-          failure: { kind: 'transport' },
-        }),
-      this.options.turnTimeoutMs,
-    );
+    const timedOut = () =>
+      abandon({
+        text: `turn timed out after ${this.options.turnTimeoutMs} ms`,
+        isError: true,
+        failure: { kind: 'transport' },
+      });
+    let timer = this.setTimer(timedOut, this.options.turnTimeoutMs);
 
     let result: TurnResult;
     // What an open that failed leaves for the write of the turn's end.
@@ -5327,6 +5876,17 @@ export class Engine {
       noted: new Set(),
       ...(message.record.outputSchema ? { schema: message.record.outputSchema } : {}),
       secrets: new Set(),
+      ...(agent.record.workspace?.worktreeId !== undefined
+        ? {
+            checkpoint: {
+              id: turn,
+              agent: spec.name,
+              worktreeId: agent.record.workspace.worktreeId,
+              before: { status: 'pending' as const },
+              after: { status: 'pending' as const },
+            },
+          }
+        : {}),
       setOutput: (value) => {
         if (over || !Engine.turnOpen(current)) return false;
         record.output = value;
@@ -5390,6 +5950,8 @@ export class Engine {
       { type: 'agent', record: agent.record },
       // The results it carries reach the agent now.
       ...this.deliveredChanges(message),
+      // In a worktree, the captures it is to have, stored with its start.
+      ...(current.checkpoint ? [{ type: 'checkpoint' as const, record: current.checkpoint }] : []),
     );
     try {
       if (current.interrupting || abandonedWith) throw new Error('interrupted');
@@ -5433,6 +5995,21 @@ export class Engine {
         if (abandonedWith || this.gone(agent)) throw new Error(this.gone(agent) ?? 'abandoned');
         if (current.interrupting) throw new Error('interrupted');
         if (problem) throw new TurnRefusal({ text: `${spec.name} cannot start: ${problem}`, isError: true, failure: { kind: 'unknown', sessionReusable: true } });
+      }
+      // The files as they are before the CLI gets the message, once the operations before it are over and before a
+      // session opens or is used for it. Not raced with an abandon: a capture is never left half made.
+      if (current.checkpoint && current.checkpoint.before.status === 'pending') {
+        // The capture has its own time limit: the turn's does not run meanwhile, and starts over, whole, for the CLI.
+        this.clearTimer(timer);
+        const before = await this.capturePoint(current.checkpoint, 'before');
+        // Ended meanwhile by its removal: that write said how its captures ended.
+        if (!current.settled) {
+          current.checkpoint = { ...current.checkpoint, before };
+          this.commit({ type: 'checkpoint', record: current.checkpoint });
+        }
+        if (abandonedWith || this.gone(agent)) throw new Error(this.gone(agent) ?? 'abandoned');
+        timer = this.setTimer(timedOut, this.options.turnTimeoutMs);
+        if (current.interrupting) throw new Error('interrupted');
       }
       // From here to the open nothing waits: the modes checked are the ones the session opens with.
       const settings = this.settingsOf(agent);
@@ -5635,6 +6212,22 @@ export class Engine {
     // A failure may quote what the CLI was started with (a refused configuration): never the values read for it.
     // An answer is the agent's, as are its items: a server may give it the value, and the agent say it.
     if (result.isError && current.context) result = { ...result, text: current.context.hide(result.text) };
+    // The CLI is done with the turn (its answer, and every message it was handed): its end is now, whatever the
+    // capture takes. The files are captured as it left them, before anything of the end is written; the queue,
+    // steers, moves and restores wait, as the agent is still busy.
+    const endedAt = Date.now();
+    if (current.checkpoint && !current.settled) {
+      let { before, after } = current.checkpoint;
+      if (before.status === 'pending') before = { status: 'unavailable', reason: 'the turn ended before the files were captured' };
+      if (!handed || result.undelivered || settledWith?.undelivered) after = { status: 'unavailable', reason: 'the message never reached the CLI' };
+      else if (abandonedWith) {
+        after = { status: 'unavailable', reason: 'the turn was left before its CLI was seen to end, while it may still have been writing' };
+      } else after = await this.capturePoint(current.checkpoint, 'after');
+      if (this.agents.get(spec.name) !== agent && after.status === 'ready') {
+        after = { status: 'unavailable', reason: `${spec.name} was removed while the files were captured` };
+      }
+      current.checkpoint = { ...current.checkpoint, before, after };
+    }
     const failure = failureOf(result);
     if (agent.session && !agent.session.alive) this.closeSession(agent);
     if (agent.session && agent.inbox.length === 0) this.armIdle(agent);
@@ -5690,13 +6283,14 @@ export class Engine {
         record: {
           ...record,
           status: turnStatus(failure),
-          endedAt: Date.now(),
+          endedAt,
           text: result.text,
           failure,
           costUsd: result.costUsd,
           usage: result.usage,
         },
       },
+      ...(current.checkpoint ? [{ type: 'checkpoint' as const, record: current.checkpoint }] : []),
       ...(superseded ? [] : [...openChanges.filter((change) => change.type !== 'agent' || change.record.name !== spec.name), { type: 'agent' as const, record: agent.record }, ...made]),
       ...(finished ? finished.changes : []),
       ...missed,
@@ -5813,7 +6407,7 @@ export class Engine {
   resetSession(name: string): boolean {
     const agent = this.agents.get(name);
     if (!agent || agent.record.busy) return false;
-    if (this.moves.has(name)) throw new Error(`${name} is moving to another folder`);
+    if (this.reserved.has(name)) throw new Error(`${name} is ${this.reserved.get(name)}`);
     // One write: the end of the session (what it said of its servers) and the new conversation.
     this.batch(() => {
       agent.record = withoutMcpStatus(agent.record);
@@ -5865,7 +6459,7 @@ export class Engine {
     const agent = this.agents.get(name);
     if (!agent) throw new Error(`unknown agent ${shown(name)}`);
     if (agent.record.busy) throw new Error(`${name} is in the middle of a turn`);
-    if (this.moves.has(name)) throw new Error(`${name} is moving to another folder`);
+    if (this.reserved.has(name)) throw new Error(`${name} is ${this.reserved.get(name)}`);
     const target = this.historyEntry(agent.record, sessionId, undefined);
     if (agent.record.sessionId === sessionId) return;
     const why = this.notResumable(name, { cwd: agent.record.cwd, workspace: agent.record.workspace }, target, undefined);

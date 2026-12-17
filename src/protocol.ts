@@ -30,6 +30,7 @@ import type {
   SetupCommand,
   Snapshot,
   WorktreeRecord,
+  CheckpointDiff,
   TaskRecord,
   TextDelta,
   ToolRules,
@@ -84,6 +85,9 @@ export type {
   ProjectRecord,
   SetupCommand,
   WorktreeRecord,
+  CheckpointRecord,
+  CheckpointDiff,
+  SnapshotPoint,
   TaskRecord,
   TurnRecord,
   UserAnswers,
@@ -351,7 +355,29 @@ export type Command =
    * stays. Refused while an agent works in it, and when Git refuses (changes
    * not committed, a lock). The answer comes once it is over.
    */
-  | { type: 'worktree.remove'; id: string };
+  | { type: 'worktree.remove'; id: string }
+  /**
+   * What turn `turnId` changed in its worktree: `git diff` from its `before`
+   * capture to its `after` one, cut at 1 MiB (`truncated`). Refused when a point
+   * is not ready, or its ref is gone or was changed. Not remembered by
+   * `commandId`: reading twice changes nothing. Still there once the worktree is
+   * removed, while the repository and the refs are.
+   */
+  | { type: 'checkpoint.diff'; turnId: number }
+  /**
+   * Puts the files of the worktree of turn `turnId` back as they were at its
+   * `point`. `id` is a UUID for this attempt; `expectedRestoreId` is the
+   * `restore.id` the client last saw on the worktree (null for none): a request
+   * made before another restore is refused. Refused with a turn, a message
+   * waiting or a capture under way in it. The answer comes once the files are
+   * checked; the index, `HEAD` and the branch are never touched.
+   */
+  | { type: 'checkpoint.restore'; turnId: number; point: 'before' | 'after'; id: string; expectedRestoreId: string | null }
+  /**
+   * Resolves an `interrupted` restore: `restoreBackup` puts back the files as
+   * they were before it (checked), `acceptCurrent` keeps them as they are.
+   */
+  | { type: 'checkpoint.recover'; worktreeId: string; restoreId: string; action: 'restoreBackup' | 'acceptCurrent' };
 
 export interface Methods {
   /**
@@ -409,7 +435,8 @@ export type CommandResult =
   | { type: 'models.refresh'; models: AgentModel[] }
   | { type: 'project.add' | 'project.update' | 'project.remove'; project: ProjectRecord }
   | { type: 'agent.moveWorkspace'; agent: AgentRecord }
-  | { type: 'worktree.create' | 'worktree.remove'; worktree: WorktreeRecord }
+  | { type: 'worktree.create' | 'worktree.remove' | 'checkpoint.restore' | 'checkpoint.recover'; worktree: WorktreeRecord }
+  | { type: 'checkpoint.diff'; diff: CheckpointDiff }
   | {
       type: Exclude<
         Command['type'],
@@ -431,6 +458,9 @@ export type CommandResult =
         | 'agent.moveWorkspace'
         | 'worktree.create'
         | 'worktree.remove'
+        | 'checkpoint.diff'
+        | 'checkpoint.restore'
+        | 'checkpoint.recover'
       >;
     };
 
