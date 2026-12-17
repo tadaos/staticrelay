@@ -251,7 +251,9 @@ describe('what a turn says', () => {
     const { engine, events } = withAgent();
     expect(await engine.ask(USER, 'a', 'echo')).toBe('echoed');
     expect(await engine.ask(USER, 'a', 'stray')).toBe('ok');
-    expect(itemsOf(events).map((event) => (event.type === 'text' ? event.text : event.type))).toEqual(['echoed', 'ok']);
+    // What is not JSON-RPC is said once, as a warning of the turn.
+    expect(itemsOf(events).map((event) => (event.type === 'text' ? event.text : event.type))).toEqual(['echoed', 'notice', 'ok']);
+    expect(itemsOf(events).find((event) => event.type === 'notice')).toMatchObject({ level: 'warning', text: expect.stringMatching(/not valid JSON-RPC/) });
   });
 
   test('output after the answer of a prompt belongs to no turn', async () => {
@@ -489,9 +491,12 @@ describe('the relay MCP', () => {
   test('an agent that announces HTTP gets the URL as an HTTP server', async () => {
     const engine = open();
     await engine.start();
-    engine.addAgent({ name: 'a', adapter: acp(['--http']) });
-    const state = JSON.parse(await engine.ask(USER, 'a', 'state'));
-    expect(state.mcpServers).toEqual([{ type: 'http', name: 'relay', url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:/), headers: [] }]);
+    const log = join(tempDir(), 'stdin.log');
+    engine.addAgent({ name: 'a', adapter: acp(['--http', `--stdin-log=${log}`]) });
+    await engine.ask(USER, 'a', 'ok');
+    expect(sent(readLog(log), 'session/new')[0]!.params.mcpServers).toEqual([
+      { type: 'http', name: 'relay', url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:/), headers: [] },
+    ]);
     const answer = JSON.parse(await engine.ask(USER, 'a', 'mcp'));
     expect(JSON.parse(answer.result).map((peer: { name: string }) => peer.name)).toEqual(['user']);
   }, 30_000);
@@ -669,7 +674,13 @@ describe('profiles', () => {
     const engine = open();
     const models = await engine.refreshModels(acp(['--models=config', '--options'], { sessionOptions: true }, 'acp-one'));
     expect(models.map((model) => model.id)).toEqual(['small', 'big']);
-    await expect(engine.refreshModels(acp(['--models=config'], { sessionOptions: true }, 'acp-two'))).rejects.toThrow(/does not answer session\/options/);
+    await expect(engine.refreshModels(acp(['--models=config'], { sessionOptions: true }, 'acp-two'))).rejects.toThrow(/does not offer session\/options/);
+    // Not asked of a CLI that does not announce it, even if it would answer.
+    const log = join(tempDir(), 'stdin.log');
+    await expect(
+      engine.refreshModels(acp(['--models=config', '--options-unannounced', `--stdin-log=${log}`], { sessionOptions: true }, 'acp-four')),
+    ).rejects.toThrow(/does not offer session\/options/);
+    expect(sent(readLog(log), 'session/options')).toEqual([]);
     await expect(engine.refreshModels(acp(['--models=config'], undefined, 'acp-three'))).rejects.toThrow(/cannot list the models/);
     expect(engine.snapshot().models.map((record) => record.adapter)).toEqual(['acp-one']);
   });
@@ -708,5 +719,168 @@ describe('profiles', () => {
     const sentBlocks = JSON.parse(await refusing.engine.ask(USER, 'a', 'prompt', 'queue', { attachments: [second.id] }));
     expect(sentBlocks.every((block: { type: string }) => block.type === 'text')).toBe(true);
     expect(sentBlocks.at(-1).text).toContain(second.id);
+  });
+});
+
+describe('review of the first version', () => {
+  const verified: AcpVerified = { modes: { 'approval-required': 'ask', 'full-access': 'build' }, planModeId: 'plan' };
+
+  test('1a. a mode confirmed and left in the same burst fails the turn as permission, and no prompt goes', async () => {
+    const log = join(tempDir(), 'stdin.log');
+    const { engine } = withAgent(['--modes=config', '--confirm-then-switch', `--stdin-log=${log}`], { verified, mode: 'approval-required' });
+    const failure = await failureOf(engine.ask(USER, 'a', 'ok'));
+    expect(failure.kind).toBe('permission');
+    expect(failure.message).toMatch(/did not confirm mode "ask"/);
+    expect(sent(readLog(log), 'session/prompt')).toEqual([]);
+  });
+
+  test('1b. losing the mode selector during the turn is a change of mode', async () => {
+    const { engine } = withAgent(['--modes=config'], { verified, mode: 'approval-required' }, { interruptGraceMs: 60_000 });
+    const failure = await failureOf(engine.ask(USER, 'a', 'drop-mode'));
+    expect(failure.kind).toBe('permission');
+    expect(failure.message).toMatch(/stopped saying its mode/);
+  });
+
+  test('1c. after a change of mode the turn fails as permission, whatever the CLI answers to the cancel, and soon', async () => {
+    for (const action of ['mode-build-error', 'mode-build-deaf']) {
+      // A grace longer than the test: only the adapter's own deadline can end the deaf one in time.
+      const { engine } = withAgent(['--modes=config'], { verified, mode: 'approval-required' }, { interruptGraceMs: 60_000 });
+      const pid = Number(await engine.ask(USER, 'a', 'pid'));
+      const started = Date.now();
+      const failure = await failureOf(engine.ask(USER, 'a', action));
+      expect(failure.kind).toBe('permission');
+      expect(failure.message).toMatch(/changed its mode from "ask" to "build"/);
+      expect(Date.now() - started).toBeLessThan(10_000);
+      await waitFor(() => gone(pid));
+      expect(engine.snapshot().turns.at(-1)).toMatchObject({ status: 'failed', failure: { kind: 'permission' } });
+    }
+  }, 40_000);
+
+  test('2. the preparation deadline does not limit a prompt', async () => {
+    const engine = open();
+    engine.addAgent({ name: 'a', adapter: acp([], undefined, 'fake-acp', { timeoutMs: 800 }) });
+    expect(await engine.ask(USER, 'a', 'ok')).toBe('ok');
+    expect(await engine.ask(USER, 'a', 'slow')).toBe('ok');
+  });
+
+  test('3a. a permission for a tool call of an ended turn is refused without asking', async () => {
+    const engine = open({ approvals: true });
+    engine.addAgent({ name: 'a', adapter: acp() });
+    const events: EngineEvent[] = [];
+    engine.on((event) => {
+      events.push(event);
+      const asked = approvalAsked(event);
+      if (asked) engine.resolveApproval(asked.id, { type: 'accept' });
+    });
+    await engine.ask(USER, 'a', 'rich');
+    expect(await engine.ask(USER, 'a', 'perm-old')).toBe('perm: no');
+    expect(approvalsAsked(events)).toEqual([]);
+  });
+
+  test('3b. a request refused for being too many is answered once, also when its id comes again', async () => {
+    const { engine } = withAgent([], {}, { approvals: true });
+    expect(await engine.ask(USER, 'a', 'perm-flood')).toBe('answers: 1');
+  });
+
+  test('4. the relay MCP URL and its secret never reach items, requests, results or errors', async () => {
+    const engine = open({ approvals: true });
+    await engine.start();
+    const log = join(tempDir(), 'stdin.log');
+    engine.addAgent({ name: 'a', adapter: acp(['--http', `--stdin-log=${log}`]) });
+    const events: EngineEvent[] = [];
+    engine.on((event) => events.push(event));
+    const deltas: TextDelta[] = [];
+    engine.onDelta((delta) => deltas.push(delta));
+    const failure = await failureOf(engine.ask(USER, 'a', 'leak'));
+    const url = sent(readLog(log), 'session/new')[0]!.params.mcpServers[0].url as string;
+    const secret = url.split('/').at(-1)!;
+    expect(secret.length).toBeGreaterThanOrEqual(16);
+    const shown = JSON.stringify([failure.message, events, deltas]);
+    expect(shown).not.toContain(secret);
+    expect(shown).toContain('<relay-mcp>');
+    // No control characters from the CLI in the error.
+    expect(failure.message).not.toMatch(/[\u0007\u001b]/);
+  });
+
+  test('5. what the CLI says right after opening the session, in the same burst, is kept', async () => {
+    const { engine } = withAgent(['--commands', '--commands-sync'], { verified: { commands: true } });
+    expect(await engine.ask(USER, 'a', 'ok')).toBe('ok');
+    expect(engine.snapshot().commands[0]?.commands.map((command) => command.name)).toEqual(['review', 'compact']);
+  });
+
+  test('6. the stdio bridge exits on the end of stdin while its connection to the relay is pending', async () => {
+    const { createServer } = await import('node:http');
+    const { spawn } = await import('node:child_process');
+    // Takes the connection and never answers.
+    const held: Array<import('node:http').ServerResponse> = [];
+    const server = createServer((_req, res) => void held.push(res));
+    await new Promise<void>((res) => server.listen(0, '127.0.0.1', res));
+    const port = (server.address() as import('node:net').AddressInfo).port;
+    try {
+      const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', MCP_STDIO_SHIM], {
+        env: { ...process.env, [MCP_URL_ENV]: `http://127.0.0.1:${port}/mcp/0123456789abcdef0123` },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const exited = new Promise<number | null>((res) => child.on('exit', res));
+      await waitFor(() => held.length > 0);
+      child.stdin.end();
+      const code = await Promise.race([exited, tick(10_000).then(() => 'still running' as const)]);
+      if (code === 'still running') child.kill();
+      expect(code).toBe(0);
+    } finally {
+      for (const res of held) res.destroy();
+      server.close();
+    }
+  }, 30_000);
+
+  test('7a. a response without "jsonrpc" does not end the turn', async () => {
+    const { engine, events } = withAgent();
+    expect(await engine.ask(USER, 'a', 'bad-envelope')).toBe('ok');
+    expect(itemsOf(events).some((event) => event.type === 'notice' && /not valid JSON-RPC/.test(event.text))).toBe(true);
+  });
+
+  test('7b. the pieces of a block carry no more than its item', async () => {
+    const { engine, events, deltas } = withAgent();
+    const answer = await engine.ask(USER, 'a', 'huge');
+    expect(answer).toHaveLength(1_000_000);
+    expect(deltas.reduce((sum, delta) => sum + delta.text.length, 0)).toBe(1_000_000);
+    const item = itemsOf(events).find((event) => event.type === 'text');
+    expect(item && 'text' in item ? item.text.length : 0).toBe(1_000_000);
+  }, 30_000);
+
+  test('7c. a line longer than 8 MiB ends the process and the turn fails as transport', async () => {
+    const { engine } = withAgent();
+    const pid = Number(await engine.ask(USER, 'a', 'pid'));
+    const failure = await failureOf(engine.ask(USER, 'a', 'long-line'));
+    expect(failure.kind).toBe('transport');
+    expect(failure.message).toMatch(/line longer than 8 MiB/);
+    await waitFor(() => gone(pid));
+  }, 30_000);
+
+  test('8. a model the CLI lists and refuses fails as provider', async () => {
+    const { engine } = withAgent(['--models=config', '--refuse-model=big'], { model: 'big' });
+    const failure = await failureOf(engine.ask(USER, 'a', 'ok'));
+    expect(failure.kind).toBe('provider');
+    expect(failure.message).toMatch(/refused model "big"/);
+  });
+
+  test.skipIf(process.platform !== 'win32')('9. a profile command that is a batch file runs what an npm shim runs, or is refused', async () => {
+    const dir = tempDir();
+    const { copyFileSync, mkdirSync, writeFileSync } = await import('node:fs');
+    mkdirSync(join(dir, 'bin'));
+    copyFileSync(fake, join(dir, 'bin', 'fake-acp.mjs'));
+    writeFileSync(join(dir, 'fake.cmd'), '@ECHO off\r\n"%dp0%\\bin\\fake-acp.mjs" %*\r\n');
+    const engine = open();
+    engine.addAgent({ name: 'a', adapter: new AcpAdapter('fake-acp', { command: join(dir, 'fake.cmd'), args: [] }) });
+    expect(await engine.ask(USER, 'a', 'ok')).toBe('ok');
+    writeFileSync(join(dir, 'other.bat'), '@echo off\r\nnode something.js\r\n');
+    expect(() => new AcpAdapter('fake-acp', { command: join(dir, 'other.bat') })).toThrow(/batch file that cannot be started without a shell/);
+  });
+
+  test('10. timeoutMs is a whole number of milliseconds a timer can hold', () => {
+    for (const timeoutMs of [1e309, 0, 1.5, -1, 2_147_483_648, '100']) {
+      expect(() => checkProfile('p', { command: 'x', timeoutMs })).toThrow(/whole number of milliseconds/);
+    }
+    expect(() => checkProfile('p', { command: 'x', timeoutMs: 2_147_483_647 })).not.toThrow();
   });
 });

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { delimiter, extname, isAbsolute, join } from 'node:path';
+import { delimiter, dirname, extname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MODEL_LIMIT, cleanModels } from '../models.ts';
 import {
@@ -90,6 +90,12 @@ const ID_LIMIT = 200;
 const PAST_LIMIT = 4_096;
 const COMMAND_LIMIT = 200;
 const DESCRIPTION_LIMIT = 200;
+/** The longest delay a Node timer keeps (2^31 - 1 ms): a longer one fires at once. */
+const MAX_TIMER_MS = 2_147_483_647;
+/** Longest line of the CLI's output read, in bytes; a longer one ends the process. */
+export const ACP_MAX_LINE_BYTES = 8 * 1024 * 1024;
+/** How long a CLI that left the mode it was held to has to end its prompt after the cancel. */
+const VIOLATION_GRACE_MS = 3_000;
 /** Characters of the CLI's stderr that a failure quotes. */
 const STDERR_SHOWN = 500;
 /** The environment variable that gives the stdio bridge the private URL of the relay's MCP. */
@@ -118,8 +124,8 @@ export function checkProfile(name: string, profile: unknown): asserts profile is
   if (given.args !== undefined && (!Array.isArray(given.args) || given.args.some((arg) => typeof arg !== 'string'))) {
     throw new Error(`${where}: "args" must be a list of texts`);
   }
-  if (given.timeoutMs !== undefined && !(typeof given.timeoutMs === 'number' && given.timeoutMs > 0)) {
-    throw new Error(`${where}: "timeoutMs" must be a positive number`);
+  if (given.timeoutMs !== undefined && !(Number.isInteger(given.timeoutMs) && (given.timeoutMs as number) >= 1 && (given.timeoutMs as number) <= MAX_TIMER_MS)) {
+    throw new Error(`${where}: "timeoutMs" must be a whole number of milliseconds from 1 to ${MAX_TIMER_MS}`);
   }
   if (given.verified === undefined) return;
   const verified = given.verified as Record<string, unknown>;
@@ -148,31 +154,50 @@ export function checkProfile(name: string, profile: unknown): asserts profile is
 
 /**
  * On Windows an npm-installed CLI is a `.cmd` shim, which only a shell can
- * start, and a shell-started process cannot be detached from the console.
- * npm's shims run either an executable or a script with node: do that
- * directly. Undefined when `command` is not such a shim.
+ * start (Node refuses a `.cmd` or `.bat` without one), and a shell-started
+ * process cannot be detached from the console. npm's shims run either an
+ * executable or a script with node: do that directly. Undefined when `command`
+ * needs nothing of this; throws for a batch file that is not such a shim.
  */
 function resolveWindowsShim(command: string): { command: string; args: string[] } | undefined {
-  if (process.platform !== 'win32' || isAbsolute(command) || /[\\/]/.test(command) || extname(command)) return undefined;
-  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
-    if (!dir) continue;
-    if (existsSync(join(dir, `${command}.exe`))) return undefined; // Found as it is, without a shell.
-    const shim = join(dir, `${command}.cmd`);
-    if (!existsSync(shim)) continue;
-    const text = readFileSync(shim, 'utf8');
-    const target = /"%dp0%\\([^"]+)"\s+%\*/.exec(text)?.[1];
-    if (!target) break;
-    const path = join(dir, target);
-    if (/\.exe$/i.test(target) && existsSync(path)) return { command: path, args: [] };
-    if (/\.c?js$/i.test(target) && existsSync(path)) {
-      const node = join(dir, 'node.exe');
-      return { command: existsSync(node) ? node : process.execPath, args: [path] };
+  if (process.platform !== 'win32') return undefined;
+  const batch = /\.(cmd|bat)$/i;
+  let shim: string | undefined;
+  if (batch.test(command)) shim = command;
+  else if (!isAbsolute(command) && !/[\\/]/.test(command) && !extname(command)) {
+    for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+      if (!dir) continue;
+      // Found as it is, without a shell.
+      if (existsSync(join(dir, `${command}.exe`)) || existsSync(join(dir, `${command}.com`))) return undefined;
+      const found = ['cmd', 'bat'].map((extension) => join(dir, `${command}.${extension}`)).find((path) => existsSync(path));
+      if (found) {
+        shim = found;
+        break;
+      }
     }
-    break;
   }
-  throw new Error(
-    `"${command}" is a Windows shim (.cmd) that cannot be started without a shell; set the profile's "command" to the absolute path of the executable it runs`,
-  );
+  // Not a batch file: spawn finds it or says it cannot.
+  if (shim === undefined) return undefined;
+  const fail = () =>
+    new Error(
+      `"${command}" is a Windows batch file that cannot be started without a shell; set the profile's "command" to the absolute path of the executable it runs`,
+    );
+  let text: string;
+  try {
+    text = readFileSync(shim, 'utf8');
+  } catch {
+    throw fail();
+  }
+  const target = /"%dp0%\\([^"]+)"\s+%\*/.exec(text)?.[1];
+  if (!target) throw fail();
+  const dir = dirname(shim);
+  const path = join(dir, target);
+  if (/\.exe$/i.test(target) && existsSync(path)) return { command: path, args: [] };
+  if (/\.[cm]?js$/i.test(target) && existsSync(path)) {
+    const node = join(dir, 'node.exe');
+    return { command: existsSync(node) ? node : process.execPath, args: [path] };
+  }
+  throw fail();
 }
 
 /** A failure with what it means for the turn. */
@@ -187,8 +212,9 @@ class Failure extends Error {
 /** A JSON-RPC error the CLI answered with. */
 class RpcError extends Error {
   readonly code: unknown;
-  constructor(method: string, error: Record<string, unknown>) {
-    super(`${method} failed: ${typeof error.message === 'string' ? error.message.slice(0, 500) : 'no message'}`);
+  /** `clean` makes the CLI's text fit to be shown: no secret, no control characters, short. */
+  constructor(method: string, error: Record<string, unknown>, clean: (text: string) => string) {
+    super(`${method} failed: ${typeof error.message === 'string' ? clean(error.message) : 'no message'}`);
     this.code = error.code;
   }
 }
@@ -212,13 +238,41 @@ const id = (value: unknown): string | undefined =>
 
 const append = (to: string, more: string, limit = TEXT_LIMIT) => (to.length >= limit ? to : (to + more).slice(0, limit));
 
-/** What a CLI wrote on stderr, fit to be quoted: no control characters, no secret, short. */
-function diagnostic(stderr: string, secret: string): string {
-  return (secret ? stderr.split(secret).join('<relay-mcp>') : stderr)
+/** Takes the secrets out of a text. */
+function hide(text: string, secrets: readonly string[]): string {
+  return secrets.reduce((out, secret) => out.split(secret).join('<relay-mcp>'), text);
+}
+
+/** What a CLI wrote (stderr, an error), fit to be quoted: no secret, no control characters, short. */
+function diagnostic(text: string, secrets: readonly string[], from: 'start' | 'end' = 'end'): string {
+  const clean = hide(text, secrets)
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
-    .trim()
-    .slice(-STDERR_SHOWN);
+    .trim();
+  return from === 'end' ? clean.slice(-STDERR_SHOWN) : clean.slice(0, STDERR_SHOWN);
+}
+
+/**
+ * What of the relay's MCP URL must never be shown: the URL, and the session's
+ * secret in it, which a CLI may quote without the rest.
+ */
+function secretsOf(url: string): string[] {
+  if (!url) return [];
+  let token: string | undefined;
+  try {
+    token = new URL(url).pathname.split('/').filter(Boolean).at(-1);
+  } catch {
+    token = undefined;
+  }
+  return [url, ...(token && token.length >= 16 ? [token] : [])];
+}
+
+/** `value` with the secrets taken out of every text in it; the same object when there is none. */
+function scrub<T>(value: T, secrets: readonly string[]): T {
+  if (!secrets.length) return value;
+  const json = JSON.stringify(value);
+  if (json === undefined || !secrets.some((secret) => json.includes(secret))) return value;
+  return JSON.parse(hide(json, secrets)) as T;
 }
 
 /** One choice of a selector (`configOptions`) or of the legacy `modes`/`models`. */
@@ -448,6 +502,10 @@ interface Turn {
   plans: number;
   /** The CLI left the mode it was set to: why the turn ends as a failure. */
   violation?: string;
+  /** Ends the process if the CLI does not end the turn soon after leaving its mode. */
+  violationTimer?: NodeJS.Timeout;
+  /** It was told that the CLI sent what is not JSON-RPC. */
+  warned?: boolean;
 }
 
 /**
@@ -531,6 +589,11 @@ export class AcpAdapter implements AgentAdapter {
         }
         if (step === 'initialize') {
           if (value.result.protocolVersion !== ACP_PROTOCOL_VERSION) throw new Error(versionText(this.kind, value.result.protocolVersion));
+          const caps = isObject(value.result.agentCapabilities) ? value.result.agentCapabilities : {};
+          // Asked only of a CLI that says it answers it: anything else may open what a probe must not.
+          if (!(isObject(caps.sessionCapabilities) && isObject(caps.sessionCapabilities.options))) {
+            throw new Error(`${this.kind} does not offer session/options`);
+          }
           step = 'session/options';
           child.write(rpc(2, 'session/options', { cwd: options.cwd }));
           return undefined;
@@ -547,7 +610,9 @@ export class AcpAdapter implements AgentAdapter {
     const verified = this.verified;
     const timeoutMs = this.profile.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const options = input.options as AcpAgentOptions;
-    const secret = input.mcp.url;
+    const secrets = secretsOf(input.mcp.url);
+    /** A text of the CLI's for an error: no secret, no control characters, short. */
+    const clean = (text: string) => diagnostic(text, secrets, 'start');
 
     let alive = true;
     let sessionId = input.sessionId;
@@ -558,7 +623,13 @@ export class AcpAdapter implements AgentAdapter {
     let nextId = 1;
     const pending = new Map<
       number,
-      { method: string; resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }
+      {
+        method: string;
+        /** Runs as the answer is read, before any line that came after it. */
+        onAnswer?: (value: Record<string, unknown>) => void;
+        resolve: (value: Record<string, unknown>) => void;
+        reject: (error: Error) => void;
+      }
     >();
     /** Requests of the CLI not answered yet, by their JSON-RPC id, and the latest ones answered. */
     const inbound = new Set<string>();
@@ -587,13 +658,16 @@ export class AcpAdapter implements AgentAdapter {
     const currentMode = () => modeSelector()?.current ?? legacyModes?.current;
 
     let child!: JsonlProcess;
+    /** Everything that goes to the host goes without the relay's secrets. */
+    const emit = (current: Turn, event: AdapterEvent) => current.onEvent(scrub(event, secrets));
+    const report = (status: Parameters<NonNullable<SessionInput['onStatus']>>[0]) => input.onStatus?.(scrub(status, secrets));
     const write = (message: Record<string, unknown>) => alive && child.write({ jsonrpc: '2.0', ...message });
 
     const reportStatus = () => {
       const model = modelSelector()?.current ?? legacyModels?.current;
       const effort = config.find((selector) => selector.category === 'thought_level')?.current;
       const permissionMode = currentMode();
-      input.onStatus?.({
+      report({
         ...(model ? { model } : {}),
         ...(effort ? { effort } : {}),
         ...(permissionMode ? { permissionMode } : {}),
@@ -609,28 +683,38 @@ export class AcpAdapter implements AgentAdapter {
       const error = new Failure(reason, failure);
       for (const waiter of pending.values()) waiter.reject(error);
       pending.clear();
-      if (turn) settle(turn, { text: reason, isError: true, failure });
+      // A turn stopped for leaving its mode fails for that, however its process ends.
+      if (turn?.violation) settle(turn, { text: turn.violation, isError: true, failure: { kind: 'permission', sessionReusable: true } });
+      else if (turn) settle(turn, { text: reason, isError: true, failure });
       child.kill();
     };
 
-    /** Sends a request; `limit` undefined waits as long as the process lives. */
+    /**
+     * Sends a request. `limit` null waits as long as the process lives; `onAnswer` runs as the
+     * answer is read, so that what the CLI says after it, in the same burst of output, comes after it.
+     */
     const send = (
       method: string,
       params: unknown,
-      limit: number | undefined = timeoutMs,
-      /** Told the request's id before it goes. */
-      sending?: (requestId: number) => void,
+      options: {
+        limit?: number | null;
+        /** Told the request's id before it goes. */
+        sending?: (requestId: number) => void;
+        onAnswer?: (value: Record<string, unknown>) => void;
+      } = {},
     ): Promise<Record<string, unknown>> => {
       if (!alive) return Promise.reject(new Failure(`${kind} is not running`, { kind: 'transport' }));
+      const limit = options.limit === undefined ? timeoutMs : options.limit;
       const requestId = nextId++;
-      sending?.(requestId);
+      options.sending?.(requestId);
       return new Promise((resolve, reject) => {
         const timer =
-          limit === undefined
+          limit === null
             ? undefined
             : setTimeout(() => shut(`${kind} did not answer ${method} within ${limit < 1000 ? `${limit} ms` : `${Math.round(limit / 1000)} s`}`), limit);
         pending.set(requestId, {
           method,
+          onAnswer: options.onAnswer,
           resolve: (value) => {
             clearTimeout(timer);
             resolve(value);
@@ -649,10 +733,11 @@ export class AcpAdapter implements AgentAdapter {
       turn = undefined;
       for (const source of current.sources) remember(`message ${source}`);
       for (const callId of current.tools.keys()) remember(`tool ${callId}`);
+      clearTimeout(current.violationTimer);
       current.withdraw.abort();
-      current.finish({ sessionId, ...result });
+      current.finish(scrub({ sessionId, ...result }, secrets));
       // A CLI that left the mode it was held to does not get another prompt.
-      if (current.violation) shut(current.violation, { kind: 'permission' });
+      if (current.violation) shut(current.violation, { kind: 'permission', sessionReusable: true });
     };
 
     const remember = (key: string) => {
@@ -665,7 +750,7 @@ export class AcpAdapter implements AgentAdapter {
       const block = current.block;
       if (!block) return;
       current.block = undefined;
-      current.onEvent({ type: block.kind, text: block.text, id: block.id });
+      emit(current, { type: block.kind, text: block.text, id: block.id });
     };
 
     const startTool = (current: Turn, call: ToolCall) => {
@@ -673,7 +758,7 @@ export class AcpAdapter implements AgentAdapter {
       call.started = true;
       closeBlock(current);
       const detail = toolDetail(call.fields);
-      current.onEvent({
+      emit(current, {
         type: 'tool_use',
         id: call.id,
         name: toolName(call.fields),
@@ -688,7 +773,7 @@ export class AcpAdapter implements AgentAdapter {
       call.ended = true;
       const status = call.fields.status;
       const output = toolOutput(call.fields);
-      current.onEvent({
+      emit(current, {
         type: 'tool_result',
         id: call.id,
         isError: status !== 'completed',
@@ -727,21 +812,34 @@ export class AcpAdapter implements AgentAdapter {
         current.block = { kind, source, id: blockId, text: '' };
       }
       const block = current.block;
-      block.text = append(block.text, content.text);
-      current.onEvent({ type: 'delta', kind, id: block.id, text: content.text });
       if (kind !== 'reasoning') current.answer = append(current.answer, content.text);
+      // The pieces of a block carry no more than its item will.
+      const piece = content.text.slice(0, Math.max(0, TEXT_LIMIT - block.text.length));
+      if (!piece) return;
+      block.text += piece;
+      emit(current, { type: 'delta', kind, id: block.id, text: piece });
     };
 
     /** The CLI says it is in mode `modeId` now. */
     const observeMode = (modeId: string | undefined) => {
-      if (modeId === undefined) return;
       const current = turn;
-      if (held !== undefined && modeId !== held && !narrowerOrEqual(modeId) && current?.prompting && !current.violation) {
-        // It may now do what it was not to: the turn stops, and the process goes with it.
-        current.violation = `${kind} changed its mode from "${held}" to "${modeId}" during the turn; the turn was stopped`;
-        cancel(current);
+      // A mode it no longer says (its selector gone) counts as a change: what it allows is not known.
+      if (held !== undefined && current?.prompting && !current.violation && (modeId === undefined || (modeId !== held && !narrowerOrEqual(modeId)))) {
+        violate(
+          current,
+          modeId === undefined
+            ? `${kind} stopped saying its mode during the turn (it was "${held}"); the turn was stopped`
+            : `${kind} changed its mode from "${held}" to "${modeId}" during the turn; the turn was stopped`,
+        );
       }
       reportStatus();
+    };
+
+    /** The CLI may now do what it was not to: the turn stops, and the process goes with it, soon. */
+    const violate = (current: Turn, reason: string) => {
+      current.violation = reason;
+      cancel(current);
+      current.violationTimer = setTimeout(() => shut(reason, { kind: 'permission', sessionReusable: true }), VIOLATION_GRACE_MS);
     };
 
     /** A mode id that allows no more than the one held: one of the checked ids at or under the run mode. */
@@ -763,25 +861,25 @@ export class AcpAdapter implements AgentAdapter {
           {
             const listed = commandsOf(update.availableCommands);
             commands = new Set(listed.map((command) => command.name));
-            input.onCommands?.(listed);
+            input.onCommands?.(scrub(listed, secrets));
           }
           return;
         case 'current_mode_update':
           if (legacyModes) legacyModes = { ...legacyModes, current: id(update.currentModeId) };
-          observeMode(id(update.currentModeId));
+          observeMode(currentMode());
           return;
         case 'config_option_update': {
           const updated = selectors(update.configOptions);
           if (!updated) return;
           config = updated;
-          observeMode(modeSelector()?.current);
+          observeMode(currentMode());
           return;
         }
         case 'usage_update': {
           const used = update.used;
           const size = update.size;
           if (typeof used !== 'number' || !Number.isFinite(used) || used < 0) return;
-          input.onStatus?.({
+          report({
             context: { usedTokens: Math.round(used), ...(typeof size === 'number' && Number.isFinite(size) && size > 0 ? { maxTokens: Math.round(size) } : {}) },
           });
           return;
@@ -813,7 +911,7 @@ export class AcpAdapter implements AgentAdapter {
           if (!plan || plan === current.lastPlan) return;
           current.lastPlan = plan;
           closeBlock(current);
-          current.onEvent({ type: 'plan', text: plan, id: `plan-${++current.plans}` });
+          emit(current, { type: 'plan', text: plan, id: `plan-${++current.plans}` });
           return;
         }
       }
@@ -828,6 +926,9 @@ export class AcpAdapter implements AgentAdapter {
       if (!isObject(params) || params.sessionId !== sessionId || !current?.prompting) return refusal;
       if (current.cancelling) return CANCELLED;
       const toolCallParams = isObject(params.toolCall) ? params.toolCall : {};
+      const callId = id(toolCallParams.toolCallId);
+      // A call of a turn that ended is not this turn's: nothing it asks is granted now.
+      if (callId !== undefined && past.has(`tool ${callId}`)) return refusal;
       const call = toolCall(current, toolCallParams);
       if (call) startTool(current, call);
       if (!input.requestApproval) return refusal;
@@ -842,7 +943,10 @@ export class AcpAdapter implements AgentAdapter {
       let decision;
       try {
         // Once: an option of ACP grants one call; what the host accepts for the session is not an ACP rule.
-        decision = await input.requestApproval(toolName(fields), asked, { once: true, signal: current.withdraw.signal });
+        decision = await input.requestApproval(scrub(toolName(fields), secrets), scrub(asked, secrets), {
+          once: true,
+          signal: current.withdraw.signal,
+        });
       } catch {
         return CANCELLED;
       }
@@ -868,46 +972,69 @@ export class AcpAdapter implements AgentAdapter {
       const key = JSON.stringify(requestId);
       // The same call again, waiting or answered: one answer per call.
       if (inbound.has(key) || answered.has(key)) return;
-      if (inbound.size >= MAX_INBOUND) {
-        write({ id: requestId, result: { outcome: CANCELLED } });
-        return;
-      }
-      inbound.add(key);
-      void permission(params).then((outcome) => {
+      const answer = (outcome: Outcome) => {
         inbound.delete(key);
         answered.add(key);
         if (answered.size > PAST_LIMIT) answered.delete(answered.values().next().value!);
         write({ id: requestId, result: { outcome } });
-      });
+      };
+      if (inbound.size >= MAX_INBOUND) return answer(CANCELLED);
+      inbound.add(key);
+      void permission(params).then(answer);
+    };
+
+    /** Says once per turn that the CLI sent what is not JSON-RPC; outside a turn there is no one to tell. */
+    const malformed = () => {
+      const current = turn;
+      if (!current || current.warned) return;
+      current.warned = true;
+      emit(current, { type: 'notice', level: 'warning', text: `Ignored a message from ${kind} that is not valid JSON-RPC 2.0.` });
     };
 
     const onMessage = (value: unknown) => {
-      if (!alive || !isObject(value)) return;
+      if (!alive) return;
+      if (!isObject(value) || value.jsonrpc !== '2.0') return malformed();
       const { id: messageId, method } = value;
       if (method === undefined) {
-        // A response: only to a request of this process that is still waiting.
+        // A response: an id, and exactly one of result and error.
+        const validId = typeof messageId === 'number' || typeof messageId === 'string' || messageId === null;
+        if (!validId || 'result' in value === 'error' in value || ('error' in value && !isObject(value.error))) return malformed();
+        // Only to a request of this process that is still waiting.
         const waiter = typeof messageId === 'number' ? pending.get(messageId) : undefined;
         if (!waiter) return;
         pending.delete(messageId as number);
         // What comes after the answer to a prompt, in the same burst of output too, is no longer its turn's.
         const current = turn;
         if (current && current.promptId === messageId) current.prompting = false;
-        if (isObject(value.error)) waiter.reject(new RpcError(waiter.method, value.error));
-        else waiter.resolve(isObject(value.result) ? value.result : {});
+        if (isObject(value.error)) {
+          waiter.reject(new RpcError(waiter.method, value.error, clean));
+          return;
+        }
+        const result = isObject(value.result) ? value.result : {};
+        waiter.onAnswer?.(result);
+        waiter.resolve(result);
         return;
       }
-      if (typeof method !== 'string') return;
+      if (typeof method !== 'string') return malformed();
       if (messageId !== undefined) {
-        if (typeof messageId === 'number' || typeof messageId === 'string') onRequest(messageId, method, value.params);
+        if (typeof messageId !== 'number' && typeof messageId !== 'string') return malformed();
+        onRequest(messageId, method, value.params);
         return;
       }
       if (method === 'session/update') onUpdate(value.params);
     };
 
-    child = openJsonl({ command: this.command, args: this.args, cwd: input.cwd, onJson: onMessage });
+    child = openJsonl({
+      command: this.command,
+      args: this.args,
+      cwd: input.cwd,
+      onJson: onMessage,
+      maxLineBytes: ACP_MAX_LINE_BYTES,
+      onLineTooLong: () => shut(`${kind} wrote a line longer than ${ACP_MAX_LINE_BYTES / (1024 * 1024)} MiB; its process was ended`),
+    });
     child.closed.then(
-      ({ code, stderr }) => shut(`${kind} exited with code ${code}. ${diagnostic(stderr, secret)}`.trim()),
-      (error: Error) => shut(`${kind} could not run: ${diagnostic(error.message, secret)}`),
+      ({ code, stderr }) => shut(`${kind} exited with code ${code}. ${diagnostic(stderr, secrets)}`.trim()),
+      (error: Error) => shut(`${kind} could not run: ${diagnostic(error.message, secrets)}`),
     );
 
     const mcpServers = () =>
@@ -936,17 +1063,20 @@ export class AcpAdapter implements AgentAdapter {
       const selector = modeSelector();
       if (selector) {
         if (selector.current === modeId) return;
-        takeSession(await send('session/set_config_option', { sessionId, configId: selector.id, value: modeId }));
-        if (modeSelector()?.current !== modeId) {
+        await send('session/set_config_option', { sessionId, configId: selector.id, value: modeId }, { onAnswer: takeSession });
+        // What it said since, in the same burst of output as the answer too, counts: not the answer alone.
+        if (currentMode() !== modeId) {
           throw new Failure(`${kind} did not confirm mode "${modeId}"`, { kind: 'permission', sessionReusable: true });
         }
         return;
       }
       if (legacyModes) {
         if (legacyModes.current === modeId) return;
-        await send('session/set_mode', { sessionId, modeId });
         // ACP's answer to session/set_mode is empty: its success is the CLI's word that the mode is set.
-        legacyModes = { ...legacyModes, current: modeId };
+        await send('session/set_mode', { sessionId, modeId }, { onAnswer: () => (legacyModes = legacyModes && { ...legacyModes, current: modeId }) });
+        if (currentMode() !== modeId) {
+          throw new Failure(`${kind} did not keep mode "${modeId}"`, { kind: 'permission', sessionReusable: true });
+        }
         return;
       }
       throw new Failure(`${kind} offers no modes, so mode "${modeId}" cannot be set`, { kind: 'permission', sessionReusable: true });
@@ -992,6 +1122,13 @@ export class AcpAdapter implements AgentAdapter {
       return undefined;
     };
 
+    /** A model the CLI listed and then refused is the provider's failure, as one it does not list. */
+    const refusedModel = (request: Promise<unknown>) =>
+      request.catch((error: unknown) => {
+        if (error instanceof RpcError) throw new Failure(`${kind} refused model "${input.model}": ${error.message}`, { kind: 'provider', sessionReusable: true });
+        throw error;
+      });
+
     const applyModel = async () => {
       const model = input.model;
       if (model === undefined) return;
@@ -1001,7 +1138,7 @@ export class AcpAdapter implements AgentAdapter {
           throw new Failure(`${kind} does not offer model "${model}"`, { kind: 'provider', sessionReusable: true });
         }
         if (selector.current === model) return;
-        takeSession(await send('session/set_config_option', { sessionId, configId: selector.id, value: model }));
+        await refusedModel(send('session/set_config_option', { sessionId, configId: selector.id, value: model }, { onAnswer: takeSession }));
         if (modelSelector()?.current !== model) throw new Failure(`${kind} did not confirm model "${model}"`, { kind: 'provider', sessionReusable: true });
         return;
       }
@@ -1010,8 +1147,9 @@ export class AcpAdapter implements AgentAdapter {
           throw new Failure(`${kind} does not offer model "${model}"`, { kind: 'provider', sessionReusable: true });
         }
         if (legacyModels.current === model) return;
-        await send('session/set_model', { sessionId, modelId: model });
-        legacyModels = { ...legacyModels, current: model };
+        await refusedModel(
+          send('session/set_model', { sessionId, modelId: model }, { onAnswer: () => (legacyModels = legacyModels && { ...legacyModels, current: model }) }),
+        );
         return;
       }
       throw new Failure(`${kind} does not let a model be chosen`, { kind: 'provider', sessionReusable: true });
@@ -1052,7 +1190,7 @@ export class AcpAdapter implements AgentAdapter {
           });
         }
         try {
-          takeSession(await send(method, { sessionId, ...params }));
+          await send(method, { sessionId, ...params }, { onAnswer: takeSession });
         } catch (error) {
           if (error instanceof RpcError && lost(error)) {
             throw new Failure(`${kind} no longer has conversation ${sessionId}: ${error.message}`, { kind: 'transport', sessionReusable: false });
@@ -1060,15 +1198,20 @@ export class AcpAdapter implements AgentAdapter {
           throw error;
         }
       } else {
-        const opened = await send('session/new', params);
-        const newId = id(opened.sessionId);
-        if (!newId) throw new Failure(`${kind} answered session/new without a session id`, { kind: 'transport' });
-        sessionId = newId;
-        // Said at once: the engine keeps it, also if what follows fails.
-        turn?.onEvent({ type: 'session', sessionId: newId });
-        takeSession(opened);
+        await send('session/new', params, {
+          // Taken as the answer is read: what the CLI says of the new session right after it is about it.
+          onAnswer: (opened) => {
+            const newId = id(opened.sessionId);
+            if (!newId) return;
+            sessionId = newId;
+            // Said at once: the engine keeps it, also if what follows fails.
+            turn?.onEvent({ type: 'session', sessionId: newId });
+            takeSession(opened);
+          },
+        });
+        if (sessionId === undefined) throw new Failure(`${kind} answered session/new without a session id`, { kind: 'transport' });
         const catalog = modelSelector() ?? legacyModels;
-        if (verified.models && catalog) input.onModels?.(modelsOf(catalog, true));
+        if (verified.models && catalog) input.onModels?.(scrub(modelsOf(catalog, true), secrets));
       }
       // What the CLI says it is in, before anything is changed: known also if a change fails.
       reportStatus();
@@ -1125,7 +1268,7 @@ export class AcpAdapter implements AgentAdapter {
         case 'max_tokens':
         case 'max_turn_requests': {
           const why = reason === 'max_tokens' ? 'the model reached its token limit' : 'the turn reached its limit of model requests';
-          current.onEvent({ type: 'notice', level: 'warning', text: `The agent stopped: ${why}.` });
+          emit(current, { type: 'notice', level: 'warning', text: `The agent stopped: ${why}.` });
           return answer ? { text: answer, isError: false } : { text: `The agent stopped: ${why}.`, isError: true, failure: { kind: 'provider' } };
         }
         case 'refusal':
@@ -1140,6 +1283,7 @@ export class AcpAdapter implements AgentAdapter {
     };
 
     const failed = (current: Turn, error: unknown): Omit<TurnResult, 'sessionId'> => {
+      if (current.violation) return { text: current.violation, isError: true, failure: { kind: 'permission', sessionReusable: true } };
       if (current.cancelling) return { text: 'interrupted', isError: true, interrupted: true };
       if (error instanceof Failure) return { text: error.message, isError: true, failure: error.failure };
       if (error instanceof RpcError && error.code === AUTH_REQUIRED) {
@@ -1206,10 +1350,17 @@ export class AcpAdapter implements AgentAdapter {
           settle(mine, { text: 'interrupted', isError: true, interrupted: true });
           return finished;
         }
+        // Checked again in the same tick as the prompt goes: nothing of the CLI's can come in between.
+        if (held !== undefined && currentMode() !== held) {
+          const reason = `${kind} is no longer in mode "${held}" (it says ${currentMode() === undefined ? 'no mode' : `"${currentMode()}"`}); no prompt was sent`;
+          settle(mine, { text: reason, isError: true, failure: { kind: 'permission', sessionReusable: true } });
+          shut(reason, { kind: 'permission', sessionReusable: true });
+          return finished;
+        }
         mine.prompting = true;
         if (!command) instructed = true;
-        // No deadline of its own: the engine's turn timeout and interrupt grace end a prompt that never does.
-        const result = await send('session/prompt', { sessionId, prompt: blocks }, undefined, (promptId) => (mine.promptId = promptId));
+        // No deadline of its own (not the preparation's): the engine's turn timeout and interrupt grace end a prompt that never does.
+        const result = await send('session/prompt', { sessionId, prompt: blocks }, { limit: null, sending: (promptId) => (mine.promptId = promptId) });
         if (turn === mine) settle(mine, ended(mine, result));
       } catch (error) {
         if (turn === mine) settle(mine, failed(mine, error));

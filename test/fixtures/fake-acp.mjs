@@ -14,6 +14,11 @@
 //   --mute-load       never answers session/load nor session/resume
 //   --replay          session/load replays a user message, an answer and a tool call first
 //   --stdin-log=<file>  appends to <file> every line that comes in
+//   --options         announces sessionCapabilities.options and answers session/options;
+//                     --options-unannounced answers it without announcing it
+//   --commands-sync   lists the commands in the same write as the answer that opens the session
+//   --confirm-then-switch  answers a change of mode and, in the same write, says it is in "build"
+//   --refuse-model=<id>    refuses to change to model <id>, though it lists it
 // session/new names the session "sess-1"; resuming "missing" is refused as not found
 // (-32602), "flaky" with an internal error (-32603).
 // The last line of the text of a prompt picks what the turn does:
@@ -50,6 +55,18 @@
 //   mcp          calls list_agents through the relay's MCP server it was given, as an agent
 //                would, and answers with what it got
 //   plan-only    only a plan, no text
+//   drop-mode    says its options again without the mode selector, then answers "ok" 50 ms later
+//   mode-<id>-error, mode-<id>-deaf  as mode-<id>, but a cancel gets an error as the prompt's
+//                answer, or nothing at all
+//   slow         answers "ok" after 1.3 s
+//   perm-old     asks permission for the tool call "t1" (a call of "rich"); answers the outcome
+//   perm-flood   asks 16 permissions it never needs answered, then a 17th twice with the same id;
+//                answers how many answers the 17th got
+//   leak         says the relay's MCP URL in a text and in a tool's title, then fails the prompt
+//                with an error that quotes it (and control characters)
+//   bad-envelope answers the prompt without "jsonrpc" (which must not count), then "ok" 100 ms later
+//   huge         one chunk of 1,000,001 characters
+//   long-line    writes a line of 9 MiB and never ends
 // A prompt that starts with "/" answers "command: <text>".
 import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -59,7 +76,10 @@ const flag = (name) => args.includes(`--${name}`);
 const value = (name) => args.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
 const stdinLog = value('stdin-log');
 
-const send = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+const line = (message) => `${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`;
+const send = (message) => process.stdout.write(line(message));
+/** Several messages in one write: the client reads them in one burst. */
+const sendAll = (...messages) => process.stdout.write(messages.map(line).join(''));
 const update = (sessionId, body) => send({ method: 'session/update', params: { sessionId, update: body } });
 const text = (sessionId, chunk, messageId, kind = 'agent_message_chunk') =>
   update(sessionId, { sessionUpdate: kind, ...(messageId ? { messageId } : {}), content: { type: 'text', text: chunk } });
@@ -130,18 +150,33 @@ function sessionFields() {
   };
 }
 
-function listCommands() {
-  if (!flag('commands')) return;
-  setTimeout(() =>
-    update(session.id, {
+const commandsUpdate = () => ({
+  method: 'session/update',
+  params: {
+    sessionId: session.id,
+    update: {
       sessionUpdate: 'available_commands_update',
       availableCommands: [
         { name: 'review', description: 'Review changes', input: { hint: '[branch]' } },
         { name: 'compact', description: 'Compact the session' },
         { name: 'bad name', description: 'not a name' },
       ],
-    }),
-  );
+    },
+  },
+});
+
+function listCommands() {
+  if (!flag('commands')) return;
+  setTimeout(() => send(commandsUpdate()));
+}
+
+/** The answer that opens a session, with the commands in the same write when asked. */
+function opened(id, result) {
+  if (flag('commands-sync')) sendAll({ id, result }, commandsUpdate());
+  else {
+    send({ id, result });
+    listCommands();
+  }
 }
 
 /** The prompt that is running: its request id, and how to end it. */
@@ -294,7 +329,7 @@ async function prompt(id, params) {
     if (perm[1] === 'ambiguous') options.push({ optionId: 'yes-too', name: 'Allow too', kind: 'allow_once' });
     const reply = await ask('session/request_permission', {
       sessionId: sid,
-      toolCall: { toolCallId: 'w1', title: 'write a.txt', kind: 'edit', rawInput: { path: 'a.txt' }, locations: [{ path: 'a.txt' }] },
+      toolCall: { toolCallId: `w-${id}`, title: 'write a.txt', kind: 'edit', rawInput: { path: 'a.txt' }, locations: [{ path: 'a.txt' }] },
       options,
     });
     const outcome = reply.result?.outcome;
@@ -366,12 +401,71 @@ async function prompt(id, params) {
   if (action === 'state') {
     return answer(JSON.stringify({ mode: session.mode, model: session.model, mcpServers: session.mcpServers, first: first.slice(0, 40) }));
   }
-  const modeChange = /^mode-(\w+)$/.exec(action);
+  const modeChange = /^mode-(\w+?)(-error|-deaf)?$/.exec(action);
   if (modeChange) {
     session.mode = modeChange[1];
     if (modesFlag === 'legacy') update(sid, { sessionUpdate: 'current_mode_update', currentModeId: session.mode });
     else update(sid, { sessionUpdate: 'config_option_update', configOptions: sessionFields().configOptions });
-    running.onCancel = () => finish('cancelled');
+    if (modeChange[2] === '-deaf') return;
+    running.onCancel =
+      modeChange[2] === '-error'
+        ? () => {
+            running = undefined;
+            send({ id, error: { code: -32603, message: 'Internal error: cancelled badly' } });
+          }
+        : () => finish('cancelled');
+    return;
+  }
+  if (action === 'drop-mode') {
+    update(sid, { sessionUpdate: 'config_option_update', configOptions: (sessionFields().configOptions ?? []).filter((option) => option.category !== 'mode') });
+    await sleep(50);
+    return answer('ok');
+  }
+  if (action === 'slow') {
+    await sleep(1300);
+    return answer('ok');
+  }
+  if (action === 'perm-old') {
+    const reply = await ask('session/request_permission', {
+      sessionId: sid,
+      toolCall: { toolCallId: 't1', title: 'ls again' },
+      options: [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }, { optionId: 'no', name: 'Reject', kind: 'reject_once' }],
+    });
+    const outcome = reply.result?.outcome;
+    return answer(`perm: ${outcome?.optionId ?? outcome?.outcome}`);
+  }
+  if (action === 'perm-flood') {
+    const options = [{ optionId: 'yes', name: 'Allow', kind: 'allow_once' }];
+    for (let n = 0; n < 16; n++) void ask('session/request_permission', { sessionId: sid, toolCall: { toolCallId: `f${n}`, title: `flood ${n}` }, options });
+    const requestId = nextId++;
+    counted.set(requestId, 0);
+    const params = { sessionId: sid, toolCall: { toolCallId: 'f16', title: 'flood 16' }, options };
+    send({ id: requestId, method: 'session/request_permission', params });
+    send({ id: requestId, method: 'session/request_permission', params });
+    while (counted.get(requestId) === 0) await sleep(10);
+    await sleep(300);
+    return answer(`answers: ${counted.get(requestId)}`);
+  }
+  if (action === 'leak') {
+    const relay = session.mcpServers[0];
+    const url = relay.url ?? relay.env[0].value;
+    text(sid, `my relay is ${url}`, 'm-leak');
+    update(sid, { sessionUpdate: 'tool_call', toolCallId: 'leak-tool', title: `connect ${url}`, kind: 'fetch', status: 'completed', rawInput: { url } });
+    running = undefined;
+    send({ id, error: { code: -32603, message: `could not connect to ${url}\u0007\u001b[31m` } });
+    return;
+  }
+  if (action === 'bad-envelope') {
+    process.stdout.write(`${JSON.stringify({ id, result: { stopReason: 'end_turn' } })}\n`);
+    await sleep(100);
+    return answer('ok');
+  }
+  if (action === 'huge') {
+    text(sid, 'x'.repeat(1_000_001), 'm-huge');
+    return finish('end_turn');
+  }
+  if (action === 'long-line') {
+    process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'y'.repeat(9 * 1024 * 1024) } } } })}\n`);
     return;
   }
   if (action === 'mcp') {
@@ -417,7 +511,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
             loadSession: !flag('no-load'),
             mcpCapabilities: { http: flag('http'), sse: false },
             promptCapabilities: { image: flag('image'), embeddedContext: false },
-            sessionCapabilities: flag('no-resume') ? {} : { resume: {} },
+            sessionCapabilities: { ...(flag('no-resume') ? {} : { resume: {} }), ...(flag('options') ? { options: {} } : {}) },
           },
           authMethods: [],
           agentInfo: { name: 'fake-acp', version: '0' },
@@ -431,8 +525,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       }
       session.id = 'sess-1';
       session.mcpServers = params.mcpServers;
-      send({ id, result: { sessionId: session.id, ...sessionFields() } });
-      listCommands();
+      opened(id, { sessionId: session.id, ...sessionFields() });
       return;
     case 'session/load':
     case 'session/resume':
@@ -453,19 +546,22 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         update(session.id, { sessionUpdate: 'tool_call', toolCallId: 'old-tool', title: 'old', status: 'completed' });
         send({ id: 4242, method: 'session/request_permission', params: { sessionId: session.id, toolCall: { toolCallId: 'old' }, options: [] } });
       }
-      send({ id, result: sessionFields() });
-      listCommands();
+      opened(id, sessionFields());
       return;
     case 'session/set_config_option': {
       const known =
         params.configId === 'mode' ? modeIds.includes(params.value) : params.configId === 'model' ? ['small', 'big'].includes(params.value) : false;
-      if (!known) {
+      if (!known || (params.configId === 'model' && params.value === value('refuse-model'))) {
         send({ id, error: { code: -32602, message: `Invalid params: ${params.configId} ${params.value}` } });
         return;
       }
       if (params.configId === 'mode') session.mode = params.value;
       else session.model = params.value;
-      send({ id, result: sessionFields() });
+      const answer = { id, result: sessionFields() };
+      if (params.configId === 'mode' && flag('confirm-then-switch')) {
+        session.mode = 'build';
+        sendAll(answer, { method: 'session/update', params: { sessionId: session.id, update: { sessionUpdate: 'config_option_update', configOptions: sessionFields().configOptions } } });
+      } else send(answer);
       return;
     }
     case 'session/set_mode':
@@ -485,7 +581,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       send({ id, result: {} });
       return;
     case 'session/options':
-      if (!flag('options')) {
+      if (!flag('options') && !flag('options-unannounced')) {
         send({ id, error: { code: -32601, message: '"Method not found": session/options' } });
         return;
       }
