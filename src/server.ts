@@ -112,6 +112,12 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
     return value;
   };
 
+  /** A command with no field but these. */
+  const only = (command: object, fields: string[]): void => {
+    const extra = Object.keys(command).find((key) => !fields.includes(key));
+    if (extra !== undefined) throw new Refusal('bad_request', `unknown field ${shown(extra)}`);
+  };
+
   /** An optional kind of adapter a client names. */
   const kindOf = (value: unknown): string | undefined => (value === undefined ? undefined : text(value, 'adapter'));
 
@@ -223,8 +229,15 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         }
         return { type: command.type };
       case 'agent.update': {
-        const { name, type, ...changes } = command;
-        if (!engine.updateAgent(name, changes)) {
+        const { name, type, adapter, ...changes } = command;
+        let made: AgentAdapter | undefined;
+        if (adapter !== undefined) {
+          const kind = text(adapter, 'adapter');
+          const make = Object.hasOwn(options.adapters, kind) ? options.adapters[kind] : undefined;
+          if (!make) throw new Refusal('rejected', `unknown adapter ${shown(kind)}`);
+          made = make();
+        }
+        if (!engine.updateAgent(name, { ...changes, ...(made ? { adapter: made } : {}) })) {
           throw new Refusal('rejected', `${shown(name)} is unknown or in the middle of a turn`);
         }
         return { type };
@@ -254,6 +267,15 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         if (!make) throw new Refusal('rejected', `unknown adapter "${name}"`);
         return engine.refreshModels(make()).then((models) => ({ type: command.type, models }));
       }
+      case 'context.send': {
+        only(command, ['type', 'from', 'to']);
+        engine.sendContext(text(command.from, 'from'), text(command.to, 'to'));
+        return { type: command.type };
+      }
+      case 'context.clear':
+        only(command, ['type', 'agent']);
+        engine.clearContext(text(command.agent, 'agent'));
+        return { type: command.type };
       case 'agent.restore': {
         const name = text(command.name, 'name');
         const known = engine.agentRecord(name);

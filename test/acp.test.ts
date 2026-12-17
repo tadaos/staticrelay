@@ -1041,3 +1041,35 @@ describe('closing review', () => {
     await session.exited;
   });
 });
+
+describe('switching adapters (task 17)', () => {
+  test('an agent moves from Claude to an ACP profile and back by the portable context; MCP servers or tool rules stop the move', async () => {
+    const { ClaudeAdapter } = await import('../src/adapters/claude.ts');
+    const fakeClaude = fileURLToPath(new URL('./fixtures/fake-claude.mjs', import.meta.url));
+    const input = join(tempDir(), 'input.jsonl');
+    const claude = () => new ClaudeAdapter(process.execPath, [fakeClaude, `--input-log=${input}`]);
+    const engine = open();
+    engine.addAgent({ name: 'a', adapter: claude() });
+    await engine.ask(USER, 'a', 'remember KITE\npid');
+
+    expect(engine.updateAgent('a', { adapter: acp() })).toBe(true);
+    expect(engine.agentRecord('a')).toMatchObject({ adapter: 'fake-acp', contextFrom: { agent: 'a' } });
+    const blocks = JSON.parse(await engine.ask(USER, 'a', 'remember HAWK\nprompt')) as Array<{ text: string }>;
+    expect(blocks.map((block) => block.text).join('\n')).toContain('remember KITE');
+    expect(engine.sessions()).toEqual({ a: 'sess-1' });
+
+    expect(engine.updateAgent('a', { adapter: claude() })).toBe(true);
+    await engine.ask(USER, 'a', 'pid');
+    expect(readFileSync(input, 'utf8')).toContain('remember HAWK');
+    expect(engine.agentRecord('a')?.adapter).toBe('claude');
+    // The fake Claude names every conversation "session-1": the one it comes back to is that record.
+    expect(engine.snapshot().conversations.filter((c) => c.agent === 'a').map((c) => c.adapter)).toEqual(['claude', 'fake-acp']);
+
+    engine.addAgent({ name: 'm', adapter: claude(), mcpServers: { files: { type: 'stdio', command: 'node', args: ['server.js'] } } });
+    expect(() => engine.updateAgent('m', { adapter: acp() })).toThrow();
+    engine.addAgent({ name: 't', adapter: claude(), tools: { deny: ['Bash'] } });
+    expect(() => engine.updateAgent('t', { adapter: acp() })).toThrow();
+    expect(engine.agentRecord('m')?.adapter).toBe('claude');
+    expect(engine.agentRecord('t')?.adapter).toBe('claude');
+  }, 30_000);
+});

@@ -474,6 +474,8 @@ function turn(message) {
   }
   if (action === 'args') return answer(JSON.stringify(process.argv.slice(2)));
   if (action === 'mcp-file') return answer(mcpFile ?? 'none');
+  // The whole text of the turn, as the engine framed it.
+  if (action === 'prompt') return answer(prompt);
   if (action === 'mode') return answer(permissionMode);
   if (action === 'bg-many') {
     const tasks = Array.from({ length: 100 }, (_, i) => ({ task_id: `t${i}`, task_type: i % 2 ? 'local_agent' : 'local_bash', description: 'd'.repeat(500) }));
