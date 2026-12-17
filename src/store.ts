@@ -16,7 +16,7 @@ const KEPT_ITEM = "type = 'item' AND json_extract(data, '$.event.type') IN ('too
 const MESSAGE_ITEM = "type = 'item' AND json_extract(data, '$.event.type') = 'message'";
 const STEERED = "type = 'message' AND json_extract(data, '$.steered') = 1";
 /**
- * A turn a transcript shows: over, and whose message reached the CLI. Every turn
+ * A turn a transcript shows: over, not a command of the CLI, and whose message reached the CLI. Every turn
  * since this version says so (`delivered`); of an older one, what the state
  * shows: an answer, or an item a transcript shows (a failed one with none did
  * not reach it). The same for what is read and what is counted as left out.
