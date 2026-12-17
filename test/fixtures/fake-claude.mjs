@@ -1,6 +1,7 @@
 // Minimal stand-in for `claude -p --input-format stream-json`. The last line of
 // each user message picks what the turn does:
 //   pid     answers with this process id
+//   secret, output <json>  call the engine's MCP tools (see relay-tools.mjs)
 //   resume  answers with the id given to --resume, or "none"
 //   hang    never ends by itself; an interrupt control request ends it
 //   die     exits in the middle of the turn
@@ -91,6 +92,7 @@
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { appendFileSync, readFileSync } from 'node:fs';
+import { actionOf, isRelayAction, relayAction } from './relay-tools.mjs';
 
 // MCP: the file of --mcp-config is read as the process starts, as the CLI does.
 //   mcp-file  answers with that file's content
@@ -390,7 +392,7 @@ function turn(message) {
     current = { uuid: message.uuid, action: 'mixed', taken: [] };
     return answer('MIXED');
   }
-  current = { uuid: message.uuid, action: prompt.split('\n').at(-1), taken: [] };
+  current = { uuid: message.uuid, action: actionOf(prompt), taken: [] };
   turns++;
   if (process.argv.includes('--leak-origin')) send({ type: 'system', subtype: 'status', status: null, session_id: origin });
   if (process.argv.includes('--new-default') && session_id !== 'session-1') {
@@ -459,7 +461,12 @@ function turn(message) {
     return result({ subtype: 'success', is_error: false, result: '', usage: { input_tokens: 0, output_tokens: 0 } });
   }
   if (prompt.startsWith('/')) return answer(`ran ${prompt}`);
-  const action = prompt.split('\n').at(-1);
+  const action = actionOf(prompt);
+  if (isRelayAction(action)) {
+    const config = JSON.parse(readFileSync(process.argv[process.argv.indexOf('--mcp-config') + 1], 'utf8'));
+    void relayAction(config.mcpServers.relay.url, action).then(answer);
+    return;
+  }
   if (action.startsWith('steer-')) assistant(`msg-wait-${turns}`, [{ type: 'text', text: 'waiting' }]);
   if (action === 'two-blocks') {
     assistant('msg-two', [{ type: 'text', text: 'one' }, { type: 'text', text: 'two' }]);

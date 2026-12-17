@@ -188,8 +188,10 @@ test('delegate, task_status and task_cancel act for the session the URL names, a
     'list_agents',
     'list_models',
     'list_schedules',
+    'request_secret',
     'schedule_message',
     'send',
+    'submit_output',
     'task_cancel',
     'task_status',
   ]);

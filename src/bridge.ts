@@ -14,6 +14,8 @@ export interface DelegateRequest {
   name?: string;
   role?: string;
   model?: string;
+  /** A JSON Schema the result must fit: the task's turn hands it with `submit_output`. */
+  outputSchema?: unknown;
 }
 
 /** What one session of an agent can do through the bridge. */
@@ -28,6 +30,13 @@ export interface BridgeCaller {
   taskStatus(taskId: number): TaskRecord;
   /** Stops a task this agent delegated; resolves with it as it ended. */
   taskCancel(taskId: number): Promise<TaskRecord>;
+  /**
+   * Asks the user for a value only they have. Resolves with what the agent is
+   * told (where the file that holds it is); rejects with why not.
+   */
+  requestSecret(label: string, reason: string): Promise<string>;
+  /** Hands the structured output of the turn; returns what the agent is told, throws with what does not fit. */
+  submitOutput(json: string): string;
   /** Sets a message for this agent itself, once: in `inSeconds`, or at `at` (ISO 8601). */
   scheduleMessage(request: ScheduleRequest): ScheduleRecord;
   /** The schedules this agent set for itself and that are still there. */
@@ -35,6 +44,10 @@ export interface BridgeCaller {
   /** Takes back one of those; returns it as it is then. */
   cancelSchedule(scheduleId: number): ScheduleRecord;
 }
+
+/** What `delegate` tells the agent besides the ids: the result comes by itself. */
+export const DELEGATED_NEXT =
+  'The result comes to you by itself, in a message of kind task_result, when the task ends. Do not poll task_status or wait for it: go on with your other work, and end your turn when none is left.';
 
 /** What an agent asks with `schedule_message`. */
 export interface ScheduleRequest {
@@ -46,10 +59,6 @@ export interface ScheduleRequest {
 /** What `schedule_message` tells the agent besides the id. */
 export const SCHEDULED_NEXT =
   'The text comes back to you by itself, as a new message of kind scheduled, when it is due. Do not wait for it: end your turn when nothing else is left.';
-
-/** What `delegate` tells the agent besides the ids: the result comes by itself. */
-export const DELEGATED_NEXT =
-  'The result comes to you by itself, in a message of kind task_result, when the task ends. Do not poll task_status or wait for it: go on with your other work, and end your turn when none is left.';
 
 export interface Bridge {
   /** The URL of the session that holds `secret`. */
@@ -149,6 +158,11 @@ function serverFor(caller: BridgeCaller): McpServer {
           name: z.string().optional().describe('Name of the helper to create'),
           role: z.string().optional().describe('Role of the helper to create'),
           model: z.string().optional().describe('Model of the helper to create; default yours'),
+          // Taken as it came: the engine checks it whole (a record type here would drop keys such as "__proto__").
+          outputSchema: z
+            .unknown()
+            .optional()
+            .describe('A JSON Schema (an object) the result must fit; the task then ends with a structured output'),
         })
         .strict(),
     },
@@ -186,6 +200,45 @@ function serverFor(caller: BridgeCaller): McpServer {
     async ({ taskId }) => {
       try {
         return text(JSON.stringify(await caller.taskCancel(taskId), null, 2));
+      } catch (error) {
+        return text(error instanceof Error ? error.message : String(error), true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'request_secret',
+    {
+      description:
+        'Ask the user for a value only they have (a token, a password). You never see the value: the result is the path of a file that holds it, readable only inside a command (for example --password-file <path> or "$(cat <path>)"). Never print, echo or copy its content. The file is deleted when your turn ends. The user may refuse.',
+      inputSchema: z
+        .object({
+          label: z.string().describe('Short name of the value, e.g. "GitHub token"'),
+          reason: z.string().describe('Why you need it and what you will do with it'),
+        })
+        .strict(),
+    },
+    async ({ label, reason }) => {
+      try {
+        return text(await caller.requestSecret(label, reason));
+      } catch (error) {
+        return text(error instanceof Error ? error.message : String(error), true);
+      }
+    },
+  );
+
+  server.registerTool(
+    'submit_output',
+    {
+      description:
+        'Hand the structured result of this turn, when the message you are answering asks for one: a JSON string that fits the JSON Schema the message shows. A refusal says what did not fit; fix it and call again. A later valid call replaces the earlier one.',
+      inputSchema: z.object({ json: z.string().describe('The result, as JSON text') }).strict(),
+      // It changes nothing outside the engine: a CLI in plan mode lets it through as it does a read.
+      annotations: { readOnlyHint: true },
+    },
+    async ({ json }) => {
+      try {
+        return text(caller.submitOutput(json));
       } catch (error) {
         return text(error instanceof Error ? error.message : String(error), true);
       }

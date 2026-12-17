@@ -18,6 +18,7 @@ import type {
   DeliveryMode,
   EngineEvent,
   InteractionMode,
+  JsonSchema,
   McpServer,
   MessageKind,
   RunMode,
@@ -52,6 +53,7 @@ export type {
   ConversationRecord,
   ConversationRef,
   InteractionMode,
+  JsonSchema,
   McpServer,
   McpServerState,
   McpValue,
@@ -120,9 +122,21 @@ export type Command =
    * the agent's CLI instead (e.g. "/compact"). `mode` (default `queue`) says
    * what to do when the agent is busy; see `DeliveryMode`. A message of the
    * user also lets a held agent go on. `attachments` are ids `attachment.add`
-   * gave; refused with a command (a text that starts with "/").
+   * gave; refused with a command (a text that starts with "/"). With
+   * `outputSchema` (a JSON Schema of the supported subset) the agent must hand
+   * a value that fits it to `submit_output`; it lands in `TurnRecord.output`,
+   * and the turn fails as `output` without one. Such a message always waits in
+   * the queue and cannot be a command; an unsupported schema is `rejected`.
    */
-  | { type: 'message.send'; to: string; text: string; kind?: MessageKind; mode?: DeliveryMode; attachments?: string[] }
+  | {
+      type: 'message.send';
+      to: string;
+      text: string;
+      kind?: MessageKind;
+      mode?: DeliveryMode;
+      attachments?: string[];
+      outputSchema?: JsonSchema;
+    }
   /**
    * Keeps a file for messages to attach (`message.send`): `data` is its content
    * in base64. The answer gives its id. One that no message uses within an hour
@@ -142,8 +156,16 @@ export type Command =
   | { type: 'message.move'; messageId: number; before: number | null }
   /** Decides a pending approval request. */
   | { type: 'request.resolve'; requestId: number; decision: ApprovalDecision }
-  /** Answers a pending question request; `answers: null` when the user will not answer. */
+  /**
+   * Answers a pending question request; `answers: null` when the user will not
+   * answer. `answers: null` also refuses a secret request.
+   */
   | { type: 'request.answer'; requestId: number; answers: UserAnswers | null }
+  /**
+   * Gives the value a pending secret request asks for (at most 64 KiB). The
+   * value is never stored nor sent back: the agent gets a file that holds it.
+   */
+  | { type: 'request.secret'; requestId: number; value: string }
   /**
    * Stops the turn of `agent`, or every running turn when omitted. With `hold`,
    * the agent keeps its queue waiting (`held`) until `agent.resume` or a new
@@ -153,9 +175,11 @@ export type Command =
   | { type: 'turn.interrupt'; agent?: string; hold?: boolean; tasks?: boolean }
   /**
    * The user hands `text` to agent `to` as a task (`TaskRecord`): a turn of it
-   * whose answer is the task's result. Also lets a held agent go on.
+   * whose answer is the task's result. Also lets a held agent go on. With
+   * `outputSchema`, as in `message.send`: the task ends with the value its turn
+   * handed to `submit_output` in `TaskRecord.output`, or fails as `output`.
    */
-  | { type: 'task.start'; to: string; text: string }
+  | { type: 'task.start'; to: string; text: string; outputSchema?: JsonSchema }
   /**
    * Stops a task: taken out of the queue, or its turn interrupted along with
    * what that turn delegated. The answer comes once it ended, with the task as
@@ -266,6 +290,12 @@ export interface Methods {
       version: string;
       /** What each adapter a client may create agents with does, by name. */
       adapters: Record<string, AdapterCapabilities>;
+      /**
+       * The host takes secret requests: requests of `kind: "secret"` may come,
+       * to answer with `request.secret` or refuse with `request.answer`. Absent
+       * or false: none ever comes (the agent's `request_secret` is refused).
+       */
+      secretRequests?: boolean;
     };
   };
   /**

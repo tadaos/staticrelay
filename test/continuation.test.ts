@@ -450,7 +450,7 @@ describe('continuation: what the review of task 20 found', () => {
     engine.removeAgent('boss');
     const successor = agentAdapter();
     engine.addAgent({ name: 'boss', adapter: successor.adapter });
-    expect(() => engine.continueInterrupted('other')).toThrow(/task of boss, which is not in the engine \(or is another agent of the name\)/);
+    expect(() => engine.continueInterrupted('other')).toThrow(/task of boss, which was removed since/);
     expect(engine.continueInterrupted().map((message) => message.to)).toEqual(['boss']);
     await engine.idle();
     expect(engine.snapshot().messages.filter((message) => message.kind === 'task_result')).toEqual([]);

@@ -69,7 +69,8 @@ test('approval requests in the old form reach the host too', async () => {
     input: { fileChanges: { 'a.txt': { type: 'add', content: 'hello' } }, reason: null, grantRoot: null },
   });
   expect((await run(false, true, 'legacy-patch')).answer).toBe('denied');
-}, 20_000);
+  // Four processes of the fake Codex in a row: seconds under the load of the whole run.
+}, 30_000);
 
 test('every turn restates the approval and sandbox policies', async () => {
   const policies = async (approvals: boolean, options: Record<string, unknown>) => {

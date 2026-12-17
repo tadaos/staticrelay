@@ -168,6 +168,7 @@ test('auth answers with the protocol, the package version and what each adapter 
     protocol: PROTOCOL_VERSION,
     version,
     adapters: { asker: { approvals: true, interrupt: false }, silent: {} },
+    secretRequests: false,
   });
   await client.call('subscribe', {});
 });

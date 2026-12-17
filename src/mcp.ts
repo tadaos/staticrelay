@@ -51,6 +51,8 @@ export const ENGINE_TOOLS: readonly string[] = [
   'schedule_message',
   'list_schedules',
   'cancel_schedule',
+  'request_secret',
+  'submit_output',
 ];
 
 /** Names that a plain object takes for something else: they never get through as keys. */

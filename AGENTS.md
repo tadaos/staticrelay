@@ -25,7 +25,7 @@ Uma mudança só está pronta com `typecheck` e `test` passando.
 | `src/types.ts` | Todos os tipos compartilhados: adaptador, registros, eventos, decisões, falhas. |
 | `src/engine.ts` | O núcleo: caixas de entrada, turnos, pedidos, interrupção, recuperação. |
 | `src/store.ts` | SQLite: a tabela de registros, o log de eventos, a versão do esquema e as migrações. |
-| `src/bridge.ts` | Servidor MCP local que dá `ask`, `send`, `list_agents`, `delegate`, `task_status`, `task_cancel`, `list_models`, `schedule_message`, `list_schedules` e `cancel_schedule` a cada agente. |
+| `src/bridge.ts` | Servidor MCP local que dá `ask`, `send`, `list_agents`, `delegate`, `task_status`, `task_cancel`, `list_models`, `request_secret`, `submit_output`, `schedule_message`, `list_schedules` e `cancel_schedule` a cada agente. |
 | `src/models.ts` | Limpeza do catálogo de modelos (o que vem do CLI não é confiável) e a conferência de `modelKnown` e `effortKnown`. |
 | `src/mcp.ts` | Servidores MCP e ferramentas de cada agente: a conferência do que é dado, a leitura de `{ fromEnv }` na abertura da sessão e o corte do estado que o CLI informa. |
 | `src/adapters/claude.ts` | Claude Code por `stream-json` no stdin e stdout. |
