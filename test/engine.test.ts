@@ -2114,7 +2114,9 @@ describe('forking an agent', () => {
     expect(() => engine.forkAgent('a', { name: 'a' })).toThrow(/already exists/);
     expect(() => engine.forkAgent('a', { name: 'bad name' })).toThrow(/invalid agent name/);
     expect(() => engine.forkAgent('a', { name: USER })).toThrow(/reserved/);
-    expect(() => engine.forkAgent('a', { name: 'b', adapter: memory('other').adapter })).toThrow(/cannot be forked into "other"/);
+    // Into another kind of CLI it is no longer refused: the copy is portable (task 17).
+    engine.forkAgent('a', { name: 'x1', adapter: memory('other').adapter });
+    expect(engine.agentRecord('x1')).toMatchObject({ adapter: 'other', contextFrom: { agent: 'a' } });
     const running = engine.ask(USER, 'a', 'hang').catch(() => 'stopped');
     await tick();
     expect(() => engine.forkAgent('a', { name: 'b' })).toThrow(/middle of a turn/);
@@ -2127,8 +2129,11 @@ describe('forking an agent', () => {
     // A CLI that does not fork.
     engine.addAgent({ name: 'plain', adapter: memory('plain', { resume: true }).adapter });
     await engine.ask(USER, 'plain', 'one');
-    expect(() => engine.forkAgent('plain', { name: 'c' })).toThrow(/cannot fork/);
-    expect(engine.snapshot().agents.map((agent) => agent.name)).toEqual(['a', 'old', 'plain']);
+    // Nor is it refused for a CLI that does not fork: portable too.
+    engine.forkAgent('plain', { name: 'c' });
+    expect(engine.agentRecord('c')).toMatchObject({ adapter: 'plain', contextFrom: { agent: 'plain' } });
+    expect(engine.agentRecord('c')).not.toHaveProperty('forkFrom');
+    expect(engine.snapshot().agents.map((agent) => agent.name)).toEqual(['a', 'x1', 'old', 'plain', 'c']);
     await engine.stop();
   });
 

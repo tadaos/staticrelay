@@ -822,9 +822,12 @@ test('clients go back to, name and forget conversations, restore agents and fork
     forkFrom: { agent: 'a', sessionId: 't-1' },
   });
   expect(await engine.ask(USER, 'b', 'hi')).toBe('t-1+fork');
-  await expect(
-    client.command({ type: 'agent.fork', from: 'a', agent: { name: 'c', adapter: 'asker' } }),
-  ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('cannot be forked into "asker"') });
+  // Into another kind of CLI: a new conversation that gets the transcript of the origin's (task 17).
+  await client.command({ type: 'agent.fork', from: 'a', agent: { name: 'c', adapter: 'asker' } });
+  expect(engine.agentRecord('c')).toMatchObject({ adapter: 'asker', contextFrom: { agent: 'a' } });
+  expect(engine.agentRecord('c')).not.toHaveProperty('forkFrom');
+  expect(engine.agentRecord('c')?.options).toBeUndefined();
+  await client.command({ type: 'agent.remove', name: 'c' });
   await expect(
     client.command({ type: 'agent.fork', from: 'a', agent: { name: 'c', adapter: 'nope' } }),
   ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('unknown adapter') });
@@ -1114,4 +1117,47 @@ test('message.send refuses a null mode or kind; only an absent one takes the def
     ).rejects.toMatchObject({ code: 'rejected', message: expect.stringMatching(/not "?null"?/) });
   }
   expect(engine.snapshot().messages).toEqual([]);
+});
+
+test('clients pass context between agents and move an agent to another adapter', async () => {
+  const { engine, server } = await serve({ talker, asker: () => asker, silent: () => silent });
+  const client = await connect(server);
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'talker', options: { x: 1 }, model: 'm' } });
+  await client.command({ type: 'agent.add', agent: { name: 'b', adapter: 'silent' } });
+  await engine.ask(USER, 'a', 'hello');
+
+  await client.command({ type: 'context.send', from: 'a', to: 'b' });
+  expect(engine.agentRecord('b')?.contextFrom).toMatchObject({ agent: 'a' });
+  await client.command({ type: 'context.clear', agent: 'b' });
+  expect(engine.agentRecord('b')).not.toHaveProperty('contextFrom');
+  await expect(client.command({ type: 'context.send', from: 'b', to: 'a' })).rejects.toMatchObject({
+    code: 'rejected',
+    message: expect.stringContaining('no conversation'),
+  });
+  await expect(client.command({ type: 'context.clear', agent: 'nobody' })).rejects.toMatchObject({ code: 'rejected' });
+  for (const bad of [
+    { type: 'context.send', from: 'a' },
+    { type: 'context.send', from: null, to: 'b' },
+    { type: 'context.send', from: 'a', to: 'b', maxChars: 5 },
+    { type: 'context.clear' },
+    { type: 'context.clear', agent: 'b', from: 'a' },
+    { type: 'agent.update', name: 'a', adapter: null },
+    { type: 'agent.update', name: 'a', adapter: 7 },
+  ]) {
+    await expect(client.command(bad as unknown as Command)).rejects.toMatchObject({ code: 'bad_request' });
+  }
+  await expect(client.command({ type: 'agent.update', name: 'a', adapter: 'nope' })).rejects.toMatchObject({
+    code: 'rejected',
+    message: expect.stringContaining('unknown adapter'),
+  });
+  // A field the server does not know is left alone, as before; the ones it knows apply.
+  await client.command({ type: 'agent.update', name: 'b', colour: 'red', role: 'listener' } as unknown as Command);
+  expect(engine.agentRecord('b')?.role).toBe('listener');
+
+  await client.command({ type: 'agent.update', name: 'a', adapter: 'asker', options: { y: 2 } });
+  const moved = engine.agentRecord('a')!;
+  expect(moved).toMatchObject({ adapter: 'asker', options: { y: 2 }, contextFrom: { agent: 'a' } });
+  expect(moved.model).toBeUndefined();
+  expect(moved.capabilities).toEqual(asker.capabilities);
+  expect(engine.snapshot().conversations).toMatchObject([{ agent: 'a', adapter: 'talker', sessionId: 't-1' }]);
 });

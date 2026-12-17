@@ -34,6 +34,7 @@ interface Config {
   turnTimeoutMs?: number;
   maxDepth?: number;
   maxChildren?: number;
+  maxContextChars?: number;
   agents: Array<{
     name: string;
     adapter: string;
@@ -244,6 +245,7 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
     turnTimeoutMs: config.turnTimeoutMs,
     maxDepth: config.maxDepth,
     maxChildren: config.maxChildren,
+    maxContextChars: config.maxContextChars,
     autoContinue: config.autoContinue === true,
     workDir,
     dbPath,
@@ -375,6 +377,7 @@ async function main(): Promise<number> {
     turnTimeoutMs: config.turnTimeoutMs,
     maxDepth: config.maxDepth,
     maxChildren: config.maxChildren,
+    maxContextChars: config.maxContextChars,
     workDir,
     dbPath,
     approvals: true,
