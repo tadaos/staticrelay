@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process';
-import { mkdtempSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, test } from 'vitest';
+import { AcpAdapter } from '../src/adapters/acp.ts';
 import { ClaudeAdapter } from '../src/adapters/claude.ts';
 import type { BridgeCaller } from '../src/bridge.ts';
 import { Engine, StateFailure } from '../src/engine.ts';
@@ -212,6 +213,41 @@ test('after a crash mid-turn the turn shows as interrupted and the conversation 
   expect(await engine.ask(USER, 'a', 'resume')).toBe('session-1');
   expect(engine.snapshot().turns.at(-1)).toMatchObject({ id: 3, status: 'completed' });
 });
+
+test('after a crash in the first turn of an ACP agent, its conversation is continued with resume or load', async () => {
+  const dir = tempDir();
+  const dbPath = join(dir, 'state.db');
+  const child = spawn(process.execPath, [fixture('acp-crash-run.ts'), dbPath, dir], { stdio: ['ignore', 'pipe', 'inherit'] });
+  await new Promise<void>((ready, failed) => {
+    child.stdout.on('data', (chunk: Buffer) => String(chunk).includes('ready') && ready());
+    child.on('exit', (code) => failed(new Error(`the run ended by itself with code ${code}`)));
+  });
+  child.removeAllListeners('exit');
+  const exited = new Promise((res) => child.on('exit', res));
+  child.kill('SIGKILL');
+  await exited;
+
+  for (const [flags, method] of [
+    [[], 'session/resume'],
+    [['--no-resume'], 'session/load'],
+  ] as const) {
+    const engine = open({ dbPath, workDir: dir });
+    expect(engine.snapshot().agents).toMatchObject([{ name: 'a', adapter: 'fake-acp', sessionId: 'sess-1' }]);
+    expect(engine.snapshot().turns[0]).toMatchObject({ status: 'interrupted', sessionId: 'sess-1' });
+    const log = join(dir, `${method.replace('/', '-')}.log`);
+    engine.addAgent({
+      name: 'a',
+      adapter: new AcpAdapter('fake-acp', { command: process.execPath, args: [fixture('fake-acp.mjs'), `--stdin-log=${log}`, ...flags] }),
+    });
+    expect(await engine.ask(USER, 'a', 'ok')).toBe('ok');
+    const lines = readFileSync(log, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as { method?: string; params?: { sessionId?: string } });
+    expect(lines.filter((line) => line.method === method).map((line) => line.params?.sessionId)).toEqual(['sess-1']);
+    expect(lines.some((line) => line.method === 'session/new')).toBe(false);
+    // One conversation: the one the crash left.
+    expect(engine.snapshot().conversations.map((conversation) => conversation.sessionId)).toEqual(['sess-1']);
+    await engine.stop();
+  }
+}, 60_000);
 
 const schemaOf = (dbPath: string): string | undefined => {
   const db = new DatabaseSync(dbPath);

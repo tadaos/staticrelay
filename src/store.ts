@@ -1,12 +1,16 @@
 import { randomBytes } from 'node:crypto';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import type { EngineEvent, ItemRecord, MessageRecord, RecordChange, TurnRecord } from './types.ts';
+import type { AgentRecord, CheckpointRecord, EngineEvent, ItemRecord, MessageRecord, RecordChange, TurnRecord } from './types.ts';
 
 /** The record types of the contract; the snapshot and the catch-up hand out these only. */
 const RECORD_TYPES = ['agent', 'message', 'turn', 'request', 'item', 'commands', 'conversation', 'task', 'models', 'schedule', 'project', 'worktree', 'checkpoint'] as const satisfies readonly RecordChange['type'][];
 // A type of record the contract gains and this list lacks would never reach a client: caught here.
 const everyType: [Exclude<RecordChange['type'], (typeof RECORD_TYPES)[number]>] extends [never] ? true : never = true;
 void everyType;
+
+/** A checkpoint with a point still to be captured: only those a crash cut short, once the engine is open. */
+const PENDING_CHECKPOINT =
+  "type = 'checkpoint' AND (json_extract(data, '$.before.status') = 'pending' OR json_extract(data, '$.after.status') = 'pending')";
 
 /** What the indexes of turns hold: the conversation, the id as a number, and what counting reached turns needs. */
 const TURN_INDEX = (field: string) =>
@@ -28,7 +32,7 @@ const SHOWN_TURN = `json_extract(data, '$.status') <> 'running' AND json_extract
  * transaction, but with no event, and never in a snapshot or a catch-up (the
  * lists of types above leave it out). Without `record` it is deleted.
  */
-export type InternalChange = { type: 'pending_attachment'; id: string; record?: unknown };
+export type InternalChange = { type: 'pending_attachment' | 'paired_client'; id: string; record?: unknown };
 
 const key = (change: RecordChange): string =>
   change.type === 'agent'
@@ -162,6 +166,9 @@ export class Store {
           CREATE INDEX IF NOT EXISTS item_kept ON records (json_extract(data, '$.turn')) WHERE ${KEPT_ITEM};
           CREATE INDEX IF NOT EXISTS item_message ON records (json_extract(data, '$.event.messageId')) WHERE ${MESSAGE_ITEM};
           CREATE INDEX IF NOT EXISTS message_steered ON records (json_extract(data, '$.turn')) WHERE ${STEERED};
+          CREATE INDEX IF NOT EXISTS checkpoint_pending ON records (CAST(id AS INTEGER)) WHERE ${PENDING_CHECKPOINT};
+          CREATE INDEX IF NOT EXISTS agent_in_project ON records (json_extract(data, '$.workspace.projectId')) WHERE type = 'agent';
+          CREATE INDEX IF NOT EXISTS agent_in_worktree ON records (json_extract(data, '$.workspace.worktreeId')) WHERE type = 'agent';
         `);
         let reshaped = false;
         for (let version = found ?? current; version < current; version++) {
@@ -245,6 +252,34 @@ export class Store {
       .prepare('SELECT data FROM records WHERE type = ? ORDER BY rowid')
       .all(type)
       .map((row) => JSON.parse(row.data as string) as T);
+  }
+
+  /** The checkpoints with a point still pending, by an index that holds only those. */
+  pendingCheckpoints(): CheckpointRecord[] {
+    if (!this.open) return [];
+    return this.db
+      // Named: the planner would otherwise walk every checkpoint by the type, and a state has one per turn.
+      .prepare(`SELECT data FROM records INDEXED BY checkpoint_pending WHERE ${PENDING_CHECKPOINT} ORDER BY CAST(id AS INTEGER)`)
+      .all()
+      .map((row) => JSON.parse(row.data as string) as CheckpointRecord);
+  }
+
+  /** The agents (removed ones too) whose registered place has this project or this worktree, by an index. */
+  agentsIn(field: 'projectId' | 'worktreeId', value: string): AgentRecord[] {
+    if (!this.open) return [];
+    return this.db
+      .prepare(`SELECT data FROM records WHERE type = 'agent' AND json_extract(data, '$.workspace.${field}') = ? ORDER BY rowid`)
+      .all(value)
+      .map((row) => JSON.parse(row.data as string) as AgentRecord);
+  }
+
+  /** The keys of every record of a type, in the order of `all`, without reading the records. */
+  keys(type: RecordChange['type']): string[] {
+    if (!this.open) return [];
+    return this.db
+      .prepare('SELECT id FROM records WHERE type = ? ORDER BY rowid')
+      .all(type)
+      .map((row) => row.id as string);
   }
 
   /** The record of a type with this key (the id, as text, for numbered ones). */

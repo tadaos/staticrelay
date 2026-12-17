@@ -95,3 +95,41 @@ test('the terminal announces a turn once, though it comes again running when its
   expect(lines[1]).toBeUndefined();
   expect(lines[2]).toMatch(/turno 7 ok/);
 });
+
+test('the ACP profiles of the config are adapters; a stored agent of a profile no longer configured is left out', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  mkdirSync(join(dir, '.relay'));
+  const store = new Store(join(dir, '.relay', 'state.db'));
+  store.put([{ type: 'agent', record: agent({ name: 'gone', adapter: 'old-acp', sessionId: 's-1' }) }]);
+  store.close();
+  const fake = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url));
+  const config = join(dir, 'config.json');
+  writeFileSync(
+    config,
+    JSON.stringify({
+      acpAdapters: { 'fake-acp': { command: process.execPath, args: [fake] } },
+      agents: [{ name: 'x', adapter: 'fake-acp' }],
+    }),
+  );
+  const run = await serve([config]);
+  expect(run.listened).toBe(true);
+  expect(run.code).toBe(0);
+  expect(run.stderr).toContain('agente gone ignorado: adaptador desconhecido "old-acp"');
+
+  // A client cannot give the command: the options of a profile's agent are only the host's.
+  writeFileSync(
+    config,
+    JSON.stringify({
+      acpAdapters: { 'fake-acp': { command: process.execPath, args: [fake] } },
+      agents: [{ name: 'y', adapter: 'fake-acp', options: { command: 'evil' } }],
+    }),
+  );
+  const refused = await serve([config]);
+  expect(refused.listened).toBe(false);
+  expect(refused.stderr).toContain('takes no option "command"');
+
+  writeFileSync(config, JSON.stringify({ acpAdapters: { claude: { command: 'x' } }, agents: [] }));
+  const reserved = await serve([config]);
+  expect(reserved.listened).toBe(false);
+  expect(reserved.stderr).toContain('is the name of a native adapter');
+}, 60_000);

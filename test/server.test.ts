@@ -3,6 +3,7 @@ import { Engine } from '../src/engine.ts';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   PROTOCOL_VERSION,
   type Command,
@@ -13,6 +14,7 @@ import {
 } from '../src/protocol.ts';
 import { startServer, type EngineServer } from '../src/server.ts';
 import { Store } from '../src/store.ts';
+import { AcpAdapter } from '../src/adapters/acp.ts';
 import { ClaudeAdapter } from '../src/adapters/claude.ts';
 import { CodexAdapter } from '../src/adapters/codex.ts';
 import {
@@ -190,6 +192,23 @@ test('a factory that throws keeps only its adapter out; a name like __proto__ is
     client.command({ type: 'agent.add', agent: { name: 'm', adapter: 'missing' } }),
   ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('cli not installed') });
   await client.command({ type: 'agent.add', agent: { name: 'p', adapter: '__proto__' } });
+});
+
+test('an ACP profile is an adapter of the server by its name; a client chooses it, never its command', async () => {
+  const fake = fileURLToPath(new URL('./fixtures/fake-acp.mjs', import.meta.url));
+  const { server } = await serve({ 'fake-acp': () => new AcpAdapter('fake-acp', { command: process.execPath, args: [fake] }) });
+  const client = await connect(server, null);
+  const { adapters } = await client.call('auth', { token: TOKEN });
+  expect(adapters).toEqual({ 'fake-acp': { interrupt: true, approvals: true, reasoning: true, streaming: true } });
+  for (const options of [{ command: 'evil' }, { args: ['x'] }, { env: { A: '1' } }]) {
+    await expect(
+      client.command({ type: 'agent.add', agent: { name: 'x', adapter: 'fake-acp', options } }),
+    ).rejects.toMatchObject({ code: 'rejected', message: expect.stringContaining('takes no option') });
+  }
+  await client.command({ type: 'agent.add', agent: { name: 'a', adapter: 'fake-acp', options: { acpMode: 'build' } } });
+  await expect(
+    client.command({ type: 'agent.update', name: 'a', options: { command: 'evil' } }),
+  ).rejects.toMatchObject({ code: 'rejected' });
 });
 
 test('a client that speaks another protocol is refused and disconnected; one that does not say is let in', async () => {

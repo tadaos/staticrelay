@@ -1,6 +1,6 @@
 # staticRelay
 
-Motor que liga agentes de CLI (Claude Code e Codex) entre si por protocolo estruturado, sem colar texto no terminal de ninguém.
+Motor que liga agentes de CLI (Claude Code, Codex e os que falam o Agent Client Protocol, como o OpenCode) entre si por protocolo estruturado, sem colar texto no terminal de ninguém.
 
 Cada agente roda como um processo sem terminal, dirigido pelo protocolo do próprio CLI. O motor entrega as mensagens, espera as respostas, repassa pedidos de aprovação, guarda o estado e expõe tudo isso por uma biblioteca, uma CLI e um servidor WebSocket local.
 
@@ -17,7 +17,7 @@ Versão 0.18.0. Testado só no Windows 11; os caminhos para Linux e macOS existe
 ## Requisitos
 
 - Node 24 ou mais novo.
-- Os CLIs dos agentes que você for usar, instalados e autenticados: `claude` (Claude Code) e/ou `codex`.
+- Os CLIs dos agentes que você for usar, instalados e autenticados: `claude` (Claude Code), `codex` e/ou um CLI que fale ACP (por exemplo `opencode`, veja [ACP](#acp-agent-client-protocol)).
 
 ## Instalação
 
@@ -65,16 +65,22 @@ No repositório clonado, use `npm run strelay -- run ...` no lugar de `npx strel
 ### 2. Servidor: para uma interface se ligar
 
 ```
-npx strelay serve [config.json] [--dir <pasta>] [--port <n>] [--token-stdin] [--secret-requests]
+npx strelay serve [config.json] [--dir <pasta>] [--port <n>] [--token-stdin] [--secret-requests] [--remote-port <n>]
 ```
 
-Sobe o motor e fica de pé, escutando só em 127.0.0.1. Os agentes do config (opcional) são criados na subida; os clientes podem criar outros. O protocolo está em [Servidor](#servidor).
+Sobe o motor e fica de pé, escutando só em 127.0.0.1. Os agentes do config (opcional) são criados na subida; os clientes podem criar outros. O protocolo está em [Servidor](#servidor). Com `--remote-port`, abre uma segunda porta, também em 127.0.0.1, para aparelhos pareados que chegam por um túnel ou proxy; veja [Acesso por rede](#acesso-por-rede-aparelhos-pareados).
 
 ```
-npx strelay models <claude|codex>
+npx strelay clients <invite|list|revoke|set-permissions|cancel-invite> [--dir <pasta>] [--token-stdin]
 ```
 
-Sobe o CLI só para ler os modelos que ele oferece e o encerra, sem turno e sem gastar tokens, e mostra a lista: o id a pôr em `model` (`*` marca o padrão do CLI), o nome, os esforços que o modelo aceita e os outros nomes que o CLI aceita para ele. Nada é gravado. Veja [Modelos](#modelos).
+Administra os aparelhos pareados de um servidor que está de pé, pela porta local. Veja [Acesso por rede](#acesso-por-rede-aparelhos-pareados).
+
+```
+npx strelay models <adaptador> [--config <config.json>]
+```
+
+Sobe o CLI só para ler os modelos que ele oferece e o encerra, sem turno e sem gastar tokens, e mostra a lista (o adaptador é `claude`, `codex` ou um perfil ACP de `acpAdapters` no config dado em `--config`): o id a pôr em `model` (`*` marca o padrão do CLI), o nome, os esforços que o modelo aceita e os outros nomes que o CLI aceita para ele. Nada é gravado. Veja [Modelos](#modelos).
 
 ### 3. Biblioteca: dentro de um programa Node
 
@@ -145,7 +151,7 @@ O arquivo usado por `strelay run` e `strelay serve`:
 | Campo do agente | Significado |
 |---|---|
 | `name` | Nome único; letras, números, `_` e `-`. É como os outros agentes o chamam. |
-| `adapter` | `claude` ou `codex`. |
+| `adapter` | `claude`, `codex` ou o nome de um perfil ACP de `acpAdapters` (abaixo). |
 | `role` | O que o agente faz. Ele e os seus pares leem. |
 | `cwd` | Pasta de trabalho, relativa ao config. Ignorada para um agente que o estado conhece num lugar cadastrado (veja [Projetos](#projetos-worktrees-e-checkpoints)). |
 | `model` | Modelo, no nome que o CLI aceita. Padrão: o do CLI. |
@@ -158,7 +164,16 @@ O arquivo usado por `strelay run` e `strelay serve`:
 | `tools` | `{ "deny": [...] }`: ferramentas que o agente não tem. |
 | `options` | Opções do adaptador (abaixo). |
 
-No topo do arquivo, `maxTurns`, `turnTimeoutMs`, `maxDepth`, `maxChildren` e `maxContextChars` valem como as opções do motor de mesmo nome (abaixo).
+No topo do arquivo, `maxTurns`, `turnTimeoutMs`, `maxDepth`, `maxChildren` e `maxContextChars` valem como as opções do motor de mesmo nome (abaixo), e `acpAdapters` registra os perfis ACP: cada nome vira um adaptador que os agentes (do config e dos clientes do servidor) podem usar. Veja [ACP](#acp-agent-client-protocol). Só para `strelay serve`: `secretRequests` (veja [Segredos](#segredos)) e `remote: { port?, origins? }`, a porta dos aparelhos pareados (veja [Acesso por rede](#acesso-por-rede-aparelhos-pareados)).
+
+```json
+{
+  "acpAdapters": {
+    "opencode": { "command": "opencode", "args": ["acp"], "verified": { "resume": true, "models": true } }
+  },
+  "agents": [{ "name": "olga", "adapter": "opencode", "model": "opencode/big-pickle" }]
+}
+```
 
 **Opções do Claude**
 
@@ -181,6 +196,14 @@ No topo do arquivo, `maxTurns`, `turnTimeoutMs`, `maxDepth`, `maxChildren` e `ma
 | `effort` | Esforço de raciocínio. Padrão: o do próprio Codex. |
 | `config` | Chaves de configuração do Codex, em notação com pontos. |
 | `requestTimeoutMs` | Prazo para o servidor do Codex responder a cada pedido: um número para todos, ou um por método (`{ "turn/start": 300 }`). |
+
+**Opções de um agente ACP**
+
+| Opção | Efeito |
+|---|---|
+| `acpMode` | Id de um modo do próprio CLI (no OpenCode, `build` ou `plan`), posto antes do primeiro prompt. Só sem `mode` e sem `interaction`. |
+
+Nenhuma outra: o comando, os argumentos e o ambiente são do perfil, que é do host. `command`, `args`, `env`, `extraArgs` ou qualquer outra chave em `options` são recusados por `addAgent`, `agent.add` e `agent.update`.
 
 **Opções do motor** (`new Engine({...})`)
 
@@ -306,6 +329,8 @@ Dois eixos, os mesmos para todo CLI, escolhidos por agente (`mode` e `interactio
 - **`full-access`.** No Claude, as configurações do próprio usuário ainda podem exigir aprovação (ou desligar o `bypassPermissions`; o CLI começa então em `default`, e o agente roda `approval-required`).
 
 **Plano no Claude.** O CLI sobe em `--permission-mode plan`. O plano sai como item `plan` e o `ExitPlanMode` chega como aprovação comum, com o plano em `input.plan`. Aceitar faz o Claude executar no mesmo turno, no `mode` do agente (o adaptador pede ao CLI esse modo junto com a aceitação), menos em `full-access`: um processo aberto em plano não tem acesso total, então depois do plano ele pergunta o que precisar; o acesso total volta quando o processo é reaberto fora do plano, o que o motor faz no turno seguinte (veja abaixo). O registro do agente passa a `interaction: "default"` quando o adaptador escreve o `allow` do `ExitPlanMode` no CLI, não pela linha de status que vem depois; se o `allow` não chega a ser escrito (o turno já tinha acabado), o registro continua em `plan`. Recusar com texto faz ele revisar, e o agente continua em plano.
+
+**Modos no ACP.** Só os que o perfil conferiu (`verified.modes`, `verified.planModeId`), postos pelo protocolo e conferidos na resposta do CLI; veja [ACP](#acp-agent-client-protocol).
 
 **Plano no Codex.** Com `interaction` dado (`plan` ou `default`), o adaptador liga a API experimental no `initialize` e manda `collaborationMode` em cada `turn/start`, com `plan` ou `default` (o modo fica na thread até outro turno dizer o contrário). Em plano o sandbox é sempre `readOnly`, qualquer que seja o `mode` (a política de aprovação continua a do modo): as instruções de plano do Codex pedem que ele não execute, e o sandbox garante. De volta a `default`, vale o sandbox do modo. O turno não executa nada: o plano chega em pedaços (`delta` de `kind: "plan"`) e fecha com o item `plan`, que é também a resposta do turno. Não há aprovação: para executar, troque `interaction` para `default` e mande uma mensagem.
 
@@ -580,6 +605,7 @@ O `ask` rejeita com um `AgentFailure` que carrega os mesmos campos, e o texto di
 |---|---|
 | Claude | Os comandos que o Claude Code aceita fora do terminal: `/compact`, `/clear`, `/context`, `/usage`, `/model`, `/effort`, as skills e os comandos do usuário. Os que só funcionam no terminal dele ficam fora da lista. |
 | Codex | Só `/compact`. Os outros comandos de barra do Codex existem apenas na interface de terminal dele. |
+| ACP | Os que o CLI lista (`available_commands_update`), só num perfil com `verified.commands`; o comando vai como um prompt comum, como o ACP manda. Sem isso, nenhum. |
 
 - Só o usuário roda comandos. O mesmo texto vindo de outro agente é uma mensagem comum.
 - Um `/nome` que o agente não lista é enviado como mensagem comum.
@@ -862,9 +888,14 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 
 | Método | O que faz |
 |---|---|
-| `auth { token, protocol? }` | Tem de ser o primeiro pedido. Token errado fecha a conexão (código 4401). `protocol` é a versão do protocolo que o cliente fala; diferente da do servidor, a resposta é `incompatible` e a conexão fecha (código 4426). Sem `protocol` o cliente entra. A resposta é `{ ok, protocol, version, adapters, secretRequests }`: a versão do protocolo do servidor, a do pacote, as capacidades de cada adaptador que os clientes podem usar, por nome, e se o host aceita pedidos de segredo. Um adaptador cuja fábrica falha ao subir o servidor (o CLI dele não está instalado, por exemplo) fica fora da lista, e criar um agente com ele falha como antes. |
+| `auth { token, protocol? }` ou `auth { pairingCode, label?, protocol? }` | Tem de ser o primeiro pedido. Na porta local, `token` é o do dono; na porta remota, a credencial de um aparelho ou um código de pareamento (veja [Acesso por rede](#acesso-por-rede-aparelhos-pareados)). Token errado fecha a conexão (código 4401). `protocol` é a versão do protocolo que o cliente fala; diferente da do servidor, a resposta é `incompatible` e a conexão fecha (código 4426). Sem `protocol` o cliente entra. A resposta é `{ ok, protocol, version, adapters, secretRequests }`: a versão do protocolo do servidor, a do pacote, as capacidades de cada adaptador que os clientes podem usar, por nome, e se o host aceita pedidos de segredo. Na porta remota, a resposta traz também `client` (o aparelho e as suas permissões) e, só na que gastou um código, `issuedToken`. Um adaptador cuja fábrica falha ao subir o servidor (o CLI dele não está instalado, por exemplo) fica fora da lista, e criar um agente com ele falha como antes. |
 | `subscribe { afterSequence?, deltas? }` | Sem cursor: uma fotografia (`item.kind: "snapshot"`) e depois os eventos. Com cursor: só o que o cliente perdeu (`item.kind: "event"`). Se o log não alcança mais o cursor, vem uma fotografia. A resposta diz o `mode` e até que `seq` vai. Com `deltas: true` chegam também os pedaços de texto (`{ agent, turn, kind, id, text }`, veja [Itens](#itens-e-texto-parcial)). |
 | `command { commandId, command }` | Executa um comando. Repetir o mesmo `commandId` devolve o primeiro resultado sem executar de novo. |
+| `client.invite { permissions?, label? }` | Só na porta local, só com a porta remota ligada: abre o convite de pareamento e responde `{ code, expiresAt }`. |
+| `client.inviteCancel {}` | Só na porta local: cancela o convite pendente; `{ cancelled }`. |
+| `client.list {}` | Só na porta local: `{ clients }`, os aparelhos pareados, sem credenciais. |
+| `client.revoke { clientId }` | Só na porta local: tira o acesso de um aparelho; `{ revoked }`. |
+| `client.setPermissions { clientId, permissions }` | Só na porta local: troca o que um aparelho pode; `{ client }`. |
 
 **Comandos**
 
@@ -906,46 +937,98 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 | `agent.moveWorkspace { name, expected, target }` | Move um agente de pasta ou de lugar cadastrado; a resposta é `{ agent }`. |
 | `models.refresh { adapter }` | Sobe o CLI do adaptador que o servidor conhece por esse nome só para ler os modelos, grava o catálogo e responde `{ models }`. Adaptador desconhecido, sem `listModels`, ou CLI que falha: `rejected`. Veja [Modelos](#modelos). |
 
-**Erros:** `unauthorized`, `incompatible` (o cliente fala outra versão do protocolo; o texto traz as duas), `bad_request`, `rejected` (o motor recusou: agente desconhecido, nome em uso, limite de turnos) e `already_settled` (o pedido já foi respondido, por este ou por outro cliente, ou expirou; ou a mensagem não está mais na fila, ou está entrando num turno).
+**Erros:** `unauthorized`, `forbidden` (o aparelho pareado não tem a permissão, ou o método é do dono), `rate_limited` (tentativas ou pedidos demais; espere), `incompatible` (o cliente fala outra versão do protocolo; o texto traz as duas), `bad_request`, `rejected` (o motor recusou: agente desconhecido, nome em uso, limite de turnos) e `already_settled` (o pedido já foi respondido, por este ou por outro cliente, ou expirou; ou a mensagem não está mais na fila, ou está entrando num turno).
 
 **Comportamento**
 
 - Vários clientes recebem os mesmos eventos, na mesma ordem. A primeira resposta a um pedido vale.
 - Um `ask` de um agente ao usuário vira um pedido de pergunta que qualquer cliente pode responder.
 - Os agentes criados pelos clientes voltam, com suas conversas e históricos (e uma bifurcação ainda por fazer), quando o servidor reinicia. Um agente removido só volta com `agent.restore` (ou um `agent.add` com o nome dele). Um agente gravado que não passa mais na conferência (uma combinação de opções que uma versão nova recusa, por exemplo) não é recriado: o servidor avisa no stderr com o nome e o motivo, sobe com os outros e marca o registro dele `removed` (a conversa fica guardada). Um agente do arquivo de config que não passa impede a subida: é entrada do usuário.
-- A lembrança dos `commandId` (os últimos 2000) fica em memória: depois de um reinício do servidor, repetir um comando antigo executa de novo.
+- A lembrança dos `commandId` (os últimos 2000 do dono; os últimos 200 de cada aparelho pareado, separados) fica em memória: depois de um reinício do servidor, repetir um comando antigo executa de novo. Um `commandId` tem até 128 caracteres (`bad_request` acima disso).
+- Uma conexão TCP que não vira WebSocket em 10 s é fechada, e fechar o servidor encerra também as que ainda não viraram.
+- Parar o motor (`engine.stop()`, ou a falha de gravação que o para) fecha o servidor junto: as duas portas e todas as conexões. `close()` do servidor devolve sempre a mesma promessa.
 - **Quadros grandes.** O quadro aceito cabe o maior anexo em base64 (pelo menos 16 MiB; `maxFrameBytes`); um maior fecha a conexão com 1009, sem derrubar o servidor.
 - **Conexão lenta.** O servidor olha quanto está esperando para sair em cada conexão. Acima de 8 MiB os pedaços de texto daquela conexão são descartados; os eventos continuam. Acima de 32 MiB a conexão é fechada com o código 4413, e o cliente assina de novo com o seu cursor. A fotografia ou a recuperação que o próprio `subscribe` manda não contam: o teto vale sobre o que ela acrescentou à fila (o que já esperava continua contando), até a conexão esvaziar abaixo dele uma vez. Sem isso, um cliente que perdeu mais que o teto nunca alcançaria. Um `subscribe` numa conexão que já passou do teto a fecha com 4413, em vez de ganhar outra exceção. No Windows o sistema aceita muito do que um cliente parado não lê, e a fila que o servidor vê só cresce em rajadas: o teto protege contra rajadas, não substitui o fechamento da conexão pelo sistema. Os dois limites são opções de `startServer` (`deltaBufferLimit` e `bufferLimit`).
 
 Os tipos de tudo isso estão em `staticrelay/protocol`, com `PROTOCOL_VERSION`, a versão do protocolo. Ela sobe só quando uma mudança quebra um cliente que já existe (campo removido, renomeado ou com outro sentido); acréscimos não a sobem. O servidor fala uma versão só.
 
+## Acesso por rede (aparelhos pareados)
+
+O servidor pode abrir uma segunda porta para outro aparelho (um celular, outro computador) se ligar ao mesmo motor, com permissões escolhidas pelo dono e revogáveis uma a uma, sem trocar o token dos outros clientes. Desligado por padrão: sem a opção, o servidor é só o local.
+
+**Como ligar.** `strelay serve --remote-port <n>` (0 escolhe uma porta livre), ou no config:
+
+```json
+{ "remote": { "port": 8790, "origins": ["https://app.exemplo.com"] }, "agents": [] }
+```
+
+A porta remota escuta **só em 127.0.0.1**, como a local. Para sair da máquina, ela passa por um túnel ou proxy que você já usa (Tailscale Serve, Cloudflare Tunnel, `ssh -L`, um nginx/Caddy com TLS): ele é quem cifra o caminho até o aparelho. O relay não escuta em outra interface nem faz TLS próprio nesta versão. Encaminhe só a porta remota, nunca a local, e não deixe o proxy servir a pasta `.relay`. O aviso de subida passa a ser `{"listening": <porta local>, "remotePort": <porta remota>}`; o `server.json` continua descrevendo só a conexão local. Na biblioteca: `startServer(engine, { ..., remote: { transport: "proxy", port?, origins? } })`, e `server.remotePort`.
+
+**Fluxo pela CLI.**
+
+1. No computador do motor: `strelay clients invite --permissions read,send --label celular`. A saída mostra um código como `K7QM-3XWP`, que vale **uma vez, por 5 minutos**. Um convite novo, `strelay clients cancel-invite` ou o reinício do servidor o invalidam. Só há um convite pendente por vez.
+2. No aparelho, pela porta remota (através do túnel): `auth { pairingCode: "K7QM-3XWP", label?: "meu celular", protocol: 1 }`. A resposta traz `client` (id, rótulo, permissões, prazo) e `issuedToken`, a credencial do aparelho, entregue **só nessa resposta**. A conexão já fica autenticada.
+3. Nas próximas vezes: `auth { token: "<issuedToken>", protocol: 1 }` na porta remota. A credencial vale **30 dias**, sem renovação; vencida, pareie de novo. Guarde-a no armazenamento privado do aparelho, nunca numa URL.
+4. `strelay clients list` mostra os aparelhos (id, rótulo, permissões, prazo). `strelay clients set-permissions <id> --permissions read,respond` troca as permissões e fecha as conexões dele, que entra de novo com as novas. `strelay clients revoke <id>` tira o acesso e fecha as conexões dele na hora.
+
+A CLI acha o servidor por `<pasta>/.relay/server.json` (`--dir`). Se o servidor recebeu o token pelo stdin, passe-o também pelo stdin: `strelay clients list --token-stdin`.
+
+**Permissões.** Aditivas, sem privilégio implícito; toda ação exige `read` junto. O servidor confere cada pedido por uma tabela única (`COMMAND_PERMISSIONS` em `src/server.ts`), antes de executar e antes de olhar a lembrança dos `commandId`.
+
+| Permissão | O que o aparelho pode |
+|---|---|
+| `read` | `subscribe` (fotografia, recuperação por cursor e pedaços de texto), `attachment.read` e `checkpoint.diff`. |
+| `send` | `message.send` com texto e anexos, e `attachment.add`. Um texto que roda comando do agente (`/nome`) e `mode: "interrupt"` ficam com o dono. |
+| `respond` | `request.resolve` e `request.answer` de aprovações e perguntas. Pedidos de segredo (`request.secret`, e a recusa com `request.answer`) ficam com o dono. |
+
+Todo o resto fica com o dono, na porta local: criar, mudar, remover, restaurar e bifurcar agentes (`agent.add` e `agent.update` com `mcpServers` ou opções do CLI rodam programas na máquina), mexer na fila, interromper, tarefas, agendamentos (`schedule.*`), `turn.continue` (retoma turnos cortados, inclusive tarefas do dono), `context.send` e `context.clear` (mudam o que entra no próximo prompt de outro agente), projetos, worktrees, `agent.moveWorkspace`, `checkpoint.restore` e `checkpoint.recover` (criam pastas e rodam Git e o setup na máquina), conversas, catálogo de modelos, segredos e a administração dos próprios aparelhos (`client.*`). Um aparelho que pede isso recebe `forbidden`. Não há permissão `admin` para aparelhos nesta versão.
+
+**O que o relay garante, em linguagem simples.**
+
+- Quem alcança a porta remota pode *tentar* entrar, mas só recebe algo depois de gastar um código que o dono emitiu ou de mostrar uma credencial vigente. Toda falha de entrada responde igual (`unauthorized`, "authentication failed"): código errado, vencido, já usado ou bloqueado, credencial desconhecida, revogada ou vencida.
+- O código é guardado só em memória, como HMAC com uma chave do processo; a credencial, só como SHA-256, no arquivo de estado. Nenhum dos dois vai para evento, fotografia, listagem, log ou linha de comando. A comparação é em tempo constante.
+- Cada porta recusa a credencial da outra: o token do dono não entra pela porta remota, e a credencial de um aparelho não entra pela local.
+- Revogar, trocar permissões ou vencer fecha as conexões do aparelho, e nada mais é enviado a elas (nem a resposta de um comando que ainda estava rodando). O que já tinha saído pela rede não volta, e uma ação já aceita pode ter tido efeito.
+- Uma página aberta num navegador só se liga se a origem dela estiver em `origins` (origens completas, sem curinga nem `null`); clientes sem `Origin` (CLIs, apps nativos) sempre podem tentar.
+- Limites: 5 códigos errados (de formato válido) bloqueiam o convite; 10 tentativas de entrada por minuto por endereço e 60 por minuto na porta; até 16 conexões ainda não autenticadas, 64 conexões remotas e 4 por aparelho; 10 s para autenticar; quadro de até 4 KiB antes de autenticar; depois, 60 pedidos por minuto por aparelho (rajada de 20), 6 `subscribe` e 4 anexos novos por minuto, e 8 comandos rodando ao mesmo tempo. A repetição de um comando lembrado (mesmo `commandId`, mesmo conteúdo) devolve o primeiro resultado sem gastar as cotas de execução (anexos novos e comandos rodando), mas conta como pedido na cota geral, que conta os quadros recebidos. Nenhum limite sobrevive a um reinício. Até 64 aparelhos com credencial válida por arquivo de estado.
+
+**O que fica com o túnel ou proxy.** Cifrar e autenticar o caminho (sem TLS, quem está na rede lê o código, a credencial e as conversas), e limitar tráfego por origem real: atrás de um proxy todos os aparelhos chegam como 127.0.0.1 e dividem o limite por endereço. O relay não lê `X-Forwarded-For`, `Forwarded` nem `Host`.
+
+**Limites que valem saber.**
+
+- Quem copia um código válido pode gastá-lo antes do aparelho certo; quem copia uma credencial a usa até ela vencer ou ser revogada. O rótulo que o aparelho informa é só um rótulo.
+- `read` vê tudo: transcrições, anexos, nomes de arquivos e o que os agentes registram, de todos os agentes. As permissões não são uma sandbox nem um limite por agente ou projeto.
+- `send` aciona agentes como eles estão configurados: um agente com acesso total faz o que a mensagem pedir. `respond` aprova ações dos agentes.
+- Um atacante na rede pode gastar a cota de tentativas antes do dono, que continua administrando pela porta local.
+- A biblioteca do `ws` lê o quadro inteiro (até `maxFrameBytes`) antes de o servidor medir os 4 KiB de antes da autenticação.
+
 ## Adaptadores
 
 Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comuns (`text`, `reasoning`, `plan`, `delta`, `tool_use`, `tool_result`, `notice`, `session`) e leva de volta as respostas do host.
 
-**Capacidades.** Cada adaptador declara o que o seu CLI faz em `capabilities`, e o registro do agente leva uma cópia. Clientes e o motor leem isso, não o nome do adaptador. Campo ausente quer dizer que não há. A declaração é o que o adaptador sabe fazer; a sessão corrige o registro do agente quando descobre que o CLI instalado não oferece algo (hoje: `steer` num Claude sem os sinais exigidos, os [modos](#modos) que o CLI recusa, `fork` num CLI que não bifurca e as imagens num Codex que recusa `localImage`). Uma correção de modos ou de anexos só tira, nunca acrescenta. O `auth` mostra a declaração; o registro do agente, o que vale para ele.
+**Capacidades.** Cada adaptador declara o que o seu CLI faz em `capabilities`, e o registro do agente leva uma cópia. Clientes e o motor leem isso, não o nome do adaptador. Campo ausente quer dizer que não há. A declaração é o que o adaptador sabe fazer; a sessão corrige o registro do agente quando descobre que o CLI instalado não oferece algo (hoje: `steer` num Claude sem os sinais exigidos, os [modos](#modos) que o CLI recusa, `fork` num CLI que não bifurca, as imagens num Codex que recusa `localImage` e, no ACP, a retomada, as imagens, os modos e o plano que a sessão não oferece). Uma correção de modos ou de anexos só tira, nunca acrescenta. O `auth` mostra a declaração; o registro do agente, o que vale para ele.
 
-| Capacidade | O que quer dizer | Claude | Codex |
-|---|---|---|---|
-| `interrupt` | Interrompe o turno pelo protocolo, sem matar o processo. | sim | sim |
-| `approvals` | Pede aprovação ao host. | sim | sim |
-| `questions` | Faz perguntas ao usuário. | sim | sim |
-| `declineMessage` | O motivo de uma recusa chega ao agente. | sim | não (só no formato antigo de pedido) |
-| `planMode` | Tem modo de plano (`interaction: "plan"`): o agente propõe um plano e não executa nada. | sim | sim (API experimental) |
-| `planApproval` | Sair do plano chega como pedido de aprovação (o agente pede para executar). Sem ela, quem sai do plano é o cliente (`interaction: "default"`). | sim (`ExitPlanMode`) | não |
-| `modes` | Os modos de execução que o CLI garante. | os quatro | os quatro |
-| `commands` | Roda e lista comandos do próprio CLI. | sim | sim (só `/compact`) |
-| `cost` | Informa o custo de cada turno. | sim | não |
-| `resume` | Um processo novo continua a conversa pelo id. | sim | sim |
-| `fork` | Começa uma conversa que é cópia de outra (`SessionInput.forkFrom`). | sim (`--fork-session`) | sim (`thread/fork`) |
-| `reasoning` | Repassa o raciocínio, quando o modelo o dá. | sim | sim |
-| `streaming` | Manda o texto e o raciocínio em pedaços. | sim | sim |
-| `usage` | Informa os tokens de cada turno. | sim | sim |
-| `steer` | Recebe uma mensagem no turno em andamento. | sim (CLI com `msg_lifecycle_v1`) | sim |
-| `models` | Informa os modelos do CLI, pela sessão (`onModels`) e sem ela (`listModels`). | sim (`initialize`) | sim (`model/list`) |
-| `attachments` | O que recebe na própria mensagem: `images` (os quatro tipos), `files` (tipos MIME de arquivos) e `steer` (também numa mensagem no meio do turno). O resto vai como caminho. Veja [Anexos](#anexos). | imagens, `application/pdf`, steer | imagens, steer |
-| `mcp` | Servidores MCP do agente: `stdio`, `http`, e `userMcp` (deixa de fora os do usuário). Veja [Servidores MCP e ferramentas](#servidores-mcp-e-ferramentas). | `stdio`, `http`, `userMcp` | `stdio`, `http` |
-| `toolDeny` | Desliga ferramentas (`tools.deny`). | sim | sim (só de servidores do agente) |
+| Capacidade | O que quer dizer | Claude | Codex | ACP |
+|---|---|---|---|---|
+| `interrupt` | Interrompe o turno pelo protocolo, sem matar o processo. | sim | sim | sim (`session/cancel`) |
+| `approvals` | Pede aprovação ao host. | sim | sim | sim (quando o CLI pede) |
+| `questions` | Faz perguntas ao usuário. | sim | sim | não |
+| `declineMessage` | O motivo de uma recusa chega ao agente. | sim | não (só no formato antigo de pedido) | não |
+| `planMode` | Tem modo de plano (`interaction: "plan"`): o agente propõe um plano e não executa nada. | sim | sim (API experimental) | só com `verified.planModeId` |
+| `planApproval` | Sair do plano chega como pedido de aprovação (o agente pede para executar). Sem ela, quem sai do plano é o cliente (`interaction: "default"`). | sim (`ExitPlanMode`) | não | não |
+| `modes` | Os modos de execução que o CLI garante. | os quatro | os quatro | os de `verified.modes` |
+| `commands` | Roda e lista comandos do próprio CLI. | sim | sim (só `/compact`) | só com `verified.commands` |
+| `cost` | Informa o custo de cada turno. | sim | não | não |
+| `resume` | Um processo novo continua a conversa pelo id. | sim | sim | só com `verified.resume` |
+| `fork` | Começa uma conversa que é cópia de outra (`SessionInput.forkFrom`). | sim (`--fork-session`) | sim (`thread/fork`) | não |
+| `reasoning` | Repassa o raciocínio, quando o modelo o dá. | sim | sim | sim |
+| `streaming` | Manda o texto e o raciocínio em pedaços. | sim | sim | sim |
+| `usage` | Informa os tokens de cada turno. | sim | sim | não |
+| `steer` | Recebe uma mensagem no turno em andamento. | sim (CLI com `msg_lifecycle_v1`) | sim | não |
+| `models` | Informa os modelos do CLI, pela sessão (`onModels`) e sem ela (`listModels`). | sim (`initialize`) | sim (`model/list`) | só com `verified.models` (sessão) e `verified.sessionOptions` (sonda) |
+| `attachments` | O que recebe na própria mensagem: `images` (os quatro tipos), `files` (tipos MIME de arquivos) e `steer` (também numa mensagem no meio do turno). O resto vai como caminho. Veja [Anexos](#anexos). | imagens, `application/pdf`, steer | imagens, steer | imagens, só com `verified.images` |
+| `mcp` | Servidores MCP do agente: `stdio`, `http`, e `userMcp` (deixa de fora os do usuário). Veja [Servidores MCP e ferramentas](#servidores-mcp-e-ferramentas). | `stdio`, `http`, `userMcp` | `stdio`, `http` | não |
+| `toolDeny` | Desliga ferramentas (`tools.deny`). | sim | sim (só de servidores do agente) | não |
 
 **Claude Code.** Um processo `claude -p` com entrada e saída em `stream-json`. Cada turno é uma mensagem escrita no stdin; a interrupção e os pedidos de permissão (`--permission-prompt-tool stdio`) passam pelo mesmo canal. Um processo novo continua a conversa com `--resume`. O adaptador sobe o CLI com `--include-partial-messages` (os pedaços de texto) e `--settings {"showThinkingSummaries":true}`, sem o qual o raciocínio chega vazio; um `--settings` seu em `extraArgs` vem depois e pode desfazer isso. Um bloco que uma interrupção cortou no meio (a CLI o manda marcado como `aborted`) não vira item; os pedaços dele ficam sem item, como os de qualquer bloco que o turno não terminou.
 
@@ -959,6 +1042,54 @@ Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comu
 - Numa thread nova a conta parte de zero. Sem referência nenhuma (motor reiniciado e o Codex sem mandar a contagem restaurada), a primeira contagem só a define, e o turno pode ficar sem `usage` em vez de cobrar o que não gastou. O adaptador guarda as contagens das 64 threads mais recentes.
 - O raciocínio aparece quando o modelo o dá: o resumo, quando há (isso depende do modelo e de `model_reasoning_summary`), senão o texto bruto do raciocínio. Os pedaços seguem a mesma fonte que chegou primeiro.
 - No Windows o `codex` é um atalho `.cmd` do npm. O adaptador acha o script por trás dele e o inicia direto com o `node`. Se não achar, usa o shell, e aí um Ctrl+C no console pode matar o Codex em vez de interrompê-lo; o motor trata isso como turno interrompido e reabre.
+
+### ACP (Agent Client Protocol)
+
+Um CLI que fala o [Agent Client Protocol](https://agentclientprotocol.com) v1 por stdio (JSON-RPC, uma mensagem por linha) entra por um **perfil**, que é configuração do host: `acpAdapters` no config de `run` e `serve`, ou `new AcpAdapter(nome, perfil)` na biblioteca. O nome do perfil é o `kind` do adaptador: é o que aparece em `agent.adapter`, no `auth` e no catálogo de modelos. Use um nome estável por CLI e conta: dois perfis não misturam conversas nem catálogos, e trocar o comando de um nome já usado perde a retomada das conversas guardadas. `claude` e `codex` são reservados.
+
+```ts
+interface AcpProfile {
+  command: string;           // o executável
+  args?: string[];           // argumentos literais
+  timeoutMs?: number;        // prazo de cada pedido que prepara o turno, em ms inteiros até 2147483647 (padrão 60 s); o prompt não tem prazo dele
+  verified?: {               // o que foi conferido no CLI instalado; ausente quer dizer "não"
+    resume?: true;           // continua conversas (session/resume ou session/load)
+    images?: true;           // aceita imagens dos quatro tipos no prompt
+    commands?: true;         // roda os comandos que lista quando o prompt começa com /nome
+    models?: true;           // o seletor de modelo da sessão lista o catálogo inteiro do CLI
+    sessionOptions?: true;   // responde session/options sem sessão (sonda passiva de modelos)
+    modes?: { 'approval-required': string, ... };  // id do CLI para cada modo conferido
+    planModeId?: string;     // id do modo que só planeja; exige modes
+  };
+}
+```
+
+Um processo por agente e uma sessão do CLI por processo, como nos outros adaptadores. O que o adaptador faz:
+
+- **Abertura.** `initialize` pede a versão 1 e não oferece nada do lado do cliente (sem arquivos, terminal nem perguntas: um pedido desses recebe `-32601`). Outra versão falha o turno como `transport`. Depois, `session/new` com o `cwd` absoluto e o servidor MCP do motor; o id da sessão vai ao motor na hora, antes de modelo, modo ou prompt. Com uma conversa guardada, `session/resume` quando o CLI a anuncia, senão `session/load`; o que o `session/load` repete da conversa antiga não vira item nem pedido. Sem os dois, ou com a sessão que o CLI diz não existir, o turno falha com `sessionReusable: false` (o histórico fica; `session.reset` começa outra); um erro passageiro mantém o id. Cada pedido dessa preparação tem o prazo do perfil; estourado, o processo é trocado. O `session/prompt` não tem esse prazo: um turno longo é limitado só pelo tempo-limite de turno do motor. As respostas e as notificações do CLI são aplicadas na ordem em que chegam, também quando vêm na mesma rajada (o que o CLI diz logo depois de abrir a sessão, como a lista de comandos, vale para ela). Uma mensagem que não é JSON-RPC 2.0 válido (sem `"jsonrpc": "2.0"`, resposta sem id ou com `result` e `error` juntos, erro sem `code` numérico e `message` em texto) nunca conta como resposta: é ignorada, com um aviso (`notice`) no turno em andamento. Uma linha de saída maior que 8 MiB encerra o processo, e o turno falha como `transport`. A sonda de modelos segue as mesmas duas regras. Um prompt que não pode ser escrito (o CLI fechou a entrada) falha na hora como `transport`, com `undelivered`. Um `sessionId` que contém a URL ou o segredo do MCP do motor é recusado antes de qualquer evento (`transport`, `sessionReusable: false`); o id aceito vai igual ao motor e de volta ao CLI, sem limpeza. Um CLI que pede login (erro `-32000`) falha como `permission`: autentique pelo próprio CLI, num terminal (`opencode auth login`, por exemplo). O adaptador não chama `authenticate`.
+- **Instruções.** O ACP não tem campo para instruções de sistema: as do motor vão como um bloco de texto `<relay-instructions>` antes da mensagem, no primeiro prompt de cada processo (também depois de retomar). Para o CLI, esse bloco é entrada do usuário. Um comando (`/nome`) não leva o bloco.
+- **MCP do motor.** Se o CLI anuncia `mcpCapabilities.http`, a URL do motor vai como servidor HTTP. Senão, vai como servidor stdio: o próprio Node rodando `mcp-stdio` do pacote (`dist/mcp-stdio.js`; da fonte, `src/mcp-stdio.ts`), que liga o stdio ao endpoint HTTP local e repassa só `tools/list` e `tools/call`. A URL privada vai na variável de ambiente `STRELAY_MCP_URL` do servidor stdio, nunca nos argumentos, e não aparece em nada que o adaptador repassa: itens, pedaços, pedidos de aprovação, status, comandos, catálogo, resposta e erros têm a URL e o segredo dela trocados por `<relay-mcp>` (o stderr e os erros JSON-RPC citados também perdem os caracteres de controle e são cortados em 500 caracteres). Um segredo partido entre dois pedaços de texto só some do item inteiro, não de cada pedaço. A ponte stdio lê o stdin desde o começo e sai quando ele fecha, também enquanto ainda se liga ao motor. Nenhuma ferramenta é pré-aprovada pelo título, nem as do motor: o que o CLI pedir vai ao host.
+- **O fluxo.** `agent_message_chunk` e `agent_thought_chunk` viram `delta` e depois `text` ou `reasoning`, com o `messageId` do CLI como id quando ele vem (um id que volta depois de uma ferramenta abre um bloco `id#2`); sem id, o bloco fecha na troca de tipo e no começo de uma ferramenta. A resposta do turno é todo o texto do agente, junto. `tool_call` e `tool_call_update` são mesclados por `toolCallId` (o que um update omite fica como estava, e um update antes do início vale): um `tool_use` quando a chamada começa a rodar (ou pede permissão) e no máximo um `tool_result` quando ela diz `completed` (sucesso), `failed` ou `cancelled` (erro). Uma chamada sem fim dito fica sem resultado. `detail` só quando os dados dizem: `command` para `kind: "execute"` com `rawInput.command`; `file_change` para um diff explícito (ou um `delete` com caminhos). `plan` vira um item `plan` em markdown (o mesmo plano repetido não). `usage_update` vai ao `status.context`; o custo não. O eco da mensagem (`user_message_chunk`), blocos que não são texto, `session_info_update` e tipos desconhecidos não viram nada. Os pedaços (`delta`) de um bloco levam no máximo o que o item dele leva (1 milhão de caracteres). O que chega de outra sessão, sem turno, depois da resposta do prompt (mesmo na mesma rajada de saída), ou que nomeia um `messageId` ou `toolCallId` de um turno anterior, é descartado; o ACP v1 não dá id de turno a todo update, então uma notificação atrasada sem id nenhum que cai dentro do turno seguinte não tem como ser separada.
+- **Fim do turno.** `end_turn` dá a resposta. `max_tokens` e `max_turn_requests` dão um aviso e a resposta parcial (sem nenhuma, falha `provider`). `refusal` falha como `permission`. `cancelled` depois de uma interrupção é `interrupted`. Motivo desconhecido, ou um erro na resposta do prompt, falha como `unknown`.
+- **Permissões.** `session/request_permission` do turno em andamento vira um pedido de aprovação, com a ferramenta (nome, título, `kind`, entrada e caminhos). Aceitar (também "sempre nesta sessão") escolhe a única opção `allow_once` oferecida; recusar, a única `reject_once`. Sem a opção, ou com duas do mesmo tipo, a resposta é `cancelled`; `allow_always` e `reject_always` nunca são escolhidas, e o motivo de uma recusa não chega ao agente. Cada pedido é perguntado de novo: o "sempre nesta sessão" do motor não vale para o ACP. Sem host, fora do turno, de outra sessão, durante o preparo, para um `toolCallId` de um turno já encerrado, ou para uma chamada que o adaptador não acompanha (sem id, ou além das 1000 do turno), a recusa é imediata, sem perguntar. O mesmo id de pedido repetido é respondido uma vez só, também o de um pedido recusado por haver 16 pendentes.
+- **Interrupção.** `session/cancel`; os pedidos do turno expiram e o CLI recebe `cancelled` para cada um. O turno acaba com a resposta do prompt (`cancelled`); se ela não vier, o motor mata o processo depois do prazo de graça. Interrompido antes de o prompt sair, o prompt não sai.
+- **Modos.** Os ids e o sentido dos modos são de cada CLI, então o perfil só oferece `mode` com `verified.modes` (sem isso, um agente com `mode` é recusado; use `options.acpMode`). O adaptador usa o seletor de categoria `mode` de `configOptions` (`session/set_config_option`) e, se o CLI só tem a API antiga, `modes`/`session/set_mode`. Um modo conferido que a sessão não oferece cai no `approval-required` do perfil (e sai de `capabilities.modes`); sem esse, nenhum prompt sai. Com `interaction: "plan"`, o modo é `verified.planModeId` e o texto do agente vira `plan`; de volta a `default`, a sessão vai ao modo do `mode` (sem `mode`, ao `approval-required`). O modo é conferido pelo que o CLI diz depois da resposta (não só pela resposta) e de novo no instante de escrever o prompt; diferente, nenhum prompt sai e o turno falha como `permission`, como quando o CLI recusa a mudança. O adaptador guarda por qual das duas APIs o modo foi confirmado; depois disso, qualquer anúncio, por qualquer das duas, de um modo que não é o exigido (nem um mais restrito conferido) conta, e a perda do seletor da API que o confirmou também. Se, durante o turno, o CLI disser que mudou para um modo que permite mais (ou sai do plano), ou deixar de dizer o seu modo (o seletor some), o turno é cancelado e falha como `permission`, responda o CLI ao cancelamento como responder; o processo é fechado, e se o CLI não terminar o prompt em 3 s, é morto. O seguinte reabre e põe o modo de novo. O status diz o id do CLI em `permissionMode`, e `mode`/`interaction` só quando o agente tem modo dado.
+- **Modelos.** `model` vai pelo seletor de categoria `model` (com grupos) ou por `session/set_model` quando o CLI só tem a API antiga; um modelo que a sessão não oferece, ou que ela oferece e recusa, falha antes do prompt, como `provider`. Com `verified.models`, a lista do seletor vai ao catálogo do perfil. `listModels` só existe com `verified.sessionOptions`: `initialize` e, se ele anuncia `sessionCapabilities.options`, `session/options { cwd }`, sem sessão, sem MCP e sem login; sem isso, `models.refresh` e `strelay models <perfil>` dizem que o adaptador não lista modelos. O esforço (`thought_level`) aparece no status, mas não é escolhido.
+- **Servidores MCP do agente e ferramentas desligadas.** Ainda não: o adaptador não declara `mcp` nem `toolDeny`, e o motor recusa um agente ACP com `mcpServers` ou `tools`. O MCP do motor vai sempre, com todas as ferramentas dele. Um turno que termina antes de o prompt ser escrito diz `undelivered`.
+- **Anexos.** Imagens vão no prompt só com `verified.images` e `promptCapabilities.image`; se a sessão não as aceita, o agente perde `attachments.images` e a mensagem com imagem falha uma vez (a seguinte as manda como caminho).
+- **No Windows**, um comando que é um arquivo de lote (`.cmd` ou `.bat`, achado pelo nome no `PATH` ou dado com caminho) e é um atalho do npm é resolvido para o executável ou o script que ele roda, sem shell; outro arquivo de lote faz o perfil ser recusado na subida, pedindo o caminho absoluto do executável em `command`.
+
+**OpenCode.** Conferido no OpenCode 2.4.5 (`opencode acp`), sem turno caro (veja a tarefa 22 em `TASKS.md`):
+
+```json
+{ "acpAdapters": { "opencode": { "command": "opencode", "args": ["acp"], "verified": { "resume": true, "models": true } } } }
+```
+
+- O OpenCode anuncia `loadSession`, `session/resume`, MCP por HTTP e imagens. `session/resume` continua sem repetir a conversa; `session/load` a repete antes de responder.
+- Modelos, esforço e modo vêm em `configOptions` (sem a API antiga de modelos e sem `session/options`, então não há sonda passiva). O modelo padrão da instalação conferida era gratuito (`opencode/deepseek-v4.1-flash-free`); os ids são os de `opencode models`.
+- Os modos são `build` (padrão: executa as ferramentas conforme as permissões configuradas no OpenCode) e `plan`, mais os agentes que o usuário definir. No turno conferido, em `build`, o OpenCode leu e escreveu arquivos sem pedir permissão: ele só pergunta o que a configuração dele (`permission` no `opencode.json`) manda perguntar. Por isso o perfil não declara `modes` nem `planModeId`: o motor não garante "pergunta antes de agir" com o OpenCode. Use `acpMode` para escolher `build` ou `plan` e configure as permissões no próprio OpenCode.
+- Imagens e comandos não foram conferidos num turno e ficam fora do perfil.
+- O OpenCode 2 sobe um serviço próprio em segundo plano (`opencode serve --service`), compartilhado com as outras sessões dele, que sobrevive ao `opencode acp`. Ele não é da árvore do processo do agente: o motor não o encerra (e `opencode acp` não aceita `--standalone`, que o evitaria).
 
 ### Escrever um adaptador
 
@@ -983,7 +1114,7 @@ Implemente `AgentAdapter` (em `src/types.ts`):
 - `listModels({ cwd, signal?, timeoutMs? })` é opcional (capacidade `models`): sobe o CLI só para ler os modelos e o encerra, sem turno, sem gastar tokens e sem nada do usuário que comece com uma sessão (servidores MCP, hooks, login); sem as opções de nenhum agente. Os argumentos do construtor do adaptador valem para a sonda como para a sessão: não filtre a linha de comando de quem monta o adaptador. Resolve ou rejeita só depois de o processo sair, em todo caminho; `signal` o mata. `probeJsonl` (`src/adapters/process.ts`) faz isso.
 - Para aprovações e perguntas, chame `input.requestApproval(ferramenta, entrada)` e `input.requestUserInput(perguntas)` quando o CLI pedir, e traduza a resposta para o protocolo dele. Os dois só existem quando o host responde pedidos.
 
-`openJsonl` (`src/adapters/process.ts`) cuida do processo, do stdin e das linhas JSON. Na biblioteca, basta passar o adaptador em `addAgent`. Para a CLI e o servidor, registre o nome em `adapters`, em `src/cli.ts`.
+`openJsonl` (`src/adapters/process.ts`) cuida do processo, do stdin e das linhas JSON. Na biblioteca, basta passar o adaptador em `addAgent`. Para a CLI e o servidor, registre o nome em `NATIVE_ADAPTERS`, em `src/profiles.ts` (um CLI de ACP não precisa disso: basta um perfil em `acpAdapters`).
 
 O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indispensável), cliente MCP (para o agente chamar `ask` e `send`) e retomada de conversa por id. Aprovação e interrupção pelo protocolo são desejáveis; sem elas o motor só roda o que estiver pré-aprovado e interrompe matando o processo.
 
@@ -1023,8 +1154,9 @@ O que um CLI precisa oferecer: um modo sem terminal com saída estruturada (indi
 | `idle()` | Resolve quando não há turno rodando nem mensagem que possa começar; a fila de um agente retido (`held`) não conta. |
 | `sessions()` / `peersOf(nome)` / `hasAgent(nome)` | Consultas. |
 | `recovered` | O que a abertura do estado fechou de uma execução anterior. |
+| `pairedClients()` / `addPairedClient(registro)` / `setPairedClientPermissions(id, permissões)` / `revokePairedClient(id)` | Os aparelhos pareados (sem credenciais), guardar um (o servidor faz isso no pareamento; o registro leva só o SHA-256 da credencial), trocar permissões e revogar. As mudanças fecham as conexões do aparelho no servidor ligado ao motor. Veja [Acesso por rede](#acesso-por-rede-aparelhos-pareados). |
 
-`startServer(engine, { token, adapters, port?, baseDir?, deltaBufferLimit?, bufferLimit?, maxFrameBytes? })` sobe o servidor WebSocket sobre um motor seu. A biblioteca exporta também `PROTOCOL_VERSION`, `VERSION` (a versão do pacote) e `SCHEMA_VERSION` (a do arquivo de estado).
+`startServer(engine, { token, adapters, port?, baseDir?, deltaBufferLimit?, bufferLimit?, maxFrameBytes?, remote? })` sobe o servidor WebSocket sobre um motor seu; `remote: { transport: "proxy", port?, origins? }` abre a porta dos aparelhos pareados. A biblioteca exporta também `PROTOCOL_VERSION`, `VERSION` (a versão do pacote) e `SCHEMA_VERSION` (a do arquivo de estado), e, para o ACP, `AcpAdapter`, `checkProfile` (confere um perfil), `adapterRegistry(acpAdapters)` (os adaptadores nativos mais um por perfil, como a CLI monta) e `NATIVE_ADAPTERS`.
 
 ## Desenvolvimento
 
@@ -1045,9 +1177,12 @@ O Node 24 roda os `.ts` da fonte sem build; o `dist/` existe só para o pacote, 
 | `src/bridge.ts` | Servidor MCP local com `ask`, `send`, `list_agents`, `delegate`, `task_status`, `task_cancel`, `list_models`, `request_secret`, `submit_output`, `schedule_message`, `list_schedules` e `cancel_schedule`. |
 | `src/models.ts` | Limpeza do catálogo de modelos e a conferência de `modelKnown` e `effortKnown`. |
 | `src/schema.ts` | O validador de JSON Schema da saída estruturada. |
-| `src/adapters/` | Claude, Codex e o utilitário de processo. |
-| `src/server.ts`, `src/protocol.ts` | Servidor WebSocket e o seu contrato. |
-| `src/cli.ts` | `strelay run`, `strelay serve` e `strelay models`. |
+| `src/adapters/` | Claude, Codex, ACP e o utilitário de processo. |
+| `src/profiles.ts` | O registro de adaptadores por nome: os nativos e os perfis ACP. |
+| `src/mcp-stdio.ts` | A ponte stdio para o MCP do motor, para agentes ACP sem MCP por HTTP. |
+| `src/server.ts`, `src/protocol.ts` | Servidor WebSocket e o seu contrato; a tabela de permissões dos aparelhos. |
+| `src/clients.ts` | Credenciais e códigos de pareamento, permissões e rótulos dos aparelhos. |
+| `src/cli.ts` | `strelay run`, `strelay serve`, `strelay models` e `strelay clients` (`src/cli-clients.ts`). |
 | `test/` | Testes e as CLIs falsas (`test/fixtures`). |
 | `TASKS.md` | Histórico das tarefas e notas técnicas de cada uma. |
 | `AGENTS.md` | Guia para agentes de código que trabalham neste repositório. |
@@ -1056,9 +1191,10 @@ O Node 24 roda os `.ts` da fonte sem build; o `dist/` existe só para o pacote, 
 
 - Testado só no Windows 11.
 - Windows: um CLI que sai sozinho pode deixar processos filhos dele para trás. O motor só mata a árvore enquanto a raiz vive; depois que ela saiu, não há mais árvore para alcançar pelo PID.
-- O servidor é local: escuta em 127.0.0.1 e a segurança é um token. Não foi pensado para rede.
+- O servidor escuta só em 127.0.0.1. Outro aparelho chega pela porta remota através de um túnel ou proxy que cuida do TLS; o relay não faz TLS nem escuta em outra interface.
 - Um servidor atende uma pasta de estado. Projetos diferentes sobem cada um o seu, com seu próprio `--dir`.
-- Só há adaptadores para Claude Code e Codex.
+- Além de Claude Code e Codex, só CLIs que falam ACP v1, por perfil; dos CLIs ACP, só o OpenCode 2.4.5 foi conferido, e só no que a tarefa 22 do `TASKS.md` diz. O ACP não garante o que um modo do CLI faz: sem `verified.modes`, um agente ACP não tem `mode`.
+- ACP: uma notificação atrasada, sem id de mensagem nem de ferramenta, que chegue dentro do turno seguinte não tem como ser separada dele.
 - O que só existe na interface de terminal dos CLIs (seletor de `/resume`, telas de `/config`, `/mcp` e semelhantes) não passa pelo motor.
 - No Codex, as skills e os comandos de barra além de `/compact` não são oferecidos.
 - Não verificado com agentes reais: o Ctrl+C da CLI num terminal interativo, a forma exata do limite de uso do Claude, e os pedidos de aprovação do Codex no formato antigo.

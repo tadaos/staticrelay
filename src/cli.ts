@@ -4,17 +4,16 @@ import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from '
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
-import { ClaudeAdapter } from './adapters/claude.ts';
-import { CodexAdapter } from './adapters/codex.ts';
 import { Engine } from './engine.ts';
 import { PROTOCOL_VERSION, type ConnectionFile } from './protocol.ts';
+import { clientsCommand } from './cli-clients.ts';
 import { modelsCommand } from './cli-models.ts';
+import { adapterRegistry } from './profiles.ts';
 import { createRenderer, short } from './render.ts';
 import { terminalReader } from './terminal.ts';
 import { startServer } from './server.ts';
 import {
   USER,
-  type AgentAdapter,
   type ApprovalDecision,
   type InteractionMode,
   type JsonSchema,
@@ -31,10 +30,14 @@ interface Config {
   autoContinue?: boolean;
   /** `strelay serve`: the clients answer secret requests (see `EngineOptions.secretRequests`). */
   secretRequests?: boolean;
+  /** `strelay serve`: a second listener, on 127.0.0.1, for paired devices behind a tunnel or proxy. */
+  remote?: { port?: number; origins?: string[] };
   turnTimeoutMs?: number;
   maxDepth?: number;
   maxChildren?: number;
   maxContextChars?: number;
+  /** ACP profiles by name (`AcpProfile`): each name is an adapter the agents may use. */
+  acpAdapters?: Record<string, unknown>;
   agents: Array<{
     name: string;
     adapter: string;
@@ -52,11 +55,6 @@ interface Config {
   }>;
 }
 
-const adapters: Record<string, () => AgentAdapter> = {
-  claude: () => new ClaudeAdapter(),
-  codex: () => new CodexAdapter(),
-};
-
 const USAGE = `uso: strelay run <config.json> [--to <agente>] [--resume] [--output-schema <arquivo>] "<mensagem>"
      strelay run <config.json> --continue
 
@@ -72,6 +70,7 @@ O estado fica em .relay/state.db, ao lado do config.
 Ctrl+C interrompe os turnos em andamento; Ctrl+C de novo encerra.
 
      strelay serve [config.json] [--dir <pasta>] [--port <n>] [--token-stdin]
+                   [--remote-port <n>]
 
   Sobe o motor como servidor WebSocket local (127.0.0.1) para interfaces se
   ligarem. Os agentes do config sao criados na subida; os clientes podem criar
@@ -88,11 +87,31 @@ Ctrl+C interrompe os turnos em andamento; Ctrl+C de novo encerra.
   --token-stdin  le o token de acesso da primeira linha do stdin e encerra
                  quando o stdin fechar; sem isso, gera um token e o grava com
                  a porta em <pasta>/.relay/server.json
+  --remote-port  abre uma segunda porta, tambem so em 127.0.0.1, para aparelhos
+                 pareados (o mesmo que "remote": { "port": <n> } no config; 0
+                 escolhe uma livre). Ela so deve sair da maquina por um tunel ou
+                 proxy que cuide do TLS. Os aparelhos entram com o codigo de
+                 strelay clients invite
 
-     strelay models <claude|codex>
+     strelay clients invite [--permissions read,send,respond] [--label <nome>]
+     strelay clients list
+     strelay clients revoke <id>
+     strelay clients set-permissions <id> --permissions <lista>
+     strelay clients cancel-invite
+          [--dir <pasta>] [--token-stdin]
+
+  Administra os aparelhos pareados de um servidor que esta de pe, pela porta
+  local (le <pasta>/.relay/server.json). invite mostra um codigo de 8 simbolos
+  que vale uma vez, por 5 minutos; o aparelho o troca por uma credencial de
+  30 dias. Permissoes: read (ver), send (mandar mensagens e anexos), respond
+  (responder aprovacoes e perguntas); read sempre vai junto. Padrao: read.
+  Com --token-stdin, o token do dono vem da primeira linha do stdin.
+
+     strelay models <adaptador> [--config <config.json>]
 
   Sobe o CLI do adaptador so para ler os modelos que ele oferece e o encerra:
-  nenhum turno roda e nenhum token e gasto. Mostra a lista; nada e gravado.`;
+  nenhum turno roda e nenhum token e gasto. Mostra a lista; nada e gravado.
+  Os adaptadores sao claude, codex e os perfis ACP de acpAdapters no config.`;
 
 const DECISIONS = '[s] sim  [t] sempre nesta sessao  [n] nao (pode dar o motivo: "n use outro arquivo")  [c] cancelar o turno';
 
@@ -229,13 +248,15 @@ function placeOf(engine: Engine, baseDir: string, name: string, cwd: string | un
 interface ServeFlags {
   dir?: string;
   port?: string;
+  'remote-port'?: string;
   'token-stdin'?: boolean;
   'secret-requests'?: boolean;
 }
 
 async function serve(configArg: string | undefined, flags: ServeFlags): Promise<number> {
   const configPath = configArg ? resolve(configArg) : undefined;
-  const config = configPath ? (JSON.parse(readFileSync(configPath, 'utf8')) as Config) : { agents: [] };
+  const config: Config = configPath ? (JSON.parse(readFileSync(configPath, 'utf8')) as Config) : { agents: [] };
+  const adapters = adapterRegistry(config.acpAdapters);
   const baseDir = resolve(flags.dir ?? (configPath ? dirname(configPath) : '.'));
   const workDir = join(baseDir, '.relay');
   const dbPath = join(workDir, 'state.db');
@@ -328,18 +349,36 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
     if (line) console.log(line);
   });
 
-  await engine.start();
-  const server = await startServer(engine, {
-    token,
-    port: flags.port ? Number(flags.port) : undefined,
-    adapters,
-    baseDir,
-  });
+  const remote =
+    flags['remote-port'] !== undefined || config.remote
+      ? {
+          transport: 'proxy' as const,
+          port: flags['remote-port'] !== undefined ? Number(flags['remote-port']) : config.remote?.port,
+          origins: config.remote?.origins,
+        }
+      : undefined;
+  let server;
+  try {
+    await engine.start();
+    server = await startServer(engine, {
+      token,
+      port: flags.port ? Number(flags.port) : undefined,
+      adapters,
+      baseDir,
+      remote,
+    });
+  } catch (error) {
+    // Nothing half up: the agents' processes and the state close with the engine.
+    console.error(`o servidor nao subiu: ${error instanceof Error ? error.message : String(error)}`);
+    await engine.stop();
+    input.close();
+    return 1;
+  }
   const connection: ConnectionFile = { port: server.port, pid: process.pid, protocol: PROTOCOL_VERSION };
   if (!flags['token-stdin']) connection.token = token;
   writeFileSync(connectionPath, JSON.stringify(connection), { mode: 0o600 });
   // Whoever started us reads the port here.
-  console.log(JSON.stringify({ listening: server.port }));
+  console.log(JSON.stringify({ listening: server.port, ...(server.remotePort !== undefined ? { remotePort: server.remotePort } : {}) }));
 
   // Not once: a second signal during the shutdown waits for it instead of ending the process.
   process.on('SIGINT', finish);
@@ -361,18 +400,51 @@ async function main(): Promise<number> {
     options: {
       to: { type: 'string' },
       resume: { type: 'boolean' },
+      config: { type: 'string' },
       continue: { type: 'boolean' },
       'output-schema': { type: 'string' },
       dir: { type: 'string' },
       port: { type: 'string' },
       'token-stdin': { type: 'boolean' },
       'secret-requests': { type: 'boolean' },
+      'remote-port': { type: 'string' },
+      permissions: { type: 'string' },
+      label: { type: 'string' },
     },
   });
   const [command, configArg, ...rest] = positionals;
   if (command === 'serve') return serve(configArg, values);
+  if (command === 'clients') {
+    const input = createInterface({ input: process.stdin });
+    try {
+      return await clientsCommand(
+        {
+          action: configArg,
+          id: rest[0],
+          dir: resolve(values.dir ?? '.'),
+          permissions: values.permissions,
+          label: values.label,
+          tokenStdin: values['token-stdin'],
+        },
+        {
+          log: console.log,
+          error: console.error,
+          readToken: () => new Promise<string>((res) => input.once('line', res).once('close', () => res(''))),
+          usage: USAGE,
+        },
+      );
+    } finally {
+      input.close();
+    }
+  }
   if (command === 'models') {
-    return modelsCommand(configArg, adapters, { log: console.log, error: console.error, signals: process, usage: USAGE });
+    const config = values.config ? (JSON.parse(readFileSync(resolve(values.config), 'utf8')) as Partial<Config>) : {};
+    return modelsCommand(configArg, adapterRegistry(config.acpAdapters), {
+      log: console.log,
+      error: console.error,
+      signals: process,
+      usage: USAGE,
+    });
   }
   const prompt = rest.join(' ');
   const continuing = values.continue === true;
@@ -383,6 +455,7 @@ async function main(): Promise<number> {
 
   const configPath = resolve(configArg);
   const config = JSON.parse(readFileSync(configPath, 'utf8')) as Config;
+  const adapters = adapterRegistry(config.acpAdapters);
   const workDir = join(dirname(configPath), '.relay');
   const dbPath = join(workDir, 'state.db');
   const logPath = join(workDir, 'runs', `${new Date().toISOString().replace(/[:.]/g, '-')}.jsonl`);
@@ -405,7 +478,7 @@ async function main(): Promise<number> {
   }
   const approver = terminalHost(engine);
   for (const agent of config.agents) {
-    const make = adapters[agent.adapter];
+    const make = Object.hasOwn(adapters, agent.adapter) ? adapters[agent.adapter] : undefined;
     if (!make) throw new Error(`adaptador desconhecido "${agent.adapter}" (agente ${agent.name})`);
     engine.addAgent({
       ...agent,

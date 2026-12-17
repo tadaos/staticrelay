@@ -16,6 +16,7 @@ import type {
   AgentWorkspace,
   ApprovalDecision,
   Attachment,
+  ClientPermission,
   Delivery,
   DeliveryMode,
   EngineEvent,
@@ -23,6 +24,7 @@ import type {
   JsonSchema,
   McpServer,
   MessageKind,
+  PairedClient,
   RunMode,
   ProjectRecord,
   ScheduleRecord,
@@ -47,6 +49,8 @@ export const PROTOCOL_VERSION = 1;
 export type {
   AdapterCapabilities,
   Attachment,
+  ClientPermission,
+  PairedClient,
   AttachmentCapabilities,
   MessageAttachment,
   AgentCommand,
@@ -379,13 +383,25 @@ export type Command =
    */
   | { type: 'checkpoint.recover'; worktreeId: string; restoreId: string; action: 'restoreBackup' | 'acceptCurrent' };
 
+/**
+ * What `auth` takes. On the local listener: the owner's token. On the remote
+ * listener (`startServer`'s `remote`): a device's credential (`issuedToken` of
+ * the pairing), or a pairing code the owner issued with `client.invite`, once.
+ * Each listener refuses the other's credential.
+ */
+export type AuthParams =
+  | { token: string; protocol?: number; pairingCode?: never; label?: never }
+  /** `label` is what the device suggests to be called; the owner's, given in the invite, wins. */
+  | { pairingCode: string; protocol?: number; label?: string; token?: never };
+
 export interface Methods {
   /**
    * `protocol` is the version the client speaks; when given and different from
-   * `PROTOCOL_VERSION`, the answer is `incompatible` and the connection closes.
+   * `PROTOCOL_VERSION`, the answer is `incompatible` and the connection closes,
+   * before a pairing code is spent.
    */
   auth: {
-    params: { token: string; protocol?: number };
+    params: AuthParams;
     result: {
       ok: true;
       /** `PROTOCOL_VERSION` of the server. */
@@ -400,6 +416,14 @@ export interface Methods {
        * or false: none ever comes (the agent's `request_secret` is refused).
        */
       secretRequests?: boolean;
+      /** On the remote listener: the device that authenticated, with what it may do. */
+      client?: PairedClient;
+      /**
+       * Only in the answer that spent a pairing code: the device's credential,
+       * given this once. Keep it private, outside any URL; `auth { token }` with
+       * it on the remote listener from then on. Valid 30 days, not renewed.
+       */
+      issuedToken?: string;
     };
   };
   /**
@@ -420,6 +444,27 @@ export interface Methods {
    * again returns the first outcome without running the command twice.
    */
   command: { params: { commandId: string; command: Command }; result: CommandResult };
+  /**
+   * The owner (local listener only) opens the one pairing invite, replacing any
+   * earlier one: a code of 8 symbols, valid once, for 5 minutes, for a device
+   * that will hold `permissions` (default `["read"]`). The code is in this
+   * answer only. Refused when the server has no remote listener.
+   */
+  'client.invite': {
+    params: { permissions?: ClientPermission[]; label?: string };
+    result: { code: string; expiresAt: number };
+  };
+  /** The owner cancels the pending invite; `cancelled` says whether there was one. */
+  'client.inviteCancel': { params: Record<string, never>; result: { cancelled: boolean } };
+  /** The owner lists the paired devices (no credentials). */
+  'client.list': { params: Record<string, never>; result: { clients: PairedClient[] } };
+  /** The owner takes a device's access away; its connections close at once. */
+  'client.revoke': { params: { clientId: string }; result: { revoked: boolean } };
+  /** The owner replaces what a device may do; its connections close, to authenticate again. */
+  'client.setPermissions': {
+    params: { clientId: string; permissions: ClientPermission[] };
+    result: { client: PairedClient };
+  };
 }
 
 export type CommandResult =
@@ -469,8 +514,16 @@ export type Request = {
 }[keyof Methods];
 
 export type ErrorCode =
-  /** `auth` was not the first request, or the token is wrong. */
+  /**
+   * `auth` was not the first request, or the token is wrong. On the remote
+   * listener every failed authentication says only this: a wrong, expired,
+   * spent or blocked code, an unknown or revoked credential.
+   */
   | 'unauthorized'
+  /** The authenticated device lacks the permission (or the method is the owner's). */
+  | 'forbidden'
+  /** Too many attempts or requests: wait and try again. */
+  | 'rate_limited'
   /** The client speaks another version of the protocol. */
   | 'incompatible'
   /** Malformed frame, unknown method or command, missing field. */

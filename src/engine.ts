@@ -9,6 +9,7 @@ import { startBridge, type Bridge, type BridgeCaller, type DelegateRequest } fro
 import { checkMaxChars, contextBlock, DEFAULT_CONTEXT_CHARS, transcript } from './context.ts';
 import { checkSchema, MAX_OUTPUT_BYTES, validate, type JsonSchema } from './schema.ts';
 import { cleanModels, knownFlags } from './models.ts';
+import { checkLabel, checkPermissions, CLIENT_ID, MAX_PAIRED_CLIENTS, publicClient } from './clients.ts';
 import { Store, type InternalChange, type Migration } from './store.ts';
 import {
   EnvironmentProblem,
@@ -36,6 +37,9 @@ import {
   type Attachment,
   type MessageAttachment,
   type TurnAttachment,
+  type ClientPermission,
+  type PairedClient,
+  type StoredPairedClient,
   type ConversationRecord,
   type ConversationRef,
   type ContextRef,
@@ -499,6 +503,9 @@ function withoutError(record: WorktreeRecord): WorktreeRecord {
 }
 
 /** The record without a pending context. */
+/** What makes one conversation, as the state keys it: the same id in another kind of CLI, or of another agent, is another. */
+const conversationKey = (agent: string, adapter: string, sessionId: string) => JSON.stringify([agent, adapter, sessionId]);
+
 function withoutContext(record: AgentRecord): AgentRecord {
   const { contextFrom: _contextFrom, ...rest } = record;
   return rest;
@@ -666,6 +673,18 @@ interface TaskOutcome {
   status: Exclude<TaskRecord['status'], 'running'>;
   result: string;
   failure?: TaskRecord['failure'];
+}
+
+/** What `Engine.continuable` reads of the state: see `Engine.continuationView`. */
+interface ContinuationView {
+  /** The turn of each agent with the highest id. */
+  lastTurn: Map<string, TurnRecord>;
+  messages: Map<number, MessageRecord>;
+  /** Continuation messages by the turn they continue, and by the first turn of their line, in the state's order. */
+  byTurn: Map<number, MessageRecord[]>;
+  byOrigin: Map<number, MessageRecord[]>;
+  /** The first task, in the state's order, of each message. */
+  taskOf: Map<number, TaskRecord>;
 }
 
 /** The writes of a batch, and what waits for them: see `Engine.batch`. */
@@ -1099,7 +1118,38 @@ const RETRY_REMOVAL_MS = 10 * 60_000;
 /** Takes an attachment out of the pending ones in the state. */
 const unpend = (id: string): InternalChange => ({ type: 'pending_attachment', id });
 
-const isCommand = (text: string) => /^\/\S/.test(text);
+/** A decision as given, checked and copied with only its own fields. Throws with the reason. */
+export function checkDecision(value: unknown): ApprovalDecision {
+  const type = typeof value === 'object' && value !== null ? (value as { type?: unknown }).type : undefined;
+  if (type === 'accept' || type === 'acceptForSession' || type === 'cancel') return { type };
+  if (type === 'decline') {
+    const message = (value as { message?: unknown }).message;
+    if (message !== undefined && typeof message !== 'string') throw new Error('the message of a decline must be a string');
+    return message === undefined ? { type } : { type, message };
+  }
+  throw new Error('a decision is { type: "accept" | "acceptForSession" | "decline" | "cancel" }');
+}
+
+/** Answers as given, checked: question ids to lists of strings. Throws with the reason. */
+export function checkAnswers(value: unknown): UserAnswers {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('answers must be an object');
+  const answers: UserAnswers = {};
+  for (const [id, picked] of Object.entries(value)) {
+    if (!Array.isArray(picked)) throw new Error('each answer must be a list of strings');
+    // Position by position: `every` skips the holes of a sparse list.
+    const copy: string[] = [];
+    for (let i = 0; i < picked.length; i++) {
+      if (typeof picked[i] !== 'string') throw new Error('each answer must be a list of strings');
+      copy.push(picked[i]);
+    }
+    // Defined, not assigned: an id such as "__proto__" stays an answer.
+    Object.defineProperty(answers, id, { value: copy, enumerable: true, writable: true, configurable: true });
+  }
+  return answers;
+}
+
+/** A text of the user that runs a command of the agent's CLI instead of being a message. */
+export const isCommand = (text: string) => /^\/\S/.test(text);
 
 /** Pieces of text are gathered and handed on at most this often. */
 const DELTA_INTERVAL_MS = 50;
@@ -1142,6 +1192,8 @@ export class Engine {
    * What is here goes out in order, also when a stop begins meanwhile.
    */
   private readonly outbox: Array<{ event: EngineEvent } | { delta: TextDelta }> = [];
+  /** Entries of the outbox before this one were handed out already (see `handOut`). */
+  private handedOut = 0;
   /** A hand-on of the outbox is scheduled or running. */
   private delivering = false;
   /** Stopped and the outbox handed on: nothing more goes to the listeners. */
@@ -1189,8 +1241,14 @@ export class Engine {
   readonly recovered: { turns: TurnRecord[]; requests: RequestRecord[]; messages: MessageRecord[]; tasks: TaskRecord[] };
   private idleWaiters: Array<() => void> = [];
   private readonly requests = new Map<number, PendingRequest>();
-  /** Every conversation record, by id: the histories of the agents. */
+  /** Every conversation record, by id: the histories of the agents. Changed only by `keepConversation`. */
   private readonly conversations = new Map<number, ConversationRecord>();
+  /**
+   * The same records by what makes one conversation (`conversationKey`) and by
+   * agent: looking one up for each of very many agents must not read them all.
+   */
+  private readonly conversationByKey = new Map<string, ConversationRecord>();
+  private readonly conversationsByAgent = new Map<string, Map<number, ConversationRecord>>();
   private nextConversationId = 1;
   /** Next value of `ConversationRecord.used`: grows with every use, whatever the clock says. */
   private nextUse = 1;
@@ -1257,6 +1315,12 @@ export class Engine {
   private readonly locks = new Map<string, Promise<void>>();
   /** Processes of the host (Git, setup) under way: `stop()` kills them and waits for them. */
   private readonly hostProcesses = new Set<HostProcess>();
+  /** The paired devices, as stored, by id. */
+  private readonly paired = new Map<string, StoredPairedClient>();
+  /** Told the id of a paired device whose record changed or went (the server). */
+  private readonly pairedListeners = new Set<(id: string) => void>();
+  /** Told once, when a stop begins (the server); the stop waits for what they return. */
+  private readonly stopListeners = new Set<() => void | Promise<void>>();
 
   constructor(options: EngineOptions = {}) {
     this.options = {
@@ -1307,13 +1371,16 @@ export class Engine {
       clearTimeout: (handle) => this.clearTimer(handle as NodeJS.Timeout),
     };
     for (const record of this.store.all<ConversationRecord>('conversation')) {
-      this.conversations.set(record.id, record);
+      this.keepConversation(record);
       this.nextConversationId = Math.max(this.nextConversationId, record.id + 1);
       this.nextUse = Math.max(this.nextUse, (record.used ?? 0) + 1);
     }
     for (const record of this.store.all<ModelsRecord>('models')) this.catalogs.set(record.adapter, record);
     for (const record of this.store.all<ProjectRecord>('project')) this.projects.set(record.id, record);
     for (const record of this.store.all<WorktreeRecord>('worktree')) this.worktrees.set(record.id, record);
+    for (const record of this.store.all<StoredPairedClient>('paired_client')) {
+      if (typeof record?.id === 'string') this.paired.set(record.id, record);
+    }
     this.recovered = this.recover();
     this.loadAttachments();
   }
@@ -1616,17 +1683,17 @@ export class Engine {
         result: 'interrupted by a restart',
         failure: { kind: 'interrupted', sessionReusable: true },
       }));
-    this.commit(
-      ...this.lostRuns(messages),
-      ...turns.map((record) => ({ type: 'turn' as const, record })),
-      ...requests.map((record) => ({ type: 'request' as const, record })),
-      ...messages.map((record) => ({ type: 'message' as const, record })),
-      ...agents.map((record) => ({ type: 'agent' as const, record })),
-      ...tasks.map((record) => ({ type: 'task' as const, record })),
-      ...this.backfill(allAgents, allMessages),
-      ...this.recoverWorktrees(),
-      ...this.recoverCheckpoints(),
-    );
+    // A list, never spread into arguments: a crash may leave any number of them.
+    const changes: RecordChange[] = this.lostRuns(messages);
+    for (const record of turns) changes.push({ type: 'turn', record });
+    for (const record of requests) changes.push({ type: 'request', record });
+    for (const record of messages) changes.push({ type: 'message', record });
+    for (const record of agents) changes.push({ type: 'agent', record });
+    for (const record of tasks) changes.push({ type: 'task', record });
+    for (const change of this.backfill(allAgents, allMessages)) changes.push(change);
+    for (const change of this.recoverWorktrees()) changes.push(change);
+    for (const change of this.recoverCheckpoints()) changes.push(change);
+    this.write(changes, []);
     return { turns, requests, messages, tasks };
   }
 
@@ -1664,8 +1731,7 @@ export class Engine {
   private recoverCheckpoints(): RecordChange[] {
     const cut = { status: 'unavailable' as const, reason: 'a restart cut the capture short' };
     return this.store
-      .all<CheckpointRecord>('checkpoint')
-      .filter((record) => record.before.status === 'pending' || record.after.status === 'pending')
+      .pendingCheckpoints()
       .map((record) => ({
         type: 'checkpoint' as const,
         record: {
@@ -1761,11 +1827,17 @@ export class Engine {
       (agent) => agent.sessionId && !this.conversationOf(agent.name, agent.adapter, agent.sessionId),
     );
     if (missing.length === 0) return [];
-    const turns = this.store.all<TurnRecord>('turn');
+    // By agent once, not filtered again for each: the file may hold very many of both.
+    const turnsOf = new Map<string, TurnRecord[]>();
+    for (const turn of this.store.all<TurnRecord>('turn')) {
+      const list = turnsOf.get(turn.agent);
+      if (list) list.push(turn);
+      else turnsOf.set(turn.agent, [turn]);
+    }
     const byId = new Map(messages.map((message) => [message.id, message]));
     const now = Date.now();
     const made = missing.map((agent): ConversationRecord => {
-      const ran = turns.filter((turn) => turn.agent === agent.name && turn.sessionId === agent.sessionId);
+      const ran = (turnsOf.get(agent.name) ?? []).filter((turn) => turn.sessionId === agent.sessionId);
       const title = ran
         .map((turn) => byId.get(turn.messageId))
         .map((message) => message && autoTitle(message))
@@ -1777,7 +1849,7 @@ export class Engine {
         sessionId: agent.sessionId!,
         ...(title ? { title } : {}),
         createdAt: ran[0]?.startedAt ?? now,
-        lastUsedAt: ran.length ? Math.max(...ran.map((turn) => turn.endedAt ?? turn.startedAt)) : now,
+        lastUsedAt: ran.length ? ran.reduce((last, turn) => Math.max(last, turn.endedAt ?? turn.startedAt), -Infinity) : now,
         used: 0,
       };
     });
@@ -1789,22 +1861,33 @@ export class Engine {
 
   /** The conversation `sessionId` of agent `name` in a CLI of kind `adapter`, a forgotten one included. */
   private conversationOf(name: string, adapter: string, sessionId: string): ConversationRecord | undefined {
-    for (const record of this.conversations.values()) {
-      if (record.agent === name && record.adapter === adapter && record.sessionId === sessionId) return record;
+    return this.conversationByKey.get(conversationKey(name, adapter, sessionId));
+  }
+
+  /** Holds `record` as the conversation of its id, in `conversations` and its indexes. */
+  private keepConversation(record: ConversationRecord): void {
+    const before = this.conversations.get(record.id);
+    if (before) {
+      this.conversationByKey.delete(conversationKey(before.agent, before.adapter, before.sessionId));
+      if (before.agent !== record.agent) this.conversationsByAgent.get(before.agent)?.delete(before.id);
     }
-    return undefined;
+    this.conversations.set(record.id, record);
+    this.conversationByKey.set(conversationKey(record.agent, record.adapter, record.sessionId), record);
+    let ofAgent = this.conversationsByAgent.get(record.agent);
+    if (!ofAgent) this.conversationsByAgent.set(record.agent, (ofAgent = new Map()));
+    ofAgent.set(record.id, record);
   }
 
   /** Conversations of `name` in its history (not forgotten), least recently used first. */
   private historyOf(name: string): ConversationRecord[] {
-    return [...this.conversations.values()]
-      .filter((record) => record.agent === name && !record.forgotten)
+    return [...(this.conversationsByAgent.get(name)?.values() ?? [])]
+      .filter((record) => !record.forgotten)
       .sort((a, b) => a.used - b.used || a.id - b.id);
   }
 
   /** Takes the records as they are now, for a `commit`. */
   private putConversations(records: ConversationRecord[]): RecordChange[] {
-    for (const record of records) this.conversations.set(record.id, record);
+    for (const record of records) this.keepConversation(record);
     return records.map((record) => ({ type: 'conversation' as const, record }));
   }
 
@@ -2028,6 +2111,18 @@ export class Engine {
 
   private async shutDown(): Promise<void> {
     this.stopped = true;
+    // What admits requests for the engine stops admitting them first; its closing is waited for at the end.
+    const closings: Array<Promise<void>> = [];
+    for (const listener of [...this.stopListeners]) {
+      try {
+        const closing = listener();
+        if (closing instanceof Promise) closings.push(closing.catch(() => {}));
+      } catch {
+        // Whoever listens closes its own things; the stop goes on.
+      }
+    }
+    this.stopListeners.clear();
+    this.pairedListeners.clear();
     this.scheduling = false;
     this.disarmSchedules();
     // One cap for the whole stop, from now: no grace, no wait already under way, adds to it.
@@ -2104,6 +2199,8 @@ export class Engine {
     this.timers.clear();
     for (const immediate of this.immediates) clearImmediate(immediate);
     this.immediates.clear();
+    // Closing a server waits on nothing of the engine: no wait in a circle.
+    await Promise.all(closings);
     // Nothing of a state in memory outlives it: the files the engine made go, and the folder if that
     // left it empty. A stored state keeps its attachments for the next run.
     if (this.ephemeral) {
@@ -2249,8 +2346,9 @@ export class Engine {
     checkModes(spec);
     checkAutoCompact(spec.autoCompact);
     if (spec.sessionId !== undefined) checkText(spec.sessionId, 'sessionId');
-    // An agent known from a previous run continues its conversation.
-    const stored = this.store.all<AgentRecord>('agent').find((agent) => agent.name === spec.name);
+    // An agent known from a previous run continues its conversation. Read by its key: restoring every agent of a
+    // state adds them one by one, and reading them all for each would grow as the square of their number.
+    const stored = this.store.get<AgentRecord>('agent', spec.name);
     // Where it works: the place given, else the one the state knows it by, else a folder of its own.
     const place = this.placeFor(spec, stored);
     spec = { ...spec, cwd: place.cwd, workspace: place.workspace };
@@ -2315,13 +2413,10 @@ export class Engine {
     };
     // The servers an earlier session reported are not this one's: none is open.
     const checked = this.withKnown(withoutMcpStatus(record));
-    const lists = this.store.all<CommandsRecord>('commands');
     // Those of an agent of another kind that had the name are not this one's.
-    const commands = stored && !known ? undefined : lists.find((list) => list.agent === spec.name);
+    const commands = stored && !known ? undefined : this.store.get<CommandsRecord>('commands', spec.name);
     // Until a new agent lists its commands, assume those of another agent of the same CLI.
-    const borrowed = commands
-      ? undefined
-      : lists.find((list) => [...this.agents.values()].some((a) => a.spec.name === list.agent && a.record.adapter === record.adapter));
+    const borrowed = commands ? undefined : this.listOfKind(record.adapter);
     const state: AgentState = {
       spec,
       record: checked,
@@ -2339,11 +2434,150 @@ export class Engine {
   }
 
   /**
+   * The devices paired with the server (see `startServer`'s `remote`), without
+   * what stands in for their credentials. One whose credential expired stays
+   * listed until a new pairing clears it.
+   */
+  pairedClients(): PairedClient[] {
+    return [...this.paired.values()].map(publicClient);
+  }
+
+  /** @internal The stored record of a paired device, digest included: for the server only. */
+  pairedClientRecord(id: string): StoredPairedClient | undefined {
+    return this.paired.get(id);
+  }
+
+  /**
+   * Stores a paired device. The server makes the record when a device redeems
+   * a pairing code; the credential itself is never given, only its SHA-256.
+   * Records whose credential expired by `createdAt` go in the same write. Throws
+   * with the reason when the record does not pass, the id is in use, or there
+   * are already 64 devices whose credential is valid; with the `StateFailure`
+   * when the write failed.
+   */
+  addPairedClient(record: StoredPairedClient): PairedClient {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    const { id, label, createdAt, expiresAt, tokenDigest } = record ?? {};
+    if (typeof id !== 'string' || !CLIENT_ID.test(id)) throw new Error('the id of a paired device must be 16 bytes in base64url');
+    if (this.paired.has(id)) throw new Error(`a paired device with the id ${id} already exists`);
+    if (!Number.isSafeInteger(createdAt) || !Number.isSafeInteger(expiresAt) || expiresAt <= createdAt) {
+      throw new Error('createdAt and expiresAt must be whole milliseconds, expiresAt after createdAt');
+    }
+    if (typeof tokenDigest !== 'string' || !/^[0-9a-f]{64}$/.test(tokenDigest)) {
+      throw new Error('tokenDigest must be a SHA-256 in hex');
+    }
+    const stored: StoredPairedClient = {
+      id,
+      ...(label !== undefined ? { label: checkLabel(label) } : {}),
+      permissions: checkPermissions(record.permissions),
+      createdAt,
+      expiresAt,
+      tokenDigest,
+    };
+    const expired = [...this.paired.values()].filter((client) => client.expiresAt <= createdAt);
+    if (this.paired.size - expired.length >= MAX_PAIRED_CLIENTS) {
+      throw new Error(`there are already ${MAX_PAIRED_CLIENTS} paired devices; revoke one first`);
+    }
+    this.write([], [
+      ...expired.map((client): InternalChange => ({ type: 'paired_client', id: client.id })),
+      { type: 'paired_client', id, record: stored },
+    ]);
+    if (this.failed) throw this.failed;
+    for (const client of expired) {
+      this.paired.delete(client.id);
+      this.pairedChanged(client.id);
+    }
+    this.paired.set(id, stored);
+    return publicClient(stored);
+  }
+
+  /**
+   * Replaces what a paired device may do. Its connections are closed, so that
+   * it authenticates again under the new permissions. Undefined for a device
+   * the engine does not know; throws when the permissions do not pass.
+   */
+  setPairedClientPermissions(id: string, permissions: ClientPermission[]): PairedClient | undefined {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    const known = this.paired.get(id);
+    if (!known) return undefined;
+    const stored: StoredPairedClient = { ...known, permissions: checkPermissions(permissions) };
+    this.write([], [{ type: 'paired_client', id, record: stored }]);
+    if (this.failed) throw this.failed;
+    this.paired.set(id, stored);
+    this.pairedChanged(id);
+    return publicClient(stored);
+  }
+
+  /** Takes a paired device's access away; its connections are closed. False if the engine does not know it. */
+  revokePairedClient(id: string): boolean {
+    if (this.stopped) throw new Error(this.stoppedReason());
+    if (!this.paired.has(id)) return false;
+    this.write([], [{ type: 'paired_client', id }]);
+    if (this.failed) throw this.failed;
+    this.paired.delete(id);
+    this.pairedChanged(id);
+    return true;
+  }
+
+  /**
+   * @internal Told the id of a paired device whose record changed or went,
+   * after the write, outside the operation that did it. For the server.
+   */
+  onPairedClientChange(listener: (id: string) => void): () => void {
+    this.pairedListeners.add(listener);
+    return () => this.pairedListeners.delete(listener);
+  }
+
+  /**
+   * @internal Told once, as a stop begins (a failed write's included): whatever
+   * admits requests for the engine stops admitting them. The stop resolves only
+   * after the promise it returns settles, so it must not wait on the stop. Told
+   * at once, outside the call, when the engine already stopped.
+   */
+  onStop(listener: () => void | Promise<void>): () => void {
+    // Once the shutdown began it has told its listeners already (a failed write sets `stopped` a little before).
+    if (this.stopping) {
+      queueMicrotask(() => void listener());
+      return () => {};
+    }
+    this.stopListeners.add(listener);
+    return () => this.stopListeners.delete(listener);
+  }
+
+  private pairedChanged(id: string): void {
+    queueMicrotask(() => {
+      for (const listener of [...this.pairedListeners]) {
+        try {
+          listener(id);
+        } catch {
+          // The server's own business.
+        }
+      }
+    });
+  }
+
+  /** @internal The kind of a pending request; undefined when none with this id is pending. */
+  pendingRequestKind(id: number): RequestRecord['kind'] | undefined {
+    return this.requests.get(id)?.record.kind;
+  }
+
+  /**
    * The agent `name` as the state knows it: in the engine, removed, or of an
    * earlier run. Undefined if it never was.
    */
   agentRecord(name: string): AgentRecord | undefined {
-    return this.agents.get(name)?.record ?? this.store.all<AgentRecord>('agent').find((agent) => agent.name === name);
+    return this.agents.get(name)?.record ?? this.store.get<AgentRecord>('agent', name);
+  }
+
+  /**
+   * The first stored list of commands (in the order of the state) of an agent
+   * in the engine of kind `kind`, other than `except`. Reads only that list.
+   */
+  private listOfKind(kind: string, except?: string): CommandsRecord | undefined {
+    for (const name of this.store.keys('commands')) {
+      if (name !== except && this.agents.get(name)?.record.adapter === kind) return this.store.get<CommandsRecord>('commands', name);
+    }
+    return undefined;
   }
 
   /**
@@ -2497,7 +2731,7 @@ export class Engine {
   removeProject(id: string): ProjectRecord {
     if (this.stopped) throw new Error(this.stoppedReason());
     const project = this.liveProject(id);
-    const bound = this.store.all<AgentRecord>('agent').filter((agent) => agent.workspace?.projectId === project.id);
+    const bound = this.store.agentsIn('projectId', project.id);
     if (bound.length) {
       throw new Error(
         `agents work in project "${project.title}" (${bound.map((agent) => agent.name).join(', ')}); move them elsewhere with agent.moveWorkspace first`,
@@ -2689,7 +2923,7 @@ export class Engine {
 
   /** The agent (in the engine or only in the state) other than `except` that works in worktree `id`, if one does. */
   private holderOf(id: string, except?: string): string | undefined {
-    return this.store.all<AgentRecord>('agent').find((agent) => agent.workspace?.worktreeId === id && agent.name !== except)?.name;
+    return this.store.agentsIn('worktreeId', id).find((agent) => agent.name !== except)?.name;
   }
 
   /**
@@ -3594,11 +3828,14 @@ export class Engine {
       // Its children, at every level, go with it, found by the records: one write for all of them.
       const below = [...this.agents.values()].filter((other) => this.isBelow(other.spec.name, name));
       const removed = [agent, ...below];
-      for (const one of removed) this.removeOne(one);
+      // Read once for all of them: nothing is written before the batch ends, so each would read the same.
+      const orphans = this.orphanTasksOf(new Set(removed.map((one) => one.spec.name)));
+      for (const one of removed) this.removeOne(one, orphans.get(one.spec.name) ?? []);
       // What they delegated stops with them, quietly: none of them is there to be woken.
+      const gone = new Set(removed);
       const seen = new Set<number>();
       for (const task of [...this.tasks.values()]) {
-        if (task.owner && removed.includes(task.owner) && !seen.has(task.record.id)) this.stopTask(task.record.id, true, seen);
+        if (task.owner && gone.has(task.owner) && !seen.has(task.record.id)) this.stopTask(task.record.id, true, seen);
       }
     });
     this.armSchedules();
@@ -3606,8 +3843,8 @@ export class Engine {
     return true;
   }
 
-  /** Takes one agent out (see `removeAgent`), within the batch of the removal. */
-  private removeOne(agent: AgentState): void {
+  /** Takes one agent out (see `removeAgent`), within the batch of the removal; `orphans`: its `orphanTasks`. */
+  private removeOne(agent: AgentState, orphans: RecordChange[]): void {
     const name = agent.spec.name;
     if (this.agents.get(name) !== agent) return;
     this.agents.delete(name);
@@ -3674,7 +3911,7 @@ export class Engine {
       }
     }
     // Recorded now, for good: the end of its turn writes nothing more. Its schedules go with it.
-    this.commit({ type: 'agent', record: agent.record }, ...this.scheduleRemovals(name), ...this.orphanTasks(name));
+    this.commit({ type: 'agent', record: agent.record }, ...this.scheduleRemovals(name), ...orphans);
     this.departed.add(agent);
     this.dropReadingWait(agent);
     this.later(() => {
@@ -3691,7 +3928,7 @@ export class Engine {
    */
   retireAgent(name: string): boolean {
     if (this.stopped || this.agents.has(name)) return false;
-    const known = this.store.all<AgentRecord>('agent').find((agent) => agent.name === name);
+    const known = this.store.get<AgentRecord>('agent', name);
     if (!known || known.removed) return false;
     this.commit({ type: 'agent', record: { ...known, busy: false, removed: true } }, ...this.scheduleRemovals(name), ...this.orphanTasks(name));
     this.armSchedules();
@@ -3908,9 +4145,7 @@ export class Engine {
       if (agent.record.mode === undefined) delete agent.record.mode;
       if (agent.record.interaction === undefined) delete agent.record.interaction;
       // The old CLI's commands are not the new one's: those of another agent of the new kind until it lists its own.
-      const borrowed = this.store
-        .all<CommandsRecord>('commands')
-        .find((list) => list.agent !== name && [...this.agents.values()].some((a) => a.spec.name === list.agent && a.record.adapter === adapter.kind));
+      const borrowed = this.listOfKind(adapter.kind, name);
       const commands = borrowed?.commands ?? [];
       agent.commands = JSON.stringify(commands);
       this.commit({ type: 'agent', record: agent.record }, { type: 'commands', record: { agent: name, commands } });
@@ -4525,6 +4760,8 @@ export class Engine {
     attachmentIds?: unknown,
     givenSchema?: JsonSchema,
   ): { record: MessageRecord; message: Message; delivery: Promise<Delivery> } {
+    // Checked before anything reads it: the classification of a command, the queue and the record take a text.
+    if (typeof text !== 'string') throw new Error('the text of a message must be a string');
     // Tasks and their results are made by the engine only, with what they carry.
     if (kind !== 'ask' && kind !== 'send') throw new Error(`a message of the user is of kind "ask" or "send", not "${String(kind)}"`);
     checkDeliveryMode(mode);
@@ -5263,7 +5500,9 @@ export class Engine {
   }
 
   /** The host's answer to a pending approval request. False if it was already settled. */
-  resolveApproval(id: number, decision: ApprovalDecision): boolean {
+  resolveApproval(id: number, given: ApprovalDecision): boolean {
+    // Checked before the request leaves the pending ones: a decision that cannot be read would leave it unanswered.
+    let decision = checkDecision(given);
     const pending = this.requests.get(id);
     if (pending?.kind !== 'approval' || pending.record.kind !== 'approval') return false;
     const { agent } = pending.record;
@@ -5342,7 +5581,8 @@ export class Engine {
    * The user's answers to a pending question request; undefined when they will
    * not answer. False if it was already settled.
    */
-  answerQuestion(id: number, answers: UserAnswers | undefined): boolean {
+  answerQuestion(id: number, given: UserAnswers | undefined): boolean {
+    const answers = given === undefined ? undefined : checkAnswers(given);
     const pending = this.requests.get(id);
     if (pending?.kind === 'secret') {
       if (answers !== undefined) throw new Error(`request ${id} asks for a secret: give it with provideSecret, or refuse with no answers`);
@@ -6526,8 +6766,10 @@ export class Engine {
     const attempts = this.attempts;
     const names = agent === undefined ? [...this.agents.keys()] : [agent];
     const queued: MessageRecord[] = [];
+    // Read once for all of them (see `ContinuationView`).
+    const view = this.continuationView();
     for (const name of names) {
-      const plan = this.continuable(name);
+      const plan = this.continuable(name, view);
       if (typeof plan === 'string') {
         if (agent !== undefined) throw new Error(plan);
         continue;
@@ -6547,11 +6789,45 @@ export class Engine {
       ...this.recovered.turns.map((turn) => turn.id),
       ...this.recovered.messages.flatMap((message) => (message.kind === 'continuation' && message.continues ? [message.continues.turn] : [])),
     ]);
+    if (turns.size === 0) return;
+    const view = this.continuationView();
     for (const name of [...this.agents.keys()]) {
       if (this.stopped) return;
-      const plan = this.continuable(name);
+      const plan = this.continuable(name, view);
       if (typeof plan !== 'string' && turns.has(plan.turn.id)) this.sendContinuation(plan);
     }
+  }
+
+  /**
+   * What `continuable` reads of the state, read once and indexed: going
+   * through every agent, each must not read every turn, message and task again.
+   * What one agent's continuation writes is that agent's alone (its message,
+   * its task, its turn), so the view stays true for the agents after it.
+   */
+  private continuationView(): ContinuationView {
+    const lastTurn = new Map<string, TurnRecord>();
+    for (const turn of this.store.all<TurnRecord>('turn')) {
+      const last = lastTurn.get(turn.agent);
+      if (!last || turn.id > last.id) lastTurn.set(turn.agent, turn);
+    }
+    const messages = new Map<number, MessageRecord>();
+    const byTurn = new Map<number, MessageRecord[]>();
+    const byOrigin = new Map<number, MessageRecord[]>();
+    const add = (index: Map<number, MessageRecord[]>, key: number, message: MessageRecord) => {
+      const list = index.get(key);
+      if (list) list.push(message);
+      else index.set(key, [message]);
+    };
+    for (const message of this.store.all<MessageRecord>('message')) {
+      // The first of an id, as a search of the list in order finds it.
+      if (!messages.has(message.id)) messages.set(message.id, message);
+      if (message.kind !== 'continuation' || !message.continues) continue;
+      add(byTurn, message.continues.turn, message);
+      add(byOrigin, message.continues.origin, message);
+    }
+    const taskOf = new Map<number, TaskRecord>();
+    for (const task of this.store.all<TaskRecord>('task')) if (!taskOf.has(task.messageId)) taskOf.set(task.messageId, task);
+    return { lastTurn, messages, byTurn, byOrigin, taskOf };
   }
 
   /**
@@ -6560,27 +6836,23 @@ export class Engine {
    */
   private continuable(
     name: string,
+    view: ContinuationView,
   ): { agent: AgentState; turn: TurnRecord; origin: number; task?: TaskRecord; owner?: AgentState } | string {
     const agent = this.agents.get(name);
     if (!agent) return `unknown agent ${shown(name)}`;
     if (agent.current || agent.record.busy) return `${name} is in the middle of a turn`;
-    const turns = this.store.all<TurnRecord>('turn').filter((turn) => turn.agent === name);
-    const turn = turns.reduce<TurnRecord | undefined>((last, one) => (!last || one.id > last.id ? one : last), undefined);
+    const turn = view.lastTurn.get(name);
     if (!turn || turn.cut === undefined) return `the last turn of ${name} was not cut short by a restart`;
     if (turn.cut === 'waiting') return `the last turn of ${name} was waiting for an answer to a request when it was cut short`;
     if (turn.interrupting) return `the last turn of ${name} had been asked to stop`;
-    const messages = this.store.all<MessageRecord>('message');
-    const continuations = messages.filter((message) => message.kind === 'continuation' && message.continues);
     // One that reached a turn, or still waits for one, is the continuation: never a second.
-    if (continuations.some((message) => message.continues!.turn === turn.id && (message.status === 'queued' || message.status === 'started'))) {
+    if ((view.byTurn.get(turn.id) ?? []).some((message) => message.status === 'queued' || message.status === 'started')) {
       return `the last turn of ${name} was already continued`;
     }
-    const started = messages.find((message) => message.id === turn.messageId);
+    const started = view.messages.get(turn.messageId);
     const origin = started?.kind === 'continuation' && started.continues ? started.continues.origin : turn.id;
     const since = this.clock.now() - CONTINUATION_WINDOW_MS;
-    const recent = continuations.filter(
-      (message) => message.continues!.origin === origin && message.status !== 'rejected' && message.ts > since,
-    ).length;
+    const recent = (view.byOrigin.get(origin) ?? []).filter((message) => message.status !== 'rejected' && message.ts > since).length;
     if (recent >= MAX_CONTINUATIONS) {
       return `the work of turn ${origin} of ${name} was already continued ${recent} times in ${CONTINUATION_WINDOW_MS / 60_000} minutes; it may be what stops the engine`;
     }
@@ -6594,7 +6866,7 @@ export class Engine {
       return `the last turn of ${name} was cut short in another conversation (${shown(turn.sessionId)}) than the one it is in now`;
     }
     const first = origin === turn.id ? turn : this.store.get<TurnRecord>('turn', String(origin));
-    const task = first && this.store.all<TaskRecord>('task').find((one) => one.messageId === first.messageId);
+    const task = first && view.taskOf.get(first.messageId);
     // The delegator is the agent of its name, unless it was removed since the restart (stored on the task):
     // another agent of the name, later, is not it.
     if (task?.orphaned) return `the last turn of ${name} carried out a task of ${task.from}, which was removed since; nobody would take its result`;
@@ -6854,10 +7126,20 @@ export class Engine {
    * short: none of them reaches anyone anymore, even an agent added under the name later.
    */
   private orphanTasks(name: string): RecordChange[] {
-    return this.store
-      .all<TaskRecord>('task')
-      .filter((task) => task.from === name && !task.orphaned && task.status === 'interrupted' && task.failure?.kind === 'interrupted')
-      .map((task) => ({ type: 'task' as const, record: { ...task, orphaned: true } }));
+    return this.orphanTasksOf(new Set([name])).get(name) ?? [];
+  }
+
+  /** `orphanTasks` of each of `names`, from one read of the tasks. */
+  private orphanTasksOf(names: Set<string>): Map<string, RecordChange[]> {
+    const out = new Map<string, RecordChange[]>();
+    for (const task of this.store.all<TaskRecord>('task')) {
+      if (!names.has(task.from) || task.orphaned || task.status !== 'interrupted' || task.failure?.kind !== 'interrupted') continue;
+      const change: RecordChange = { type: 'task', record: { ...task, orphaned: true } };
+      const list = out.get(task.from);
+      if (list) list.push(change);
+      else out.set(task.from, [change]);
+    }
+    return out;
   }
 
   /** What takes out the schedules of agent `name`, which is being removed. */
@@ -7518,7 +7800,14 @@ export class Engine {
   private handOut(): void {
     this.delivering = true;
     try {
-      for (let entry = this.outbox.shift(); entry; entry = this.outbox.shift()) {
+      // Read by position and cut in chunks, never `shift()`ed: one write may queue an entry for each of very many
+      // records, and each `shift()` of a long array copies what is left of it (the drain would grow as their square).
+      while (this.handedOut < this.outbox.length) {
+        if (this.handedOut >= 1024 && this.handedOut * 2 >= this.outbox.length) {
+          this.outbox.splice(0, this.handedOut);
+          this.handedOut = 0;
+        }
+        const entry = this.outbox[this.handedOut++]!;
         if ('event' in entry) {
           for (const listener of [...this.listeners]) {
             // One taken off meanwhile gets nothing more.
@@ -7541,6 +7830,8 @@ export class Engine {
         }
       }
     } finally {
+      this.outbox.splice(0, this.handedOut);
+      this.handedOut = 0;
       this.delivering = false;
     }
   }

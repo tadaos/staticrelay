@@ -15,6 +15,13 @@ export interface JsonlOptions {
    * (.cmd). Only use with fixed arguments: nothing is escaped.
    */
   shell?: boolean;
+  /**
+   * Longest stdout line read, in bytes. A longer one is not kept: the child is
+   * killed, `onLineTooLong` is told, and nothing more of its output is read.
+   * Absent: no limit (the line is read whole, as `readline` does).
+   */
+  maxLineBytes?: number;
+  onLineTooLong?: () => void;
 }
 
 export interface JsonlProcess {
@@ -75,8 +82,7 @@ export function openJsonl(options: JsonlOptions): JsonlProcess {
     stderr = (stderr + chunk).slice(-8000);
   });
 
-  const lines = createInterface({ input: child.stdout.setEncoding('utf8') });
-  lines.on('line', (line) => {
+  const onLine = (line: string) => {
     if (!line.trim()) return;
     let value: unknown;
     try {
@@ -85,7 +91,44 @@ export function openJsonl(options: JsonlOptions): JsonlProcess {
       return; // Not protocol output (a warning, a banner); ignore.
     }
     options.onJson(value);
-  });
+  };
+  const limit = options.maxLineBytes;
+  if (limit === undefined) {
+    createInterface({ input: child.stdout.setEncoding('utf8') }).on('line', onLine);
+  } else {
+    // Split by hand: `readline` holds a line whole before anyone can see how long it is.
+    let parts: Buffer[] = [];
+    let length = 0;
+    let overflowed = false;
+    const take = () => {
+      const line = Buffer.concat(parts).toString('utf8');
+      parts = [];
+      length = 0;
+      onLine(line.endsWith('\r') ? line.slice(0, -1) : line);
+    };
+    child.stdout.on('data', (chunk: Buffer) => {
+      let start = 0;
+      while (!overflowed && start < chunk.length) {
+        const newline = chunk.indexOf(0x0a, start);
+        const piece = chunk.subarray(start, newline === -1 ? chunk.length : newline);
+        length += piece.length;
+        if (length > limit) {
+          overflowed = true;
+          parts = [];
+          kill();
+          options.onLineTooLong?.();
+          return;
+        }
+        parts.push(piece);
+        if (newline === -1) return;
+        take();
+        start = newline + 1;
+      }
+    });
+    child.stdout.on('end', () => {
+      if (!overflowed && length > 0) take();
+    });
+  }
 
   const kill = () => {
     // Once it exited its pid may be another process's, and its tree is no longer reachable by it.
@@ -164,6 +207,8 @@ export interface ProbeOptions<T> {
   timeoutMs: number;
   /** Names the CLI in the errors. */
   name: string;
+  /** As in `openJsonl`: a longer line ends the probe with an error. */
+  maxLineBytes?: number;
   /** Writes what the CLI must answer. */
   begin(child: JsonlProcess): void;
   /** Each line of the CLI: a value ends the probe with it, a throw ends it with that error. */
@@ -209,6 +254,8 @@ export function probeJsonl<T>(options: ProbeOptions<T>): Promise<T> {
         args: options.args,
         cwd: options.cwd,
         shell: options.shell,
+        maxLineBytes: options.maxLineBytes,
+        onLineTooLong: () => fail(`${options.name} wrote a line longer than ${options.maxLineBytes} bytes`),
         onJson: (value) => {
           if (outcome) return;
           try {
