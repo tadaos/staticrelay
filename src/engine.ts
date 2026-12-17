@@ -474,6 +474,9 @@ const autoTitle = (message: MessageRecord): string | undefined =>
   message.from === USER && !/^\/\S/.test(message.text) ? titleOf(message.text, AUTO_TITLE_LENGTH) : undefined;
 
 /** The record without a pending context. */
+/** What makes one conversation, as the state keys it: the same id in another kind of CLI, or of another agent, is another. */
+const conversationKey = (agent: string, adapter: string, sessionId: string) => JSON.stringify([agent, adapter, sessionId]);
+
 function withoutContext(record: AgentRecord): AgentRecord {
   const { contextFrom: _contextFrom, ...rest } = record;
   return rest;
@@ -558,6 +561,18 @@ interface TaskOutcome {
   status: Exclude<TaskRecord['status'], 'running'>;
   result: string;
   failure?: TaskRecord['failure'];
+}
+
+/** What `Engine.continuable` reads of the state: see `Engine.continuationView`. */
+interface ContinuationView {
+  /** The turn of each agent with the highest id. */
+  lastTurn: Map<string, TurnRecord>;
+  messages: Map<number, MessageRecord>;
+  /** Continuation messages by the turn they continue, and by the first turn of their line, in the state's order. */
+  byTurn: Map<number, MessageRecord[]>;
+  byOrigin: Map<number, MessageRecord[]>;
+  /** The first task, in the state's order, of each message. */
+  taskOf: Map<number, TaskRecord>;
 }
 
 /** The writes of a batch, and what waits for them: see `Engine.batch`. */
@@ -1034,6 +1049,8 @@ export class Engine {
    * What is here goes out in order, also when a stop begins meanwhile.
    */
   private readonly outbox: Array<{ event: EngineEvent } | { delta: TextDelta }> = [];
+  /** Entries of the outbox before this one were handed out already (see `handOut`). */
+  private handedOut = 0;
   /** A hand-on of the outbox is scheduled or running. */
   private delivering = false;
   /** Stopped and the outbox handed on: nothing more goes to the listeners. */
@@ -1081,8 +1098,14 @@ export class Engine {
   readonly recovered: { turns: TurnRecord[]; requests: RequestRecord[]; messages: MessageRecord[]; tasks: TaskRecord[] };
   private idleWaiters: Array<() => void> = [];
   private readonly requests = new Map<number, PendingRequest>();
-  /** Every conversation record, by id: the histories of the agents. */
+  /** Every conversation record, by id: the histories of the agents. Changed only by `keepConversation`. */
   private readonly conversations = new Map<number, ConversationRecord>();
+  /**
+   * The same records by what makes one conversation (`conversationKey`) and by
+   * agent: looking one up for each of very many agents must not read them all.
+   */
+  private readonly conversationByKey = new Map<string, ConversationRecord>();
+  private readonly conversationsByAgent = new Map<string, Map<number, ConversationRecord>>();
   private nextConversationId = 1;
   /** Next value of `ConversationRecord.used`: grows with every use, whatever the clock says. */
   private nextUse = 1;
@@ -1182,7 +1205,7 @@ export class Engine {
       clearTimeout: (handle) => this.clearTimer(handle as NodeJS.Timeout),
     };
     for (const record of this.store.all<ConversationRecord>('conversation')) {
-      this.conversations.set(record.id, record);
+      this.keepConversation(record);
       this.nextConversationId = Math.max(this.nextConversationId, record.id + 1);
       this.nextUse = Math.max(this.nextUse, (record.used ?? 0) + 1);
     }
@@ -1489,15 +1512,15 @@ export class Engine {
         result: 'interrupted by a restart',
         failure: { kind: 'interrupted', sessionReusable: true },
       }));
-    this.commit(
-      ...this.lostRuns(messages),
-      ...turns.map((record) => ({ type: 'turn' as const, record })),
-      ...requests.map((record) => ({ type: 'request' as const, record })),
-      ...messages.map((record) => ({ type: 'message' as const, record })),
-      ...agents.map((record) => ({ type: 'agent' as const, record })),
-      ...tasks.map((record) => ({ type: 'task' as const, record })),
-      ...this.backfill(allAgents, allMessages),
-    );
+    // A list, never spread into arguments: a crash may leave any number of them.
+    const changes: RecordChange[] = this.lostRuns(messages);
+    for (const record of turns) changes.push({ type: 'turn', record });
+    for (const record of requests) changes.push({ type: 'request', record });
+    for (const record of messages) changes.push({ type: 'message', record });
+    for (const record of agents) changes.push({ type: 'agent', record });
+    for (const record of tasks) changes.push({ type: 'task', record });
+    for (const change of this.backfill(allAgents, allMessages)) changes.push(change);
+    this.write(changes, []);
     return { turns, requests, messages, tasks };
   }
 
@@ -1573,11 +1596,17 @@ export class Engine {
       (agent) => agent.sessionId && !this.conversationOf(agent.name, agent.adapter, agent.sessionId),
     );
     if (missing.length === 0) return [];
-    const turns = this.store.all<TurnRecord>('turn');
+    // By agent once, not filtered again for each: the file may hold very many of both.
+    const turnsOf = new Map<string, TurnRecord[]>();
+    for (const turn of this.store.all<TurnRecord>('turn')) {
+      const list = turnsOf.get(turn.agent);
+      if (list) list.push(turn);
+      else turnsOf.set(turn.agent, [turn]);
+    }
     const byId = new Map(messages.map((message) => [message.id, message]));
     const now = Date.now();
     const made = missing.map((agent): ConversationRecord => {
-      const ran = turns.filter((turn) => turn.agent === agent.name && turn.sessionId === agent.sessionId);
+      const ran = (turnsOf.get(agent.name) ?? []).filter((turn) => turn.sessionId === agent.sessionId);
       const title = ran
         .map((turn) => byId.get(turn.messageId))
         .map((message) => message && autoTitle(message))
@@ -1589,7 +1618,7 @@ export class Engine {
         sessionId: agent.sessionId!,
         ...(title ? { title } : {}),
         createdAt: ran[0]?.startedAt ?? now,
-        lastUsedAt: ran.length ? Math.max(...ran.map((turn) => turn.endedAt ?? turn.startedAt)) : now,
+        lastUsedAt: ran.length ? ran.reduce((last, turn) => Math.max(last, turn.endedAt ?? turn.startedAt), -Infinity) : now,
         used: 0,
       };
     });
@@ -1601,22 +1630,33 @@ export class Engine {
 
   /** The conversation `sessionId` of agent `name` in a CLI of kind `adapter`, a forgotten one included. */
   private conversationOf(name: string, adapter: string, sessionId: string): ConversationRecord | undefined {
-    for (const record of this.conversations.values()) {
-      if (record.agent === name && record.adapter === adapter && record.sessionId === sessionId) return record;
+    return this.conversationByKey.get(conversationKey(name, adapter, sessionId));
+  }
+
+  /** Holds `record` as the conversation of its id, in `conversations` and its indexes. */
+  private keepConversation(record: ConversationRecord): void {
+    const before = this.conversations.get(record.id);
+    if (before) {
+      this.conversationByKey.delete(conversationKey(before.agent, before.adapter, before.sessionId));
+      if (before.agent !== record.agent) this.conversationsByAgent.get(before.agent)?.delete(before.id);
     }
-    return undefined;
+    this.conversations.set(record.id, record);
+    this.conversationByKey.set(conversationKey(record.agent, record.adapter, record.sessionId), record);
+    let ofAgent = this.conversationsByAgent.get(record.agent);
+    if (!ofAgent) this.conversationsByAgent.set(record.agent, (ofAgent = new Map()));
+    ofAgent.set(record.id, record);
   }
 
   /** Conversations of `name` in its history (not forgotten), least recently used first. */
   private historyOf(name: string): ConversationRecord[] {
-    return [...this.conversations.values()]
-      .filter((record) => record.agent === name && !record.forgotten)
+    return [...(this.conversationsByAgent.get(name)?.values() ?? [])]
+      .filter((record) => !record.forgotten)
       .sort((a, b) => a.used - b.used || a.id - b.id);
   }
 
   /** Takes the records as they are now, for a `commit`. */
   private putConversations(records: ConversationRecord[]): RecordChange[] {
-    for (const record of records) this.conversations.set(record.id, record);
+    for (const record of records) this.keepConversation(record);
     return records.map((record) => ({ type: 'conversation' as const, record }));
   }
 
@@ -2037,8 +2077,9 @@ export class Engine {
     checkModes(spec);
     checkAutoCompact(spec.autoCompact);
     if (spec.sessionId !== undefined) checkText(spec.sessionId, 'sessionId');
-    // An agent known from a previous run continues its conversation.
-    const stored = this.store.all<AgentRecord>('agent').find((agent) => agent.name === spec.name);
+    // An agent known from a previous run continues its conversation. Read by its key: restoring every agent of a
+    // state adds them one by one, and reading them all for each would grow as the square of their number.
+    const stored = this.store.get<AgentRecord>('agent', spec.name);
     // An agent known by the name is that agent, of whatever adapter: a child stays the child of its parent, and
     // does not exist without it (its modes and options are its parent's).
     const parent = child?.parent ?? stored?.parent;
@@ -2087,13 +2128,10 @@ export class Engine {
     };
     // The servers an earlier session reported are not this one's: none is open.
     const checked = this.withKnown(withoutMcpStatus(record));
-    const lists = this.store.all<CommandsRecord>('commands');
     // Those of an agent of another kind that had the name are not this one's.
-    const commands = stored && !known ? undefined : lists.find((list) => list.agent === spec.name);
+    const commands = stored && !known ? undefined : this.store.get<CommandsRecord>('commands', spec.name);
     // Until a new agent lists its commands, assume those of another agent of the same CLI.
-    const borrowed = commands
-      ? undefined
-      : lists.find((list) => [...this.agents.values()].some((a) => a.spec.name === list.agent && a.record.adapter === record.adapter));
+    const borrowed = commands ? undefined : this.listOfKind(record.adapter);
     const state: AgentState = {
       spec,
       record: checked,
@@ -2115,7 +2153,18 @@ export class Engine {
    * earlier run. Undefined if it never was.
    */
   agentRecord(name: string): AgentRecord | undefined {
-    return this.agents.get(name)?.record ?? this.store.all<AgentRecord>('agent').find((agent) => agent.name === name);
+    return this.agents.get(name)?.record ?? this.store.get<AgentRecord>('agent', name);
+  }
+
+  /**
+   * The first stored list of commands (in the order of the state) of an agent
+   * in the engine of kind `kind`, other than `except`. Reads only that list.
+   */
+  private listOfKind(kind: string, except?: string): CommandsRecord | undefined {
+    for (const name of this.store.keys('commands')) {
+      if (name !== except && this.agents.get(name)?.record.adapter === kind) return this.store.get<CommandsRecord>('commands', name);
+    }
+    return undefined;
   }
 
   /**
@@ -2223,11 +2272,14 @@ export class Engine {
       // Its children, at every level, go with it, found by the records: one write for all of them.
       const below = [...this.agents.values()].filter((other) => this.isBelow(other.spec.name, name));
       const removed = [agent, ...below];
-      for (const one of removed) this.removeOne(one);
+      // Read once for all of them: nothing is written before the batch ends, so each would read the same.
+      const orphans = this.orphanTasksOf(new Set(removed.map((one) => one.spec.name)));
+      for (const one of removed) this.removeOne(one, orphans.get(one.spec.name) ?? []);
       // What they delegated stops with them, quietly: none of them is there to be woken.
+      const gone = new Set(removed);
       const seen = new Set<number>();
       for (const task of [...this.tasks.values()]) {
-        if (task.owner && removed.includes(task.owner) && !seen.has(task.record.id)) this.stopTask(task.record.id, true, seen);
+        if (task.owner && gone.has(task.owner) && !seen.has(task.record.id)) this.stopTask(task.record.id, true, seen);
       }
     });
     this.armSchedules();
@@ -2235,8 +2287,8 @@ export class Engine {
     return true;
   }
 
-  /** Takes one agent out (see `removeAgent`), within the batch of the removal. */
-  private removeOne(agent: AgentState): void {
+  /** Takes one agent out (see `removeAgent`), within the batch of the removal; `orphans`: its `orphanTasks`. */
+  private removeOne(agent: AgentState, orphans: RecordChange[]): void {
     const name = agent.spec.name;
     if (this.agents.get(name) !== agent) return;
     this.agents.delete(name);
@@ -2290,7 +2342,7 @@ export class Engine {
       }
     }
     // Recorded now, for good: the end of its turn writes nothing more. Its schedules go with it.
-    this.commit({ type: 'agent', record: agent.record }, ...this.scheduleRemovals(name), ...this.orphanTasks(name));
+    this.commit({ type: 'agent', record: agent.record }, ...this.scheduleRemovals(name), ...orphans);
     this.departed.add(agent);
     this.dropReadingWait(agent);
     this.later(() => {
@@ -2307,7 +2359,7 @@ export class Engine {
    */
   retireAgent(name: string): boolean {
     if (this.stopped || this.agents.has(name)) return false;
-    const known = this.store.all<AgentRecord>('agent').find((agent) => agent.name === name);
+    const known = this.store.get<AgentRecord>('agent', name);
     if (!known || known.removed) return false;
     this.commit({ type: 'agent', record: { ...known, busy: false, removed: true } }, ...this.scheduleRemovals(name), ...this.orphanTasks(name));
     this.armSchedules();
@@ -2523,9 +2575,7 @@ export class Engine {
       if (agent.record.mode === undefined) delete agent.record.mode;
       if (agent.record.interaction === undefined) delete agent.record.interaction;
       // The old CLI's commands are not the new one's: those of another agent of the new kind until it lists its own.
-      const borrowed = this.store
-        .all<CommandsRecord>('commands')
-        .find((list) => list.agent !== name && [...this.agents.values()].some((a) => a.spec.name === list.agent && a.record.adapter === adapter.kind));
+      const borrowed = this.listOfKind(adapter.kind, name);
       const commands = borrowed?.commands ?? [];
       agent.commands = JSON.stringify(commands);
       this.commit({ type: 'agent', record: agent.record }, { type: 'commands', record: { agent: name, commands } });
@@ -5073,8 +5123,10 @@ export class Engine {
     const attempts = this.attempts;
     const names = agent === undefined ? [...this.agents.keys()] : [agent];
     const queued: MessageRecord[] = [];
+    // Read once for all of them (see `ContinuationView`).
+    const view = this.continuationView();
     for (const name of names) {
-      const plan = this.continuable(name);
+      const plan = this.continuable(name, view);
       if (typeof plan === 'string') {
         if (agent !== undefined) throw new Error(plan);
         continue;
@@ -5094,11 +5146,45 @@ export class Engine {
       ...this.recovered.turns.map((turn) => turn.id),
       ...this.recovered.messages.flatMap((message) => (message.kind === 'continuation' && message.continues ? [message.continues.turn] : [])),
     ]);
+    if (turns.size === 0) return;
+    const view = this.continuationView();
     for (const name of [...this.agents.keys()]) {
       if (this.stopped) return;
-      const plan = this.continuable(name);
+      const plan = this.continuable(name, view);
       if (typeof plan !== 'string' && turns.has(plan.turn.id)) this.sendContinuation(plan);
     }
+  }
+
+  /**
+   * What `continuable` reads of the state, read once and indexed: going
+   * through every agent, each must not read every turn, message and task again.
+   * What one agent's continuation writes is that agent's alone (its message,
+   * its task, its turn), so the view stays true for the agents after it.
+   */
+  private continuationView(): ContinuationView {
+    const lastTurn = new Map<string, TurnRecord>();
+    for (const turn of this.store.all<TurnRecord>('turn')) {
+      const last = lastTurn.get(turn.agent);
+      if (!last || turn.id > last.id) lastTurn.set(turn.agent, turn);
+    }
+    const messages = new Map<number, MessageRecord>();
+    const byTurn = new Map<number, MessageRecord[]>();
+    const byOrigin = new Map<number, MessageRecord[]>();
+    const add = (index: Map<number, MessageRecord[]>, key: number, message: MessageRecord) => {
+      const list = index.get(key);
+      if (list) list.push(message);
+      else index.set(key, [message]);
+    };
+    for (const message of this.store.all<MessageRecord>('message')) {
+      // The first of an id, as a search of the list in order finds it.
+      if (!messages.has(message.id)) messages.set(message.id, message);
+      if (message.kind !== 'continuation' || !message.continues) continue;
+      add(byTurn, message.continues.turn, message);
+      add(byOrigin, message.continues.origin, message);
+    }
+    const taskOf = new Map<number, TaskRecord>();
+    for (const task of this.store.all<TaskRecord>('task')) if (!taskOf.has(task.messageId)) taskOf.set(task.messageId, task);
+    return { lastTurn, messages, byTurn, byOrigin, taskOf };
   }
 
   /**
@@ -5107,27 +5193,23 @@ export class Engine {
    */
   private continuable(
     name: string,
+    view: ContinuationView,
   ): { agent: AgentState; turn: TurnRecord; origin: number; task?: TaskRecord; owner?: AgentState } | string {
     const agent = this.agents.get(name);
     if (!agent) return `unknown agent ${shown(name)}`;
     if (agent.current || agent.record.busy) return `${name} is in the middle of a turn`;
-    const turns = this.store.all<TurnRecord>('turn').filter((turn) => turn.agent === name);
-    const turn = turns.reduce<TurnRecord | undefined>((last, one) => (!last || one.id > last.id ? one : last), undefined);
+    const turn = view.lastTurn.get(name);
     if (!turn || turn.cut === undefined) return `the last turn of ${name} was not cut short by a restart`;
     if (turn.cut === 'waiting') return `the last turn of ${name} was waiting for an answer to a request when it was cut short`;
     if (turn.interrupting) return `the last turn of ${name} had been asked to stop`;
-    const messages = this.store.all<MessageRecord>('message');
-    const continuations = messages.filter((message) => message.kind === 'continuation' && message.continues);
     // One that reached a turn, or still waits for one, is the continuation: never a second.
-    if (continuations.some((message) => message.continues!.turn === turn.id && (message.status === 'queued' || message.status === 'started'))) {
+    if ((view.byTurn.get(turn.id) ?? []).some((message) => message.status === 'queued' || message.status === 'started')) {
       return `the last turn of ${name} was already continued`;
     }
-    const started = messages.find((message) => message.id === turn.messageId);
+    const started = view.messages.get(turn.messageId);
     const origin = started?.kind === 'continuation' && started.continues ? started.continues.origin : turn.id;
     const since = this.clock.now() - CONTINUATION_WINDOW_MS;
-    const recent = continuations.filter(
-      (message) => message.continues!.origin === origin && message.status !== 'rejected' && message.ts > since,
-    ).length;
+    const recent = (view.byOrigin.get(origin) ?? []).filter((message) => message.status !== 'rejected' && message.ts > since).length;
     if (recent >= MAX_CONTINUATIONS) {
       return `the work of turn ${origin} of ${name} was already continued ${recent} times in ${CONTINUATION_WINDOW_MS / 60_000} minutes; it may be what stops the engine`;
     }
@@ -5141,7 +5223,7 @@ export class Engine {
       return `the last turn of ${name} was cut short in another conversation (${shown(turn.sessionId)}) than the one it is in now`;
     }
     const first = origin === turn.id ? turn : this.store.get<TurnRecord>('turn', String(origin));
-    const task = first && this.store.all<TaskRecord>('task').find((one) => one.messageId === first.messageId);
+    const task = first && view.taskOf.get(first.messageId);
     // The delegator is the agent of its name, unless it was removed since the restart (stored on the task):
     // another agent of the name, later, is not it.
     if (task?.orphaned) return `the last turn of ${name} carried out a task of ${task.from}, which was removed since; nobody would take its result`;
@@ -5401,10 +5483,20 @@ export class Engine {
    * short: none of them reaches anyone anymore, even an agent added under the name later.
    */
   private orphanTasks(name: string): RecordChange[] {
-    return this.store
-      .all<TaskRecord>('task')
-      .filter((task) => task.from === name && !task.orphaned && task.status === 'interrupted' && task.failure?.kind === 'interrupted')
-      .map((task) => ({ type: 'task' as const, record: { ...task, orphaned: true } }));
+    return this.orphanTasksOf(new Set([name])).get(name) ?? [];
+  }
+
+  /** `orphanTasks` of each of `names`, from one read of the tasks. */
+  private orphanTasksOf(names: Set<string>): Map<string, RecordChange[]> {
+    const out = new Map<string, RecordChange[]>();
+    for (const task of this.store.all<TaskRecord>('task')) {
+      if (!names.has(task.from) || task.orphaned || task.status !== 'interrupted' || task.failure?.kind !== 'interrupted') continue;
+      const change: RecordChange = { type: 'task', record: { ...task, orphaned: true } };
+      const list = out.get(task.from);
+      if (list) list.push(change);
+      else out.set(task.from, [change]);
+    }
+    return out;
   }
 
   /** What takes out the schedules of agent `name`, which is being removed. */
@@ -6063,7 +6155,14 @@ export class Engine {
   private handOut(): void {
     this.delivering = true;
     try {
-      for (let entry = this.outbox.shift(); entry; entry = this.outbox.shift()) {
+      // Read by position and cut in chunks, never `shift()`ed: one write may queue an entry for each of very many
+      // records, and each `shift()` of a long array copies what is left of it (the drain would grow as their square).
+      while (this.handedOut < this.outbox.length) {
+        if (this.handedOut >= 1024 && this.handedOut * 2 >= this.outbox.length) {
+          this.outbox.splice(0, this.handedOut);
+          this.handedOut = 0;
+        }
+        const entry = this.outbox[this.handedOut++]!;
         if ('event' in entry) {
           for (const listener of [...this.listeners]) {
             // One taken off meanwhile gets nothing more.
@@ -6086,6 +6185,8 @@ export class Engine {
         }
       }
     } finally {
+      this.outbox.splice(0, this.handedOut);
+      this.handedOut = 0;
       this.delivering = false;
     }
   }

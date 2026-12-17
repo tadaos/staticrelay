@@ -247,6 +247,15 @@ export class Store {
       .map((row) => JSON.parse(row.data as string) as T);
   }
 
+  /** The keys of every record of a type, in the order of `all`, without reading the records. */
+  keys(type: RecordChange['type']): string[] {
+    if (!this.open) return [];
+    return this.db
+      .prepare('SELECT id FROM records WHERE type = ? ORDER BY rowid')
+      .all(type)
+      .map((row) => row.id as string);
+  }
+
   /** The record of a type with this key (the id, as text, for numbered ones). */
   get<T>(type: RecordChange['type'], id: string): T | undefined {
     if (!this.open) return undefined;
