@@ -40,7 +40,7 @@ const TOOL_NAME = /^[A-Za-z0-9_.-]+$/;
  * The tools of the engine's own server (`src/bridge.ts`), which no entry of
  * `tools.deny` may name or cover. A test keeps the list in step with the bridge.
  */
-export const ENGINE_TOOLS: readonly string[] = ['list_agents', 'ask', 'send', 'list_models', 'delegate', 'task_status', 'task_cancel'];
+export const ENGINE_TOOLS: readonly string[] = ['list_agents', 'ask', 'send', 'list_models', 'delegate', 'task_status', 'task_cancel', 'request_secret', 'submit_output'];
 
 /** Names that a plain object takes for something else: they never get through as keys. */
 const FORBIDDEN = new Set(['__proto__', 'constructor', 'prototype']);

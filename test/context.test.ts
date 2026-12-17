@@ -1058,11 +1058,21 @@ describe('what the closing check of task 17 found', () => {
     }
   });
 
-  test('a turn whose message asked for structured output shows its text', async () => {
+  test('a turn that asked for structured output shows its text: neither the schema nor the output', async () => {
     const engine = open();
     engine.addAgent({ name: 'a', adapter: cli('alpha').adapter });
-    await engine.ask(USER, 'a', 'plain');
+    const schema = { type: 'object', properties: { SCHEMA_FIELD: { type: 'string' } }, required: ['SCHEMA_FIELD'] };
+    await engine.ask(USER, 'a', 'give it structured', 'queue', { outputSchema: schema }).catch(() => {});
     const text = engine.contextOf('a');
-    expect(text).toContain('ok plain');
+    expect(text).toContain('give it structured');
+    expect(text).not.toContain('SCHEMA_FIELD');
+    expect(text).not.toContain('structured output] This message');
+    // A turn that gave its output: its text, not the output.
+    const { engine: old } = stored(
+      turn(1, { status: 'completed', text: 'the text of it', delivered: true, output: { OUTPUT_VALUE: 1 } }),
+    );
+    const done = old.contextOf('a');
+    expect(done).toContain('the text of it');
+    expect(done).not.toContain('OUTPUT_VALUE');
   });
 });

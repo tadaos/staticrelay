@@ -98,7 +98,13 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
       }
     }),
   );
-  const welcome: Methods['auth']['result'] = { ok: true, protocol: PROTOCOL_VERSION, version: VERSION, adapters: capabilities };
+  const welcome: Methods['auth']['result'] = {
+    ok: true,
+    protocol: PROTOCOL_VERSION,
+    version: VERSION,
+    adapters: capabilities,
+    secretRequests: engine.secretRequests,
+  };
 
   /** A field a client must give as a non-empty string. */
   const text = (value: unknown, field: string): string => {
@@ -121,10 +127,15 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   const run = (command: Command): CommandResult | Promise<CommandResult> => {
     switch (command.type) {
       case 'message.send': {
-        const { to, text, kind, mode, attachments } = command;
+        const { to, text, kind, mode, attachments, outputSchema } = command;
         return engine
           // Absent fields take their defaults in the engine; null is refused there.
-          .dispatch(to, text, { kind, mode, ...(attachments !== undefined ? { attachments } : {}) })
+          .dispatch(to, text, {
+            kind,
+            mode,
+            ...(attachments !== undefined ? { attachments } : {}),
+            ...(outputSchema !== undefined ? { outputSchema } : {}),
+          })
           .then(({ message, delivery }) => ({ type: command.type, messageId: message.id, delivery }));
       }
       case 'attachment.add': {
@@ -177,6 +188,14 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
           throw new Refusal('already_settled', `request ${shown(command.requestId)} was already answered or has expired`);
         }
         return { type: command.type };
+      case 'request.secret': {
+        // The value goes to the engine and nowhere else: not into a message, an error or the remembered outcome.
+        if (typeof command.value !== 'string' || !command.value) throw new Refusal('bad_request', 'value must be a non-empty string');
+        if (!engine.provideSecret(command.requestId, command.value)) {
+          throw new Refusal('already_settled', `request ${command.requestId} was already answered or has expired`);
+        }
+        return { type: command.type };
+      }
       case 'turn.interrupt':
         return {
           type: command.type,
@@ -184,7 +203,11 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         };
       case 'task.start': {
         if ('attachments' in command) throw new Refusal('bad_request', 'a task carries no attachments');
-        const task = engine.delegate(text(command.to, 'to'), text(command.text, 'text'));
+        const task = engine.delegate(
+          text(command.to, 'to'),
+          text(command.text, 'text'),
+          command.outputSchema !== undefined ? { outputSchema: command.outputSchema } : {},
+        );
         return { type: command.type, taskId: task.id, messageId: task.messageId };
       }
       case 'task.cancel':
