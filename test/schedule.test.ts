@@ -943,3 +943,85 @@ describe('schedules: what the review of task 20 found', () => {
     });
   });
 });
+
+describe('schedules: what the check of the review of task 20 found', () => {
+  test('2. a CLI that refuses the conversation before the prompt counts a failure, and the once tries again', async () => {
+    const { ClaudeAdapter } = await import('../src/adapters/claude.ts');
+    const { CodexAdapter } = await import('../src/adapters/codex.ts');
+    const fixture = (name: string) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
+    for (const adapter of [
+      new CodexAdapter(process.execPath, [fixture('fake-codex.mjs')], false),
+      new ClaudeAdapter(process.execPath, [fixture('fake-claude.mjs')]),
+    ]) {
+      const time = fakeClock(T0);
+      const engine = await engineWith(time);
+      engine.addAgent({ name: 'a', adapter, sessionId: 'missing' });
+      await engine.start();
+      engine.addSchedule({ agent: 'a', text: 'once', when: { type: 'once', at: T0 + MIN } });
+      time.advance(MIN);
+      await engine.idle();
+      expect(engine.snapshot().turns[0]).toMatchObject({ status: 'failed' });
+      expect([adapter.kind, engine.snapshot().schedules[0]]).toMatchObject([
+        adapter.kind,
+        { enabled: true, failures: 1, lastStatus: 'failed', nextRunAt: T0 + 2 * MIN },
+      ]);
+      await engine.stop();
+    }
+  }, 30_000);
+
+  test('4. three failures take out of the queue the runs still waiting, in the same write', async () => {
+    const time = fakeClock(T0);
+    const engine = await engineWith(time);
+    let opens = 0;
+    const prompts: string[] = [];
+    let stop: ((result: TurnResult) => void) | undefined;
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      open() {
+        // The first session hangs and dies once stopped; the next three cannot open; then they can.
+        opens++;
+        if (opens >= 2 && opens <= 4) throw new Error('the CLI is broken');
+        const session = {
+          alive: true,
+          runTurn: (prompt: string) => {
+            prompts.push(prompt.split('\n').at(-1)!);
+            if (prompt.endsWith('\nhang')) return new Promise<TurnResult>((res) => (stop = res));
+            return Promise.resolve({ text: 'ok', isError: false });
+          },
+          interrupt: () => {
+            session.alive = false;
+            stop?.({ text: 'interrupted', isError: true, interrupted: true });
+          },
+          close() {},
+        };
+        return session;
+      },
+    };
+    engine.addAgent({ name: 'a', adapter });
+    await engine.start();
+    void engine.ask(USER, 'a', 'hang').catch(() => {});
+    engine.addSchedule({ agent: 'a', text: 'tick', when: { type: 'interval', everyMs: MIN } });
+    for (let i = 0; i < 4; i++) time.advance(MIN);
+    expect(engine.snapshot().messages.filter((message) => message.kind === 'scheduled')).toHaveLength(4);
+    engine.interrupt('a');
+    await engine.idle();
+    expect(prompts).toEqual(['hang']);
+    expect(engine.snapshot().schedules[0]).toMatchObject({ enabled: false, offBy: 'failures', failures: 3 });
+    expect(engine.snapshot().messages.filter((message) => message.kind === 'scheduled').map((message) => message.status)).toEqual([
+      'started',
+      'started',
+      'started',
+      'cancelled',
+    ]);
+  });
+
+  test('5. a weekly time a change of clock pushes past midnight runs at the end of the gap, on its day', async () => {
+    const script = fileURLToPath(new URL('./fixtures/dst.ts', import.meta.url));
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', script, 'nuuk'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    child.stdout.on('data', (chunk: Buffer) => (out += String(chunk)));
+    await new Promise((res) => child.on('exit', res));
+    // Saturday 23:30 does not exist on March 30, 2030 in Nuuk: the clock goes from 23:00 to Sunday 00:00.
+    expect(JSON.parse(out)).toEqual({ saturday: '2030-03-31T01:00:00.000Z', saturdayLast: '2030-03-31T01:00:00.000Z' });
+  });
+});

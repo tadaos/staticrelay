@@ -1479,6 +1479,8 @@ export class CodexAdapter implements AgentAdapter {
         };
       });
       const mine = turn!;
+      /** The request that carries the prompt went out: from then on, delivery is not known not to have happened. */
+      let asked = false;
       try {
         const threadId = await thread;
         if (threadId !== sessionId) {
@@ -1486,6 +1488,7 @@ export class CodexAdapter implements AgentAdapter {
           onEvent({ type: 'session', sessionId });
         }
         // Taken as the answer is read: the events after it in the same burst of output need it.
+        asked = true;
         await begin(threadId, (started) => {
           if (idFromStarted || mine.answered) return;
           mine.id = (started.turn as { id?: string } | undefined)?.id;
@@ -1504,6 +1507,8 @@ export class CodexAdapter implements AgentAdapter {
             text,
             isError: true,
             failure: error instanceof RequestFailure ? error.failure : undefined,
+            // The thread never opened (or resumed), or the request was never written: the prompt never went.
+            ...(!asked || error instanceof NotWritten ? { undelivered: true } : {}),
           });
         }
       }

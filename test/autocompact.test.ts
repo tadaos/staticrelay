@@ -264,3 +264,71 @@ describe('automatic compaction: what the review of task 20 found', () => {
     expect(ran).toEqual(['700']);
   });
 });
+
+describe('automatic compaction: what the check of the review of task 20 found', () => {
+  test('3. a reading asked before a prompt held behind the CLI’s own work is not that prompt’s', async () => {
+    const engine = new Engine({ workDir: scratch() });
+    closers.push(() => engine.stop());
+    await engine.start();
+    const fake = fileURLToPath(new URL('./fixtures/fake-claude.mjs', import.meta.url));
+    engine.addAgent({
+      name: 'a',
+      adapter: new ClaudeAdapter(process.execPath, [fake, '--context-seq=180000,2000', '--context-delay=200']),
+      autoCompact: 0.7,
+    });
+    const events: EngineEvent[] = [];
+    engine.on((event) => events.push(event));
+    await engine.ask(USER, 'a', 'bg-50-slow');
+    // The CLI works by itself from 50 ms to 350 ms; the reading of the first turn comes at 200 ms.
+    await new Promise((res) => setTimeout(res, 100));
+    await engine.ask(USER, 'a', 'pid');
+    await engine.idle();
+    await new Promise((res) => setTimeout(res, 400));
+    await engine.idle();
+    expect(compactions(events)).toEqual([]);
+  });
+
+  test('7. the first reading after a turn decides, and one equal to the last still counts', async () => {
+    const engine = new Engine({ workDir: scratch(), contextWaitMs: 5_000 });
+    closers.push(() => engine.stop());
+    const ran: string[] = [];
+    let readings: number[] = [];
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      capabilities: { commands: true },
+      open(input) {
+        input.onCommands?.([{ name: 'compact' }]);
+        return {
+          alive: true,
+          async runTurn(prompt) {
+            ran.push(prompt.split('\n').at(-1)!);
+            const told = readings;
+            // Both in one go, after the turn ended.
+            setTimeout(() => {
+              for (const used of told) input.onStatus?.({ context: { usedTokens: used, maxTokens: 1000 } });
+            }, 20);
+            return { text: 'ok', isError: false };
+          },
+          runCommand(text) {
+            ran.push(text);
+            return Promise.resolve({ text: 'compacted', isError: false });
+          },
+          interrupt() {},
+          close() {},
+        };
+      },
+    };
+    engine.addAgent({ name: 'a', adapter, autoCompact: 0.7 });
+    readings = [200, 900];
+    await engine.ask(USER, 'a', 'one');
+    await engine.idle();
+    expect(ran).toEqual(['one']);
+    // The same reading as the last one, alone: the wait ends with it, not at its limit.
+    readings = [900];
+    const started = Date.now();
+    await engine.ask(USER, 'a', 'two');
+    await engine.idle();
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(ran).toEqual(['one', 'two', '/compact']);
+  });
+});

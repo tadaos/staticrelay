@@ -481,3 +481,64 @@ describe('continuation: what the review of task 20 found', () => {
     expect(reached).toBe(false);
   });
 });
+
+describe('continuation: what the check of the review of task 20 found', () => {
+  test('1. a delegator removed after the restart leaves its task with no one, also across another restart', async () => {
+    const dbPath = join(scratch(), 'state.db');
+    await cutShort(dbPath, async (engine) => {
+      engine.addAgent({ name: 'boss', adapter: agentAdapter().adapter });
+      engine.addAgent({ name: 'other', adapter: agentAdapter().adapter });
+      const boss = (engine as unknown as { agents: Map<string, unknown> }).agents.get('boss');
+      void engine.ask(USER, 'boss', 'hang').catch(() => {});
+      await vi.waitFor(() => expect(engine.snapshot().turns).toHaveLength(1));
+      (engine as unknown as { delegateAs(owner: unknown, request: unknown): unknown }).delegateAs(boss, { task: 'hang', agent: 'other' });
+      await vi.waitFor(() => expect(engine.snapshot().turns).toHaveLength(2));
+    });
+    const second = open(dbPath);
+    second.addAgent({ name: 'boss', adapter: agentAdapter().adapter });
+    second.removeAgent('boss');
+    expect(second.snapshot().tasks[0]).toMatchObject({ orphaned: true });
+    await second.stop();
+    const third = open(dbPath);
+    const successor = agentAdapter();
+    third.addAgent({ name: 'boss', adapter: successor.adapter });
+    third.addAgent({ name: 'other', adapter: agentAdapter().adapter });
+    expect(() => third.continueInterrupted('other')).toThrow(/task of boss, which was removed since/);
+    await third.idle();
+    expect(third.snapshot().messages.filter((message) => message.kind === 'task_result')).toEqual([]);
+  });
+
+  test('6. a failure the adapter gives right after a cancel counts as the stop asked', async () => {
+    const engine = open(join(scratch(), 'state.db'));
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      capabilities: { approvals: true },
+      open: (input) => ({
+        alive: true,
+        async runTurn() {
+          const decision = await input.requestApproval!('Bash', { command: 'x' });
+          // The CLI breaks as it gets the refusal, before the engine hands it the stop.
+          if (decision.type === 'cancel') return { text: 'broken pipe', isError: true, failure: { kind: 'transport' } };
+          return { text: 'ran', isError: false };
+        },
+        interrupt() {},
+        close() {},
+      }),
+    };
+    engine.addAgent({ name: 'a', adapter });
+    const asked = engine.ask(USER, 'a', 'go').catch((error: Error) => error.message);
+    await vi.waitFor(() => expect(engine.snapshot().requests).toHaveLength(1));
+    engine.resolveApproval(engine.snapshot().requests[0]!.id, { type: 'cancel' });
+    expect(await asked).toMatch(/interrupted/);
+    expect(engine.snapshot().turns[0]).toMatchObject({ status: 'interrupted', interrupting: true });
+  });
+
+  test('8. start() tries again after a bridge that could not open', async () => {
+    const script = fileURLToPath(new URL('./fixtures/start-retry.ts', import.meta.url));
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', script, scratch()], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    child.stdout.on('data', (chunk: Buffer) => (out += String(chunk)));
+    await new Promise((res) => child.on('exit', res));
+    expect(out.trim().split(/\r?\n/)).toEqual(['first: refused', 'second: open']);
+  });
+});

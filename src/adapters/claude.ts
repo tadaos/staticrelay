@@ -786,10 +786,10 @@ export class ClaudeAdapter implements AgentAdapter {
      * The turn ends without an answer; what its parts already spent still counts,
      * and a part that already failed or was interrupted says how it ended.
      */
-    const fail = (text: string, failure: TurnFailure) => {
+    const fail = (text: string, failure: TurnFailure, undelivered?: boolean) => {
       const first = turn?.partial?.isError ? turn.partial : undefined;
       settle({
-        ...(first ?? { sessionId, text, isError: true, failure }),
+        ...(first ?? { sessionId, text, isError: true, failure, ...(undelivered ? { undelivered } : {}) }),
         costUsd: turn?.spent.costUsd,
         usage: turn?.spent.usage,
       });
@@ -1223,6 +1223,8 @@ export class ClaudeAdapter implements AgentAdapter {
               isError,
               failure,
               interrupted: interrupted || undefined,
+              // The CLI could not resume the conversation, at its start: the prompt never reached the model.
+              ...(line.startup_failure_reason === 'resume_target_not_found' ? { undelivered: true } : {}),
             };
             const current = now;
             if (costUsd !== undefined) current.spent.costUsd = (current.spent.costUsd ?? 0) + costUsd;
@@ -1279,7 +1281,9 @@ export class ClaudeAdapter implements AgentAdapter {
       // A CLI too old to fork: neither this copy nor any other can be made with it.
       const cannotFork = input.forkFrom !== undefined && /unknown option.*fork-session/i.test(detail);
       if (cannotFork) input.onCapabilities?.({ fork: false });
-      fail(detail, { kind: 'transport', sessionReusable: !cannotFork && !/No conversation found/i.test(detail) });
+      // A conversation (or copy) the CLI refused at its start: no prompt reached the model.
+      const refused = cannotFork || /No conversation found/i.test(detail);
+      fail(detail, { kind: 'transport', sessionReusable: !refused }, refused);
     };
     child.closed.then(
       ({ code, stderr }) => died(`claude exited with code ${code}. ${stderr.trim()}`.trim()),
@@ -1294,7 +1298,13 @@ export class ClaudeAdapter implements AgentAdapter {
       exited: child.exited,
       runTurn(prompt, onEvent, attachments) {
         if (planRefused) {
-          return Promise.resolve({ sessionId, text: planRefused, isError: true, failure: { kind: 'permission', sessionReusable: true } });
+          return Promise.resolve({
+            sessionId,
+            text: planRefused,
+            isError: true,
+            failure: { kind: 'permission', sessionReusable: true },
+            undelivered: true,
+          });
         }
         if (!alive) {
           return Promise.resolve({
@@ -1302,6 +1312,7 @@ export class ClaudeAdapter implements AgentAdapter {
             text: 'claude is not running',
             isError: true,
             failure: { kind: 'transport' },
+            undelivered: true,
           });
         }
         let content: Array<Record<string, unknown>>;
@@ -1313,6 +1324,7 @@ export class ClaudeAdapter implements AgentAdapter {
             text: `could not read an attachment: ${error instanceof Error ? error.message : String(error)}`,
             isError: true,
             failure: { kind: 'unknown' },
+            undelivered: true,
           });
         }
         const uuid = randomUUID();
@@ -1330,10 +1342,11 @@ export class ClaudeAdapter implements AgentAdapter {
             withdraw: new AbortController(),
           };
           turn = mine;
+          // Reserved is begun: a reading asked before belongs to an earlier turn, even if this prompt waits.
+          turnsBegun++;
           const go = () => {
             if (turn !== mine || !mine.held) return;
             mine.held = false;
-            turnsBegun++;
             // What the CLI did by itself since the last turn: not this turn's, but not lost.
             for (const said of ownAnswers.splice(0)) {
               onEvent({ type: 'notice', level: 'warning', code: 'background_turn', text: ownTurnNotice(said) });

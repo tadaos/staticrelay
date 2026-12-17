@@ -313,6 +313,12 @@ export interface TurnResult {
   failure?: TurnFailure;
   /** The turn was stopped on request: neither an answer nor a failure of the agent. */
   interrupted?: boolean;
+  /**
+   * The adapter knows the prompt never reached the CLI (the session could not
+   * open or resume the conversation before it was written). Set only when that
+   * is certain: an uncertain delivery counts as made.
+   */
+  undelivered?: boolean;
   costUsd?: number;
   /** Tokens this turn spent. */
   usage?: TokenUsage;
@@ -864,6 +870,11 @@ export interface TaskRecord {
   child?: boolean;
   /** The `task_result` message that carries its result to `from`, once there is one. */
   wake?: number;
+  /**
+   * `from` was removed after a restart cut the task short: it has no one to take
+   * its result anymore, and its turn is never continued.
+   */
+  orphaned?: boolean;
 }
 
 export interface TurnRecord {
