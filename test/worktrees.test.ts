@@ -414,3 +414,192 @@ describe('the state of worktrees', { timeout: 60_000 }, () => {
     await third.stop();
   });
 });
+
+describe('what the review of parts 1 and 2 of task 18 found', { timeout: 90_000 }, () => {
+  test('1. another checkout at the path, or a pointer left by a move, is not the worktree: nothing is removed, no agent goes there', async () => {
+    const { engine } = open();
+    const root = repository(area);
+    const project = engine.addProject({ root });
+    const first = await engine.createWorktree({ id: randomUUID(), projectId: project.id });
+    expect(first.gitDir).toMatch(/[\\/]worktrees[\\/]/);
+    // Moved by hand, and another checkout made where it was.
+    const away = join(area.folder('away'), 'moved');
+    git(root, 'worktree', 'move', first.path, away);
+    git(root, 'worktree', 'add', '-q', '-b', 'other', first.path);
+    await expect(engine.removeWorktree(first.id)).rejects.toThrow(/no longer a checkout made for it.*nothing was removed/);
+    expect(existsSync(join(first.path, 'a.txt'))).toBe(true);
+    expect(engine.snapshot().worktrees!.find((w) => w.id === first.id)!.status).toBe('ready');
+    // A folder left with a pointer to the moved checkout's entry is not it either.
+    const second = await engine.createWorktree({ id: randomUUID(), projectId: project.id });
+    const elsewhere = join(area.folder('away'), 'moved');
+    git(root, 'worktree', 'move', second.path, elsewhere);
+    mkdirSync(second.path);
+    writeFileSync(join(second.path, '.git'), `gitdir: ${second.gitDir}\n`);
+    engine.addAgent({ name: 'a', adapter: placed().adapter, workspace: { projectId: project.id } });
+    await expect(engine.moveAgentWorkspace('a', { projectId: project.id }, { projectId: project.id, worktreeId: second.id })).rejects.toThrow(
+      /no longer/,
+    );
+    expect(engine.agentRecord('a')!.workspace).toEqual({ projectId: project.id });
+    await engine.stop();
+  });
+
+  test('3. a folder named "..notes" in a worktree is in it', async () => {
+    const { within } = await import('../src/paths.ts');
+    const { engine } = open();
+    const project = engine.addProject({ root: repository(area) });
+    const worktree = await engine.createWorktree({ id: randomUUID(), projectId: project.id });
+    const notes = join(worktree.path, '..notes');
+    mkdirSync(notes);
+    expect(within(notes, worktree.path)).toBe(true);
+    expect(within(join(worktree.path, '..', 'other'), worktree.path)).toBe(false);
+    expect(() => engine.addAgent({ name: 'b', adapter: placed().adapter, cwd: notes })).toThrow(/is in worktree/);
+    await engine.stop();
+  });
+
+  test('4. a schedule that comes due during a move waits for it, and runs in the new folder', async () => {
+    const { engine } = open({ interruptGraceMs: 2_000, exitCapMs: 2_000 });
+    const root = repository(area);
+    const other = area.folder('other');
+    const fake = placed();
+    engine.addAgent({ name: 'a', adapter: fake.adapter, cwd: root });
+    await engine.ask(USER, 'a', 'one');
+    const schedule = engine.addSchedule({ agent: 'a', text: 'where', when: { type: 'once', at: Date.now() + 3_600_000 } });
+    fake.hold();
+    const moving = engine.moveAgentWorkspace('a', { cwd: root }, { cwd: other });
+    await tick(50);
+    const ran = engine.runSchedule(schedule.id);
+    expect(ran).toMatchObject({ lastStatus: 'started', runs: 1 });
+    fake.release();
+    expect((await moving).cwd).toBe(other);
+    await engine.idle();
+    expect(fake.opens.at(-1)!.cwd).toBe(other);
+    const turns = engine.snapshot().turns;
+    expect(turns.at(-1)).toMatchObject({ status: 'completed', text: `${other}|s2` });
+    await engine.stop();
+  });
+
+  test('5. a fork still to be made from a conversation of another folder is given up when the agent comes back elsewhere', async () => {
+    const { engine } = open();
+    const root = repository(area);
+    const project = engine.addProject({ root });
+    const { adapter, opens } = placed();
+    engine.addAgent({ name: 'a', adapter, workspace: { projectId: project.id } });
+    await engine.ask(USER, 'a', 'one');
+    engine.forkAgent('a', { name: 'b', cwd: root });
+    expect(engine.agentRecord('b')!.forkFrom).toBeDefined();
+    engine.removeAgent('b');
+    const other = area.folder('other');
+    engine.addAgent({ name: 'b', adapter, cwd: other });
+    expect(engine.agentRecord('b')!.forkFrom).toBeUndefined();
+    await engine.ask(USER, 'b', 'where');
+    expect(opens.at(-1)).toMatchObject({ cwd: other });
+    expect(opens.at(-1)!.forkFrom).toBeUndefined();
+    await engine.stop();
+  });
+
+  test('6. a setup taken away as the worktree is being made does not run; the project given back is a copy', async () => {
+    const { engine } = open();
+    const root = repository(area);
+    const project = engine.addProject({ root, setup: { command: process.execPath, args: ['-e', "require('fs').writeFileSync('ran.txt', '1')"] } });
+    project.setup!.args!.push('--changed-from-outside');
+    expect(engine.updateProject(project.id, { title: 'same' }).setup!.args).toEqual(['-e', "require('fs').writeFileSync('ran.txt', '1')"]);
+    engine.on((event) => {
+      if (event.type === 'worktree' && event.record.status === 'creating') engine.updateProject(project.id, { setup: null });
+    });
+    const made = await engine.createWorktree({ id: randomUUID(), projectId: project.id, runSetup: true });
+    expect(made).toMatchObject({ status: 'failed', error: expect.stringContaining('no longer has a setup command') });
+    expect(existsSync(join(made.path, 'ran.txt'))).toBe(false);
+    await engine.stop();
+  });
+
+  test('7. a removal is not confirmed without the repository to ask: neither on reopening nor by hand', async () => {
+    const { engine, dir } = open();
+    const root = repository(area);
+    const project = engine.addProject({ root });
+    const worktree = await engine.createWorktree({ id: randomUUID(), projectId: project.id });
+    await engine.stop();
+    const store = new Store(join(dir, 'state.db'));
+    store.put([{ type: 'worktree', record: { ...worktree, status: 'removing' } }]);
+    store.close();
+    // The repository and the checkout out of place for a while.
+    const repoAside = `${root} fora`;
+    const treeAside = `${worktree.path}-fora`;
+    renameSync(worktree.path, treeAside);
+    renameSync(root, repoAside);
+    const second = reopen(dir);
+    expect(second.snapshot().worktrees![0]).toMatchObject({ status: 'failed' });
+    await expect(second.removeWorktree(worktree.id)).rejects.toThrow(/cannot be reached.*nothing was changed/);
+    renameSync(repoAside, root);
+    renameSync(treeAside, worktree.path);
+    expect(git(root, 'worktree', 'list')).toContain(worktree.branch);
+    expect((await second.removeWorktree(worktree.id)).status).toBe('removed');
+    await second.stop();
+  });
+
+  test('8. a failed write while putting a refused removal back reaches the caller as the StateFailure', async () => {
+    const { engine, dir } = open();
+    const project = engine.addProject({ root: repository(area) });
+    const worktree = await engine.createWorktree({ id: randomUUID(), projectId: project.id });
+    writeFileSync(join(worktree.path, 'a.txt'), 'dirty\n');
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(join(dir, 'state.db'));
+    db.exec(
+      `CREATE TRIGGER fail_back BEFORE UPDATE ON records WHEN NEW.type = 'worktree' AND json_extract(NEW.data, '$.status') = 'ready' BEGIN SELECT RAISE(ABORT, 'disk full'); END`,
+    );
+    db.close();
+    const { StateFailure } = await import('../src/engine.ts');
+    const error = await engine.removeWorktree(worktree.id).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(StateFailure);
+    await engine.stop();
+  });
+
+  test('9. a move with nothing of the session to clear is one write', async () => {
+    const { engine } = open();
+    const root = repository(area);
+    const other = area.folder('other');
+    engine.addAgent({ name: 'a', adapter: placed().adapter, cwd: root });
+    await engine.ask(USER, 'a', 'one');
+    await engine.idle();
+    const events: EngineEvent[] = [];
+    engine.on((event) => events.push(event));
+    await engine.moveAgentWorkspace('a', { cwd: root }, { cwd: other });
+    await tick();
+    expect(events.filter((event) => event.type === 'agent')).toHaveLength(1);
+    await engine.stop();
+  });
+
+  test('10. a branch name Git would expand, such as @{-1}, is refused before anything is stored', async () => {
+    const { engine } = open();
+    const root = repository(area);
+    git(root, 'checkout', '-q', '-b', 'side');
+    git(root, 'checkout', '-q', 'main');
+    const project = engine.addProject({ root });
+    await expect(engine.createWorktree({ id: randomUUID(), projectId: project.id, branch: '@{-1}' })).rejects.toThrow(/not a valid branch name/);
+    expect(engine.snapshot().worktrees).toEqual([]);
+    await engine.stop();
+  });
+
+  test('11. output past the limit is never a success; a setup that writes a lot is not cut for it', async () => {
+    const { runHost } = await import('../src/git.ts');
+    const cut = await runHost(process.execPath, ['-e', "process.stdout.write('x'.repeat(100000))"], { cwd: area.base, timeoutMs: 10_000, maxOutput: 10 }).result;
+    expect(cut).toMatchObject({ code: null, truncated: true });
+    const { engine } = open();
+    const project = engine.addProject({
+      root: repository(area),
+      setup: { command: process.execPath, args: ['-e', "for (let i = 0; i < 50; i++) process.stdout.write('y'.repeat(10000))"] },
+    });
+    expect(await engine.createWorktree({ id: randomUUID(), projectId: project.id, runSetup: true })).toMatchObject({ status: 'ready' });
+    await engine.stop();
+  });
+
+  test('12. a removal while the worktree is being made (its setup running) is refused, not waited for', async () => {
+    const { engine } = open();
+    const project = engine.addProject({ root: repository(area), setup: { command: process.execPath, args: ['-e', 'setTimeout(() => {}, 1500)'] } });
+    const id = randomUUID();
+    const making = engine.createWorktree({ id, projectId: project.id, runSetup: true });
+    for (let i = 0; i < 500 && !engine.snapshot().worktrees!.some((w) => w.id === id); i++) await tick(10);
+    await expect(engine.removeWorktree(id)).rejects.toThrow(/busy with another operation/);
+    expect((await making).status).toBe('ready');
+    await engine.stop();
+  });
+});

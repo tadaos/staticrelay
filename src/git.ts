@@ -39,10 +39,19 @@ export interface RunOptions {
   maxOutput: number;
   /** Written to stdin, which is then closed. */
   input?: string | Buffer;
+  /**
+   * False: stdout is read and thrown away, and no amount of it stops the
+   * process (a setup script may write a lot). Default true.
+   */
+  collect?: boolean;
 }
 
 export interface RunResult {
-  /** Exit code; null when killed or it could not start. */
+  /**
+   * Exit code; null when killed (a stop, the time limit, more output than
+   * `maxOutput`) or it could not start: a run that did not end by itself never
+   * counts as one that succeeded.
+   */
   code: number | null;
   stdout: Buffer;
   /** The end of stderr, cut short. */
@@ -123,7 +132,7 @@ export function runHost(command: string, args: string[], options: RunOptions): H
     stop();
   }, options.timeoutMs);
   child.stdout!.on('data', (chunk: Buffer) => {
-    if (truncated) return;
+    if (truncated || options.collect === false) return;
     if (size + chunk.length > options.maxOutput) {
       chunks.push(chunk.subarray(0, options.maxOutput - size));
       size = options.maxOutput;
@@ -153,7 +162,8 @@ export function runHost(command: string, args: string[], options: RunOptions): H
   });
   child.on('close', (code) => {
     clearTimeout(timer);
-    finish({ code, stdout: Buffer.concat(chunks), stderr, truncated, timedOut, killed, ...(startError ? { startError } : {}) });
+    const cut = truncated || timedOut || killed;
+    finish({ code: cut ? null : code, stdout: Buffer.concat(chunks), stderr, truncated, timedOut, killed, ...(startError ? { startError } : {}) });
   });
   return {
     result,

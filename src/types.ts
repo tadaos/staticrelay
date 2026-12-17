@@ -550,6 +550,12 @@ export interface WorktreeRecord {
   baseCommit: string;
   /** The repository's common folder (`git rev-parse --git-common-dir`), canonical. */
   gitCommonDir: string;
+  /**
+   * Git's own folder for this checkout (`<gitCommonDir>/worktrees/<name>`),
+   * canonical, once Git made it: what tells this checkout from another one put
+   * at the same path. Absent while being made, or when Git never made it.
+   */
+  gitDir?: string;
   branch: string;
   /** The project's setup command was asked to run in it. */
   runSetup?: true;

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { canonicalDir, canonicalOrAbsolute, isFolder, restoreConflict, samePath, within } from './paths.ts';
 import { failureOf as hostFailure, gitSync, GIT_TIMEOUT_MS, listedWorktrees, runGit, runHost, type GitOptions, type HostProcess, type RunResult } from './git.ts';
@@ -1747,8 +1747,8 @@ export class Engine {
    */
   private goneForGood(record: WorktreeRecord): boolean {
     if (existsSync(record.path)) return false;
-    // The whole repository gone takes the entry with it.
-    if (!existsSync(record.gitCommonDir)) return true;
+    // No repository to ask is no proof: it may be back (a folder moved for a while, a drive not mounted).
+    if (!existsSync(record.gitCommonDir)) return false;
     const listed = gitSync(dirname(record.gitCommonDir), ['--git-dir', record.gitCommonDir, 'worktree', 'list', '--porcelain', '-z']);
     if (!listed || listed.code !== 0) return false;
     return !listedWorktrees(listed.stdout).some((path) => samePath(canonicalOrAbsolute(path), canonicalOrAbsolute(record.path)));
@@ -2383,7 +2383,14 @@ export class Engine {
       if (why && spec.sessionId !== undefined) throw new Error(why);
       if (why) sessionId = undefined;
     }
-    const fork = forkFrom ?? (sessionId === undefined ? known?.forkFrom : undefined);
+    let fork = forkFrom ?? (sessionId === undefined ? known?.forkFrom : undefined);
+    // A copy the CLI makes goes on only in the folder the conversation it copies ran in: one still to be made from a
+    // conversation of another folder than the agent's now is given up, in this same write.
+    if (fork && !forkFrom) {
+      const ran = this.conversationOf(fork.agent, spec.adapter.kind, fork.sessionId)?.cwd;
+      const folder = place.workspace ? place.cwd! : canonicalOrAbsolute(place.cwd ?? '.');
+      if (ran !== undefined && !samePath(ran, folder)) fork = undefined;
+    }
     // A pending context is the agent's, as its conversation is: it waits for the next turn, also after a restart.
     const context = contextFrom ?? known?.contextFrom;
     const record: AgentRecord = {
@@ -2718,7 +2725,7 @@ export class Engine {
     if (patch.title !== undefined) next.title = checkTitle(patch.title);
     if (patch.setup === null) delete next.setup;
     else if (patch.setup !== undefined) next.setup = checkSetup(patch.setup);
-    if (JSON.stringify(next) === JSON.stringify(project)) return { ...project };
+    if (JSON.stringify(next) === JSON.stringify(project)) return structuredClone(project);
     return this.storeProject(next);
   }
 
@@ -2761,7 +2768,8 @@ export class Engine {
     this.projects.set(record.id, record);
     this.commit({ type: 'project', record });
     this.saved(attempts);
-    return { ...record };
+    // A copy, the setup's arguments too: what the caller does with it never reaches the command that runs.
+    return structuredClone(record);
   }
 
   /**
@@ -2796,13 +2804,8 @@ export class Engine {
     try {
       if (moved) {
         // The process started in the old folder goes; the folder changes only once it is seen gone.
-        if (agent) {
-          this.batch(() => {
-            agent.record = withoutMcpStatus(agent.record);
-            this.closeSession(agent);
-            this.commit({ type: 'agent', record: agent.record });
-          });
-        }
+        // One write at most: the session's end, when it has something of its own to clear.
+        if (agent) this.closeSession(agent);
         const earlier = this.processes.get(name);
         if (earlier && !earlier.gone && !(await this.awaitGone(earlier))) {
           throw new Error(`the previous process of ${name} did not end, even killed; ${name} stays where it is`);
@@ -2816,7 +2819,9 @@ export class Engine {
       if (this.stopped) throw new Error(this.stoppedReason());
       if (this.agents.get(name) !== agent) throw new Error(`${name} was ${agent ? 'removed' : 'added'} meanwhile; it did not move`);
       const latest = agent?.record ?? this.agentRecord(name)!;
-      if (agent) this.checkStill(agent);
+      // What came in while it was reserved (a schedule that came due, a task's result, a continuation) waits in its
+      // queue and runs once it is let go, in the new place: it does not undo the move.
+      if (agent) this.checkStill(agent, false);
       this.checkAt(latest, from);
       const place = this.destination(name, to);
       const attempts = this.attempts;
@@ -2864,10 +2869,10 @@ export class Engine {
   }
 
   /** Throws when `agent` has a turn, a message waiting, or a task it delegated running. */
-  private checkStill(agent: AgentState): void {
+  private checkStill(agent: AgentState, messages = true): void {
     const name = agent.spec.name;
     if (agent.current || agent.record.busy) throw new Error(`${name} is in the middle of a turn`);
-    if (agent.inbox.length > 0) throw new Error(`${name} has messages waiting; cancel them or let them run first`);
+    if (messages && agent.inbox.length > 0) throw new Error(`${name} has messages waiting; cancel them or let them run first`);
     for (const task of this.tasks.values()) {
       if (task.owner === agent) throw new Error(`${name} has a task it delegated still running (${task.record.id})`);
     }
@@ -2940,18 +2945,7 @@ export class Engine {
       return `restore ${record.restore.id} of worktree ${id} is ${record.restore.status}; resolve it with checkpoint.recover first`;
     }
     if (!isFolder(record.path)) return `the folder of worktree ${id} (${record.path}) is missing; move the agent elsewhere with agent.moveWorkspace`;
-    let said: RunResult;
-    try {
-      said = await this.git(record.path, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir']);
-    } catch (error) {
-      return error instanceof Error ? error.message : String(error);
-    }
-    const [top, common] = said.stdout.toString('utf8').split(/\r?\n/);
-    if (said.code !== 0 || !top || !common) return `the folder of worktree ${id} (${record.path}) is no longer a Git checkout`;
-    if (!samePath(canonicalOrAbsolute(top), canonicalOrAbsolute(record.path)) || !samePath(canonicalOrAbsolute(common), record.gitCommonDir)) {
-      return `the folder of worktree ${id} (${record.path}) is no longer a checkout of the repository it was made in`;
-    }
-    return undefined;
+    return this.checkoutProblem(record);
   }
 
   /**
@@ -3030,7 +3024,8 @@ export class Engine {
         const base = await this.git(root, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${baseRef}^{commit}`]);
         if (base.code !== 0) throw new Error(`${baseRef} does not name a commit of the repository of project "${project.title}"`);
         const baseCommit = base.stdout.toString('utf8').trim();
-        if ((await this.git(root, ['check-ref-format', '--branch', branch])).code !== 0) throw new Error(`${branch} is not a valid branch name`);
+        // The name as given, as a ref: `--branch` would expand `@{-1}` and the like into another name.
+        if ((await this.git(root, ['check-ref-format', `refs/heads/${branch}`])).code !== 0) throw new Error(`${branch} is not a valid branch name`);
         if ((await this.git(root, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])).code === 0) {
           throw new Error(`branch ${branch} already exists; choose another`);
         }
@@ -3069,13 +3064,22 @@ export class Engine {
           return failed(error instanceof Error ? error.message : String(error));
         }
         if (added.code !== 0) return failed(hostFailure('git worktree add', added, GIT_TIMEOUT_MS));
+        // What tells this checkout from any other at the same path later: Git's own folder for it.
+        let said: RunResult;
+        try {
+          said = await this.git(path, ['rev-parse', '--path-format=absolute', '--git-dir']);
+        } catch (error) {
+          return failed(error instanceof Error ? error.message : String(error));
+        }
+        if (said.code !== 0) return failed(hostFailure('git rev-parse', said, GIT_TIMEOUT_MS));
+        record = { ...record, gitDir: canonicalOrAbsolute(said.stdout.toString('utf8').trim()) };
         if (runSetup) {
-          // The command the project has now (it was there when the request passed).
-          const setup = this.projects.get(project.id)?.setup ?? project.setup;
-          if (!setup) return failed('the project no longer has a setup command');
+          // Only the command the project has as the setup begins: one taken away meanwhile does not run.
+          const setup = this.projects.get(project.id)?.setup;
+          if (!setup) return failed('the setup was asked for, and the project no longer has a setup command');
           if (this.stopped) return failed('the engine stopped before its setup ran');
           const ran = await this.host(
-            runHost(setup.command, setup.args ?? [], { cwd: path, timeoutMs: this.options.setupTimeoutMs, maxOutput: 64 * 1024 }),
+            runHost(setup.command, [...(setup.args ?? [])], { cwd: path, timeoutMs: this.options.setupTimeoutMs, maxOutput: 0, collect: false }),
           );
           // What the script wrote stays out of the state: only how it ended.
           if (ran.code !== 0) return failed(hostFailure('the setup', { ...ran, stderr: '' }, this.options.setupTimeoutMs));
@@ -3150,7 +3154,10 @@ export class Engine {
           };
           // Already gone: removed only if Git shows its entry gone too.
           if (!existsSync(before.path)) {
-            if (!existsSync(before.gitCommonDir)) return removed();
+            // No repository to ask: the entry may still be there (a folder moved for a while, a drive not mounted).
+            if (!existsSync(before.gitCommonDir)) {
+              throw new Error(`the repository of worktree ${id} (${before.gitCommonDir}) cannot be reached, so its removal cannot be confirmed; nothing was changed`);
+            }
             const listed = await this.git(dirname(before.gitCommonDir), ['--git-dir', before.gitCommonDir, 'worktree', 'list', '--porcelain', '-z']);
             if (listed.code !== 0) throw new Error(hostFailure('git worktree list', listed, GIT_TIMEOUT_MS));
             const there = listedWorktrees(listed.stdout.toString('utf8')).some((path) => samePath(canonicalOrAbsolute(path), canonicalOrAbsolute(before.path)));
@@ -3159,6 +3166,9 @@ export class Engine {
             }
             return removed();
           }
+          // Only the checkout the engine made: another one at the path (or a folder left pointing at it) is left alone.
+          const foreign = await this.checkoutProblem(before);
+          if (foreign) throw new Error(`${foreign}; nothing was removed`);
           const attempts = this.attempts;
           this.commit(this.putWorktree({ ...before, status: 'removing' }));
           this.saved(attempts);
@@ -3190,18 +3200,37 @@ export class Engine {
     }
   }
 
-  /** Why the folder of `record` is not the checkout the engine made in its repository; undefined when it is. */
+  /**
+   * Why the folder of `record` is not, right now, the very checkout the engine
+   * made: in its repository, at its top, with Git's own folder for it the one
+   * recorded, and that folder of Git pointing back at this path (not at the
+   * place a `git worktree move` took it to, leaving a pointer or another
+   * checkout here). Undefined when it is.
+   */
   private async checkoutProblem(record: WorktreeRecord): Promise<string | undefined> {
+    const at = `the folder of worktree ${record.id} (${record.path})`;
+    if (!isFolder(record.path)) return `${at} is missing`;
+    if (record.gitDir === undefined) return `${at} was never confirmed as the checkout Git made for it`;
     let said: RunResult;
     try {
-      said = await this.git(record.path, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir']);
+      said = await this.git(record.path, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', '--git-dir']);
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
     }
-    const [top, common] = said.stdout.toString('utf8').split(/\r?\n/);
-    if (said.code !== 0 || !top || !common) return `the folder of worktree ${record.id} is not a Git checkout`;
+    const [top, common, own] = said.stdout.toString('utf8').split(/\r?\n/);
+    if (said.code !== 0 || !top || !common || !own) return `${at} is no longer a Git checkout`;
     if (!samePath(canonicalOrAbsolute(top), canonicalOrAbsolute(record.path)) || !samePath(canonicalOrAbsolute(common), record.gitCommonDir)) {
-      return `the folder of worktree ${record.id} is not a checkout of the repository it was made in`;
+      return `${at} is no longer a checkout of the repository it was made in`;
+    }
+    let pointer = '';
+    try {
+      pointer = readFileSync(join(record.gitDir, 'gitdir'), 'utf8').trim();
+    } catch {
+      // Read below as not pointing here.
+    }
+    const back = pointer ? canonicalOrAbsolute(dirname(resolve(record.gitDir, pointer))) : '';
+    if (!samePath(canonicalOrAbsolute(own), record.gitDir) || !back || !samePath(back, canonicalOrAbsolute(record.path))) {
+      return `${at} is no longer a checkout made for it: Git keeps that checkout${back ? ` at ${back}` : ' nowhere'}, and this one is another`;
     }
     return undefined;
   }
@@ -3483,13 +3512,7 @@ export class Engine {
     };
     try {
       const agent = name === undefined ? undefined : this.agents.get(name);
-      if (agent?.session) {
-        this.batch(() => {
-          agent.record = withoutMcpStatus(agent.record);
-          this.closeSession(agent);
-          this.commit({ type: 'agent', record: agent.record });
-        });
-      }
+      if (agent?.session) this.closeSession(agent);
       for (const entry of [...this.unexited]) {
         if (entry.cwd === undefined || !within(canonicalOrAbsolute(entry.cwd), canonicalOrAbsolute(worktree.path))) continue;
         if (!(await this.awaitGone(entry))) throw new Error(`a process that worked in worktree ${worktree.id} did not end, even killed; nothing was written`);
@@ -3517,7 +3540,8 @@ export class Engine {
         this.checkRestorable(worktree, expected);
         if (this.holderOf(worktreeId) !== holder) throw new Error(`the agent of worktree ${worktreeId} changed meanwhile; nothing was written`);
         const agent = holder === undefined ? undefined : this.agents.get(holder);
-        if (agent) this.checkStill(agent);
+        // As in a move: what came in while it was reserved waits for the restore to end.
+        if (agent) this.checkStill(agent, false);
         const problem = await this.checkoutProblem(worktree);
         if (problem) throw new Error(`${problem}; nothing was written`);
         await this.checkRef(worktree, target.ref, target.commit);

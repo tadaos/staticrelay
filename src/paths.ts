@@ -1,5 +1,5 @@
 import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 /** Paths compare without case where the file system ignores it (Windows). */
 const keyOf = (path: string): string => (process.platform === 'win32' ? path.toLowerCase() : path);
@@ -10,7 +10,8 @@ export const samePath = (a: string, b: string): boolean => keyOf(a) === keyOf(b)
 /** Whether canonical `inner` is `outer` or under it. */
 export function within(inner: string, outer: string): boolean {
   const rest = relative(keyOf(outer), keyOf(inner));
-  return rest === '' || (!rest.startsWith('..') && !isAbsolute(rest));
+  // Out of it only through a whole ".." step: a folder named "..notes" is inside.
+  return rest === '' || (rest !== '..' && !rest.startsWith(`..${sep}`) && !isAbsolute(rest));
 }
 
 /**

@@ -480,10 +480,12 @@ async function main(): Promise<number> {
   for (const agent of config.agents) {
     const make = Object.hasOwn(adapters, agent.adapter) ? adapters[agent.adapter] : undefined;
     if (!make) throw new Error(`adaptador desconhecido "${agent.adapter}" (agente ${agent.name})`);
+    // Its folder as `placeOf` says: a registered place the state knows takes the place of the config's cwd.
+    const { cwd, ...rest } = agent;
     engine.addAgent({
-      ...agent,
+      ...rest,
       adapter: make(),
-      ...placeOf(engine, dirname(configPath), agent.name, agent.cwd, true),
+      ...placeOf(engine, dirname(configPath), agent.name, cwd, true),
     });
     // The state remembers each agent's conversation; without --resume (or --continue) start a new one.
     if (!values.resume && !continuing) engine.resetSession(agent.name);
