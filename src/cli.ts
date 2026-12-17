@@ -229,6 +229,22 @@ function terminalHost(engine: Engine): { close(): void } {
   return { close: () => reader.close() };
 }
 
+/**
+ * Where an agent of the config, or one of an earlier run, works: the place the
+ * state knows it by (a project's root, a worktree), which no `cwd` overrides;
+ * else `cwd`, from `baseDir`. A `cwd` the config gives for an agent the state
+ * knows in a registered place is left out: the place is moved with
+ * `agent.moveWorkspace`, not by editing the config.
+ */
+function placeOf(engine: Engine, baseDir: string, name: string, cwd: string | undefined, configured: boolean) {
+  const workspace = engine.agentRecord(name)?.workspace;
+  if (workspace) {
+    if (configured && cwd !== undefined) console.error(`  agente ${name}: o "cwd" do config foi ignorado; ele trabalha num lugar cadastrado (mude com agent.moveWorkspace)`);
+    return { workspace };
+  }
+  return { cwd: resolve(baseDir, cwd ?? '.') };
+}
+
 interface ServeFlags {
   dir?: string;
   port?: string;
@@ -317,7 +333,7 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
         tools,
         options,
         adapter: make(),
-        cwd: resolve(baseDir, agent.cwd ?? '.'),
+        ...placeOf(engine, baseDir, name, agent.cwd, !restored),
       });
     } catch (error) {
       // An agent of the config is the user's input: its error stops the start. One of an earlier
@@ -464,10 +480,12 @@ async function main(): Promise<number> {
   for (const agent of config.agents) {
     const make = Object.hasOwn(adapters, agent.adapter) ? adapters[agent.adapter] : undefined;
     if (!make) throw new Error(`adaptador desconhecido "${agent.adapter}" (agente ${agent.name})`);
+    // Its folder as `placeOf` says: a registered place the state knows takes the place of the config's cwd.
+    const { cwd, ...rest } = agent;
     engine.addAgent({
-      ...agent,
+      ...rest,
       adapter: make(),
-      cwd: resolve(dirname(configPath), agent.cwd ?? '.'),
+      ...placeOf(engine, dirname(configPath), agent.name, cwd, true),
     });
     // The state remembers each agent's conversation; without --resume (or --continue) start a new one.
     if (!values.resume && !continuing) engine.resetSession(agent.name);

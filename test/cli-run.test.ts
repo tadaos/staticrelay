@@ -75,3 +75,33 @@ test('strelay run --output-schema prints the JSON the agent handed', async () =>
   expect(code).toBe(0);
   expect(stdout).toContain('=== saida estruturada ===\n{\n  "n": 4\n}');
 }, 30_000);
+
+test('strelay run --resume keeps an agent in the registered place the state knows, over the cwd of the config', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'strelay-'));
+  dirs.push(dir);
+  const { mkdirSync } = await import('node:fs');
+  const { Engine } = await import('../src/engine.ts');
+  mkdirSync(join(dir, 'old'));
+  mkdirSync(join(dir, '.relay'));
+  const engine = new Engine({ dbPath: join(dir, '.relay', 'state.db'), workDir: join(dir, '.relay') });
+  const project = engine.addProject({ root: dir });
+  engine.addAgent({ name: 'a', adapter: { kind: 'claude', open: () => { throw new Error('not here'); } }, workspace: { projectId: project.id } });
+  await engine.stop();
+  const config = join(dir, 'config.json');
+  writeFileSync(config, JSON.stringify({ agents: [{ name: 'a', adapter: 'claude', cwd: 'old' }] }));
+  const { code, stdout, stderr } = await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+    const child = spawn(
+      process.execPath,
+      ['--disable-warning=ExperimentalWarning', '--import', pathToFileURL(fakes).href, cli, 'run', config, '--resume', 'prompt'],
+      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
+    );
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (data: Buffer) => (out += data.toString()));
+    child.stderr.on('data', (data: Buffer) => (err += data.toString()));
+    child.on('close', (exit) => resolve({ code: exit, stdout: out, stderr: err }));
+  });
+  expect(stderr).toContain('"cwd" do config foi ignorado');
+  expect(code).toBe(0);
+  expect(stdout).toContain('=== resposta de a ===');
+}, 30_000);

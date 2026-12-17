@@ -82,6 +82,9 @@ function replica() {
         tasks: of('task'),
         schedules: of('schedule'),
         models: of('models'),
+        projects: of('project'),
+        worktrees: of('worktree'),
+        checkpoints: of('checkpoint'),
       } as Snapshot;
     },
   };

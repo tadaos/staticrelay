@@ -1056,7 +1056,8 @@ describe('what the closing check of task 17 found', () => {
       if (whole.length > 1_000) break;
       expect(engine.contextOf('a', { maxChars: 1_000 })).toBe(whole);
     }
-  });
+    // One state file per size: up to 81 of them, which takes longer than the default when the whole suite runs.
+  }, 30_000);
 
   test('a turn that asked for structured output shows its text: neither the schema nor the output', async () => {
     const engine = open();

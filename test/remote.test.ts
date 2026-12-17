@@ -411,6 +411,15 @@ const SAMPLES: { [K in Command['type']]: Extract<Command, { type: K }> } = {
   'turn.continue': { type: 'turn.continue', agent: 'a' },
   'context.send': { type: 'context.send', from: 'a', to: 'nobody' },
   'context.clear': { type: 'context.clear', agent: 'nobody' },
+  'project.add': { type: 'project.add', root: 'nowhere' },
+  'project.update': { type: 'project.update', id: 'nothing', title: 't' },
+  'project.remove': { type: 'project.remove', id: 'nothing' },
+  'agent.moveWorkspace': { type: 'agent.moveWorkspace', name: 'nobody', expected: { cwd: '.' }, target: { cwd: '.' } },
+  'worktree.create': { type: 'worktree.create', id: '00000000-0000-4000-8000-000000000000', projectId: 'nothing' },
+  'worktree.remove': { type: 'worktree.remove', id: 'nothing' },
+  'checkpoint.diff': { type: 'checkpoint.diff', turnId: 999 },
+  'checkpoint.restore': { type: 'checkpoint.restore', turnId: 999, point: 'before', id: '00000000-0000-4000-8000-000000000000', expectedRestoreId: null },
+  'checkpoint.recover': { type: 'checkpoint.recover', worktreeId: 'nothing', restoreId: 'nothing', action: 'acceptCurrent' },
 };
 
 test('the table has a line for every command and method, and keeps administration and secrets with the owner', () => {
@@ -420,6 +429,11 @@ test('the table has a line for every command and method, and keeps administratio
     expect(owners).toContain(type);
   }
   for (const type of ['turn.continue', 'context.send', 'context.clear']) expect(COMMAND_PERMISSIONS[type as Command['type']]).toBe('owner');
+  // Folders, Git and setup on this machine: the owner's. Reading what a turn changed is a read.
+  for (const type of ['project.add', 'project.update', 'project.remove', 'agent.moveWorkspace', 'worktree.create', 'worktree.remove', 'checkpoint.restore', 'checkpoint.recover']) {
+    expect(COMMAND_PERMISSIONS[type as Command['type']]).toBe('owner');
+  }
+  expect(COMMAND_PERMISSIONS['checkpoint.diff']).toBe('read');
   expect(Object.entries(METHOD_PERMISSIONS).filter(([method]) => method.startsWith('client.')).every(([, needed]) => needed === 'owner')).toBe(
     true,
   );

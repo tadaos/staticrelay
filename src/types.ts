@@ -499,12 +499,142 @@ export interface AgentAdapter {
   listModels?(options: ListModelsOptions): Promise<AgentModel[]>;
 }
 
+/**
+ * A command the host runs to prepare a checkout (`ProjectRecord.setup`): a
+ * program and its arguments, never a line for a shell. A script goes as
+ * `{ command: 'node', args: ['scripts/setup.mjs'] }`, or with the interpreter it needs.
+ */
+export interface SetupCommand {
+  command: string;
+  args?: string[];
+}
+
+/**
+ * A folder registered on this engine, for agents to work in: its root and,
+ * when it is the root of a Git checkout, the managed worktrees made from it.
+ * Keyed by `id`.
+ */
+export interface ProjectRecord {
+  /** Made by the engine; fixed. */
+  id: string;
+  title: string;
+  /** Absolute and canonical (links and junctions resolved); fixed. */
+  root: string;
+  /** What `worktree.create { runSetup: true }` runs in a new worktree. */
+  setup?: SetupCommand;
+  /** Taken out (`project.remove`); kept for the agents and worktrees that mention it. */
+  removed?: true;
+}
+
+/**
+ * A checkout of a project's repository that the engine made (`git worktree
+ * add`) in a folder of its own, on a new branch, for one agent at a time.
+ * Keyed by `id`, which the client chose.
+ * - creating: base, branch and folder are stored; Git (and the setup, when
+ *   asked) runs.
+ * - ready: an agent can be moved to it.
+ * - removing: `git worktree remove` runs.
+ * - removed: the folder is gone; the branch stays.
+ * - failed: Git or the setup failed, or a restart cut the operation short;
+ *   `error` says why. The folder, if any, is kept as it was, for a look and
+ *   `worktree.remove`.
+ */
+export interface WorktreeRecord {
+  id: string;
+  projectId: string;
+  /** The folder, made by the engine under its own: absolute. */
+  path: string;
+  /** The base as asked (`HEAD` when not given). */
+  baseRef: string;
+  /** The commit the base named when the worktree was made. */
+  baseCommit: string;
+  /** The repository's common folder (`git rev-parse --git-common-dir`), canonical. */
+  gitCommonDir: string;
+  /**
+   * Git's own folder for this checkout (`<gitCommonDir>/worktrees/<name>`),
+   * canonical, once Git made it: what tells this checkout from another one put
+   * at the same path. Absent while being made, or when Git never made it.
+   */
+  gitDir?: string;
+  branch: string;
+  /** The project's setup command was asked to run in it. */
+  runSetup?: true;
+  status: 'creating' | 'ready' | 'removing' | 'removed' | 'failed';
+  /** Why it failed, in a line: never the output of a script. */
+  error?: string;
+  /**
+   * The last restore of a checkpoint in it (`checkpoint.restore`):
+   * - applying: under way; the files may be changing.
+   * - completed: its files are those of the target, as checked.
+   * - failed: not done, and the files are as they were before it (put back
+   *   from `backup` if it had begun writing), or a recovery released it.
+   * - interrupted: not done, and the files could not be confirmed as either;
+   *   no turn runs in it and no agent moves to it until `checkpoint.recover`.
+   */
+  restore?: {
+    id: string;
+    status: 'applying' | 'completed' | 'failed' | 'interrupted';
+    target: { turnId: number; point: 'before' | 'after' };
+    /** The capture of the files as they were just before it wrote anything. */
+    backup?: { ref: string; commit: string };
+    /** How an interrupted one was resolved. */
+    recoveredBy?: 'restoreBackup' | 'acceptCurrent';
+    error?: string;
+  };
+}
+
+/**
+ * A capture of the files of a worktree: pending while it is to be made, ready
+ * with the commit that holds it (kept by `ref`, never on a branch), or
+ * unavailable, saying why.
+ */
+export type SnapshotPoint =
+  | { status: 'pending' }
+  | { status: 'ready'; ref: string; commit: string; at: number }
+  | { status: 'unavailable'; reason: string };
+
+/**
+ * The files of a worktree around one turn of the agent in it: as they were just
+ * before the CLI got the message, and once it was done. Keyed by `id`, the
+ * turn's id.
+ */
+export interface CheckpointRecord {
+  /** `TurnRecord.id`. */
+  id: number;
+  agent: string;
+  worktreeId: string;
+  before: SnapshotPoint;
+  after: SnapshotPoint;
+}
+
+/** What a turn changed, as `git diff` writes it. */
+export interface CheckpointDiff {
+  patch: string;
+  /** The patch was cut at the limit (1 MiB). */
+  truncated: boolean;
+}
+
+/**
+ * Where an agent works, as a registered place: the root of project
+ * `projectId`, or its managed worktree `worktreeId`.
+ */
+export interface AgentWorkspace {
+  projectId: string;
+  worktreeId?: string;
+}
+
 export interface AgentSpec {
   name: string;
   adapter: AgentAdapter;
   /** What this agent is for; shown to itself and to its peers. */
   role?: string;
+  /** Working directory of an agent without `workspace`. */
   cwd?: string;
+  /**
+   * Works in a registered place instead of `cwd` (the two do not go together).
+   * Absent for an agent the state knows: the place it had.
+   */
+  workspace?: AgentWorkspace;
   model?: string;
   /** Agents this one may contact. Default: everyone. */
   peers?: string[];
@@ -755,7 +885,10 @@ export interface AgentRecord {
   capabilities?: AdapterCapabilities;
   role?: string;
   model?: string;
+  /** The folder it works in: the folder of `workspace` when it has one. */
   cwd?: string;
+  /** The registered place it works in (`agent.moveWorkspace`); absent for a folder of its own. */
+  workspace?: AgentWorkspace;
   /** Adapter-specific options, as given when the agent was added. */
   options?: Record<string, unknown>;
   /** Run mode asked for; `status.mode` says the one in effect. Absent: the options decide. */
@@ -1067,6 +1200,11 @@ export interface ConversationRecord {
   forkedFrom?: ConversationRef & { portable?: true; adapter?: string };
   /** Taken out of the history (`session.forget`); the CLI may still have it. */
   forgotten?: boolean;
+  /**
+   * The folder it ran in, canonical, once known: set for a conversation of an
+   * agent with a `workspace`. Such a conversation goes on only in that folder.
+   */
+  cwd?: string;
 }
 
 /** The commands an agent takes, as it last listed them. Keyed by `agent`. */
@@ -1086,7 +1224,10 @@ export type RecordChange =
   | { type: 'conversation'; record: ConversationRecord }
   | { type: 'models'; record: ModelsRecord }
   | { type: 'task'; record: TaskRecord }
-  | { type: 'schedule'; record: ScheduleRecord };
+  | { type: 'schedule'; record: ScheduleRecord }
+  | { type: 'project'; record: ProjectRecord }
+  | { type: 'worktree'; record: WorktreeRecord }
+  | { type: 'checkpoint'; record: CheckpointRecord };
 
 /**
  * Every event carries the full record after the change, so applying one twice,
@@ -1108,6 +1249,12 @@ export interface Snapshot {
   tasks: TaskRecord[];
   schedules: ScheduleRecord[];
   models: ModelsRecord[];
+  /** Absent from an engine before 0.18.0; this one always sends it. */
+  projects?: ProjectRecord[];
+  /** Absent from an engine before 0.18.0; this one always sends it. */
+  worktrees?: WorktreeRecord[];
+  /** Absent from an engine before 0.18.0; this one always sends it. */
+  checkpoints?: CheckpointRecord[];
 }
 
 /**

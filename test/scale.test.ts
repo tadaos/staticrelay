@@ -226,3 +226,30 @@ test('a restart that has more records to close than fit in the arguments of a ca
   const engine = engineFor({ dbPath });
   expect(engine.snapshot().agents.filter((agent) => agent.busy)).toHaveLength(0);
 }, 60_000);
+
+test('opening a state with many checkpoints reads only those a crash left pending; finding who works in a worktree reads by an index', () => {
+  const COUNT = 2_000;
+  const ready = { status: 'ready' as const, ref: 'refs/x', commit: 'c', at: 1 };
+  const changes: RecordChange[] = [];
+  for (let id = 1; id <= COUNT; id++) {
+    changes.push({ type: 'checkpoint', record: { id, agent: 'a', worktreeId: 'w', before: ready, after: id === COUNT ? { status: 'pending' } : ready } });
+  }
+  const dbPath = stateWith(changes);
+  const read: string[] = [];
+  const all = Store.prototype.all;
+  Store.prototype.all = function <T>(this: Store, type: Parameters<Store['all']>[0]): T[] {
+    read.push(type);
+    return all.call(this, type) as T[];
+  };
+  let engine: Engine;
+  try {
+    engine = engineFor({ dbPath });
+  } finally {
+    Store.prototype.all = all;
+  }
+  expect(read).not.toContain('checkpoint');
+  const store = (engine as unknown as { store: Store }).store;
+  expect(store.get('checkpoint', String(COUNT))).toMatchObject({ after: { status: 'unavailable' } });
+  expect(store.pendingCheckpoints()).toEqual([]);
+  expect(store.agentsIn('worktreeId', 'w')).toEqual([]);
+});

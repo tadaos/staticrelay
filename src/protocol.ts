@@ -12,6 +12,8 @@
 import type {
   AdapterCapabilities,
   AgentModel,
+  AgentRecord,
+  AgentWorkspace,
   ApprovalDecision,
   Attachment,
   ClientPermission,
@@ -24,9 +26,13 @@ import type {
   MessageKind,
   PairedClient,
   RunMode,
+  ProjectRecord,
   ScheduleRecord,
   ScheduleWhenInput,
+  SetupCommand,
   Snapshot,
+  WorktreeRecord,
+  CheckpointDiff,
   TaskRecord,
   TextDelta,
   ToolRules,
@@ -50,6 +56,7 @@ export type {
   AgentCommand,
   AgentRecord,
   AgentStatus,
+  AgentWorkspace,
   BackgroundTask,
   CommandsRecord,
   AgentModel,
@@ -79,6 +86,12 @@ export type {
   ScheduleRecord,
   ScheduleWhen,
   ScheduleWhenInput,
+  ProjectRecord,
+  SetupCommand,
+  WorktreeRecord,
+  CheckpointRecord,
+  CheckpointDiff,
+  SnapshotPoint,
   TaskRecord,
   TurnRecord,
   UserAnswers,
@@ -96,8 +109,18 @@ export interface AgentDefinition {
   /** Name of an adapter the server knows, e.g. "claude" or "codex". */
   adapter: string;
   role?: string;
-  /** Working directory; relative paths are taken from the server's base directory. */
+  /**
+   * Working directory; relative paths are taken from the server's base directory.
+   * Default: that directory, for an agent without a `workspace` (given, or one
+   * the engine knows it by). With a `workspace`, only its folder.
+   */
   cwd?: string;
+  /**
+   * Works at the root of a registered project (`project.add`) instead of `cwd`.
+   * Absent for an agent the engine knows: the place it had, a managed worktree
+   * included. A worktree is reached with `agent.moveWorkspace`.
+   */
+  workspace?: AgentWorkspace;
   model?: string;
   /** Agents it may contact; absent means everyone. */
   peers?: string[];
@@ -295,7 +318,70 @@ export type Command =
    * for an adapter the server does not know or that cannot list its models, and
    * when the CLI fails. Two at once for the same kind share one run of the CLI.
    */
-  | { type: 'models.refresh'; adapter: string };
+  | { type: 'models.refresh'; adapter: string }
+  /**
+   * Registers a folder (`root`, relative to the server's base directory; it must
+   * exist) as a project (`ProjectRecord`). Its title is the folder's name unless
+   * given. Refused when another project has the same root, by any alias.
+   */
+  | { type: 'project.add'; root: string; title?: string; setup?: SetupCommand }
+  /** Changes the title or the setup command of a project; `setup: null` takes it away. */
+  | { type: 'project.update'; id: string; title?: string; setup?: SetupCommand | null }
+  /**
+   * Takes a project out (`removed`); its folder and history stay. Refused while
+   * an agent (a removed one too) works in it or a worktree of it is there.
+   */
+  | { type: 'project.remove'; id: string }
+  /**
+   * Moves an agent (in the engine, or one it knows) from `expected`, where it
+   * must be, to `target`: a registered place or a folder (`{ cwd }`, relative to
+   * the server's base directory). Refused with a turn, a message waiting or a
+   * task it delegated running. When the folder changes, its process is closed
+   * first and its next turn starts a new conversation there.
+   */
+  | {
+      type: 'agent.moveWorkspace';
+      name: string;
+      expected: AgentWorkspace | { cwd: string };
+      target: AgentWorkspace | { cwd: string };
+    }
+  /**
+   * Makes a worktree of a project (`WorktreeRecord`): a checkout of `baseRef`
+   * (default `HEAD`) on a new branch (default `relay/` and the start of the id)
+   * in a folder of the engine's. `id` is a UUID the client chooses: the same
+   * request again gets the same record. With `runSetup`, the project's setup
+   * command runs in it. The answer comes once it is over: `ready`, or `failed`
+   * with why. Refused when the server keeps its state in memory.
+   */
+  | { type: 'worktree.create'; id: string; projectId: string; baseRef?: string; branch?: string; runSetup?: boolean }
+  /**
+   * Removes a worktree with `git worktree remove` (never forced); its branch
+   * stays. Refused while an agent works in it, and when Git refuses (changes
+   * not committed, a lock). The answer comes once it is over.
+   */
+  | { type: 'worktree.remove'; id: string }
+  /**
+   * What turn `turnId` changed in its worktree: `git diff` from its `before`
+   * capture to its `after` one, cut at 1 MiB (`truncated`). Refused when a point
+   * is not ready, or its ref is gone or was changed. Not remembered by
+   * `commandId`: reading twice changes nothing. Still there once the worktree is
+   * removed, while the repository and the refs are.
+   */
+  | { type: 'checkpoint.diff'; turnId: number }
+  /**
+   * Puts the files of the worktree of turn `turnId` back as they were at its
+   * `point`. `id` is a UUID for this attempt; `expectedRestoreId` is the
+   * `restore.id` the client last saw on the worktree (null for none): a request
+   * made before another restore is refused. Refused with a turn, a message
+   * waiting or a capture under way in it. The answer comes once the files are
+   * checked; the index, `HEAD` and the branch are never touched.
+   */
+  | { type: 'checkpoint.restore'; turnId: number; point: 'before' | 'after'; id: string; expectedRestoreId: string | null }
+  /**
+   * Resolves an `interrupted` restore: `restoreBackup` puts back the files as
+   * they were before it (checked), `acceptCurrent` keeps them as they are.
+   */
+  | { type: 'checkpoint.recover'; worktreeId: string; restoreId: string; action: 'restoreBackup' | 'acceptCurrent' };
 
 /**
  * What `auth` takes. On the local listener: the owner's token. On the remote
@@ -392,6 +478,10 @@ export type CommandResult =
   /** The continuation messages queued. */
   | { type: 'turn.continue'; messageIds: number[] }
   | { type: 'models.refresh'; models: AgentModel[] }
+  | { type: 'project.add' | 'project.update' | 'project.remove'; project: ProjectRecord }
+  | { type: 'agent.moveWorkspace'; agent: AgentRecord }
+  | { type: 'worktree.create' | 'worktree.remove' | 'checkpoint.restore' | 'checkpoint.recover'; worktree: WorktreeRecord }
+  | { type: 'checkpoint.diff'; diff: CheckpointDiff }
   | {
       type: Exclude<
         Command['type'],
@@ -407,6 +497,15 @@ export type CommandResult =
         | 'schedule.run'
         | 'turn.continue'
         | 'models.refresh'
+        | 'project.add'
+        | 'project.update'
+        | 'project.remove'
+        | 'agent.moveWorkspace'
+        | 'worktree.create'
+        | 'worktree.remove'
+        | 'checkpoint.diff'
+        | 'checkpoint.restore'
+        | 'checkpoint.recover'
       >;
     };
 
