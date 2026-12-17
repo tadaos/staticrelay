@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { canonicalDir, canonicalOrAbsolute, isFolder, restoreConflict, samePath, within } from './paths.ts';
 import { failureOf as hostFailure, gitSync, GIT_TIMEOUT_MS, listedWorktrees, runGit, runHost, type GitOptions, type HostProcess, type RunResult } from './git.ts';
@@ -3238,10 +3237,33 @@ export class Engine {
     }
     if ((await ok('git ls-files', ['ls-files', '-u', '-z'])).length > 0) throw new Error('its index has conflicts');
     const checkoutIndex = (await ok('git rev-parse', ['rev-parse', '--path-format=absolute', '--git-path', 'index'])).trim();
-    const dir = mkdtempSync(join(tmpdir(), 'strelay-index-'));
+    const dir = this.scratchFolder(worktree);
     try {
       const index = join(dir, 'index');
       if (existsSync(checkoutIndex)) copyFileSync(checkoutIndex, index);
+      // An entry marked assume-unchanged or skip-worktree would keep its old content whatever the file holds now:
+      // the marks go, in this index only, before anything is added. One left means the capture cannot be trusted.
+      const marked = async () => {
+        const listed = await ok('git ls-files', ['ls-files', '-v', '-z'], { indexFile: index, maxOutput: 64 * 1024 * 1024 });
+        const assumed: string[] = [];
+        const skipped: string[] = [];
+        for (const entry of listed.split('\0')) {
+          if (entry.length < 3) continue;
+          const [tag, path] = [entry[0]!, entry.slice(2)];
+          if (tag === 'S' || tag === 's') skipped.push(path);
+          if (tag !== tag.toUpperCase()) assumed.push(path);
+        }
+        return { assumed, skipped };
+      };
+      const flags = await marked();
+      for (const [option, paths] of [['--no-assume-unchanged', flags.assumed], ['--no-skip-worktree', flags.skipped]] as const) {
+        if (paths.length === 0) continue;
+        await ok('git update-index', ['update-index', option, '-z', '--stdin'], { indexFile: index, input: paths.map((path) => `${path}\0`).join('') });
+      }
+      if (flags.assumed.length + flags.skipped.length > 0) {
+        const left = await marked();
+        if (left.assumed.length + left.skipped.length > 0) throw new Error('entries of its index are marked assume-unchanged or skip-worktree, and the marks could not be set aside');
+      }
       await ok('git add', ['add', '-A'], { indexFile: index });
       const staged = await ok('git ls-files', ['ls-files', '-s', '-z'], { indexFile: index, maxOutput: 64 * 1024 * 1024 });
       if (/(^|\0)160000 /.test(staged)) throw new Error('it holds a nested repository or a submodule, which captures do not cover');
@@ -3249,15 +3271,32 @@ export class Engine {
       if (!keep) return { tree };
       const commit = (await ok('git commit-tree', ['commit-tree', '--no-gpg-sign', tree, '-m', keep.message], { env: RELAY_IDENTITY })).trim();
       // Made only if it names nothing yet: a ref of an earlier run is never taken for this one.
-      await ok('git update-ref', ['update-ref', keep.ref, commit, ''], {});
+      // Not through a symbolic ref of that name either: --no-deref makes the ref itself, or fails.
+      await ok('git update-ref', ['update-ref', '--no-deref', keep.ref, commit, ''], {});
       return { tree, commit };
     } finally {
       try {
         rmSync(dir, { recursive: true, force: true });
       } catch {
-        // A temporary folder: the system takes it.
+        // A scratch folder of the engine: a later one does not depend on it.
       }
     }
+  }
+
+  /**
+   * A new folder for an index of the engine's own, in its managed area, beside
+   * the worktrees and in none of them: a capture must never take it in. Checked
+   * by canonical path against the checkout of `worktree`.
+   */
+  private scratchFolder(worktree: WorktreeRecord): string {
+    const parent = join(this.options.workDir, 'wt', this.store.stateId);
+    mkdirSync(parent, { recursive: true });
+    const dir = mkdtempSync(join(parent, 'index-'));
+    if (within(canonicalOrAbsolute(dir), canonicalOrAbsolute(worktree.path))) {
+      rmSync(dir, { recursive: true, force: true });
+      throw new Error(`the engine's scratch folder (${dir}) is inside the checkout`);
+    }
+    return dir;
   }
 
   /**
@@ -3325,9 +3364,17 @@ export class Engine {
         points[1]!.commit,
       ], { maxOutput: MAX_PATCH_BYTES });
       if (result.code !== 0 && !result.truncated) throw new Error(hostFailure('git diff', result, GIT_TIMEOUT_MS));
-      // Never half a character at the cut: a decoder in stream mode keeps an incomplete one back.
-      const patch = new TextDecoder().decode(result.stdout, { stream: result.truncated });
-      return { patch, truncated: result.truncated };
+      // The limit is of the text given back: bytes that are not UTF-8 grow into replacement characters (three
+      // bytes each), so the decoded text is measured again. Never half a character at a cut: a decoder in stream
+      // mode keeps an incomplete one back.
+      let patch = new TextDecoder().decode(result.stdout, { stream: result.truncated });
+      let truncated = result.truncated;
+      const encoded = Buffer.from(patch, 'utf8');
+      if (encoded.length > MAX_PATCH_BYTES) {
+        patch = new TextDecoder().decode(encoded.subarray(0, MAX_PATCH_BYTES), { stream: true });
+        truncated = true;
+      }
+      return { patch, truncated };
     } finally {
       this.running--;
       this.wakeIfIdle();
@@ -3387,11 +3434,13 @@ export class Engine {
     if (!worktree) throw new Error(`worktree ${record.worktreeId} is unknown`);
     const asked = JSON.stringify(['restore', turnId, point]);
     const under = this.worktreeOps.get(worktree.id);
-    if (worktree.restore?.id === id || under?.asked === `${asked}:${id}`) {
-      if (worktree.restore && (worktree.restore.target.turnId !== turnId || worktree.restore.target.point !== point)) {
+    // The same request as the one under way first: the record may still show the restore before it.
+    if (under?.asked === `${asked}:${id}`) return under.done;
+    if (under?.asked.endsWith(`:${id}`)) throw new Error(`restore ${id} was asked for another point; use a new id`);
+    if (worktree.restore?.id === id) {
+      if (worktree.restore.target.turnId !== turnId || worktree.restore.target.point !== point) {
         throw new Error(`restore ${id} was asked for another point; use a new id`);
       }
-      if (under?.asked === `${asked}:${id}`) return under.done;
       return Promise.resolve({ ...worktree });
     }
     if (under) throw new Error(`worktree ${worktree.id} is busy with another operation`);
@@ -3498,13 +3547,20 @@ export class Engine {
           store({ ...restore, status: 'completed' });
           return { ...this.worktrees.get(worktreeId)! };
         }
-        const changes = await this.changedPaths(worktree, backup.commit, target.commit);
-        const conflict = restoreConflict(worktree.path, changes.written, changes.deleted);
+        // Listed and checked before the first write: a failure here ends the attempt with the files untouched.
+        let changes: { written: string[]; deleted: string[]; added: string[] };
+        let conflict: string | undefined;
+        try {
+          changes = await this.changedPaths(worktree, backup.commit, target.commit);
+          conflict = restoreConflict(worktree.path, changes.written, changes.deleted, changes.added);
+        } catch (error) {
+          conflict = `the files to change could not be listed: ${error instanceof Error ? error.message : String(error)}`;
+        }
         if (conflict) {
           store({ ...restore, status: 'failed', error: conflict });
           throw new Error(`${conflict}; nothing was written`);
         }
-        const failure = await this.putFiles(worktree, backup.commit, target.commit, [...changes.written, ...changes.deleted], targetTree);
+        const failure = await this.putFiles(worktree, backup.commit, target.commit, [...changes!.written, ...changes!.deleted], targetTree);
         if (!failure) {
           store({ ...restore, status: 'completed' });
           return { ...this.worktrees.get(worktreeId)! };
@@ -3532,20 +3588,25 @@ export class Engine {
     return said.stdout.toString('utf8').trim();
   }
 
-  /** The paths whose files differ from `from` to `to` (commits or trees): those `to` has, and those it lacks. */
-  private async changedPaths(worktree: WorktreeRecord, from: string, to: string): Promise<{ written: string[]; deleted: string[] }> {
+  /**
+   * The paths whose files differ from `from` to `to` (commits or trees): those
+   * `to` has (`added` among them: those `from` lacks), and those it lacks.
+   */
+  private async changedPaths(worktree: WorktreeRecord, from: string, to: string): Promise<{ written: string[]; deleted: string[]; added: string[] }> {
     const said = await this.git(worktree.path, ['diff-tree', '-r', '-z', '--no-renames', '--name-status', from, to]);
-    if (said.code !== 0) throw new Error(hostFailure('git diff-tree', said, GIT_TIMEOUT_MS));
+    if (said.code !== 0 || said.truncated) throw new Error(hostFailure('git diff-tree', said, GIT_TIMEOUT_MS));
     const fields = said.stdout.toString('utf8').split('\0');
     const written: string[] = [];
     const deleted: string[] = [];
+    const added: string[] = [];
     for (let i = 0; i + 1 < fields.length; i += 2) {
       const status = fields[i]!;
       const path = fields[i + 1]!;
       if (status.startsWith('D')) deleted.push(path);
       else written.push(path);
+      if (status.startsWith('A')) added.push(path);
     }
-    return { written, deleted };
+    return { written, deleted, added };
   }
 
   /**
@@ -3556,7 +3617,12 @@ export class Engine {
    * undefined when the files are as expected.
    */
   private async putFiles(worktree: WorktreeRecord, from: string, to: string, paths: string[], expectedTree: string): Promise<string | undefined> {
-    const dir = mkdtempSync(join(tmpdir(), 'strelay-index-'));
+    let dir: string;
+    try {
+      dir = this.scratchFolder(worktree);
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error);
+    }
     try {
       const index = join(dir, 'index');
       const list = join(dir, 'paths');
@@ -3579,7 +3645,7 @@ export class Engine {
       try {
         rmSync(dir, { recursive: true, force: true });
       } catch {
-        // A temporary folder: the system takes it.
+        // A scratch folder of the engine: a later one does not depend on it.
       }
     }
     // Only what is there now counts: the files are captured again and compared.
@@ -3599,6 +3665,9 @@ export class Engine {
       const now = (await this.snapshotFiles(worktree)).tree;
       if (now === backup.tree) return undefined;
       const changes = await this.changedPaths(worktree, now, backup.commit);
+      // The same protection as the restore's: nothing the capture of now does not hold is written over.
+      const conflict = restoreConflict(worktree.path, changes.written, changes.deleted, changes.added);
+      if (conflict) return conflict;
       return await this.putFiles(worktree, now, backup.commit, [...changes.written, ...changes.deleted], backup.tree);
     } catch (error) {
       return error instanceof Error ? error.message : String(error);
@@ -3672,7 +3741,7 @@ export class Engine {
         const now = (await this.snapshotFiles(worktree)).tree;
         if (now !== tree) {
           const changes = await this.changedPaths(worktree, now, backup.commit);
-          const conflict = restoreConflict(worktree.path, changes.written, changes.deleted);
+          const conflict = restoreConflict(worktree.path, changes.written, changes.deleted, changes.added);
           if (conflict) throw new Error(`${conflict}; nothing was written`);
           const failure = await this.putFiles(worktree, now, backup.commit, [...changes.written, ...changes.deleted], tree);
           if (failure) {
@@ -7769,10 +7838,17 @@ export class Engine {
    * failure instead. Every promise a public method gives goes through here.
    */
   private answer<T>(promise: Promise<T>): Promise<T> {
-    return promise.then((value) => {
-      if (this.failed) throw this.failed;
-      return value;
-    });
+    return promise.then(
+      (value) => {
+        if (this.failed) throw this.failed;
+        return value;
+      },
+      // A refusal that came after the state could not be saved: the failure is what the caller must hear, not
+      // the operation's own account of how it ended.
+      (error: unknown) => {
+        throw this.failed ?? error;
+      },
+    );
   }
 
   /**

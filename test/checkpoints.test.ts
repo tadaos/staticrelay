@@ -449,3 +449,167 @@ describe('the state of checkpoints', { timeout: 60_000 }, () => {
     await after.stop();
   });
 });
+
+describe('what the review of part 3 of task 18 found', { timeout: 90_000 }, () => {
+  /** Makes the engine's Git calls whose first argument is `command` fail as Git would. */
+  function failGit(engine: Engine, command: string): void {
+    const inner = engine as unknown as { git: (cwd: string, args: string[], options?: unknown) => Promise<unknown> };
+    const original = inner.git.bind(engine);
+    inner.git = (cwd, args, options) =>
+      args[0] === command
+        ? Promise.resolve({ code: 128, stdout: Buffer.alloc(0), stderr: 'fatal: made to fail', truncated: false, timedOut: false, killed: false })
+        : original(cwd, args, options);
+  }
+
+  test('1. a file the backup does not hold (ignored now) is never written over: the restore is refused, naming it', async () => {
+    const { engine, path } = await setup();
+    // Not ignored before the turn: its "before" point has it.
+    await engine.ask(USER, 'a', 'write put note.txt old');
+    const turn = (await engine.ask(USER, 'a', 'write put note.txt new'), last(engine));
+    // Ignored from now on: the backup of a restore does not hold it.
+    writeFileSync(join(path, '.gitignore'), '*.log\nnote.txt\n');
+    const id = randomUUID();
+    await expect(engine.restoreCheckpoint({ turnId: turn.id - 1, point: 'after', id, expectedRestoreId: null })).rejects.toThrow(
+      /files the backup does not hold .*note\.txt/,
+    );
+    expect(readFileSync(join(path, 'note.txt'), 'utf8')).toBe('new\n');
+    expect(worktreeOf(engine, turn.worktreeId).restore).toMatchObject({ id, status: 'failed' });
+    await engine.stop();
+  });
+
+  test('2. an entry marked assume-unchanged or skip-worktree is captured as the file is now; the marks stay in the index', async () => {
+    const { engine, path } = await setup();
+    git(path, 'update-index', '--assume-unchanged', 'a.txt');
+    git(path, 'update-index', '--skip-worktree', '.gitignore');
+    await engine.ask(USER, 'a', 'write put a.txt changed; put .gitignore *.tmp');
+    const record = last(engine);
+    expect(record.after.status).toBe('ready');
+    const after = (record.after as { commit: string }).commit;
+    expect(git(path, 'show', `${after}:a.txt`)).toBe('changed\n');
+    expect(git(path, 'show', `${after}:.gitignore`)).toBe('*.tmp\n');
+    expect((await engine.diffCheckpoint(record.id)).patch).toContain('+changed');
+    expect(git(path, 'ls-files', '-v', 'a.txt', '.gitignore').split('\n').filter(Boolean).sort()).toEqual(['S .gitignore', 'h a.txt']);
+    await engine.stop();
+  });
+
+  test('3. a listing that fails after the backup ends the attempt as failed, with the worktree free', async () => {
+    const { engine, path } = await setup();
+    await engine.ask(USER, 'a', 'write put x.txt 1');
+    const record = last(engine);
+    const restoreId = randomUUID();
+    failGit(engine, 'diff-tree');
+    await expect(engine.restoreCheckpoint({ turnId: record.id, point: 'before', id: restoreId, expectedRestoreId: null })).rejects.toThrow(
+      /could not be listed.*nothing was written/,
+    );
+    expect(worktreeOf(engine, record.worktreeId).restore).toMatchObject({ id: restoreId, status: 'failed' });
+    expect(readFileSync(join(path, 'x.txt'), 'utf8')).toBe('1\n');
+    // Free: a turn runs, and nothing waits for a recovery.
+    expect(await engine.ask(USER, 'a', 'hello')).toBe('hello');
+    await expect(engine.recoverCheckpointRestore({ worktreeId: record.worktreeId, restoreId, action: 'acceptCurrent' })).rejects.toThrow(
+      /not interrupted/,
+    );
+    await engine.stop();
+  });
+
+  test('4. a write of the state that fails during a restore reaches the caller as the StateFailure', async () => {
+    const { engine, dir } = await setup();
+    await engine.ask(USER, 'a', 'write put x.txt 1');
+    const record = last(engine);
+    failGit(engine, 'diff-tree');
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(join(dir, 'state.db'));
+    db.exec(
+      `CREATE TRIGGER fail_restore BEFORE UPDATE ON records WHEN NEW.type = 'worktree' AND json_extract(NEW.data, '$.restore.status') = 'failed' BEGIN SELECT RAISE(ABORT, 'disk full'); END`,
+    );
+    db.close();
+    const { StateFailure } = await import('../src/engine.ts');
+    const error = await engine.restoreCheckpoint({ turnId: record.id, point: 'before', id: randomUUID(), expectedRestoreId: null }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(StateFailure);
+    expect(engine.failure).toBe(error);
+    await engine.stop();
+  });
+
+  test('5. the patch given back is at most 1 MiB, also when its bytes are not UTF-8', async () => {
+    const adapter: AgentAdapter = {
+      kind: 'fake',
+      open: (input) => ({
+        alive: true,
+        async runTurn() {
+          writeFileSync(join(input.cwd, 'latin.txt'), Buffer.alloc(450_000, 0xe9));
+          return { text: 'ok', isError: false };
+        },
+        interrupt() {},
+        close() {},
+      }),
+    };
+    const { engine } = await setup(adapter);
+    await engine.ask(USER, 'a', 'go');
+    const { patch, truncated } = await engine.diffCheckpoint(last(engine).id);
+    expect(truncated).toBe(true);
+    expect(Buffer.byteLength(patch, 'utf8')).toBeLessThanOrEqual(1024 * 1024);
+    expect(patch).not.toMatch(/[\ud800-\udbff]$/);
+    await engine.stop();
+  });
+
+  test('6. the index of a capture is never in the checkout, even with TEMP inside it', async () => {
+    const { engine, path } = await setup();
+    const saved = { TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR };
+    mkdirSync(join(path, 'tmp'));
+    for (const name of ['TEMP', 'TMP', 'TMPDIR']) process.env[name] = join(path, 'tmp');
+    try {
+      await engine.ask(USER, 'a', 'write put x.txt 1');
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+    const record = last(engine);
+    const files = git(path, 'ls-tree', '-r', '--name-only', (record.after as { commit: string }).commit);
+    expect(files).toContain('x.txt');
+    expect(files).not.toMatch(/index/);
+    await engine.stop();
+  });
+
+  test('7. the same request for a second restore, twice at once, gets one outcome', async () => {
+    const { engine } = await setup();
+    await engine.ask(USER, 'a', 'write put x.txt 1');
+    const record = last(engine);
+    const first = randomUUID();
+    await engine.restoreCheckpoint({ turnId: record.id, point: 'before', id: first, expectedRestoreId: null });
+    const request = { turnId: record.id, point: 'after' as const, id: randomUUID(), expectedRestoreId: first };
+    const [one, two] = await Promise.all([engine.restoreCheckpoint(request), engine.restoreCheckpoint({ ...request })]);
+    expect(one).toEqual(two);
+    expect(one.restore).toMatchObject({ id: request.id, status: 'completed' });
+    await engine.stop();
+  });
+
+  test.runIf(process.platform === 'win32')('8. a folder on the way that differs only in case is refused before writing', async () => {
+    const { engine, path } = await setup();
+    await engine.ask(USER, 'a', 'write mkdir Dir; put Dir/x.txt x');
+    const record = last(engine);
+    await engine.ask(USER, 'a', 'write del Dir/x.txt');
+    rmSync(join(path, 'Dir'), { recursive: true });
+    mkdirSync(join(path, 'dir'));
+    writeFileSync(join(path, 'dir', 'kept.log'), 'mine\n');
+    await expect(engine.restoreCheckpoint({ turnId: record.id, point: 'after', id: randomUUID(), expectedRestoreId: null })).rejects.toThrow(
+      /Dir\/x\.txt differs only in case from dir.*nothing was written/,
+    );
+    expect(existsSync(join(path, 'dir', 'x.txt'))).toBe(false);
+    expect(readFileSync(join(path, 'dir', 'kept.log'), 'utf8')).toBe('mine\n');
+    await engine.stop();
+  });
+
+  test('9. a symbolic ref in the place of a checkpoint ref is not followed: the point is unavailable', async () => {
+    const { engine, path, worktree } = await setup();
+    await engine.ask(USER, 'a', 'one');
+    const first = last(engine);
+    const stateId = (first.before as { ref: string }).ref.split('/')[3];
+    const next = `refs/staticrelay/checkpoints/${stateId}/${worktree.id}/${first.id + 1}/before`;
+    git(path, 'symbolic-ref', next, 'refs/heads/planted');
+    await engine.ask(USER, 'a', 'two');
+    expect(last(engine)).toMatchObject({ id: first.id + 1, before: { status: 'unavailable' }, after: { status: 'ready' } });
+    expect(() => git(path, 'rev-parse', '--verify', '--quiet', 'refs/heads/planted')).toThrow();
+    await engine.stop();
+  });
+});

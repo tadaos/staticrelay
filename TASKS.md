@@ -1946,6 +1946,20 @@ O rascunho desta spec foi levantado por um GPT-6.2-Sol sobre o clone do T3 (`c7c
 - Custo linear: o `prepare` desta tarefa passou a ler o agente guardado pela chave (o da `main`), e o vínculo é resolvido sem ler outros registros. A recuperação lia todos os checkpoints a cada abertura (um por turno num worktree); agora lê só os que ficaram `pending`, por um índice parcial nomeado na consulta (`checkpoint_pending`; sem `INDEXED BY` o SQLite percorria todos pelo tipo). Quem trabalha num worktree ou num projeto (`holderOf`, `removeProject`) é lido por índices de expressão (`agent_in_worktree`, `agent_in_project`), não percorrendo os agentes. Os índices seguem a regra dos de antes: não mudam o que está gravado e uma versão anterior os ignora. Teste em `test/scale.test.ts`: um estado com 2 000 checkpoints abre sem `all('checkpoint')`.
 - Tarefa 22: um agente de perfil ACP pode ter vínculo e worktree como qualquer outro; nada do vínculo, dos worktrees ou das capturas olha o nome ou o tipo do adaptador.
 
+*Correções da revisão da parte 3 (2026-12-17),* sobre `5b926ac`. Cada item tem teste no bloco "what the review of part 3 of task 18 found" de `test/checkpoints.test.ts`; os nove falham em `5b926ac` (conferido trocando só `src/` pelo de lá) e passam aqui.
+
+1. **Arquivo que a cópia não tem.** `restoreConflict` recebe os caminhos que o ponto acrescenta em relação à cópia de segurança (`A` do `diff-tree`): um deles que existe no disco (um arquivo que ficou ignorado depois do ponto, por exemplo) não está na cópia, e a restauração inteira é recusada antes de escrever, com a lista. Os caminhos `M`, `T` e `D` estão na cópia por construção, com o conteúdo capturado sob a reserva. A reposição automática (`putBack`) e a recuperação (`restoreBackup`) passam pela mesma conferência.
+2. **`assume-unchanged` e `skip-worktree`.** Na cópia do índice, `git ls-files -v -z` acha as entradas marcadas e `git update-index --no-assume-unchanged`/`--no-skip-worktree -z --stdin` tira as marcas, uma opção por chamada (descoberto no Git for Windows 2.56: as duas juntas numa chamada com `--stdin` só aplicam a primeira). Uma marca que sobra torna a captura indisponível. O índice do checkout fica com as marcas.
+3. **Falha antes da primeira escrita.** A listagem (`diff-tree`, inclusive uma que passa do limite de saída) e a conferência dos caminhos rodam num `try`: falhando, a tentativa termina `failed` com o motivo, os arquivos intactos e o worktree livre.
+4. **`StateFailure` primeiro.** `answer` passou a trocar também uma rejeição pela falha de gravação, quando há uma: quem chama ouve a falha do estado, não o relato da operação.
+5. **Teto do patch no texto.** Depois de decodificar, o texto é medido em UTF-8; passando de 1 MiB, é cortado num caractere inteiro, com `truncated: true` (bytes que não são UTF-8 viram U+FFFD, três bytes cada).
+6. **Pasta do índice.** Saiu de `os.tmpdir()`: `scratchFolder` cria `index-*` em `<workDir>/wt/<stateId>`, ao lado dos worktrees, e confere pelo caminho canônico que ela não está no checkout capturado.
+7. **Pedido igual em paralelo.** A correspondência com a operação em curso é conferida antes do registro (que ainda mostra a restauração anterior).
+8. **Caixa nos ancestrais.** A conferência de caixa olha cada componente do caminho, pastas inclusive, contra a grafia do disco (com a listagem de cada pasta guardada durante a conferência).
+9. **Ref simbólica.** `update-ref --no-deref <ref> <commit> ""`: uma ref simbólica no lugar faz a criação falhar e o ponto ficar indisponível, sem seguir para o alvo.
+
+README: o custo das capturas e o alcance de `read` sobre os diffs entraram como limites.
+
 ## 22. Mais provedores: adaptador ACP
 
 **Problema.** Cada CLI novo pede um adaptador próprio, mesmo quando já fala Agent Client Protocol (ACP). Um agente ACP deve entrar no mesmo ciclo de mensagens, itens, aprovações, interrupção e conversas dos adaptadores atuais, por biblioteca, `strelay run` e `strelay serve`. Depende das tarefas 9 e 13.

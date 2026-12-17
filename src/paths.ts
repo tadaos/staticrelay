@@ -70,9 +70,11 @@ function filesUnder(dir: string, relativeTo: string, max = 10_000): string[] {
  * Refused: a path that is not plain, a folder on the way that is a link or a
  * junction (nothing is written through one), a file that stays where a folder
  * is needed, a folder that keeps files (ignored ones, say) where a file is to
- * be, and, where names ignore case, two names that differ only in case.
+ * be, where names ignore case two names that differ only in case (at any level
+ * of the path), and a file on disk at one of `added` (paths the starting
+ * capture lacks): its content is in no copy, and would be lost.
  */
-export function restoreConflict(root: string, written: string[], deleted: string[]): string | undefined {
+export function restoreConflict(root: string, written: string[], deleted: string[], added: string[] = []): string | undefined {
   const caseless = process.platform === 'win32' || process.platform === 'darwin';
   const gone = new Set(deleted);
   for (const path of [...written, ...deleted]) {
@@ -93,21 +95,32 @@ export function restoreConflict(root: string, written: string[], deleted: string
     }
   }
   const names = new Map<string, string>();
+  const listed = new Map<string, string[]>();
+  const namesIn = (folder: string): string[] => {
+    let found = listed.get(folder);
+    if (!found) {
+      try {
+        found = readdirSync(folder);
+      } catch {
+        // A folder still to be made.
+        found = [];
+      }
+      listed.set(folder, found);
+    }
+    return found;
+  };
   for (const path of written) {
     const parts = path.split('/');
     if (caseless) {
       const other = names.get(path.toLowerCase());
       if (other !== undefined && other !== path) return `${path} and ${other} differ only in case`;
       names.set(path.toLowerCase(), path);
-      const name = parts.at(-1)!;
-      let siblings: string[] = [];
-      try {
-        siblings = readdirSync(join(root, ...parts.slice(0, -1)));
-      } catch {
-        // A folder still to be made.
+      // Every name on the way, folders included, as the disk spells it.
+      for (let i = 0; i < parts.length; i++) {
+        const name = parts[i]!;
+        const clash = namesIn(join(root, ...parts.slice(0, i))).find((entry) => entry !== name && entry.toLowerCase() === name.toLowerCase());
+        if (clash) return `${path} differs only in case from ${[...parts.slice(0, i), clash].join('/')}, which is there`;
       }
-      const clash = siblings.find((sibling) => sibling !== name && sibling.toLowerCase() === name.toLowerCase());
-      if (clash) return `${path} differs only in case from ${[...parts.slice(0, -1), clash].join('/')}, which is there`;
     }
     const full = join(root, ...parts);
     let stat;
@@ -120,6 +133,20 @@ export function restoreConflict(root: string, written: string[], deleted: string
       const left = filesUnder(full, path).find((file) => !gone.has(file));
       if (left !== undefined) return `${path} is a folder with files the checkpoint does not cover (${left}, an ignored one perhaps)`;
     }
+  }
+  // A file the starting capture does not hold (an ignored one, say) where the point puts one: written over, its
+  // content would be lost with no copy of it. The owner decides what to do with it.
+  const uncovered = added.filter((path) => {
+    try {
+      return !lstatSync(join(root, ...path.split('/'))).isDirectory();
+    } catch {
+      return false;
+    }
+  });
+  // Last: a name of another case is told as such above.
+  if (uncovered.length) {
+    const shownPaths = uncovered.slice(0, 10).join(', ') + (uncovered.length > 10 ? ` and ${uncovered.length - 10} more` : '');
+    return `files the backup does not hold are where the point puts files (${shownPaths}); move or remove them, or commit them, first`;
   }
   return undefined;
 }
