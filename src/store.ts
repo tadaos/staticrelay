@@ -3,7 +3,7 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { EngineEvent, RecordChange } from './types.ts';
 
 /** The record types of the contract; the snapshot and the catch-up hand out these only. */
-const RECORD_TYPES = ['agent', 'message', 'turn', 'request', 'item', 'commands', 'conversation', 'task', 'models'] as const satisfies readonly RecordChange['type'][];
+const RECORD_TYPES = ['agent', 'message', 'turn', 'request', 'item', 'commands', 'conversation', 'task', 'models', 'schedule'] as const satisfies readonly RecordChange['type'][];
 // A type of record the contract gains and this list lacks would never reach a client: caught here.
 const everyType: [Exclude<RecordChange['type'], (typeof RECORD_TYPES)[number]>] extends [never] ? true : never = true;
 void everyType;
