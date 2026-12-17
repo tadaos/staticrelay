@@ -47,6 +47,7 @@ describe('making a worktree', { timeout: 60_000 }, () => {
       baseRef: 'HEAD',
       baseCommit: head,
       gitCommonDir: expect.any(String),
+      gitDir: expect.stringMatching(/[\\/]worktrees[\\/]/),
       branch: `relay/${id.slice(0, 8)}`,
       status: 'ready',
     });
