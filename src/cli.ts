@@ -20,6 +20,7 @@ import {
   type McpServer,
   type RunMode,
   type ToolRules,
+  type ChildRules,
   type UserAnswers,
   type UserQuestion,
 } from './types.ts';
@@ -51,6 +52,7 @@ interface Config {
     mcpServers?: Record<string, McpServer>;
     userMcp?: boolean;
     tools?: ToolRules;
+    children?: ChildRules;
     options?: Record<string, unknown>;
   }>;
 }
@@ -282,6 +284,7 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
     turnTimeoutMs: config.turnTimeoutMs,
     maxDepth: config.maxDepth,
     maxChildren: config.maxChildren,
+    adapters,
     maxContextChars: config.maxContextChars,
     autoContinue: config.autoContinue === true,
     workDir,
@@ -318,7 +321,7 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
       console.error(`  agente ${agent.name} ignorado: adaptador desconhecido "${agent.adapter}"`);
       continue;
     }
-    const { name, role, model, peers, mode, interaction, autoCompact, mcpServers, userMcp, tools, options } = agent;
+    const { name, role, model, peers, mode, interaction, autoCompact, mcpServers, userMcp, tools, children, options } = agent;
     try {
       engine.addAgent({
         name,
@@ -331,6 +334,7 @@ async function serve(configArg: string | undefined, flags: ServeFlags): Promise<
         mcpServers,
         userMcp,
         tools,
+        ...(children !== undefined ? { children } : {}),
         options,
         adapter: make(),
         ...placeOf(engine, baseDir, name, agent.cwd, !restored),
@@ -466,6 +470,7 @@ async function main(): Promise<number> {
     turnTimeoutMs: config.turnTimeoutMs,
     maxDepth: config.maxDepth,
     maxChildren: config.maxChildren,
+    adapters,
     maxContextChars: config.maxContextChars,
     workDir,
     dbPath,

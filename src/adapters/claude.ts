@@ -1296,6 +1296,7 @@ export class ClaudeAdapter implements AgentAdapter {
         return alive && child.running;
       },
       exited: child.exited,
+      pid: child.pid,
       runTurn(prompt, onEvent, attachments) {
         if (planRefused) {
           return Promise.resolve({

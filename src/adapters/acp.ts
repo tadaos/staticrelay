@@ -1500,6 +1500,7 @@ export class AcpAdapter implements AgentAdapter {
         return alive && child.running;
       },
       exited: child.exited,
+      pid: child.pid,
       runTurn: (prompt, onEvent, attachments) => run(onEvent, prompt, attachments, false),
       runCommand(text, onEvent) {
         if (!verified.commands) return undefined;

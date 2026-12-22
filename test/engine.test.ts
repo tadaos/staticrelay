@@ -2119,7 +2119,11 @@ describe('forking an agent', () => {
     expect(engine.agentRecord('x1')).toMatchObject({ adapter: 'other', contextFrom: { agent: 'a' } });
     const running = engine.ask(USER, 'a', 'hang').catch(() => 'stopped');
     await tick();
-    expect(() => engine.forkAgent('a', { name: 'b' })).toThrow(/middle of a turn/);
+    // In the middle of a turn it is no longer refused either (0.19): the copy is the transcript, never the CLI's.
+    engine.forkAgent('a', { name: 'mid' });
+    expect(engine.agentRecord('mid')).toMatchObject({ contextFrom: { agent: 'a' } });
+    expect(engine.agentRecord('mid')).not.toHaveProperty('forkFrom');
+    engine.removeAgent('mid');
     engine.interrupt('a');
     await running;
     // The name of a removed agent is that agent's: restore it instead.
@@ -2133,7 +2137,7 @@ describe('forking an agent', () => {
     engine.forkAgent('plain', { name: 'c' });
     expect(engine.agentRecord('c')).toMatchObject({ adapter: 'plain', contextFrom: { agent: 'plain' } });
     expect(engine.agentRecord('c')).not.toHaveProperty('forkFrom');
-    expect(engine.snapshot().agents.map((agent) => agent.name)).toEqual(['a', 'x1', 'old', 'plain', 'c']);
+    expect(engine.snapshot().agents.map((agent) => agent.name)).toEqual(['a', 'x1', 'mid', 'old', 'plain', 'c']);
     await engine.stop();
   });
 
@@ -3255,7 +3259,7 @@ describe('delegation: tasks, children and wake-ups (task 15)', () => {
       'name must have at most 64 characters',
       'role must have at most 2000 characters',
       'task must be a non-empty string',
-      'name, role and model describe a helper to create; leave them out when you name an agent',
+      'name, role, model and adapter describe a helper to create; leave them out when you name an agent',
       'the user takes no tasks; use send to tell them something',
       'you cannot message yourself',
       expect.stringMatching(/^unknown agent "nobody"/),

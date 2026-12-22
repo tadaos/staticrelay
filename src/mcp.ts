@@ -2,6 +2,7 @@ import type {
   AdapterCapabilities,
   AdapterEvent,
   AgentStatus,
+  ChildRules,
   McpServer,
   McpServerState,
   McpValue,
@@ -37,8 +38,11 @@ const HEADER = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const TOOL_NAME = /^[A-Za-z0-9_.-]+$/;
 
 /**
- * The tools of the engine's own server (`src/bridge.ts`), which no entry of
- * `tools.deny` may name or cover. A test keeps the list in step with the bridge.
+ * The tools of the engine's own server (`src/bridge.ts`). An entry of
+ * `tools.deny` may name one of them (`mcp:<engine's server>:<tool>`): the
+ * engine itself then keeps it from the agent. No entry may cover them
+ * otherwise (the whole server, a wildcard). A test keeps the list in step with
+ * the bridge.
  */
 export const ENGINE_TOOLS: readonly string[] = [
   'list_agents',
@@ -219,24 +223,117 @@ export function coversEngine(name: string, reserved: string): boolean {
   return base === server || base.startsWith(`${server}__`);
 }
 
-function checkDeny(value: unknown, reserved: string, declared: readonly string[]): void {
-  const entries = texts(value, 'tools.deny', MAX_DENIED, { lines: false });
+/**
+ * The tool of the engine's own server (`reserved`) that an entry names exactly,
+ * as `mcp:<server>:<tool>` or `mcp__<server>__<tool>`: one the engine keeps
+ * from the agent itself. Undefined for any other entry. Never throws.
+ */
+export function engineTool(entry: string, reserved: string): string | undefined {
+  if (typeof entry !== 'string' || /[()*?]/.test(entry)) return undefined;
+  let target: McpTarget | undefined;
+  try {
+    target = mcpTarget(entry);
+  } catch {
+    return undefined;
+  }
+  // The server's name as it is: a name that differs in case is refused where the entry is checked.
+  if (!target || target.server !== reserved || target.tool === undefined) return undefined;
+  return ENGINE_TOOLS.includes(target.tool) ? target.tool : undefined;
+}
+
+/**
+ * The entries of a `tools.deny` apart: the tools of the engine's own server
+ * they name (which the engine keeps from the agent), and the rest, which goes
+ * to the CLI.
+ */
+export function splitDeny(deny: readonly string[] | undefined, reserved: string): { engine: string[]; cli: string[] } {
+  const engine: string[] = [];
+  const cli: string[] = [];
+  for (const entry of deny ?? []) {
+    const tool = engineTool(entry, reserved);
+    if (tool === undefined) cli.push(entry);
+    else if (!engine.includes(tool)) engine.push(tool);
+  }
+  return { engine, cli };
+}
+
+function checkDeny(value: unknown, reserved: string, declared: readonly string[], what = 'tools.deny'): string[] {
+  const entries = texts(value, what, MAX_DENIED, { lines: false });
   for (const name of entries) {
-    if (name.length > MAX_TOOL) throw new Error(`an entry of tools.deny must have at most ${MAX_TOOL} characters`);
+    if (name.length > MAX_TOOL) throw new Error(`an entry of ${what} must have at most ${MAX_TOOL} characters`);
+    // One tool of the engine's own server, named exactly: the engine keeps it from the agent, whatever its CLI does.
+    if (engineTool(name, reserved) !== undefined) continue;
     const target = mcpTarget(name, declared);
     // Checked on what goes to the CLI: the name an entry turns into, never the entry as written.
     if (coversEngine(target ? nativeName(target) : name, reserved)) {
-      throw new Error(`tools.deny has ${JSON.stringify(name)}: the tools of the engine's own MCP server cannot be turned off`);
+      throw new Error(
+        `${what} has ${JSON.stringify(name)}: of the engine's own MCP server only single tools can be turned off, each by its name (mcp:${reserved}:<tool>, one of ${ENGINE_TOOLS.join(', ')})`,
+      );
     }
     // A CLI's own name, never one that reads as an option of its command line.
-    if (!target && !/^[A-Za-z]/.test(name)) throw new Error(`tools.deny has ${JSON.stringify(name)}; a tool's name starts with a letter`);
+    if (!target && !/^[A-Za-z]/.test(name)) throw new Error(`${what} has ${JSON.stringify(name)}; a tool's name starts with a letter`);
+  }
+  return entries;
+}
+
+/** Most kinds of adapter an agent may create children on, besides its own. */
+const MAX_CHILD_ADAPTERS = 16;
+const ADAPTER_NAME = /^[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * Throws, saying why, when the rules an agent gives for the agents it creates
+ * are not well formed, or name tools its adapter cannot turn off.
+ */
+export function checkChildRules(
+  rules: unknown,
+  settings: McpSettings,
+  capabilities: AdapterCapabilities | undefined,
+  reserved: string,
+): void {
+  const given = object(rules, 'children');
+  onlyKeys(given, ['mcpServers', 'deny', 'adapters'], 'children');
+  if (given.mcpServers !== undefined && typeof given.mcpServers !== 'boolean') {
+    throw new Error(`children.mcpServers must be true or false, not ${kind(given.mcpServers)}`);
+  }
+  if (given.deny !== undefined) {
+    const servers = settings.mcpServers && typeof settings.mcpServers === 'object' ? Object.keys(settings.mcpServers) : [];
+    const deny = checkDeny(given.deny, reserved, servers, 'children.deny');
+    if (splitDeny(deny, reserved).cli.length > 0 && !capabilities?.toolDeny) {
+      throw new Error('this adapter cannot turn tools off (children.deny); only tools of the engine\'s own MCP server can be named');
+    }
+  }
+  if (given.adapters !== undefined) {
+    const adapters = texts(given.adapters, 'children.adapters', MAX_CHILD_ADAPTERS, { lines: false });
+    for (const name of adapters) {
+      if (!ADAPTER_NAME.test(name) || FORBIDDEN.has(name)) throw new Error(`children.adapters has an invalid adapter name ${JSON.stringify(name)}`);
+    }
   }
 }
 
 /**
+ * The MCP part of what a child of an agent runs with: the agent's own
+ * (`above`), changed by the rules it gives for its children. Without its
+ * servers, the entries that turn off tools of those servers stay: a server of
+ * the same name may still reach the child (one the user configured in the
+ * CLI), and what the parent does without, the child does without. A CLI that
+ * cannot turn off a tool of a server it was not given refuses such a child.
+ */
+export function childMcp(above: McpSettings, rules: ChildRules | undefined): McpSettings {
+  const out: McpSettings = {
+    ...(above.mcpServers !== undefined ? { mcpServers: above.mcpServers } : {}),
+    ...(above.userMcp !== undefined ? { userMcp: above.userMcp } : {}),
+    ...(above.tools !== undefined ? { tools: above.tools } : {}),
+  };
+  if (!rules) return out;
+  if (rules.mcpServers === false) delete out.mcpServers;
+  if (rules.deny?.length) out.tools = { ...above.tools, deny: [...new Set([...(above.tools?.deny ?? []), ...rules.deny])] };
+  return out;
+}
+
+/**
  * Throws, saying why, when what an agent says of MCP is not well formed, names
- * the engine's own server (`reserved`) or its tools, or asks for what the
- * adapter does not declare (`capabilities`).
+ * the engine's own server (`reserved`) or covers its tools otherwise than one
+ * by one, or asks for what the adapter does not declare (`capabilities`).
  */
 export function checkMcp(settings: McpSettings, capabilities: AdapterCapabilities | undefined, reserved: string): void {
   const { mcpServers, userMcp, tools } = settings;
@@ -260,8 +357,9 @@ export function checkMcp(settings: McpSettings, capabilities: AdapterCapabilitie
     const given = object(tools, 'tools');
     onlyKeys(given, ['deny'], 'tools');
     if (given.deny !== undefined) {
-      checkDeny(given.deny, reserved, mcpServers && typeof mcpServers === 'object' ? Object.keys(mcpServers) : []);
-      if ((given.deny as string[]).length > 0 && !capabilities?.toolDeny) throw new Error('this adapter cannot turn tools off (tools.deny)');
+      const deny = checkDeny(given.deny, reserved, mcpServers && typeof mcpServers === 'object' ? Object.keys(mcpServers) : []);
+      // The engine keeps its own tools from the agent by itself: only what goes to the CLI needs the CLI to do it.
+      if (splitDeny(deny, reserved).cli.length > 0 && !capabilities?.toolDeny) throw new Error('this adapter cannot turn tools off (tools.deny)');
     }
   }
 }

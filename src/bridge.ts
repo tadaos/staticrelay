@@ -14,12 +14,16 @@ export interface DelegateRequest {
   name?: string;
   role?: string;
   model?: string;
+  /** Of the child: the name of another adapter the host has, to run it on instead of the caller's CLI. */
+  adapter?: string;
   /** A JSON Schema the result must fit: the task's turn hands it with `submit_output`. */
   outputSchema?: unknown;
 }
 
 /** What one session of an agent can do through the bridge. */
 export interface BridgeCaller {
+  /** The tools of this server the caller does without: they are not listed, and a call to one is refused. */
+  denied(): string[];
   peers(): Array<{ name: string; role: string; busy: boolean }>;
   ask(agent: string, message: string): Promise<string>;
   send(agent: string, message: string): void;
@@ -73,7 +77,16 @@ const text = (value: string, isError = false) => ({
 
 /** The tools one session of an agent sees. The caller is fixed by the URL, not by the model. */
 function serverFor(caller: BridgeCaller): McpServer {
-  const server = new McpServer({ name: 'relay', version: '0.1.0' });
+  const made = new McpServer({ name: 'relay', version: '0.1.0' });
+  // Read once per request (a server is made for each): what the agent does without is not there to list or call.
+  const denied = new Set(caller.denied());
+  const server = {
+    registerTool: ((name: string, ...rest: unknown[]) => {
+      const tool = (made.registerTool as (...args: unknown[]) => { remove(): void })(name, ...rest);
+      if (denied.has(name)) tool.remove();
+      return tool;
+    }) as typeof made.registerTool,
+  };
   // Strict: an argument a tool does not know is refused, never dropped (an agent must not believe it was taken).
   const target = z
     .object({
@@ -158,6 +171,10 @@ function serverFor(caller: BridgeCaller): McpServer {
           name: z.string().optional().describe('Name of the helper to create'),
           role: z.string().optional().describe('Role of the helper to create'),
           model: z.string().optional().describe('Model of the helper to create; default yours'),
+          adapter: z
+            .string()
+            .optional()
+            .describe('Another CLI to run the helper on, by the name your instructions give; only when they say you may. Then give no model unless you know one of that CLI'),
           // Taken as it came: the engine checks it whole (a record type here would drop keys such as "__proto__").
           outputSchema: z
             .unknown()
@@ -297,7 +314,7 @@ function serverFor(caller: BridgeCaller): McpServer {
     },
   );
 
-  return server;
+  return made;
 }
 
 /**

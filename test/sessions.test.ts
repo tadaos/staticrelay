@@ -333,9 +333,15 @@ test('an updated agent keeps its conversation and runs with the new settings', a
   const pid = await engine.ask(USER, 'a', 'pid');
   const hanging = engine.ask(USER, 'a', 'hang').catch(() => 'stopped');
   await waitFor(() => engine.snapshot().agents[0]!.busy);
-  expect(engine.updateAgent('a', { model: 'big' })).toBe(false);
+  // In the middle of a turn the change waits for its end (0.19), whatever way the turn ends.
+  expect(engine.updateAgent('a', { model: 'bigger' })).toBe(true);
+  expect(engine.snapshot().agents[0]).toMatchObject({ busy: true, pendingUpdate: { model: 'bigger' } });
+  expect(engine.snapshot().agents[0]!.model).toBeUndefined();
   engine.interrupt('a');
   await hanging;
+  await engine.idle();
+  expect(engine.snapshot().agents[0]).toMatchObject({ model: 'bigger' });
+  expect(engine.snapshot().agents[0]).not.toHaveProperty('pendingUpdate');
 
   expect(engine.updateAgent('a', { model: 'big', options: { effort: 'high', isolated: true } })).toBe(true);
   expect(engine.updateAgent('a', { options: { isolated: null } })).toBe(true);

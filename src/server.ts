@@ -156,6 +156,8 @@ export const COMMAND_PERMISSIONS: { readonly [K in Command['type']]: Requirement
   'message.edit': 'owner',
   'message.cancel': 'owner',
   'message.move': 'owner',
+  'message.hold': 'owner',
+  'message.release': 'owner',
   'request.resolve': 'respond',
   'request.answer': 'respond',
   'request.secret': 'owner',
@@ -469,7 +471,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
   const run = (command: Command): CommandResult | Promise<CommandResult> => {
     switch (command.type) {
       case 'message.send': {
-        const { to, text: body, kind, mode, attachments, outputSchema } = command;
+        const { to, text: body, kind, mode, attachments, outputSchema, origin } = command;
         // Every field of its type before the engine classifies the text or stores anything.
         text(to, 'to');
         if (typeof body !== 'string') throw new Refusal('bad_request', 'text must be a string');
@@ -487,6 +489,7 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
             mode,
             ...(attachments !== undefined ? { attachments } : {}),
             ...(outputSchema !== undefined ? { outputSchema } : {}),
+            ...(origin !== undefined ? { origin: text(origin, 'origin') } : {}),
           })
           .then(({ message, delivery }) => ({ type: command.type, messageId: message.id, delivery }));
       }
@@ -527,6 +530,12 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
       case 'message.move':
         if (!engine.moveMessage(command.messageId, command.before ?? null)) throw notQueued(command.messageId);
         return { type: command.type };
+      case 'message.hold':
+        if (!engine.holdMessage(command.messageId)) throw notQueued(command.messageId);
+        return { type: command.type };
+      case 'message.release':
+        if (!engine.releaseMessage(command.messageId)) throw notQueued(command.messageId);
+        return { type: command.type };
       case 'agent.resume':
         if (!engine.resume(command.name)) throw new Refusal('rejected', `unknown agent ${shown(command.name)}`);
         return { type: command.type };
@@ -558,7 +567,11 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
         const task = engine.delegate(
           text(command.to, 'to'),
           text(command.text, 'text'),
-          command.outputSchema !== undefined ? { outputSchema: command.outputSchema } : {},
+          {
+            ...(command.outputSchema !== undefined ? { outputSchema: command.outputSchema } : {}),
+            ...(command.from !== undefined ? { from: text(command.from, 'from') } : {}),
+            ...(command.origin !== undefined ? { origin: text(command.origin, 'origin') } : {}),
+          },
         );
         return { type: command.type, taskId: task.id, messageId: task.messageId };
       }
@@ -687,9 +700,10 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
           made = make();
         }
         if (!engine.updateAgent(name, { ...changes, ...(made ? { adapter: made } : {}) })) {
-          throw new Refusal('rejected', `${shown(name)} is unknown or in the middle of a turn`);
+          throw new Refusal('rejected', `${shown(name)} is unknown, or in the middle of a turn (its adapter changes only between turns)`);
         }
-        return { type };
+        // Kept for the end of the turn it is running, not in effect yet.
+        return engine.agentRecord(name)?.pendingUpdate !== undefined ? { type, deferred: true } : { type };
       }
       case 'session.reset':
         if (!engine.resetSession(command.agent)) {

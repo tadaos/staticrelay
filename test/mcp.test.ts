@@ -153,12 +153,12 @@ describe('the settings an agent gives are checked at every door', () => {
     ['tools with allow', { tools: { allow: ['x'] } as unknown as { deny: string[] } }, /tools has an unknown field "allow"/],
     ['deny not a list', { tools: { deny: 'Bash' as unknown as string[] } }, /tools\.deny must be a list/],
     ['deny of numbers', { tools: { deny: [3] as unknown as string[] } }, /must be a string, not number/],
-    ['the engine server', { tools: { deny: ['mcp:relay'] } }, /engine's own MCP server cannot be turned off/],
-    ['an engine tool', { tools: { deny: ['mcp:relay:ask'] } }, /engine's own MCP server cannot be turned off/],
-    ['an engine tool in capitals', { tools: { deny: ['mcp:Relay:send'] } }, /engine's own MCP server cannot be turned off/],
-    ["an engine tool by the CLI's name", { tools: { deny: ['mcp__relay__ask'] } }, /engine's own MCP server cannot be turned off/],
-    ["the engine server by the CLI's name", { tools: { deny: ['mcp__relay'] } }, /engine's own MCP server cannot be turned off/],
-    ["an engine tool by the CLI's name, with a rule", { tools: { deny: ['mcp__relay__ask(x)'] } }, /engine's own MCP server cannot be turned off/],
+    // A single tool of the engine, by its exact name, is taken (test/relay019.test.ts): anything wider is not.
+    ['the engine server', { tools: { deny: ['mcp:relay'] } }, /engine's own MCP server only single tools can be turned off/],
+    ['a tool the engine has not', { tools: { deny: ['mcp:relay:nothing'] } }, /engine's own MCP server only single tools can be turned off/],
+    ['an engine tool in capitals', { tools: { deny: ['mcp:Relay:send'] } }, /engine's own MCP server only single tools can be turned off/],
+    ["the engine server by the CLI's name", { tools: { deny: ['mcp__relay'] } }, /engine's own MCP server only single tools can be turned off/],
+    ["an engine tool by the CLI's name, with a rule", { tools: { deny: ['mcp__relay__ask(x)'] } }, /engine's own MCP server only single tools can be turned off/],
     ['an option for a tool', { tools: { deny: ['--dangerously-skip-permissions'] } }, /starts with a letter/],
     ['three parts', { tools: { deny: ['mcp:a:b:c'] } }, /write mcp:<server> or mcp:<server>:<tool>/],
     ['an empty server', { tools: { deny: ['mcp:'] } }, /write mcp:<server>/],
@@ -567,7 +567,7 @@ describe('claude', () => {
     for (const entry of ['*', 'mcp__*', 'mcp__rel*', 'Bash(', 'a b']) {
       expect(() => engine.addAgent({ name: 'a', adapter: claude(), tools: { deny: [entry] } })).toThrow(/tools\.deny has/);
     }
-    for (const entry of ['mcp__relay__ask', 'mcp__relay', 'mcp:relay', 'mcp:relay:list_agents', 'mcp:RELAY:delegate']) {
+    for (const entry of ['mcp__relay', 'mcp:relay', 'mcp:RELAY:delegate', 'mcp__relay__ask(x)']) {
       expect(() => engine.addAgent({ name: 'a', adapter: claude(), tools: { deny: [entry] } })).toThrow(/engine's own MCP server/);
     }
   });
@@ -683,9 +683,11 @@ describe('codex', () => {
     expect(() => engine.addAgent({ name: 'a', adapter: codex(), mcpServers: { word: WORD }, tools: { deny: ['mcp:other:x'] } })).toThrow(
       /only turn off tools of the agent's own MCP servers/,
     );
-    for (const entry of ['mcp:relay:ask', 'mcp__relay__ask', 'mcp:relay']) {
+    for (const entry of ['mcp:relay', 'mcp__relay', 'mcp:relay:nothing']) {
       expect(() => engine.addAgent({ name: 'a', adapter: codex(), tools: { deny: [entry] } })).toThrow(/engine's own MCP server/);
     }
+    // A single tool of the engine is the engine's to keep from the agent: Codex hears nothing of it.
+    engine.addAgent({ name: 'without', adapter: codex(), tools: { deny: ['mcp:relay:ask', 'mcp__relay__schedule_message'] } });
     engine.addAgent({ name: 'a', adapter: codex(), userMcp: true });
   });
 
@@ -874,7 +876,7 @@ describe('server', () => {
     });
     expect(record(engine)).toMatchObject({ tools: { deny: ['mcp:word'] } });
     expect(record(engine)).not.toHaveProperty('mcpServers');
-    expect(await command({ type: 'agent.update', name: 'a', tools: { deny: ['mcp:relay:ask'] } })).toMatchObject({
+    expect(await command({ type: 'agent.update', name: 'a', tools: { deny: ['mcp:relay'] } })).toMatchObject({
       error: { code: 'rejected', message: expect.stringMatching(/engine's own MCP server/) },
     });
   });

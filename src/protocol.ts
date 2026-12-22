@@ -16,6 +16,7 @@ import type {
   AgentWorkspace,
   ApprovalDecision,
   Attachment,
+  ChildRules,
   ClientPermission,
   Delivery,
   DeliveryMode,
@@ -70,6 +71,7 @@ export type {
   McpServerState,
   McpValue,
   ToolRules,
+  ChildRules,
   RunMode,
   FailureKind,
   MessageKind,
@@ -137,8 +139,14 @@ export interface AgentDefinition {
   mcpServers?: Record<string, McpServer>;
   /** False: the MCP servers the user configured in the CLI are left out (`capabilities.mcp.userMcp`). */
   userMcp?: boolean;
-  /** Tools it does without (`capabilities.toolDeny`). */
+  /**
+   * Tools it does without (`capabilities.toolDeny`). A tool of the engine's own
+   * server (`mcp:relay:<tool>`) can be named whatever the adapter declares: the
+   * engine keeps it from the agent itself.
+   */
   tools?: ToolRules;
+  /** Rules for the agents it creates with `delegate`: see `ChildRules`. */
+  children?: ChildRules;
   options?: Record<string, unknown>;
 }
 
@@ -155,6 +163,10 @@ export type Command =
    * a value that fits it to `submit_output`; it lands in `TurnRecord.output`,
    * and the turn fails as `output` without one. Such a message always waits in
    * the queue and cannot be a command; an unsupported schema is `rejected`.
+   * `origin`: the message is not the user's; the client passes it on for
+   * something of its own (a terminal, a card), which it calls this (one line,
+   * at most 100 characters). The agent is told so (`from=external`), and the
+   * text never runs as a command.
    */
   | {
       type: 'message.send';
@@ -164,6 +176,7 @@ export type Command =
       mode?: DeliveryMode;
       attachments?: string[];
       outputSchema?: JsonSchema;
+      origin?: string;
     }
   /**
    * Keeps a file for messages to attach (`message.send`): `data` is its content
@@ -178,6 +191,14 @@ export type Command =
   | { type: 'attachment.read'; id: string }
   /** Changes the text of a queued message of the user. */
   | { type: 'message.edit'; messageId: number; text: string }
+  /**
+   * Keeps a queued message of the user where it is (`MessageRecord.held`) while
+   * the user edits it: its turn does not start, nor that of the messages behind
+   * it, until `message.release`. `already_settled` when it is no longer queued.
+   */
+  | { type: 'message.hold'; messageId: number }
+  /** Lets a message kept with `message.hold` start in its turn. */
+  | { type: 'message.release'; messageId: number }
   /** Takes a queued message out of the queue; an agent that asked it is told so. */
   | { type: 'message.cancel'; messageId: number }
   /** Moves a queued message just ahead of `before`, in the same queue, or to the end with `null`. */
@@ -206,8 +227,13 @@ export type Command =
    * whose answer is the task's result. Also lets a held agent go on. With
    * `outputSchema`, as in `message.send`: the task ends with the value its turn
    * handed to `submit_output` in `TaskRecord.output`, or fails as `output`.
+   * `from`: an agent of the engine the client starts the task for. The task is
+   * that agent's (`TaskRecord.from`, the header `to` reads), and its result
+   * wakes it as a `task_result` message, as one it delegated itself; its peers
+   * are not looked at. `origin`, instead: as in `message.send`, for a task that
+   * comes from something outside the engine. Not both.
    */
-  | { type: 'task.start'; to: string; text: string; outputSchema?: JsonSchema }
+  | { type: 'task.start'; to: string; text: string; outputSchema?: JsonSchema; from?: string; origin?: string }
   /**
    * Stops a task: taken out of the queue, or its turn interrupted along with
    * what that turn delegated. The answer comes once it ended, with the task as
@@ -223,7 +249,10 @@ export type Command =
   /**
    * Changes how an agent runs from its next turn on, keeping its conversation.
    * Only the fields given change; `null` clears one. `options` is merged key by
-   * key, a `null` value removing the key. Refused in the middle of a turn.
+   * key, a `null` value removing the key. In the middle of a turn the change is
+   * checked and kept (`AgentRecord.pendingUpdate`; the answer says `deferred`)
+   * and holds from the end of that turn, before the next message of the queue
+   * starts; the running turn is not stopped. Only `adapter` is refused then.
    */
   | {
       type: 'agent.update';
@@ -239,6 +268,8 @@ export type Command =
       userMcp?: boolean | null;
       /** Replaced whole; `null` clears it. */
       tools?: ToolRules | null;
+      /** Replaced whole; `null` clears it. */
+      children?: ChildRules | null;
       /**
        * Name of an adapter the server knows: the agent runs on that CLI from its
        * next turn on, in a new conversation that gets the transcript of the one
@@ -260,8 +291,11 @@ export type Command =
    * the adapter included) with the current conversation of `from`: a copy the
    * CLI makes on its first turn when the adapter is of the same kind and
    * declares `fork`; else a new conversation that gets its transcript
-   * (`contextFrom`). Refused when `from` has no conversation or is in the middle
-   * of a turn, or the name is in use or belongs to an agent the engine knows.
+   * (`contextFrom`). In the middle of a turn of `from` the new agent always gets
+   * the transcript, with what that turn said and did so far, and `from` goes on
+   * undisturbed: a way to ask about its work without a word reaching its
+   * conversation. Refused when `from` has no conversation, or the name is in use
+   * or belongs to an agent the engine knows.
    */
   | { type: 'agent.fork'; from: string; agent: Partial<Omit<AgentDefinition, 'name'>> & { name: string } }
   /**
@@ -472,6 +506,8 @@ export type CommandResult =
   | { type: 'turn.interrupt'; interrupted: number }
   | { type: 'task.start'; taskId: number; messageId: number }
   | { type: 'task.cancel'; task: TaskRecord }
+  /** `deferred`: the agent is in the middle of a turn, and the change holds from its end. */
+  | { type: 'agent.update'; deferred?: true }
   | { type: 'attachment.add'; attachment: Attachment }
   | { type: 'attachment.read'; attachment: Attachment; data: string }
   | { type: 'schedule.add' | 'schedule.update' | 'schedule.remove' | 'schedule.run'; schedule: ScheduleRecord }
@@ -489,6 +525,7 @@ export type CommandResult =
         | 'turn.interrupt'
         | 'task.start'
         | 'task.cancel'
+        | 'agent.update'
         | 'attachment.add'
         | 'attachment.read'
         | 'schedule.add'

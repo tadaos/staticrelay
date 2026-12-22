@@ -1521,6 +1521,7 @@ export class CodexAdapter implements AgentAdapter {
         return alive && child.running;
       },
       exited: child.exited,
+      pid: child.pid,
       runTurn(prompt, onEvent, attachments) {
         const params = (threadId: string) => {
           // The mode stays with the thread until a turn says another: state both, every turn.

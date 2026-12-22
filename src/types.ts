@@ -49,10 +49,36 @@ export type ResolvedMcpServer =
 /**
  * Tools an agent does without. Each entry of `deny` is a tool's name as its CLI
  * names it, `mcp:<server>` for every tool of a server, or `mcp:<server>:<tool>`.
- * The engine's own tools are never among them.
+ * A tool of the engine's own server goes by its name only, one per entry
+ * (`mcp:relay:schedule_message`): the engine itself then does not offer it to
+ * the agent and refuses its call, whatever the CLI does, and whatever
+ * `capabilities.toolDeny` says. The server whole, or a wildcard that covers
+ * it, is refused.
  */
 export interface ToolRules {
   deny?: string[];
+}
+
+/**
+ * What the agents an agent creates with `delegate` run with, where that is not
+ * simply what it runs with. Only an agent nobody created has rules: they hold
+ * for its children at every level.
+ */
+export interface ChildRules {
+  /**
+   * False: they get none of its MCP servers (`mcpServers`): neither their
+   * sessions nor their records have what those carry (a credential in a
+   * server's `env` or `headers`). Default true. Not a sandbox: a child runs as
+   * the same user of the system as its parent.
+   */
+  mcpServers?: boolean;
+  /** Tools they do without, besides those it does without itself; entries as in `ToolRules.deny`. */
+  deny?: string[];
+  /**
+   * Names of adapters the host knows, besides its own kind, that it may create
+   * children on (`delegate` with `adapter`). Default none: only its own CLI.
+   */
+  adapters?: string[];
 }
 
 /** An MCP server of an agent's session, as its CLI last said. */
@@ -344,6 +370,12 @@ export interface AgentSession {
    * `interruptGraceMs` passed. Absent: nothing to wait for.
    */
   readonly exited?: Promise<void>;
+  /**
+   * The id of the session's process in the operating system, when it has one:
+   * the root of its tree (a CLI may run under a launcher, and starts processes
+   * of its own). Read once, as the session opens.
+   */
+  readonly pid?: number;
   /**
    * One prompt in, one final answer out. Resolves, never rejects, on agent failure.
    * `attachments` go in the message itself, as the adapter declared it takes them
@@ -656,6 +688,8 @@ export interface AgentSpec {
   userMcp?: boolean;
   /** Tools it does without. */
   tools?: ToolRules;
+  /** Rules for the agents it creates with `delegate`; not for an agent that was itself created so. */
+  children?: ChildRules;
   options?: Record<string, unknown>;
 }
 
@@ -759,8 +793,10 @@ export interface ScheduleRecord {
  * How a message of the user is handed to its receiver:
  * - queue: waits for the turns before it (default).
  * - steer: goes into the turn that is running, for the agent to read before it
- *   ends; falls back to `queue` when that cannot be done.
- * - auto: the same as `steer`: into the running turn when possible, else queued.
+ *   ends. When that cannot be done (the agent waits for an answer to a request,
+ *   the text is a command of its CLI, the CLI refuses it), it waits ahead of
+ *   the messages that wait their turn, after the others sent so: next to run.
+ * - auto: into the running turn when possible, else queued last, as `queue`.
  * - interrupt: stops the running turn and goes first in the queue.
  */
 export type DeliveryMode = 'queue' | 'steer' | 'auto' | 'interrupt';
@@ -906,6 +942,8 @@ export interface AgentRecord {
   userMcp?: boolean;
   /** Tools it does without. */
   tools?: ToolRules;
+  /** Rules for the agents it creates with `delegate` (see `ChildRules`); absent for one created so. */
+  children?: ChildRules;
   /** Agents it may contact; absent means everyone. */
   peers?: string[];
   /** Conversation the next turn continues. */
@@ -925,8 +963,32 @@ export interface AgentRecord {
   contextFrom?: ContextRef;
   /** A turn is running. */
   busy: boolean;
+  /**
+   * The process of its open session, as the operating system knows it: the root
+   * of a tree (the CLI may be a child of it, and has children of its own).
+   * Absent while no session is open, and for an adapter without a process.
+   */
+  pid?: number;
   /** What the agent last reported about itself. */
   status?: AgentStatus;
+  /**
+   * What `agent.update` asked while a turn of it ran: each field named here
+   * will have this value (whole, as the record's own field; `null`: cleared)
+   * once that turn ends, before the next message of its queue starts. Absent
+   * when nothing waits.
+   */
+  pendingUpdate?: {
+    model?: string | null;
+    role?: string | null;
+    options?: Record<string, unknown> | null;
+    mode?: RunMode | null;
+    interaction?: InteractionMode | null;
+    autoCompact?: number | null;
+    mcpServers?: Record<string, McpServer> | null;
+    userMcp?: boolean | null;
+    tools?: ToolRules | null;
+    children?: ChildRules | null;
+  };
   /** Taken out of the engine; kept for the history that mentions it. */
   removed?: boolean;
   /** Stopped with `hold`: its queue waits until the user resumes it or sends it a message. */
@@ -966,6 +1028,18 @@ export interface MessageRecord {
   /** Went into turn `turn` while it was running. */
   steered?: boolean;
   /**
+   * Queued and kept where it is (`message.hold`): the queue does not go past
+   * it until `message.release`. Gone once it starts, is cancelled or dropped.
+   */
+  held?: true;
+  /**
+   * The host sent it for something that is not the user (a terminal, a card of
+   * its own), which it calls this. `from` is then `user` only for the record:
+   * the agent's header says `from=external` and this label, and the text never
+   * runs as a command of the agent's CLI.
+   */
+  origin?: string;
+  /**
    * A message of the user, or a task, that asks for structured output: the
    * agent hands a JSON value that fits this schema to the `submit_output` tool,
    * and the turn keeps it in `TurnRecord.output` (a task too, in
@@ -1002,8 +1076,10 @@ export interface MessageRecord {
  */
 export interface TaskRecord {
   id: number;
-  /** Who delegated it: an agent, or `user`. */
+  /** Who delegated it: an agent (by itself, or through the host: `task.start { from }`), or `user`. */
   from: string;
+  /** Of a task of `user`: what the host said it comes from, when not the user (`MessageRecord.origin`). */
+  origin?: string;
   /** Who carries it out. */
   to: string;
   messageId: number;
@@ -1018,7 +1094,11 @@ export interface TaskRecord {
   endedAt?: number;
   /** The result reached `from`: the message that carries it started a turn of it, or went into one. */
   delivered: boolean;
-  /** The turn of `from` it was delegated in; absent when the user delegated it. */
+  /**
+   * The turn of `from` it was delegated in: stopping that turn with `tasks`
+   * cancels it. Absent when the user delegated it, or the host for an agent
+   * that had no turn running then.
+   */
   turn?: number;
   /** `to` was created for it, as a child of `from`. */
   child?: boolean;
@@ -1167,6 +1247,13 @@ export interface ContextRef {
   createdAt: number;
   /** The last turn (`TurnRecord.id`) of that conversation it takes in. */
   upTo: number;
+  /**
+   * Set when it was made while the agent ran a turn (`agent.fork` in the middle
+   * of one): that turn too, up to its item `item`, with what the agent had said
+   * and done until then and no answer. A message still on its way into that
+   * turn (the CLI has not said it read it) is not in it.
+   */
+  partial?: { turn: number; item: number };
 }
 
 /**

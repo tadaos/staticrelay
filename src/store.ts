@@ -368,6 +368,20 @@ export class Store {
     );
   }
 
+  /**
+   * What turn `turn` had said and done up to item `upTo` (its texts, tools,
+   * plans and the messages that went into it), the latest first: for a turn
+   * that had not ended when a copy of its conversation was asked. No index
+   * serves it: the items are read through, once per copy.
+   */
+  itemsUpTo(turn: number, upTo: number): Generator<ItemRecord> {
+    return this.rows<ItemRecord>(
+      `SELECT data FROM records WHERE type = 'item' AND json_extract(data, '$.turn') = ? AND CAST(id AS INTEGER) <= ? AND json_extract(data, '$.event.type') IN ('text', 'tool_use', 'plan', 'message') ORDER BY rowid DESC`,
+      turn,
+      upTo,
+    );
+  }
+
   /** The messages that went into turn `turn` while it ran and that have no item (no point where the agent took them in), the latest first. */
   unplacedOf(turn: number): Generator<MessageRecord> {
     return this.rows<MessageRecord>(

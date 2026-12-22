@@ -180,14 +180,17 @@ describe('claude: modes', () => {
       const asked = approvalAsked(event);
       if (asked) pending = asked.id;
     });
-    // An approval is pending: the turn is running, so the mode cannot change under it.
+    // An approval is pending: the turn is running, so the mode does not change under it. It is kept for the
+    // turn's end (0.19): the turn still asks, in the mode it began in, and is not stopped.
     const going = engine.ask(USER, 'a', 'go');
     await waitFor(() => pending !== undefined);
-    expect(engine.updateAgent('a', { mode: 'full-access' })).toBe(false);
+    expect(engine.updateAgent('a', { mode: 'full-access' })).toBe(true);
+    expect(record(engine)).toMatchObject({ mode: 'approval-required', busy: true, pendingUpdate: { mode: 'full-access' } });
     engine.resolveApproval(pending!, { type: 'accept' });
     expect(await going).toBe('ran');
-
-    expect(engine.updateAgent('a', { mode: 'full-access' })).toBe(true);
+    await engine.idle();
+    expect(record(engine)).not.toHaveProperty('pendingUpdate');
+    expect(record(engine).mode).toBe('full-access');
     // What was said of the old mode no longer holds.
     expect(record(engine).status).not.toHaveProperty('mode');
     const args = await argsOf(engine);
