@@ -42,6 +42,16 @@
 //               "bg working" and asks permission to run a command (the answer goes to --response-log),
 //               then lasts 300 ms. bg-<ms>-late: in that turn a late result of the turn before comes first
 //               (naming its message, with no origin), then it lasts 300 ms.
+//   sub-sync    calls a subagent and waits for it, as Claude Code 2.1.354 does: the call ("tool-sub"), a
+//               task_started that names it, the subagent's own lines (parent_tool_use_id: its prompt, a
+//               Bash call, its result, the text "PONG"), task_progress, task_notification, the call's
+//               result, and the answer "sub said PONG". No background list: the turn waits.
+//   sub-bg      starts two subagents in the background ("slow sleeper", a1, and "quick one", a2), each
+//               listed before its task_started, and answers "STARTED". Then, between turns, a1 reports
+//               progress and says "LATE" (a line of the subagent). A control request "stop_task" for a
+//               listed task ends it (task_updated killed, task_notification stopped, the list without it,
+//               success) and the CLI takes a turn of its own that says "stopped seen"; for any other id
+//               the answer is an error.
 //   bg-many     reports 100 background tasks, with long descriptions and one without an id
 //   mode        answers with its permission mode
 //   plan        proposes a plan with ExitPlanMode and asks to carry it out; allowed, it leaves
@@ -293,6 +303,24 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     const scopes = (decided.updatedPermissions ?? []).map((p) => p.destination).join(',');
     return answer(scopes ? `ran, allowed for ${scopes}` : 'ran');
   }
+  if (message.type === 'control_request' && message.request.subtype === 'stop_task') {
+    const id = message.request.task_id;
+    if (!agents.some((task) => task.task_id === id)) {
+      send({ type: 'control_response', response: { subtype: 'error', request_id: message.request_id, error: `No task found with ID: ${id}` } });
+      return;
+    }
+    agents = agents.filter((task) => task.task_id !== id);
+    selfTurn = true;
+    send({ type: 'system', subtype: 'task_updated', task_id: id, patch: { status: 'killed' }, session_id });
+    send({ type: 'system', subtype: 'task_notification', task_id: id, tool_use_id: 'tool-bg1', status: 'stopped', summary: 'slow sleeper', session_id });
+    send({ type: 'system', subtype: 'background_tasks_changed', tasks: agents, session_id });
+    send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response: {} } });
+    sub('tool-bg1', id, 'user', [{ type: 'text', text: '[Request interrupted by user for tool use]' }]);
+    assistant('msg-stopped', [{ type: 'text', text: 'stopped seen' }]);
+    send({ type: 'result', subtype: 'success', is_error: false, result: 'stopped seen', session_id, total_cost_usd: cost, usage, origin: { kind: 'task-notification' } });
+    selfTurn = false;
+    return;
+  }
   if (message.type === 'control_request' && message.request.subtype !== 'interrupt') {
     const response =
       message.request.subtype === 'initialize'
@@ -385,6 +413,12 @@ const contextDelay = Number(process.argv.find((arg) => arg.startsWith('--context
 
 /** The CLI is in a turn of its own, begun by a background task that ended. */
 let selfTurn = false;
+/** The tasks of "sub-bg" still running. */
+let agents = [];
+const agentTask = (task_id, description) => ({ task_id, run_id: `r-${task_id}`, task_type: 'local_agent', subagent_type: 'general-purpose', description, start_time: 1 });
+/** A line of a subagent: its call and its id go on it. */
+const sub = (call, agent_id, type, content, id) =>
+  send({ type, session_id, message: { ...(id ? { id, model: 'fake-model' } : { role: 'user' }), content }, parent_tool_use_id: call, agent_id });
 
 function turn(message) {
   const prompt = message.message.content[0].text;
@@ -477,6 +511,38 @@ function turn(message) {
   // The whole text of the turn, as the engine framed it.
   if (action === 'prompt') return answer(prompt);
   if (action === 'mode') return answer(permissionMode);
+  if (action === 'sub-sync') {
+    assistant('msg-call', [{ type: 'tool_use', id: 'tool-sub', name: 'Agent', input: { description: 'sync ping', prompt: 'say PONG', subagent_type: 'general-purpose' } }]);
+    send({ type: 'system', subtype: 'task_started', task_id: 'a1', tool_use_id: 'tool-sub', description: 'sync ping', is_backgrounded: false, task_type: 'local_agent', session_id });
+    sub('tool-sub', 'a1', 'user', [{ type: 'text', text: 'say PONG' }]);
+    send({ type: 'system', subtype: 'task_progress', task_id: 'a1', tool_use_id: 'tool-sub', description: 'Running Print hi', last_tool_name: 'Bash', session_id });
+    send({ type: 'stream_event', session_id, parent_tool_use_id: 'tool-sub', event: { type: 'message_start', message: { id: 'msg-sub-1' } } });
+    sub('tool-sub', 'a1', 'assistant', [{ type: 'tool_use', id: 'tool-sub-bash', name: 'Bash', input: { command: 'echo hi' } }], 'msg-sub-1');
+    send({ type: 'system', subtype: 'task_started', task_id: 'b9', owned_by_subagent: true, tool_use_id: 'tool-sub-bash', parent_task_id: 'a1', description: 'Print hi', task_type: 'local_bash', session_id });
+    send({ type: 'system', subtype: 'task_notification', task_id: 'b9', owned_by_subagent: true, tool_use_id: 'tool-sub-bash', status: 'completed', session_id });
+    sub('tool-sub', 'a1', 'user', [{ type: 'tool_result', tool_use_id: 'tool-sub-bash', content: 'hi', is_error: false }]);
+    sub('tool-sub', 'a1', 'assistant', [{ type: 'text', text: 'PONG' }], 'msg-sub-2');
+    send({ type: 'system', subtype: 'task_updated', task_id: 'a1', patch: { status: 'completed' }, session_id });
+    send({ type: 'system', subtype: 'task_notification', task_id: 'a1', tool_use_id: 'tool-sub', status: 'completed', summary: 'PONG', session_id });
+    send({ type: 'user', session_id, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool-sub', content: [{ type: 'text', text: 'PONG' }] }] } });
+    return answer('sub said PONG');
+  }
+  if (action === 'sub-bg') {
+    assistant('msg-calls', [{ type: 'tool_use', id: 'tool-bg1', name: 'Agent', input: { description: 'slow sleeper', prompt: 'sleep', run_in_background: true } }]);
+    agents = [agentTask('a1', 'slow sleeper')];
+    send({ type: 'system', subtype: 'background_tasks_changed', tasks: agents, session_id });
+    send({ type: 'system', subtype: 'task_started', task_id: 'a1', tool_use_id: 'tool-bg1', description: 'slow sleeper', is_backgrounded: true, task_type: 'local_agent', session_id });
+    send({ type: 'user', session_id, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool-bg1', content: 'Async agent launched successfully.' }] } });
+    assistant('msg-calls', [{ type: 'tool_use', id: 'tool-bg2', name: 'Agent', input: { description: 'quick one', prompt: 'quick', run_in_background: true } }]);
+    agents = [...agents, agentTask('a2', 'quick one')];
+    send({ type: 'system', subtype: 'background_tasks_changed', tasks: agents, session_id });
+    send({ type: 'system', subtype: 'task_started', task_id: 'a2', tool_use_id: 'tool-bg2', description: 'quick one', is_backgrounded: true, task_type: 'local_agent', session_id });
+    send({ type: 'user', session_id, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tool-bg2', content: 'Async agent launched successfully.' }] } });
+    answer('STARTED');
+    send({ type: 'system', subtype: 'task_progress', task_id: 'a1', tool_use_id: 'tool-bg1', description: 'Running Sleep for 45 seconds', session_id });
+    sub('tool-bg1', 'a1', 'assistant', [{ type: 'text', text: 'LATE' }], 'msg-late');
+    return;
+  }
   if (action === 'bg-many') {
     const tasks = Array.from({ length: 100 }, (_, i) => ({ task_id: `t${i}`, task_type: i % 2 ? 'local_agent' : 'local_bash', description: 'd'.repeat(500) }));
     send({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_type: 'local_bash' }, ...tasks], session_id });

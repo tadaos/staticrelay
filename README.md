@@ -12,7 +12,7 @@ Cada agente roda como um processo sem terminal, dirigido pelo protocolo do próp
 - **Qualquer interface se liga:** o servidor manda uma fotografia do estado e depois os eventos, com retomada por cursor.
 - **Projetos e worktrees:** pastas cadastradas, um checkout Git separado por agente, e os arquivos de cada turno guardados em refs ocultas, com diff e volta a um ponto.
 
-Versão 0.19.0. Testado só no Windows 11; os caminhos para Linux e macOS existem no código, mas nunca rodaram.
+Versão 0.20.0. Testado só no Windows 11; os caminhos para Linux e macOS existem no código, mas nunca rodaram.
 
 ## Requisitos
 
@@ -488,6 +488,8 @@ Um agente pode deixar um comando (ou um subagente) rodando depois que o turno ac
 - **Ociosidade.** Enquanto a lista não está vazia, o motor não fecha o processo por ociosidade: olha de novo a cada `idleCloseMs`, até `backgroundIdleMaxMs` (4 h) depois do fim do último turno, mesmo que a lista chegue depois do fim do turno e mesmo que o teto seja menor que `idleCloseMs`; passado isso, fecha. Com a lista vazia, fecha quando completar `idleCloseMs` desde o fim do turno.
 - **Fechar mata.** O processo é fechado com a árvore inteira: fechar a sessão por qualquer outro motivo (`agent.update`, troca ou reinício de conversa, remoção, `stop()`, o teto) mata o que rodava em segundo plano, e `status.background` volta a vazio, gravado (também na gravação da remoção e na parada). A abertura do estado limpa uma lista que uma queda deixou.
 - **Claude** (Claude Code 2.1.346) declara `background`: o CLI manda a lista inteira numa linha `system`/`background_tasks_changed` a cada mudança (`local_bash` vira `command`; um tipo com `agent`, `subagent`). Quando uma tarefa termina com o turno já fechado, o CLI começa sozinho um turno sobre ela (uma linha `task_notification`, uma `init` e um `result` com `origin.kind: "task-notification"`, que não responde a mensagem nenhuma). Esse turno não vira turno do motor: o adaptador o mantém fora dos turnos, uma mensagem que chega enquanto ele roda espera ele acabar antes de ir ao CLI (e uma interrupção nesse meio tempo encerra a mensagem sem que ela chegue ao CLI); enquanto ela espera, o que chega do CLI é desse trabalho, não do turno dela (o texto vai para o aviso, e um pedido de aprovação desse trabalho é recusado pelo próprio adaptador, porque não há turno do motor que o leve ao host); só o `result` de origem `task-notification` encerra a espera (um `result` atrasado de um turno anterior não); o custo dele não entra no turno seguinte, e o que o agente disse nele chega como aviso (`notice` de nível `warning`, código `background_turn`) no começo do turno seguinte. Um pedido de aprovação desse turno é recusado ("No turn is running").
+- **Subagentes do próprio CLI** (Claude Code 2.1.354). Cada item da lista leva `call`, o `id` do `tool_use` que o começou (o CLI diz isso numa linha `task_started`, que chega logo depois da lista; por isso a lista sai de novo com o campo), e `progress`, o que ele faz agora nas palavras do CLI (`task_progress`). O que um subagente diz e faz chega como item do turno com `parent`, o `id` da chamada: as chamadas de ferramenta dele, os resultados e o texto. Um adaptador que faz isso declara `subagentItems`. Sem `parent`, o item é do próprio agente; a resposta do turno nunca é o texto de um subagente, e uma cópia por transcrição deixa esses itens de fora. Isso só existe dentro de um turno do motor: o que um subagente em segundo plano faz depois que o turno acabou não vira item (fica o `progress`), e o resultado dele chega ao agente no turno que o CLI começa sozinho. Um subagente que o turno espera (`run_in_background: false`) não entra em `status.background`: é só a chamada, com os itens dele.
+- **Parar um só.** `engine.stopBackground(agente, id)` (`background.stop { agent, id }`) para um item da lista e deixa o resto e o turno rodando; só com a capacidade `backgroundStop` (no Claude, o pedido de controle `stop_task`). Devolve `true` quando o CLI aceitou: a lista seguinte vem sem ele, e o CLI avisa o agente, que trabalha nisso sozinho (o aviso `background_turn` no turno seguinte). `false` quando o item não está na lista, a sessão está fechada ou o CLI recusou. O `id` só vai ao CLI se o motor o tiver na lista.
 - **Codex** (0.175.0) não declara: o `app-server` não avisa o que roda em segundo plano (só tem uma lista experimental para consultar, `thread/backgroundTerminals/list`).
 
 ## Agendamentos
@@ -656,7 +658,7 @@ O `ask` rejeita com um `AgentFailure` que carrega os mesmos campos, e o texto di
 | `mode`, `interaction` | Os [modos](#modos) que estão valendo, quando o agente tem `mode` ou `interaction`. |
 | `context` | `usedTokens` e `maxTokens`: quanto da janela de contexto a conversa ocupa. |
 | `limits` | Uma entrada por franquia (`5h`, `7d`): `usedPercent` e `resetsAt`. |
-| `background` | O trabalho que o agente deixou rodando em segundo plano, enquanto o processo está aberto: `{ id, kind: "command" \| "subagent" \| "other", description? }`. Veja [Trabalho em segundo plano](#trabalho-em-segundo-plano). |
+| `background` | O trabalho que o agente deixou rodando em segundo plano, enquanto o processo está aberto: `{ id, kind: "command" \| "subagent" \| "other", description?, call?, progress? }` (`call` é o `id` do `tool_use` que o começou). Veja [Trabalho em segundo plano](#trabalho-em-segundo-plano). |
 | `modelKnown`, `effortKnown` | O que o [catálogo de modelos](#modelos) do CLI diz do `model` e do `options.effort` do agente. Postos pelo motor, não pelo agente. |
 | `mcp` | Os servidores MCP da sessão aberta e o estado de cada um (veja [Servidores MCP e ferramentas](#servidores-mcp-e-ferramentas)). Some quando a sessão fecha. |
 
@@ -887,7 +889,7 @@ O `event` de um registro `item` é um destes, na ordem em que o agente os produz
 | `text` | `text`, `id?` | Um bloco da resposta, inteiro. |
 | `reasoning` | `text`, `id?` | Um bloco do raciocínio do agente, inteiro. |
 | `plan` | `text`, `id?` | O plano que o agente propõe, em markdown (veja [Modos](#modos)). |
-| `tool_use` | `id`, `name`, `input`, `detail?` | Uma chamada de ferramenta, com a entrada crua do CLI. |
+| `tool_use` | `id`, `name`, `input`, `detail?`, `parent?` | Uma chamada de ferramenta, com a entrada crua do CLI. Com `parent` (também em `text`, `reasoning` e `tool_result`), foi um subagente do CLI que fez, e o valor é o `id` da chamada que o começou. |
 | `tool_result` | `id`, `isError`, `text`, `exitCode?` | O resultado da chamada de mesmo `id`. `exitCode` vem de um comando executado. |
 | `notice` | `level` (`info`, `warning`, `error`), `code?`, `text` | Algo que o CLI avisa fora da resposta. Códigos: `compaction` (a conversa foi compactada), `model_rerouted` (o provedor trocou o modelo) e `retrying` (o provedor falhou e o CLI está tentando de novo sozinho; o turno continua). |
 | `message` | `messageId`, `text` | Uma mensagem do usuário que entrou no turno em andamento, no ponto em que o agente a leu. O motor a grava quando o adaptador emite `steered`. |
@@ -949,6 +951,7 @@ O `diff` do Claude é montado das linhas trocadas (`-` as que saem, `+` as que e
 | `request.resolve { requestId, decision }` | Decide uma aprovação. |
 | `request.answer { requestId, answers }` | Responde uma pergunta; `answers: null` quando não vai responder. `answers: null` também recusa um pedido de segredo. |
 | `request.secret { requestId, value }` | Dá o valor de um pedido de segredo (até 64 KiB). O valor não é gravado nem devolvido; a lembrança do `commandId` guarda só o resultado, sem ele. |
+| `background.stop { agent, id }` | Para um item de `status.background` do agente e deixa o resto e o turno rodando. Só com a capacidade `backgroundStop`; `already_settled` quando o item não está mais na lista, a sessão fechou ou o CLI recusou. Veja [Trabalho em segundo plano](#trabalho-em-segundo-plano). |
 | `turn.interrupt { agent?, hold?, tasks? }` | Interrompe o turno de um agente, ou todos. Com `hold`, a fila do agente fica retida. Com `tasks`, cancela também as tarefas que o turno delegou, em cascata. |
 | `task.start { to, text, outputSchema?, from?, origin? }` | O usuário entrega uma tarefa a um agente. A resposta é `{ taskId, messageId }`; o resultado fica no registro `task`. Com `from` (um agente do motor), a tarefa é daquele agente e o resultado o acorda; com `origin`, ela vem de algo de fora que não é o usuário (veja [De quem é a mensagem](#de-quem-é-a-mensagem)). Com `outputSchema`, a saída estruturada também (`TaskRecord.output`; veja [Saída estruturada](#saída-estruturada)). |
 | `task.cancel { taskId }` | Para uma tarefa. A resposta chega quando ela terminou: `{ task }`, como terminou. |
@@ -1068,6 +1071,8 @@ Há um adaptador por CLI. Ele sobe o processo, traduz a saída para eventos comu
 | `attachments` | O que recebe na própria mensagem: `images` (os quatro tipos), `files` (tipos MIME de arquivos) e `steer` (também numa mensagem no meio do turno). O resto vai como caminho. Veja [Anexos](#anexos). | imagens, `application/pdf`, steer | imagens, steer | imagens, só com `verified.images` |
 | `mcp` | Servidores MCP do agente: `stdio`, `http`, e `userMcp` (deixa de fora os do usuário). Veja [Servidores MCP e ferramentas](#servidores-mcp-e-ferramentas). | `stdio`, `http`, `userMcp` | `stdio`, `http` | não |
 | `toolDeny` | Desliga ferramentas (`tools.deny`). | sim | sim (só de servidores do agente) | não |
+| `backgroundStop` | Para um item do trabalho em segundo plano (`background.stop`). | sim | não | não |
+| `subagentItems` | Marca com `parent` o que um subagente do CLI diz e faz. | sim | não | não |
 
 **Claude Code.** Um processo `claude -p` com entrada e saída em `stream-json`. Cada turno é uma mensagem escrita no stdin; a interrupção e os pedidos de permissão (`--permission-prompt-tool stdio`) passam pelo mesmo canal. Um processo novo continua a conversa com `--resume`. O adaptador sobe o CLI com `--include-partial-messages` (os pedaços de texto) e `--settings {"showThinkingSummaries":true}`, sem o qual o raciocínio chega vazio; um `--settings` seu em `extraArgs` vem depois e pode desfazer isso. Um bloco que uma interrupção cortou no meio (a CLI o manda marcado como `aborted`) não vira item; os pedaços dele ficam sem item, como os de qualquer bloco que o turno não terminou.
 
@@ -1237,7 +1242,7 @@ O Node 24 roda os `.ts` da fonte sem build; o `dist/` existe só para o pacote, 
 - ACP: uma notificação atrasada, sem id de mensagem nem de ferramenta, que chegue dentro do turno seguinte não tem como ser separada dele.
 - O que só existe na interface de terminal dos CLIs (seletor de `/resume`, telas de `/config`, `/mcp` e semelhantes) não passa pelo motor.
 - No Codex, as skills e os comandos de barra além de `/compact` não são oferecidos.
-- Subagentes nativos do CLI (a ferramenta `Task`/`Agent` do Claude, por exemplo): o motor mostra a chamada (`tool_use` com `detail.kind: "subagent"`) e, no Claude, o que ficou em segundo plano (`status.background`), mas não relaciona um com o outro, não relata a conversa do subagente e não sabe parar um só.
+- Subagentes nativos do CLI (a ferramenta `Task`/`Agent` do Claude): o motor liga a chamada ao que ficou em segundo plano (`call`), marca o que o subagente diz e faz (`parent`) e para um só (`background.stop`), mas só no Claude. O que um subagente em segundo plano faz depois que o turno do agente acabou não é guardado, só o `progress` dele. Não dá para mandar mensagem a um subagente nem aprovar um pedido dele fora de um turno. No Codex e nos CLIs de ACP nada disso existe.
 - Uma cópia pedida no meio de um turno (`agent.fork`) leva a transcrição que o motor gravou, não a memória do CLI: sem o raciocínio e sem a saída das ferramentas do original, e dentro de `maxContextChars`.
 - Um filho em outro CLI (`delegate { adapter }`) roda em `approval-required` sempre que o pai não está em `full-access`, mesmo que o pai esteja num modo intermediário: o motor não sabe comparar os modos intermediários de dois CLIs.
 - Da 0.19, só os adaptadores falsos dos testes exercitaram as mudanças; nada foi conferido com Claude ou Codex reais.

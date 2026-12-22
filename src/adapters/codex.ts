@@ -585,6 +585,9 @@ export class CodexAdapter implements AgentAdapter {
     // 0.175.0 has no notification of what runs in the background, only an experimental list to poll
     // (thread/backgroundTerminals/list): not declared.
     background: false,
+    backgroundStop: false,
+    // 0.175.0 has no notification of a subagent.
+    subagentItems: false,
     models: true, // model/list
     // localImage in turn/start and turn/steer; no input for other files
     attachments: { images: true, files: [], steer: true },

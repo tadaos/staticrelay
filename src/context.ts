@@ -188,6 +188,8 @@ function* turnEntries(
 
 function itemEntry(store: Store, item: ItemRecord, agent: string, said = false): Entry | undefined {
   const event = item.event;
+  // What a subagent of the CLI said and did is not in the agent's own conversation: the call and its result are.
+  if ('parent' in event && event.parent !== undefined) return undefined;
   switch (event.type) {
     case 'text':
       // Only of a turn without an answer yet: an ended turn's answer says it.

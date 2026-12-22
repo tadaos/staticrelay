@@ -387,6 +387,7 @@ const SAMPLES: { [K in Command['type']]: Extract<Command, { type: K }> } = {
   'message.cancel': { type: 'message.cancel', messageId: 999 },
   'message.move': { type: 'message.move', messageId: 999, before: null },
   'message.hold': { type: 'message.hold', messageId: 999 },
+  'background.stop': { type: 'background.stop', agent: 'a', id: 'b1' },
   'message.release': { type: 'message.release', messageId: 999 },
   'request.resolve': { type: 'request.resolve', requestId: 999, decision: { type: 'accept' } },
   'request.answer': { type: 'request.answer', requestId: 999, answers: null },

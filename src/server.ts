@@ -162,6 +162,7 @@ export const COMMAND_PERMISSIONS: { readonly [K in Command['type']]: Requirement
   'request.answer': 'respond',
   'request.secret': 'owner',
   'turn.interrupt': 'owner',
+  'background.stop': 'owner',
   'task.start': 'owner',
   'task.cancel': 'owner',
   'agent.resume': 'owner',
@@ -562,6 +563,14 @@ export async function startServer(engine: Engine, options: ServerOptions): Promi
           type: command.type,
           interrupted: engine.interrupt(command.agent, { hold: command.hold === true, tasks: command.tasks === true }),
         };
+      case 'background.stop': {
+        if (typeof command.agent !== 'string' || typeof command.id !== 'string') throw new Refusal('bad_request', 'agent and id must be strings');
+        const { agent, type } = command;
+        return engine.stopBackground(agent, command.id).then((taken) => {
+          if (!taken) throw new Refusal('already_settled', `${shown(agent)} has no such work in the background to stop`);
+          return { type };
+        });
+      }
       case 'task.start': {
         if ('attachments' in command) throw new Refusal('bad_request', 'a task carries no attachments');
         const task = engine.delegate(

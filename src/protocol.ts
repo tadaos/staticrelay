@@ -199,6 +199,13 @@ export type Command =
   | { type: 'message.hold'; messageId: number }
   /** Lets a message kept with `message.hold` start in its turn. */
   | { type: 'message.release'; messageId: number }
+  /**
+   * Stops one piece of the work an agent left running in the background, by its
+   * `id` in `AgentStatus.background`, and leaves the rest and the turn running.
+   * Only with `capabilities.backgroundStop`. `already_settled` when the work is
+   * not listed anymore, the session is closed or the CLI refused.
+   */
+  | { type: 'background.stop'; agent: string; id: string }
   /** Takes a queued message out of the queue; an agent that asked it is told so. */
   | { type: 'message.cancel'; messageId: number }
   /** Moves a queued message just ahead of `before`, in the same queue, or to the end with `null`. */

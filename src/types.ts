@@ -169,10 +169,16 @@ export interface TurnAttachment extends Attachment {
 /** Normalized events an adapter emits while a turn is running. */
 export type AdapterEvent =
   | { type: 'session'; sessionId: string }
-  /** A block of the answer, whole. `id` ties it to the `delta`s that came before it. */
-  | { type: 'text'; text: string; id?: string }
+  /**
+   * A block of the answer, whole. `id` ties it to the `delta`s that came before it.
+   *
+   * `parent`, here and in `reasoning`, `tool_use` and `tool_result`: a subagent of the
+   * agent's own CLI said or did this, not the agent. It is the `id` of the `tool_use`
+   * that called the subagent. Given when `capabilities.subagentItems` is declared.
+   */
+  | { type: 'text'; text: string; id?: string; parent?: string }
   /** A block of the agent's reasoning, whole. */
-  | { type: 'reasoning'; text: string; id?: string }
+  | { type: 'reasoning'; text: string; id?: string; parent?: string }
   /** The plan the agent proposes, in markdown, whole: what a turn in plan mode gives. */
   | { type: 'plan'; text: string; id?: string }
   /**
@@ -181,8 +187,8 @@ export type AdapterEvent =
    * `reasoning` or `plan` with the same `id`.
    */
   | { type: 'delta'; kind: 'text' | 'reasoning' | 'plan'; id: string; text: string }
-  | { type: 'tool_use'; id: string; name: string; input: unknown; detail?: ToolDetail }
-  | { type: 'tool_result'; id: string; isError: boolean; text: string; exitCode?: number }
+  | { type: 'tool_use'; id: string; name: string; input: unknown; detail?: ToolDetail; parent?: string }
+  | { type: 'tool_result'; id: string; isError: boolean; text: string; exitCode?: number; parent?: string }
   /** Something the CLI reports outside the answer. Codes so far: `compaction`, `model_rerouted`, `retrying`. */
   | { type: 'notice'; level: 'info' | 'warning' | 'error'; code?: string; text: string }
   /**
@@ -310,6 +316,13 @@ export interface BackgroundTask {
   id: string;
   kind: 'command' | 'subagent' | 'other';
   description?: string;
+  /**
+   * The `id` of the `tool_use` that started it, when the CLI says: the same work
+   * as that item, and the `parent` of what a subagent says and does.
+   */
+  call?: string;
+  /** What it is doing now, in the CLI's words. */
+  progress?: string;
 }
 
 /**
@@ -408,6 +421,14 @@ export interface AgentSession {
    * Texts handed to it with `steer` that the agent has not read yet are dropped.
    */
   interrupt(): void;
+  /**
+   * Stops one piece of the work reported by `onBackground`, by its `id`, and
+   * leaves the rest and any turn running. Resolves true once the CLI took the
+   * request, false when it refused or the session ended first; never rejects.
+   * The list that follows (`onBackground`) says what became of it. Offered when
+   * `capabilities.backgroundStop` is declared.
+   */
+  stopBackground?(id: string): Promise<boolean>;
   /** Ends the process. A turn still running settles as an error. */
   close(): void;
 }
@@ -455,6 +476,10 @@ export interface AdapterCapabilities {
   steer?: boolean;
   /** Reports the work the agent leaves running in the background (`onBackground`). */
   background?: boolean;
+  /** Stops one piece of that work and leaves the rest running (`stopBackground`). */
+  backgroundStop?: boolean;
+  /** Marks what a subagent of its CLI says and does with the call that started it (`parent`). */
+  subagentItems?: boolean;
   /** Tells the models of its CLI: from a session (`onModels`) and without one (`listModels`). */
   models?: boolean;
   /**

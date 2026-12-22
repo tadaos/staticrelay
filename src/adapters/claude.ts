@@ -214,9 +214,17 @@ function listedModels(info: Record<string, unknown>): AgentModel[] | undefined {
 /** Most background tasks passed on, and characters of a description: what the CLI says is not to be trusted. */
 const MAX_BACKGROUND = 32;
 const BACKGROUND_DESCRIPTION = 200;
+/** Most tasks whose call and progress are kept: a CLI that never says one ended must not grow this forever. */
+const MAX_TASK_NOTES = 256;
+
+/** What a "task_started" and the "task_progress" lines said of a task: the call that began it, what it does now. */
+interface TaskNote {
+  call?: string;
+  progress?: string;
+}
 
 /** The tasks of a "background_tasks_changed" line, as the engine takes them. */
-function backgroundOf(raw: unknown): BackgroundTask[] {
+function backgroundOf(raw: unknown, notes: Map<string, TaskNote>): BackgroundTask[] {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap((task): BackgroundTask[] => {
     const entry = task as { task_id?: unknown; task_type?: unknown; description?: unknown };
@@ -224,7 +232,16 @@ function backgroundOf(raw: unknown): BackgroundTask[] {
     const type = String(entry.task_type ?? '');
     const kind = type === 'local_bash' ? 'command' : /agent/.test(type) ? 'subagent' : 'other';
     const description = typeof entry.description === 'string' ? entry.description.slice(0, BACKGROUND_DESCRIPTION) : undefined;
-    return [{ id: entry.task_id.slice(0, 100), kind, ...(description ? { description } : {}) }];
+    const note = notes.get(entry.task_id);
+    return [
+      {
+        id: entry.task_id.slice(0, 100),
+        kind,
+        ...(description ? { description } : {}),
+        ...(note?.call ? { call: note.call } : {}),
+        ...(note?.progress ? { progress: note.progress } : {}),
+      },
+    ];
   }).slice(0, MAX_BACKGROUND);
 }
 
@@ -395,6 +412,8 @@ export class ClaudeAdapter implements AgentAdapter {
     usage: true, // usage of the result line
     steer: true, // a user message written during the turn; only on CLIs that report its lifecycle
     background: true, // system lines "background_tasks_changed" (Claude Code 2.1.346)
+    backgroundStop: true, // control_request "stop_task" (Claude Code 2.1.354)
+    subagentItems: true, // "parent_tool_use_id" on the lines of a subagent (Claude Code 2.1.354)
     models: true, // `models` of the answer to `initialize`
     // image blocks (gif, jpeg, png, webp) and document blocks (PDF) in base64, also in a steered message
     attachments: { images: true, files: ['application/pdf'], steer: true },
@@ -679,6 +698,19 @@ export class ClaudeAdapter implements AgentAdapter {
       queries.set(request_id, onAnswer);
       child.write({ type: 'control_request', request_id, request: { subtype } });
     };
+    /** Requests to stop a task in the background, each waiting for the CLI to take or refuse it. */
+    const stops = new Map<string, (taken: boolean) => void>();
+    /** No answer comes any more: the process is gone or given up. */
+    const dropStops = () => {
+      for (const answer of [...stops.values()]) answer(false);
+      stops.clear();
+    };
+    /** What the CLI said of each task that runs, and the list it last gave. */
+    const notes = new Map<string, TaskNote>();
+    let listed: unknown;
+    const publishBackground = () => input.onBackground?.(backgroundOf(listed, notes));
+    const isListed = (id: string) =>
+      Array.isArray(listed) && listed.some((task) => (task as { task_id?: unknown } | null)?.task_id === id);
     /** Readings of the context asked for, and turns begun: an answer older than either says nothing of now. */
     let contextAsked = 0;
     let turnsBegun = 0;
@@ -755,6 +787,7 @@ export class ClaudeAdapter implements AgentAdapter {
       planRefused = notInPlan(reported);
       shut = true;
       alive = false;
+      dropStops();
       input.onCapabilities?.({ planMode: false });
       input.onStatus?.({ interaction: 'plan' });
       const current = turn;
@@ -924,12 +957,41 @@ export class ClaudeAdapter implements AgentAdapter {
             user_message_uuid?: string;
             origin?: { kind?: string };
             tasks?: unknown;
+            parent_tool_use_id?: unknown;
+            task_id?: unknown;
+            tool_use_id?: unknown;
+            description?: unknown;
+            owned_by_subagent?: unknown;
           };
 
           if (line.type === 'system' && line.subtype === 'background_tasks_changed') {
-            input.onBackground?.(backgroundOf(line.tasks));
+            listed = line.tasks;
+            publishBackground();
             return;
           }
+          // The call a task came from and what it does now (Claude Code 2.1.354). The list comes before the
+          // "task_started" of a task in it, so the list goes out again. What a subagent starts is its own.
+          if (line.type === 'system' && (line.subtype === 'task_started' || line.subtype === 'task_progress')) {
+            const id = line.task_id;
+            if (typeof id === 'string' && id && line.owned_by_subagent !== true && (notes.has(id) || notes.size < MAX_TASK_NOTES)) {
+              const before = notes.get(id);
+              const call = typeof line.tool_use_id === 'string' && line.tool_use_id ? line.tool_use_id.slice(0, 200) : before?.call;
+              const progress =
+                line.subtype === 'task_progress' && typeof line.description === 'string' && line.description
+                  ? line.description.slice(0, BACKGROUND_DESCRIPTION)
+                  : before?.progress;
+              notes.set(id, { ...(call ? { call } : {}), ...(progress ? { progress } : {}) });
+              if ((call !== before?.call || progress !== before?.progress) && isListed(id)) publishBackground();
+            }
+            if (line.subtype === 'task_progress') return;
+          }
+          // Ended, by itself or stopped: nothing more is said of it. Not a return: the line also begins the CLI's own turn.
+          if (line.type === 'system' && line.subtype === 'task_notification' && typeof line.task_id === 'string') {
+            notes.delete(line.task_id);
+          }
+          /** The call of the subagent this line is of; absent, the agent's own. */
+          const parent = typeof line.parent_tool_use_id === 'string' && line.parent_tool_use_id ? line.parent_tool_use_id : undefined;
+          const of = parent === undefined ? {} : { parent };
           // A turn of ours is one only once its prompt is written: one reserved behind the CLI's own work has
           // nothing in the CLI yet, and what comes meanwhile is that work's.
           const ours = turn && !turn.held ? turn : undefined;
@@ -947,7 +1009,10 @@ export class ClaudeAdapter implements AgentAdapter {
           }
           if (own && !ours) {
             if (line.type === 'assistant') {
-              for (const block of line.message?.content ?? []) if (block.type === 'text' && block.text) own.text = block.text;
+              // What a subagent still running says is not the answer of the CLI's own turn.
+              if (parent === undefined) {
+                for (const block of line.message?.content ?? []) if (block.type === 'text' && block.text) own.text = block.text;
+              }
               return;
             }
             // A late result of an earlier turn ends nothing, and no turn of the engine is there to carry anything.
@@ -1013,6 +1078,12 @@ export class ClaudeAdapter implements AgentAdapter {
   
           if (line.type === 'control_response') {
             const id = line.response?.request_id ?? '';
+            const stop = stops.get(id);
+            if (stop) {
+              stops.delete(id);
+              stop(line.response?.subtype === 'success');
+              return;
+            }
             const onAnswer = queries.get(id);
             queries.delete(id);
             if (line.response?.subtype === 'success') onAnswer?.(line.response.response ?? {});
@@ -1106,6 +1177,8 @@ export class ClaudeAdapter implements AgentAdapter {
           const now = ours;
   
           if (line.type === 'stream_event') {
+            // A subagent's stream (none seen in 2.1.354) would pass for the agent's own open block.
+            if (parent !== undefined) return;
             const event = line.event ?? {};
             if (event.type === 'message_start') now.streaming = event.message?.id;
             const message = line.api_message_id ?? now.streaming;
@@ -1142,13 +1215,15 @@ export class ClaudeAdapter implements AgentAdapter {
                 id = `${message}#${count}`;
               }
               if (block.type === 'text' && block.text) {
-                now.lastText = block.text;
-                now.onEvent({ type: 'text', text: block.text, id });
+                // What a subagent says is not the agent's answer.
+                if (parent === undefined) now.lastText = block.text;
+                now.onEvent({ type: 'text', text: block.text, id, ...of });
               } else if (block.type === 'thinking' && block.thinking) {
-                now.onEvent({ type: 'reasoning', text: block.thinking, id });
+                now.onEvent({ type: 'reasoning', text: block.thinking, id, ...of });
               } else if (block.type === 'tool_use') {
                 const name = block.name ?? '';
-                const plan = name === 'ExitPlanMode' ? str((block.input as Record<string, unknown> | undefined)?.plan) : undefined;
+                const plan =
+                  name === 'ExitPlanMode' && parent === undefined ? str((block.input as Record<string, unknown> | undefined)?.plan) : undefined;
                 // The plan it proposes, before it asks to carry it out.
                 if (plan) now.onEvent({ type: 'plan', text: plan, id: `${block.id ?? ''}:plan` });
                 const detail = toolDetail(name, block.input, input.cwd);
@@ -1158,6 +1233,7 @@ export class ClaudeAdapter implements AgentAdapter {
                   name,
                   input: block.input,
                   ...(detail ? { detail } : {}),
+                  ...of,
                 });
               }
             }
@@ -1179,6 +1255,7 @@ export class ClaudeAdapter implements AgentAdapter {
                   id: block.tool_use_id ?? '',
                   isError: block.is_error === true,
                   text: blockText(block.content),
+                  ...of,
                 });
               }
             }
@@ -1277,6 +1354,7 @@ export class ClaudeAdapter implements AgentAdapter {
 
     const died = (detail: string) => {
       alive = false;
+      dropStops();
       forgetConfig();
       // A CLI too old to fork: neither this copy nor any other can be made with it.
       const cannotFork = input.forkFrom !== undefined && /unknown option.*fork-session/i.test(detail);
@@ -1412,9 +1490,23 @@ export class ClaudeAdapter implements AgentAdapter {
         }
         child.write(interruptRequest());
       },
+      stopBackground(id) {
+        return new Promise<boolean>((resolve) => {
+          // Only what the CLI lists: an id is not ours to make up.
+          if (shut || !alive || !isListed(id)) return resolve(false);
+          const request_id = `stop_task-${nextRequest++}`;
+          const refused = () => {
+            stops.delete(request_id);
+            resolve(false);
+          };
+          stops.set(request_id, resolve);
+          if (!child.write({ type: 'control_request', request_id, request: { subtype: 'stop_task', task_id: id } }, refused)) refused();
+        });
+      },
       close() {
         // Nothing more goes to it, the answers the host is about to give included.
         shut = true;
+        dropStops();
         // Settled here, not when the process is gone: the engine reads the cost of an abandoned turn now.
         fail('claude was closed', { kind: 'transport' });
         child.kill();

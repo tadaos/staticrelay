@@ -8161,16 +8161,43 @@ export class Engine {
     agent.idleTimer = undefined;
   }
 
+  /**
+   * Stops one piece of the work an agent left running in the background, by its
+   * `id` in `AgentStatus.background`, and leaves the rest and the agent's turn
+   * running. True once the agent's CLI took the request: the list that follows
+   * says what became of the work, and the CLI may tell the agent, which then
+   * works on it by itself. False when the work is not listed (anymore), the
+   * session is closed or the CLI refused. Throws for an agent that does not
+   * exist or whose adapter cannot stop one (`capabilities.backgroundStop`).
+   */
+  async stopBackground(name: string, id: string): Promise<boolean> {
+    this.refuseStopped();
+    const agent = this.agents.get(name);
+    if (!agent) throw new Error(`unknown agent ${shown(name)}`);
+    if (!agent.record.capabilities?.backgroundStop) throw new Error(`${shown(name)} cannot stop one piece of its work in the background`);
+    // Only what the engine itself lists: the id goes to the CLI as it is.
+    if (typeof id !== 'string' || !agent.record.status?.background?.some((task) => task.id === id)) return false;
+    const session = agent.session;
+    if (!session?.alive || !session.stopBackground) return false;
+    try {
+      return (await session.stopBackground(id)) === true;
+    } catch {
+      return false;
+    }
+  }
+
   /** What the session says its agent left running in the background, checked: it comes from the CLI. */
   private setBackground(agent: AgentState, tasks: unknown): void {
     const valid = (Array.isArray(tasks) ? tasks : []).flatMap((task): BackgroundTask[] => {
-      const { id, kind, description } = (task ?? {}) as Partial<BackgroundTask>;
+      const { id, kind, description, call, progress } = (task ?? {}) as Partial<BackgroundTask>;
       if (typeof id !== 'string' || !id) return [];
       return [
         {
           id: id.slice(0, 100),
           kind: kind === 'command' || kind === 'subagent' ? kind : 'other',
           ...(typeof description === 'string' && description ? { description: description.slice(0, 200) } : {}),
+          ...(typeof call === 'string' && call ? { call: call.slice(0, 200) } : {}),
+          ...(typeof progress === 'string' && progress ? { progress: progress.slice(0, 200) } : {}),
         },
       ];
     });
